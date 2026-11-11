@@ -3,34 +3,47 @@ package org.kgit.core.worktree
 import org.kgit.core.errors.NoSuchFileException
 import org.kgit.core.fs.FileStore
 import org.kgit.core.fs.FileStorePaths
+import org.kgit.core.repo.GitConfig
 
 /**
  * Git-compatible `.gitignore` matching.
  *
  * Pattern sources, from lowest to highest precedence:
  *
- * 1. `<gitDir>/info/exclude` (root scope);
- * 2. `.gitignore` in the working-tree root;
- * 3. `.gitignore` in each deeper directory, in path order.
+ * 1. `core.excludesFile` from the repository configuration (root scope);
+ * 2. `<gitDir>/info/exclude` (root scope);
+ * 3. `.gitignore` in the working-tree root;
+ * 4. `.gitignore` in each deeper directory, in path order.
  *
  * Within and across these files the last matching pattern wins. A negation
  * cannot re-include a path whose parent directory is already excluded, which
  * mirrors Git's traversal behavior.
+ *
+ * `core.excludesFile` may be absolute, relative to the working-tree root, or
+ * start with `~` / `~/`. The latter is expanded through [homeDirectory], which
+ * platform-specific repository factories populate. Absolute paths need
+ * [externalFileReader] because the common [FileStore] abstraction is rooted at
+ * the working tree; the JVM factory installs a host-filesystem reader.
  *
  * Loaded pattern files are cached per directory. [reload] clears the cache for
  * tests or after an external change.
  */
 class IgnoreRules(
     private val gitDir: FileStore,
-    private val workTree: FileStore
+    private val workTree: FileStore,
+    private val config: GitConfig? = null,
+    private val externalFileReader: ((String) -> ByteArray?)? = null,
+    private val homeDirectory: String? = null
 ) {
     private val directoryRules = mutableMapOf<String, List<IgnoreRule>>()
     private var excludeRules: List<IgnoreRule>? = null
+    private var globalRules: List<IgnoreRule>? = null
 
     /** Clears all cached pattern files. */
     fun reload() {
         directoryRules.clear()
         excludeRules = null
+        globalRules = null
     }
 
     /**
@@ -57,6 +70,9 @@ class IgnoreRules(
 
     private fun evaluate(path: String, isDirectory: Boolean): Boolean {
         var ignored = false
+        for (rule in globalPatterns()) {
+            if (rule.matches(path, isDirectory)) ignored = !rule.negated
+        }
         for (rule in excludePatterns()) {
             if (rule.matches(path, isDirectory)) ignored = !rule.negated
         }
@@ -82,6 +98,65 @@ class IgnoreRules(
 
     private fun excludePatterns(): List<IgnoreRule> =
         excludeRules ?: loadPatternFile(gitDir, EXCLUDE_PATH, "").also { excludeRules = it }
+
+    private fun globalPatterns(): List<IgnoreRule> =
+        globalRules ?: loadGlobalPatterns().also { globalRules = it }
+
+    private fun loadGlobalPatterns(): List<IgnoreRule> {
+        val configured = config?.getString("core", null, "excludesfile")
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?: return emptyList()
+        val expanded = expandHome(configured) ?: return emptyList()
+        if (isAbsolutePath(expanded)) {
+            val bytes = externalFileReader?.invoke(expanded) ?: return emptyList()
+            return parsePatternBytes(bytes, "")
+        }
+        val normalized = try {
+            FileStorePaths.normalize(expanded)
+        } catch (_: IllegalArgumentException) {
+            return emptyList()
+        }
+        if (normalized.isEmpty() || !workTree.isFile(normalized)) return emptyList()
+        val bytes = try {
+            workTree.read(normalized)
+        } catch (_: NoSuchFileException) {
+            return emptyList()
+        }
+        return parsePatternBytes(bytes, "")
+    }
+
+    private fun parsePatternBytes(bytes: ByteArray, base: String): List<IgnoreRule> {
+        val text = try {
+            bytes.decodeToString()
+        } catch (_: Exception) {
+            return emptyList()
+        }
+        val rules = ArrayList<IgnoreRule>()
+        for (line in text.lineSequence()) {
+            val rule = parseRule(base, line) ?: continue
+            rules.add(rule)
+        }
+        return rules
+    }
+
+    /**
+     * Expands Git's `~` and `~/...` forms. Other `~user` forms are left
+     * unresolved because they require a platform account database; returning
+     * `null` makes the caller ignore the setting rather than resolve it against
+     * the working tree.
+     */
+    private fun expandHome(value: String): String? {
+        if (!value.startsWith("~")) return value
+        if (value != "~" && !value.startsWith("~/")) return null
+        val home = homeDirectory?.takeIf { it.isNotEmpty() } ?: return null
+        if (value == "~") return home
+        return home.trimEnd('/', '\\') + "/" + value.substring(2)
+    }
+
+    private fun isAbsolutePath(value: String): Boolean =
+        value.startsWith("/") || value.startsWith("\\") ||
+            (value.length >= 2 && value[1] == ':' && value[0].isLetter())
 
     private fun rulesForDirectory(directory: String): List<IgnoreRule> =
         directoryRules.getOrPut(directory) {

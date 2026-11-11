@@ -31,6 +31,25 @@ class Repository private constructor(
     val indexFile: DirCacheFile = DirCacheFile(gitDir)
 
     /**
+     * Optional reader for absolute paths outside the Git/working-tree stores,
+     * used for `core.excludesFile`. Common code cannot open host paths itself;
+     * the JVM repository factory installs a `java.nio.file`-backed reader, while
+     * pure in-memory repositories leave this `null` (absolute exclude files are
+     * then ignored).
+     */
+    var externalFileReader: ((String) -> ByteArray?)? = null
+
+    /**
+     * Host home directory used to expand `~` in configuration values such as
+     * `core.excludesFile`, or `null` when the platform does not expose one.
+     *
+     * Platform-specific factories (for example `JvmRepository`) populate this
+     * from the process environment. Common code and tests may assign a
+     * temporary directory without touching the real user home.
+     */
+    var homeDirectory: String? = null
+
+    /**
      * The repository configuration, loaded during [open] and [init].
      *
      * Mutating the returned object does not write it back automatically; call

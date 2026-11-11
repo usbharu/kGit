@@ -3,7 +3,6 @@ package org.kgit.core.worktree
 import org.kgit.core.ObjectType
 import org.kgit.core.errors.NoSuchFileException
 import org.kgit.core.fs.FileStore
-import org.kgit.core.fs.FileStorePaths
 import org.kgit.core.index.DirCacheEntry
 import org.kgit.core.objects.FileMode
 import org.kgit.core.objects.GitObjectCodec
@@ -32,8 +31,9 @@ class WorkingTree(
     /**
      * Returns matching files sorted by path.
      *
-     * @param pathspecs empty/`.` for everything, a file path, or a directory
-     * prefix. Absolute paths and `..` components are rejected.
+     * @param pathspecs empty/`.` for everything, or Git-style pathspecs
+     * (literal prefixes, `*`, `?`, `[...]`, `**`, and backslash escapes).
+     * Absolute paths and `..` components are rejected.
      * @param includeIgnored when true, ignore rules are not applied (used by
      * `git add -f`).
      */
@@ -41,8 +41,8 @@ class WorkingTree(
         pathspecs: List<String> = listOf(""),
         includeIgnored: Boolean = false
     ): List<WorkTreeFile> {
-        val specs = pathspecs.map { FileStorePaths.normalize(it) }
-        val all = specs.isEmpty() || specs.any { it.isEmpty() }
+        val specs = pathspecs.map { Pathspec.compile(Pathspec.normalize(it)) }
+        val all = specs.isEmpty() || specs.any { it.matchesEverything }
         val result = ArrayList<WorkTreeFile>()
 
         fun walkDirectory(directory: String) {
@@ -149,16 +149,18 @@ class WorkingTree(
         return GitObjectCodec.hashObject(ObjectType.BLOB, data) == entry.objectId
     }
 
-    private fun couldContain(path: String, specs: List<String>, all: Boolean): Boolean {
+    private fun couldContain(path: String, specs: List<Pathspec>, all: Boolean): Boolean {
         if (all) return true
         return specs.any { spec ->
-            spec == path || spec.startsWith("$path/") || path.startsWith("$spec/")
+            if (spec.hasWildcard) return@any true
+            val literal = spec.literalPath
+            literal == path || literal.startsWith("$path/") || path.startsWith("$literal/")
         }
     }
 
-    private fun matchesAny(path: String, specs: List<String>, all: Boolean): Boolean {
+    private fun matchesAny(path: String, specs: List<Pathspec>, all: Boolean): Boolean {
         if (all) return true
-        return specs.any { spec -> path == spec || path.startsWith("$spec/") }
+        return Pathspec.matchesAny(path, specs)
     }
 
     private companion object {

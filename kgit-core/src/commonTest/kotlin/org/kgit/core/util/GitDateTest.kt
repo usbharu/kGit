@@ -13,17 +13,45 @@ class GitDateTest {
     }
 
     @Test
+    fun parsesIsoRfc2822AndGitDefaultDates() {
+        // 2023-11-14T22:13:20+09:00
+        val isoOffset = GitDateValue(1_699_967_600, 540)
+        assertEquals(isoOffset, GitDate.parse("2023-11-14T22:13:20+09:00"))
+        assertEquals(isoOffset, GitDate.parse("2023-11-14T22:13:20+0900"))
+        assertEquals(isoOffset, GitDate.parse("2023-11-14 22:13:20+09:00"))
+        assertEquals(GitDateValue(1_700_000_000, 0), GitDate.parse("2023-11-14T22:13:20Z"))
+        assertEquals(isoOffset, GitDate.parse("Tue, 14 Nov 2023 22:13:20 +0900"))
+        assertEquals(isoOffset, GitDate.parse("Tue Nov 14 22:13:20 2023 +0900"))
+        assertEquals(
+            GitDateValue(1_699_967_600 - 7 * 86_400, 540),
+            GitDate.parse("Tue Nov 7 22:13:20 2023 +0900")
+        )
+        // Fractional seconds are truncated.
+        assertEquals(
+            GitDateValue(1_700_000_000, 0),
+            GitDate.parse("2023-11-14T22:13:20.987Z")
+        )
+        assertEquals(
+            GitDateValue(1_699_967_600, -330),
+            GitDate.parse("2023-11-14T07:43:20-05:30")
+        )
+    }
+
+    @Test
     fun rejectsUnsupportedOrMalformedDatesClearly() {
         for (value in listOf(
             "",
             "1700000000",
             "@1700000000",
-            "2023-11-14T22:13:20Z",
             "1700000000 +09",
             "1700000000 +0960",
             "1700000000 +1500",
             "abc +0000",
-            "1 +0000 extra"
+            "1 +0000 extra",
+            "2023-13-14T22:13:20Z",
+            "2023-11-14T25:13:20Z",
+            "Tue, 14 Foo 2023 22:13:20 +0900",
+            "2023-11-14T22:13:20"
         )) {
             val failure = assertFailsWith<IllegalArgumentException>(value) {
                 GitDate.parse(value)

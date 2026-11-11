@@ -24,11 +24,13 @@ object JvmRepository {
     ): Repository {
         val workTree = workTreeDir.toAbsolutePath().normalize()
         if (bare) {
-            return Repository.init(
-                NioFileStore(workTree),
-                null,
-                initialBranch,
-                reinitialize
+            return withHostFileReader(
+                Repository.init(
+                    NioFileStore(workTree),
+                    null,
+                    initialBranch,
+                    reinitialize
+                )
             )
         }
 
@@ -38,11 +40,13 @@ object JvmRepository {
         } else {
             dotGit
         }
-        return Repository.init(
-            NioFileStore(gitDirPath),
-            NioFileStore(workTree),
-            initialBranch,
-            reinitialize
+        return withHostFileReader(
+            Repository.init(
+                NioFileStore(gitDirPath),
+                NioFileStore(workTree),
+                initialBranch,
+                reinitialize
+            )
         )
     }
 
@@ -128,7 +132,25 @@ object JvmRepository {
         val gitStore = NioFileStore(gitDir)
         if (!Repository.isGitDir(gitStore)) throw RepositoryNotFoundException(gitDir.toString())
         val workStore = workTree?.let { NioFileStore(it) }
-        return Repository.open(gitStore, workStore)
+        return withHostFileReader(Repository.open(gitStore, workStore))
+    }
+
+    /**
+     * Installs host-filesystem access used by configurations that point outside
+     * the repository: the reader for absolute paths and the home directory for
+     * `~` expansion in `core.excludesFile`.
+     */
+    fun withHostFileReader(repository: Repository): Repository {
+        repository.externalFileReader = { path ->
+            try {
+                Files.readAllBytes(Path.of(path))
+            } catch (_: Exception) {
+                null
+            }
+        }
+        repository.homeDirectory = System.getProperty("user.home")
+            ?.takeIf { it.isNotEmpty() }
+        return repository
     }
 
     private fun isGitDir(path: Path): Boolean =

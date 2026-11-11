@@ -124,7 +124,13 @@ class StatusService(private val repository: Repository) {
         ?: throw IllegalStateException("this operation must be run in a work tree")
     private val workingTree = WorkingTree(
         workTree,
-        IgnoreRules(repository.gitDir, workTree)
+        IgnoreRules(
+            repository.gitDir,
+            workTree,
+            repository.config,
+            repository.externalFileReader,
+            repository.homeDirectory
+        )
     )
 
     /** Computes status with Git's default untracked-files mode. */

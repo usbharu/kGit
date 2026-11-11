@@ -18,7 +18,13 @@ data class CommitResult(
     val id: ObjectId,
     val tree: ObjectId,
     val parents: List<ObjectId>,
-    val previousHead: ObjectId?
+    val previousHead: ObjectId?,
+    /**
+     * Non-fatal problems after the ref was already advanced, such as a failed
+     * reflog publication. The commit itself succeeded; callers should report
+     * these as warnings rather than failures.
+     */
+    val warnings: List<String> = emptyList()
 ) {
     val isRoot: Boolean get() = parents.isEmpty()
 }
@@ -93,7 +99,7 @@ class CommitService(private val repository: Repository) {
             messageBytes,
             allowEmpty
         )
-        updateHead(
+        val warnings = updateHead(
             previousHead,
             previousHeadRef,
             created.commitId,
@@ -104,7 +110,8 @@ class CommitService(private val repository: Repository) {
             id = created.commitId,
             tree = created.treeId,
             parents = parents,
-            previousHead = previousHead
+            previousHead = previousHead,
+            warnings = warnings
         )
     }
 
@@ -168,11 +175,12 @@ class CommitService(private val repository: Repository) {
         newHead: ObjectId,
         committer: PersonIdent,
         reflogMessage: String
-    ) {
+    ): List<String> {
         val database = repository.refDatabase
         val reflog = ReflogWriter(repository.gitDir)
         val gitDir = repository.gitDir
         val expectedOld = previousHead ?: ObjectId.ZERO
+        val warnings = ArrayList<String>()
 
         // Git serializes a commit's HEAD/ref update against checkout and other
         // HEAD writers through HEAD.lock. Holding it also makes the check below
@@ -206,27 +214,30 @@ class CommitService(private val repository: Repository) {
                         branchLog.prepare()
                         headLog.prepare()
                         database.update(branchRef, newHead, expectedOld)
-                        branchLog.commit()
-                        headLog.commit()
                     } catch (exception: Throwable) {
                         branchLog.abort()
                         headLog.abort()
                         throw exception
                     }
+                    // The ref is published. From here on a reflog failure must
+                    // not be reported as a failed commit or roll back the ref.
+                    publishReflog(branchLog, branchRef, warnings)
+                    publishReflog(headLog, "HEAD", warnings)
                 }
                 is DirectRef, null -> {
                     val headLog = reflog.open("HEAD")
                     try {
                         headLog.append(expectedOld, newHead, committer, reflogMessage)
                         headLog.prepare()
-                        // HEAD.lock is owned by this operation, so writing the
-                        // file directly is the locked equivalent of writeDirect.
-                        gitDir.write("HEAD", (newHead.name() + "\n").encodeToByteArray())
-                        headLog.commit()
+                        // Publish through the HEAD.lock we already own, exactly
+                        // like RefDatabase.publish: never truncate HEAD in place.
+                        gitDir.write("HEAD.lock", (newHead.name() + "\n").encodeToByteArray())
+                        gitDir.move("HEAD.lock", "HEAD")
                     } catch (exception: Throwable) {
                         headLog.abort()
                         throw exception
                     }
+                    publishReflog(headLog, "HEAD", warnings)
                 }
             }
         } finally {
@@ -236,6 +247,25 @@ class CommitService(private val repository: Repository) {
                 // The ref update result is more important than a stale lock
                 // cleanup failure.
             }
+        }
+        return warnings
+    }
+
+    private fun publishReflog(
+        transaction: ReflogWriter.ReflogTransaction,
+        label: String,
+        warnings: MutableList<String>
+    ) {
+        try {
+            transaction.commit()
+        } catch (exception: Throwable) {
+            // Abort only removes this transaction's own lock; an already
+            // published reflog file is never touched.
+            transaction.abort()
+            warnings.add(
+                "unable to update reflog for $label: " +
+                    (exception.message ?: exception::class.simpleName ?: "unknown error")
+            )
         }
     }
 }

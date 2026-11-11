@@ -1,16 +1,27 @@
 package org.kgit.core.worktree
 
 import org.kgit.core.fs.MemoryFileStore
+import org.kgit.core.repo.GitConfig
 import kotlin.test.Test
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class IgnoreRulesTest {
-    private class Fixture {
+    private class Fixture(
+        val config: GitConfig = GitConfig(),
+        homeDirectory: String? = null,
+        val externalFileReader: ((String) -> ByteArray?)? = null
+    ) {
         val gitDir = MemoryFileStore()
         val workTree = MemoryFileStore()
-        val rules = IgnoreRules(gitDir, workTree)
+        val rules = IgnoreRules(
+            gitDir,
+            workTree,
+            config,
+            externalFileReader,
+            homeDirectory
+        )
 
         fun gitignore(text: String, directory: String = "") {
             workTree.write(
@@ -197,6 +208,94 @@ class IgnoreRulesTest {
         assertFalse(f.rules.isIgnored("keep.tmp", false))
         assertTrue(f.rules.isIgnored("root-only.txt", false))
         assertFalse(f.rules.isIgnored("sub/root-only.txt", false))
+    }
+
+    @Test
+    fun coreExcludesFileIsRelativeToTheWorktreeAndLowestPrecedence() {
+        val config = GitConfig()
+        config.setString("core", null, "excludesFile", ".globalignore")
+        val f = Fixture(config)
+        f.workTree.write(".globalignore", "*.dat\n".encodeToByteArray())
+        f.exclude("!middle.dat\n")
+        f.gitignore("!top.dat\n")
+
+        assertTrue(f.rules.isIgnored("other.dat", false))
+        assertFalse(f.rules.isIgnored("middle.dat", false), "info/exclude overrides global")
+        assertFalse(f.rules.isIgnored("top.dat", false), ".gitignore overrides info/exclude")
+    }
+
+    @Test
+    fun coreExcludesFileMayBeAbsoluteThroughTheHostReader() {
+        val config = GitConfig()
+        config.setString("core", null, "excludesFile", "/home/alice/.config/git/ignore")
+        val f = Fixture(config) { path ->
+            if (path == "/home/alice/.config/git/ignore") {
+                "*.bak\n".encodeToByteArray()
+            } else {
+                null
+            }
+        }
+        assertTrue(f.rules.isIgnored("notes.bak", false))
+        assertTrue(f.rules.isIgnored("sub/notes.bak", false))
+        assertFalse(f.rules.isIgnored("notes.txt", false))
+    }
+
+    @Test
+    fun homeRelativeCoreExcludesFileIsIgnoredWhenNoHomeIsAvailable() {
+        val config = GitConfig()
+        config.setString("core", null, "excludesFile", "~/.config/git/ignore")
+        val f = Fixture(config) { error("the host reader must not be called without a home") }
+        assertFalse(f.rules.isIgnored("notes.bak", false))
+    }
+
+    @Test
+    fun homeRelativeCoreExcludesFileExpandsThroughTheInjectedHome() {
+        val config = GitConfig()
+        config.setString("core", null, "excludesFile", "~/.config/git/ignore")
+        val f = Fixture(
+            config,
+            externalFileReader = { path ->
+                if (path == "/home/alice/.config/git/ignore") {
+                    "*.bak\n".encodeToByteArray()
+                } else {
+                    null
+                }
+            },
+            homeDirectory = "/home/alice"
+        )
+        assertTrue(f.rules.isIgnored("notes.bak", false))
+        assertTrue(f.rules.isIgnored("sub/notes.bak", false))
+        assertFalse(f.rules.isIgnored("notes.txt", false))
+    }
+
+    @Test
+    fun namedTildeCoreExcludesFileIsNotResolvedAgainstTheWorktree() {
+        val config = GitConfig()
+        config.setString("core", null, "excludesFile", "~alice/.gitignore")
+        val f = Fixture(
+            config,
+            externalFileReader = { path ->
+                error("~user must not be passed to the host reader: $path")
+            },
+            homeDirectory = "/home/alice"
+        )
+        f.workTree.write("~alice/.gitignore", "*.tmp\n".encodeToByteArray())
+        assertFalse(f.rules.isIgnored("file.tmp", false))
+    }
+
+    @Test
+    fun bareTildeCoreExcludesFileExpandsToTheHomeDirectory() {
+        val config = GitConfig()
+        config.setString("core", null, "excludesFile", "~")
+        val f = Fixture(
+            config,
+            externalFileReader = { path ->
+                if (path == "/home/alice") "*.o\n".encodeToByteArray() else null
+            },
+            homeDirectory = "/home/alice"
+        )
+        assertTrue(f.rules.isIgnored("object.o", false))
+        assertFalse(f.rules.isIgnored("object.obj", false))
     }
 
     @Test

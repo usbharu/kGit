@@ -6,6 +6,8 @@ import org.kgit.core.fs.MemoryFileStore
 import org.kgit.core.index.DirCache
 import org.kgit.core.index.DirCacheEntry
 import org.kgit.core.objects.FileMode
+import org.kgit.core.objects.PersonIdent
+import org.kgit.core.repo.CommitService
 import org.kgit.core.repo.Repository
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
@@ -22,6 +24,14 @@ class IndexOperationsTest {
         val repository = Repository.init(gitDir, workTree)
         val operations = IndexOperations(repository)
         val index get() = repository.indexFile.read()
+
+        fun commitAll(message: String = "baseline\n") {
+            CommitService(repository).commit(
+                author = PersonIdent("Alice", "alice@example.com", 1_700_000_000, 540),
+                committer = PersonIdent("Alice", "alice@example.com", 1_700_000_000, 540),
+                messageBytes = message.encodeToByteArray()
+            )
+        }
     }
 
     @Test
@@ -189,6 +199,7 @@ class IndexOperationsTest {
         f.workTree.write("a.txt", "a\n".encodeToByteArray())
         f.workTree.write("b.txt", "b\n".encodeToByteArray())
         f.operations.add(listOf("."))
+        f.commitAll()
 
         assertEquals(1, f.operations.remove(listOf("a.txt")))
         assertFalse(f.workTree.exists("a.txt"))
@@ -213,12 +224,13 @@ class IndexOperationsTest {
         val f = Fixture()
         f.workTree.write("a.txt", "original\n".encodeToByteArray())
         f.operations.add(listOf("a.txt"))
+        f.commitAll()
         f.workTree.write("a.txt", "modified\n".encodeToByteArray())
 
-        val failure = assertFailsWith<IllegalArgumentException> {
+        val failure = assertFailsWith<RemoveRefusedException> {
             f.operations.remove(listOf("a.txt"))
         }
-        assertTrue(failure.message!!.contains("has local changes"))
+        assertTrue(failure.message!!.contains("local modifications"))
         assertTrue(f.workTree.exists("a.txt"))
         assertTrue(f.index.getEntry("a.txt") != null)
 
@@ -228,11 +240,165 @@ class IndexOperationsTest {
     }
 
     @Test
+    fun rmRefusesStagedOnlyContentUnlessCachedOrForced() {
+        val f = Fixture()
+        f.workTree.write("a.txt", "one\n".encodeToByteArray())
+        f.operations.add(listOf("a.txt"))
+        f.commitAll()
+
+        f.workTree.write("a.txt", "staged\n".encodeToByteArray())
+        f.operations.add(listOf("a.txt"))
+        val before = f.index.entries.single()
+
+        val failure = assertFailsWith<RemoveRefusedException> {
+            f.operations.remove(listOf("a.txt"))
+        }
+        assertTrue(failure.message!!.contains("changes staged in the index"), failure.message)
+        assertEquals(before, f.index.getEntry("a.txt"))
+        assertContentEquals("staged\n".encodeToByteArray(), f.workTree.read("a.txt"))
+
+        assertEquals(1, f.operations.remove(listOf("a.txt"), cached = true))
+        assertTrue(f.workTree.exists("a.txt"))
+        assertNull(f.index.getEntry("a.txt"))
+    }
+
+    @Test
+    fun rmRefusesUnstagedOnlyContentUnlessForcedButCachedIsAllowed() {
+        val f = Fixture()
+        f.workTree.write("a.txt", "one\n".encodeToByteArray())
+        f.operations.add(listOf("a.txt"))
+        f.commitAll()
+        f.workTree.write("a.txt", "working\n".encodeToByteArray())
+
+        val failure = assertFailsWith<RemoveRefusedException> {
+            f.operations.remove(listOf("a.txt"))
+        }
+        assertTrue(failure.message!!.contains("local modifications"), failure.message)
+        assertTrue(f.workTree.exists("a.txt"))
+        assertTrue(f.index.getEntry("a.txt") != null)
+
+        // Verified against git 2.56: --cached ignores working-tree content when
+        // the index still matches HEAD.
+        assertEquals(1, f.operations.remove(listOf("a.txt"), cached = true))
+        assertTrue(f.workTree.exists("a.txt"))
+        assertNull(f.index.getEntry("a.txt"))
+
+        val forced = Fixture()
+        forced.workTree.write("a.txt", "one\n".encodeToByteArray())
+        forced.operations.add(listOf("a.txt"))
+        forced.commitAll()
+        forced.workTree.write("a.txt", "working\n".encodeToByteArray())
+        assertEquals(1, forced.operations.remove(listOf("a.txt"), force = true))
+        assertFalse(forced.workTree.exists("a.txt"))
+        assertTrue(forced.index.entries.isEmpty())
+    }
+
+    @Test
+    fun rmRefusesDivergentStagedAndUnstagedContentInBothModes() {
+        for (cached in listOf(false, true)) {
+            val f = Fixture()
+            f.workTree.write("a.txt", "one\n".encodeToByteArray())
+            f.operations.add(listOf("a.txt"))
+            f.commitAll()
+            f.workTree.write("a.txt", "index\n".encodeToByteArray())
+            f.operations.add(listOf("a.txt"))
+            f.workTree.write("a.txt", "working\n".encodeToByteArray())
+            val before = f.index.entries.single()
+
+            val failure = assertFailsWith<RemoveRefusedException>("cached=$cached") {
+                f.operations.remove(listOf("a.txt"), cached = cached)
+            }
+            assertTrue(
+                failure.message!!.contains("staged content different from both"),
+                failure.message
+            )
+            assertEquals(before, f.index.getEntry("a.txt"))
+            assertContentEquals("working\n".encodeToByteArray(), f.workTree.read("a.txt"))
+        }
+    }
+
+    @Test
+    fun rmRemovesAStagedDeletionWhenTheWorktreeFileIsAlreadyGone() {
+        val f = Fixture()
+        f.workTree.write("a.txt", "one\n".encodeToByteArray())
+        f.operations.add(listOf("a.txt"))
+        f.commitAll()
+        f.workTree.write("a.txt", "staged\n".encodeToByteArray())
+        f.operations.add(listOf("a.txt"))
+        f.workTree.delete("a.txt")
+
+        // No working-tree content can be lost, so git records the deletion.
+        assertEquals(1, f.operations.remove(listOf("a.txt")))
+        assertNull(f.index.getEntry("a.txt"))
+    }
+
+    @Test
+    fun rmReportsEveryOffendingPathAndChangesNothing() {
+        val f = Fixture()
+        for (name in listOf("staged.txt", "local.txt", "divergent.txt", "clean.txt")) {
+            f.workTree.write(name, "one\n".encodeToByteArray())
+        }
+        f.operations.add(listOf("."))
+        f.commitAll()
+
+        f.workTree.write("staged.txt", "staged\n".encodeToByteArray())
+        f.operations.add(listOf("staged.txt"))
+        f.workTree.write("local.txt", "local\n".encodeToByteArray())
+        f.workTree.write("divergent.txt", "index\n".encodeToByteArray())
+        f.operations.add(listOf("divergent.txt"))
+        f.workTree.write("divergent.txt", "working\n".encodeToByteArray())
+        val indexBefore = f.index
+        val localBefore = f.workTree.read("local.txt")
+
+        val failure = assertFailsWith<RemoveRefusedException> {
+            f.operations.remove(
+                listOf("staged.txt", "local.txt", "divergent.txt", "clean.txt")
+            )
+        }
+        val message = failure.message!!
+        assertTrue("staged.txt" in message, message)
+        assertTrue("local.txt" in message, message)
+        assertTrue("divergent.txt" in message, message)
+        assertTrue("changes staged in the index" in message, message)
+        assertTrue("local modifications" in message, message)
+        assertTrue("staged content different from both" in message, message)
+
+        assertEquals(indexBefore, f.index)
+        assertContentEquals(localBefore, f.workTree.read("local.txt"))
+        assertTrue(f.workTree.exists("clean.txt"))
+    }
+
+    @Test
+    fun addAndCommitAllPreserveSkipWorktreeEntriesAbsentFromTheWorktree() {
+        val f = Fixture()
+        f.workTree.write("sparse.txt", "sparse\n".encodeToByteArray())
+        f.workTree.write("normal.txt", "normal\n".encodeToByteArray())
+        f.operations.add(listOf("."))
+
+        val entries = f.index.entries.map { entry ->
+            if (entry.path == "sparse.txt") entry.withSkipWorktree() else entry
+        }
+        f.repository.indexFile.update { DirCache(entries, version = 3) }
+        f.workTree.delete("sparse.txt")
+
+        assertEquals(0, f.operations.add(emptyList(), all = true))
+        val preserved = f.index.getEntry("sparse.txt")
+        assertTrue(preserved != null && preserved.skipWorktree)
+        assertTrue(f.index.getEntry("normal.txt") != null)
+
+        // The commit -a path uses updateOnly and must preserve it as well.
+        f.workTree.write("normal.txt", "changed\n".encodeToByteArray())
+        assertEquals(1, f.operations.add(emptyList(), updateOnly = true))
+        assertTrue(f.index.getEntry("sparse.txt")?.skipWorktree == true)
+    }
+
+    @Test
     fun rmRequiresRecursiveForDirectoriesAndThenRemovesEmptyParents() {
         val f = Fixture()
         f.workTree.write("dir/a.txt", "a\n".encodeToByteArray())
         f.workTree.write("dir/sub/b.txt", "b\n".encodeToByteArray())
         f.operations.add(listOf("."))
+        f.commitAll()
 
         assertFailsWith<IllegalArgumentException> {
             f.operations.remove(listOf("dir"))
@@ -251,6 +417,7 @@ class IndexOperationsTest {
         f.workTree.write("target.txt", "target\n".encodeToByteArray())
         f.workTree.writeSymbolicLink("link.txt", "target.txt")
         f.operations.add(listOf("link.txt"))
+        f.commitAll()
 
         assertEquals(1, f.operations.remove(listOf("link.txt")))
         assertFalse(f.workTree.isSymbolicLink("link.txt"))
@@ -276,4 +443,23 @@ class IndexOperationsTest {
         assertEquals(0, f.operations.add(listOf("a.txt")))
         assertTrue(f.index.getEntry("a.txt") != null)
     }
+
+    private fun DirCacheEntry.withSkipWorktree(): DirCacheEntry = DirCacheEntry(
+        pathBytes = pathBytes,
+        objectId = objectId,
+        mode = mode,
+        stage = stage,
+        ctimeSeconds = ctimeSeconds,
+        ctimeNanos = ctimeNanos,
+        mtimeSeconds = mtimeSeconds,
+        mtimeNanos = mtimeNanos,
+        dev = dev,
+        ino = ino,
+        uid = uid,
+        gid = gid,
+        size = size,
+        assumeValid = assumeValid,
+        skipWorktree = true,
+        intentToAdd = intentToAdd
+    )
 }

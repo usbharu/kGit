@@ -35,6 +35,8 @@ import org.kgit.core.util.ByteArrayBuilder
 import org.kgit.core.util.GitDate
 import org.kgit.core.worktree.IgnoreRules
 import org.kgit.core.worktree.IndexOperations
+import org.kgit.core.worktree.Pathspec
+import org.kgit.core.worktree.RemoveRefusedException
 import org.kgit.core.worktree.Status
 import org.kgit.core.worktree.StatusEntry
 import org.kgit.core.worktree.StatusService
@@ -72,6 +74,10 @@ object Cli {
         } catch (failure: CliFailure) {
             if (!failure.message.isNullOrEmpty()) err.line("${failure.prefix}: ${failure.message}")
             failure.exitCode
+        } catch (exception: RemoveRefusedException) {
+            // Report already formatted like Git and exit 1, not the generic 128.
+            err.text((exception.message ?: "refusing to remove paths") + "\n")
+            1
         } catch (exception: NoSuchObjectException) {
             err.line("fatal: ${exception.message}")
             128
@@ -179,8 +185,8 @@ object Cli {
             "update-ref" -> commandUpdateRef(rest, workDir, gitDirOption)
             "symbolic-ref" -> commandSymbolicRef(rest, workDir, gitDirOption, out)
             "show-ref" -> commandShowRef(rest, workDir, gitDirOption, out, err)
-            "add" -> commandAdd(rest, workDir, gitDirOption)
-            "rm" -> commandRemove(rest, workDir, gitDirOption)
+            "add" -> commandAdd(rest, workDir, gitDirOption, out)
+            "rm" -> commandRemove(rest, workDir, gitDirOption, out)
             "ls-files" -> commandLsFiles(rest, workDir, gitDirOption, out)
             "write-tree" -> commandWriteTree(rest, workDir, gitDirOption, out)
             "commit-tree" -> commandCommitTree(
@@ -261,6 +267,7 @@ object Cli {
             )
             else -> JvmRepository.init(target, bare, initialBranch)
         }
+        attachHostFileReader(repository)
 
         val gitDirPath = (repository.gitDir as NioFileStore).root
         if (!quiet) {
@@ -766,7 +773,8 @@ object Cli {
     private fun commandAdd(
         args: List<String>,
         workDir: Path,
-        gitDirOption: Path?
+        gitDirOption: Path?,
+        out: Output
     ): Int {
         var all = false
         var update = false
@@ -804,10 +812,19 @@ object Cli {
         if (all && update) {
             throw CliFailure("options '-u/--update' and '-A/--all' cannot be used together")
         }
-
         val repository = openRepository(workDir, gitDirOption)
+        if (repository.workTree == null) {
+            throw CliFailure("this operation must be run in a work tree")
+        }
+        if (pathspecs.isEmpty() && !all && !update) {
+            // Git treats this as a successful no-op. It is not an error even in
+            // an empty repository, so scripts can probe without special-casing.
+            out.line("Nothing specified, nothing added.")
+            return 0
+        }
+        val prefix = invocationPrefix(workDir, repository)
         IndexOperations(repository).add(
-            pathspecs = pathspecs,
+            pathspecs = resolvePathspecs(pathspecs, prefix),
             updateOnly = update,
             all = all,
             force = force
@@ -818,7 +835,8 @@ object Cli {
     private fun commandRemove(
         args: List<String>,
         workDir: Path,
-        gitDirOption: Path?
+        gitDirOption: Path?,
+        out: Output
     ): Int {
         var recursive = false
         var cached = false
@@ -853,11 +871,13 @@ object Cli {
         }
 
         val repository = openRepository(workDir, gitDirOption)
+        val prefix = invocationPrefix(workDir, repository)
         IndexOperations(repository).remove(
-            pathspecs = pathspecs,
+            pathspecs = resolvePathspecs(pathspecs, prefix),
             cached = cached,
             force = force,
-            recursive = recursive
+            recursive = recursive,
+            onRemoved = { path -> out.line("rm '$path'") }
         )
         return 0
     }
@@ -915,22 +935,26 @@ object Cli {
             }
         }
 
-        val specs = rawPathspecs.map { normalizePathspec(it) }.distinct()
         val repository = openRepository(workDir, gitDirOption)
+        val prefix = invocationPrefix(workDir, repository)
+        val resolvedSpecs = if (rawPathspecs.isEmpty()) {
+            // Git restricts `ls-files` to the current directory by default. The
+            // invocation directory is a literal path, never a pattern.
+            listOf(resolvePathspec(prefix, "."))
+        } else {
+            resolvePathspecs(rawPathspecs, prefix)
+        }.map { Pathspec.compile(it) }.distinct()
         val index = repository.indexFile.read()
         val quotePaths = repository.config.getBoolean("core", null, "quotepath") ?: true
 
-        fun inPathspec(path: String): Boolean =
-            specs.isEmpty() || specs.any { spec ->
-                spec.isEmpty() || path == spec || path.startsWith("$spec/")
-            }
+        fun inPathspec(path: String): Boolean = Pathspec.matchesAny(path, resolvedSpecs)
 
         val items = mutableListOf<LsItem>()
         val anySelector = showOthers || showDeleted || showModified
         if (showCached || !anySelector) {
             for (entry in index.entries) {
                 if (!inPathspec(entry.path)) continue
-                items.add(LsItem(entry.pathBytes, entry.mode, entry.objectId, entry.stage))
+                items.add(LsItem(entry.path, entry.pathBytes, entry.mode, entry.objectId, entry.stage))
             }
         }
 
@@ -942,7 +966,9 @@ object Cli {
                 val missing = !workTree.exists(entry.path) ||
                     (!entry.mode.isGitlink && workTree.isDirectory(entry.path))
                 if (missing) {
-                    items.add(LsItem(entry.pathBytes, entry.mode, entry.objectId, entry.stage))
+                    items.add(
+                        LsItem(entry.path, entry.pathBytes, entry.mode, entry.objectId, entry.stage)
+                    )
                 }
             }
         }
@@ -950,12 +976,23 @@ object Cli {
         if (showModified) {
             val workTree = repository.workTree
                 ?: throw CliFailure("this operation must be run in a work tree")
-            val workingTree = WorkingTree(workTree, IgnoreRules(repository.gitDir, workTree))
+            val workingTree = WorkingTree(
+                workTree,
+                IgnoreRules(
+                    repository.gitDir,
+                    workTree,
+                    repository.config,
+                    repository.externalFileReader,
+                    repository.homeDirectory
+                )
+            )
             for (entry in index.entries) {
                 if (entry.stage != 0 || !inPathspec(entry.path)) continue
                 if (!workTree.exists(entry.path) || workTree.isDirectory(entry.path)) continue
                 if (!workingTree.isUpToDate(entry)) {
-                    items.add(LsItem(entry.pathBytes, entry.mode, entry.objectId, entry.stage))
+                    items.add(
+                        LsItem(entry.path, entry.pathBytes, entry.mode, entry.objectId, entry.stage)
+                    )
                 }
             }
         }
@@ -963,7 +1000,16 @@ object Cli {
         if (showOthers) {
             val workTree = repository.workTree
                 ?: throw CliFailure("this operation must be run in a work tree")
-            val workingTree = WorkingTree(workTree, IgnoreRules(repository.gitDir, workTree))
+            val workingTree = WorkingTree(
+                workTree,
+                IgnoreRules(
+                    repository.gitDir,
+                    workTree,
+                    repository.config,
+                    repository.externalFileReader,
+                    repository.homeDirectory
+                )
+            )
             val tracked = index.entries.map { it.path }.toHashSet()
             val files = workingTree.walk(
                 pathspecs = listOf(""),
@@ -976,12 +1022,19 @@ object Cli {
                     workingTree.readContent(file)
                 )
                 items.add(
-                    LsItem(file.path.encodeToByteArray(), file.mode, objectId, 0)
+                    LsItem(
+                        file.path,
+                        file.path.encodeToByteArray(),
+                        file.mode,
+                        objectId,
+                        0
+                    )
                 )
             }
         }
 
-        if (items.isEmpty()) return 1
+        // Like Git, an empty result is a successful match of zero paths.
+        if (items.isEmpty()) return 0
 
         items.sortWith { left, right ->
             val byPath = comparePathBytes(left.pathBytes, right.pathBytes)
@@ -995,11 +1048,14 @@ object Cli {
                         item.objectId.name() + " " + item.stage + "\t"
                 )
             }
+            // Index entries retain their raw path bytes; trimming the invocation
+            // prefix and quoting happen on those bytes, not on a lossy String.
+            val displayBytes = displayPathBytes(item.pathBytes, prefix.encodeToByteArray())
             if (zeroTerminated) {
-                out.bytes(item.pathBytes)
+                out.bytes(displayBytes)
                 out.bytes(byteArrayOf(0))
             } else {
-                out.bytes(quotePathBytes(item.pathBytes, quotePaths))
+                out.bytes(quotePathBytes(displayBytes, quotePaths))
                 out.line()
             }
         }
@@ -1225,6 +1281,10 @@ object Cli {
             return 1
         }
 
+        for (warning in result.warnings) {
+            err.line("warning: $warning")
+        }
+
         val branch = repository.headBranchName() ?: "detached HEAD"
         val rootMarker = if (result.isRoot) "(root-commit) " else ""
         out.line(
@@ -1423,7 +1483,16 @@ object Cli {
         return 0
     }
 
+    /**
+     * One `ls-files` record.
+     *
+     * [pathBytes] is authoritative for output. Index entries copy their raw
+     * bytes, so `-z` and quoted output are byte-exact even for non-UTF-8 names.
+     * Untracked paths still come from [org.kgit.core.fs.FileStore] as Strings
+     * and are therefore only byte-exact when the host name is valid UTF-8.
+     */
     private data class LsItem(
+        val path: String,
         val pathBytes: ByteArray,
         val mode: FileMode,
         val objectId: ObjectId,
@@ -1442,20 +1511,140 @@ object Cli {
         return left.size - right.size
     }
 
-    private fun normalizePathspec(value: String): String {
-        require('\u0000' !in value) { "path must not contain NUL: $value" }
-        require(!value.startsWith("/") && !value.startsWith("\\")) {
-            "absolute paths are not allowed: $value"
+    /**
+     * Returns the invocation directory relative to the working-tree root, or
+     * `""` when the repository has no working tree or the directory is outside
+     * it (for example with `--git-dir`).
+     */
+    private fun invocationPrefix(workDir: Path, repository: Repository): String {
+        val root = (repository.workTree as? NioFileStore)?.root ?: return ""
+        val directory = workDir.toAbsolutePath().normalize()
+        if (directory == root) return ""
+        if (!directory.startsWith(root)) return ""
+        return root.relativize(directory).joinToString("/") { it.toString() }
+    }
+
+    /**
+     * Resolves command-line pathspecs against the invocation directory.
+     *
+     * `..` is allowed while the result stays inside the working tree and is
+     * rejected once it would escape. Wildcards and backslash escapes are
+     * preserved for [Pathspec].
+     */
+    private fun resolvePathspecs(
+        pathspecs: List<String>,
+        prefix: String
+    ): List<String> = pathspecs.map { resolvePathspec(prefix, it) }
+
+    private fun resolvePathspec(prefix: String, value: String): String {
+        if ('\u0000' in value) throw CliFailure("path must not contain NUL: $value")
+        if (value.startsWith("/") || value.startsWith("\\") ||
+            (value.length >= 2 && value[1] == ':' && value[0].isLetter())
+        ) {
+            throw CliFailure("absolute paths are not allowed: $value")
         }
+
         val components = ArrayList<String>()
-        for (component in value.replace('\\', '/').split('/')) {
+        for (component in prefix.split('/')) {
+            if (component.isNotEmpty()) components.add(component)
+        }
+        // Components from the invocation directory are escaped so wildcard
+        // characters in a directory name cannot select sibling paths. Only the
+        // user-supplied component keeps pathspec syntax.
+        var literalPrefixLength = components.size
+        for (component in value.split('/')) {
             when (component) {
                 "", "." -> Unit
-                ".." -> throw IllegalArgumentException("path escapes the repository: $value")
+                ".." -> {
+                    if (components.isEmpty()) {
+                        throw CliFailure("pathspec '$value' is outside the repository")
+                    }
+                    components.removeAt(components.lastIndex)
+                    if (literalPrefixLength > components.size) {
+                        literalPrefixLength = components.size
+                    }
+                }
                 else -> components.add(component)
             }
         }
-        return components.joinToString("/")
+        val resolved = components.withIndex().joinToString("/") { (index, component) ->
+            if (index < literalPrefixLength) {
+                Pathspec.escapeLiteral(component)
+            } else {
+                component
+            }
+        }
+        return resolved.ifEmpty { "." }
+    }
+
+    /**
+     * Renders repository-relative [pathBytes] relative to [prefixBytes].
+     *
+     * Both inputs are raw path bytes rather than Strings so non-UTF-8 index
+     * paths survive prefix trimming. Components are compared byte-for-byte.
+     */
+    private fun displayPathBytes(pathBytes: ByteArray, prefixBytes: ByteArray): ByteArray {
+        if (prefixBytes.isEmpty()) return pathBytes
+        if (pathBytes.contentEquals(prefixBytes)) return ".".encodeToByteArray()
+        if (pathBytes.size > prefixBytes.size &&
+            pathBytes[prefixBytes.size] == '/'.code.toByte() &&
+            hasBytePrefix(pathBytes, prefixBytes)
+        ) {
+            return pathBytes.copyOfRange(prefixBytes.size + 1, pathBytes.size)
+        }
+        val directory = splitPathBytes(prefixBytes)
+        val target = splitPathBytes(pathBytes)
+        var common = 0
+        while (common < directory.size && common < target.size &&
+            directory[common].contentEquals(target[common])
+        ) {
+            common++
+        }
+        val display = ByteArrayBuilder(pathBytes.size + 8)
+        var component = 0
+        repeat(directory.size - common) {
+            if (component++ > 0) display.writeByte('/'.code)
+            display.writeAscii("..")
+        }
+        for (index in common until target.size) {
+            if (component++ > 0) display.writeByte('/'.code)
+            display.write(target[index])
+        }
+        return display.toByteArray()
+    }
+
+    private fun hasBytePrefix(bytes: ByteArray, prefix: ByteArray): Boolean {
+        for (index in prefix.indices) {
+            if (bytes[index] != prefix[index]) return false
+        }
+        return true
+    }
+
+    private fun splitPathBytes(bytes: ByteArray): List<ByteArray> {
+        val components = ArrayList<ByteArray>()
+        var start = 0
+        var index = 0
+        while (index <= bytes.size) {
+            if (index == bytes.size || bytes[index] == '/'.code.toByte()) {
+                if (index > start) {
+                    components.add(bytes.copyOfRange(start, index))
+                }
+                start = index + 1
+            }
+            index++
+        }
+        return components
+    }
+
+    private fun attachHostFileReader(repository: Repository): Repository {
+        repository.externalFileReader = { path ->
+            try {
+                Files.readAllBytes(Path.of(path))
+            } catch (_: Exception) {
+                null
+            }
+        }
+        return repository
     }
 
     private fun requiredOptionValue(args: List<String>, index: Int, option: String): String =
@@ -1837,11 +2026,13 @@ object Cli {
     }
 
     private fun openRepository(workDir: Path, gitDirOption: Path?): Repository =
-        if (gitDirOption != null) {
-            JvmRepository.openGitDir(gitDirOption)
-        } else {
-            JvmRepository.discover(workDir)
-        }
+        attachHostFileReader(
+            if (gitDirOption != null) {
+                JvmRepository.openGitDir(gitDirOption)
+            } else {
+                JvmRepository.discover(workDir)
+            }
+        )
 
     private fun resolvePath(base: Path, value: String): Path {
         val path = Path.of(value)

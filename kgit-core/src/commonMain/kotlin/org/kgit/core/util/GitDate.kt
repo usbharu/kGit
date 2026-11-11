@@ -37,24 +37,38 @@ object GitDate {
     )
 
     /**
-     * Parses Git's raw date syntax used by the `GIT_AUTHOR_DATE` and
-     * `GIT_COMMITTER_DATE` environment variables:
+     * Parses the date syntax accepted by `GIT_AUTHOR_DATE` and
+     * `GIT_COMMITTER_DATE`:
      *
-     * `@<epoch> <+HHMM>` or `<epoch> <+HHMM>`.
+     * - `@<epoch> <+HHMM>` or `<epoch> <+HHMM>`;
+     * - ISO 8601 `YYYY-MM-DDTHH:MM:SS+HH:MM`, `...-HH:MM` and `...Z`
+     *   (a space instead of `T` and offsets without `:` are also accepted);
+     * - RFC 2822 `Tue, 14 Nov 2023 22:13:20 +0900`;
+     * - Git's default `EEE MMM d HH:mm:ss yyyy +HHMM`.
      *
-     * Other Git date formats (RFC 2822, ISO 8601, ...) are intentionally not
-     * accepted; callers get a clear error rather than a silently wrong date.
+     * Fractional seconds are accepted and truncated to whole seconds, matching
+     * Git's second-resolution commit timestamps.
      */
     fun parse(text: String): GitDateValue {
         val trimmed = text.trim()
         if (trimmed.isEmpty()) throw IllegalArgumentException("empty Git date")
+
         val tokens = trimmed.split(' ', '\t').filter { it.isNotEmpty() }
-        if (tokens.size != 2) {
-            throw IllegalArgumentException(
-                "unsupported Git date '$text' (expected '@<epoch> <+HHMM>' or '<epoch> <+HHMM>')"
-            )
+        if (tokens.size == 2 && looksLikeEpoch(tokens[0]) && looksLikeOffset(tokens[1])) {
+            return parseRawEpoch(tokens, text)
         }
 
+        parseIso8601(trimmed)?.let { return it }
+        parseRfc2822(trimmed)?.let { return it }
+        parseDefault(trimmed)?.let { return it }
+
+        throw IllegalArgumentException(
+            "unsupported Git date '$text' (expected raw epoch, ISO 8601, RFC 2822 " +
+                "or 'EEE MMM d HH:mm:ss yyyy +HHMM')"
+        )
+    }
+
+    private fun parseRawEpoch(tokens: List<String>, text: String): GitDateValue {
         val epochText = if (tokens[0].startsWith("@")) tokens[0].substring(1) else tokens[0]
         if (epochText.isEmpty() || epochText == "-" || epochText == "+") {
             throw IllegalArgumentException("invalid epoch seconds in Git date: '$text'")
@@ -68,10 +82,104 @@ object GitDate {
         }
         val epoch = epochText.toLongOrNull()
             ?: throw IllegalArgumentException("epoch seconds out of range in Git date: '$text'")
+        return GitDateValue(epoch, parseOffset(tokens[1]))
+    }
 
-        val offsetText = tokens[1]
-        val offset = parseOffset(offsetText)
-        return GitDateValue(epoch, offset)
+    private fun looksLikeEpoch(token: String): Boolean {
+        val value = if (token.startsWith("@")) token.substring(1) else token
+        if (value.isEmpty()) return false
+        val digits = if (value[0] == '-' || value[0] == '+') value.substring(1) else value
+        return digits.isNotEmpty() && digits.all { it in '0'..'9' }
+    }
+
+    private fun looksLikeOffset(token: String): Boolean =
+        token.length == 5 &&
+            (token[0] == '+' || token[0] == '-') &&
+            token.substring(1).all { it in '0'..'9' }
+
+    private fun parseIso8601(text: String): GitDateValue? {
+        val match = ISO_DATE.matchEntire(text) ?: return null
+        val year = match.groupValues[1]
+        val month = match.groupValues[2]
+        val day = match.groupValues[3]
+        val hour = match.groupValues[4]
+        val minute = match.groupValues[5]
+        val second = match.groupValues[6]
+        val zone = match.groupValues[7]
+        val sign = match.groupValues[8]
+        val offsetHours = match.groupValues[9]
+        val offsetMinutes = match.groupValues[10]
+        val offset = if (zone.equals("Z", ignoreCase = true)) {
+            0
+        } else {
+            if (sign.isEmpty()) return null
+            parseOffsetParts(sign, offsetHours, offsetMinutes)
+        }
+        return civilToValue(
+            year.toLong(), month.toInt(), day.toInt(),
+            hour.toInt(), minute.toInt(), second.toInt(), offset
+        )
+    }
+
+    private fun parseRfc2822(text: String): GitDateValue? {
+        val match = RFC_2822.matchEntire(text) ?: return null
+        val day = match.groupValues[3]
+        val month = match.groupValues[4]
+        val year = match.groupValues[5]
+        val hour = match.groupValues[6]
+        val minute = match.groupValues[7]
+        val second = match.groupValues[8]
+        val offsetText = match.groupValues[9]
+        return civilToValue(
+            year.toLong(),
+            monthNumber(month) ?: return null,
+            day.toInt(), hour.toInt(), minute.toInt(), second.toInt(),
+            parseOffset(offsetText)
+        )
+    }
+
+    private fun parseDefault(text: String): GitDateValue? {
+        val match = DEFAULT_DATE.matchEntire(text) ?: return null
+        val month = match.groupValues[2]
+        val day = match.groupValues[3]
+        val hour = match.groupValues[4]
+        val minute = match.groupValues[5]
+        val second = match.groupValues[6]
+        val year = match.groupValues[7]
+        val offsetText = match.groupValues[8]
+        return civilToValue(
+            year.toLong(),
+            monthNumber(month) ?: return null,
+            day.toInt(), hour.toInt(), minute.toInt(), second.toInt(),
+            parseOffset(offsetText)
+        )
+    }
+
+    private fun civilToValue(
+        year: Long,
+        month: Int,
+        day: Int,
+        hour: Int,
+        minute: Int,
+        second: Int,
+        offsetMinutes: Int
+    ): GitDateValue {
+        if (month !in 1..12) throw IllegalArgumentException("invalid month in Git date: $month")
+        if (day !in 1..31) throw IllegalArgumentException("invalid day in Git date: $day")
+        if (hour !in 0..23 || minute !in 0..59 || second !in 0..60) {
+            throw IllegalArgumentException("invalid time of day in Git date")
+        }
+        val days = daysFromCivil(year, month, day)
+        val epoch = days * SECONDS_PER_DAY +
+            hour.toLong() * 3600L + minute.toLong() * 60L + second.toLong() -
+            offsetMinutes.toLong() * 60L
+        return GitDateValue(epoch, offsetMinutes)
+    }
+
+    private fun monthNumber(text: String): Int? {
+        val prefix = text.take(3).lowercase()
+        val index = MONTHS.indexOfFirst { it.lowercase() == prefix }
+        return if (index >= 0) index + 1 else null
     }
 
     /** Formats Git's default `git log` date: `EEE MMM d HH:mm:ss yyyy +HHMM`. */
@@ -184,24 +292,43 @@ object GitDate {
     /** Parses `+HHMM`, `-HHMM`. */
     private fun parseOffset(text: String): Int {
         if (text.length != 5) throw IllegalArgumentException("invalid timezone offset: $text")
-        val sign = when (text[0]) {
-            '+' -> 1
-            '-' -> -1
-            else -> throw IllegalArgumentException("invalid timezone offset: $text")
-        }
-        if (text[1] !in '0'..'9' || text[2] !in '0'..'9' ||
-            text[3] !in '0'..'9' || text[4] !in '0'..'9'
-        ) {
+        val sign = text[0].toString()
+        if (sign != "+" && sign != "-") {
             throw IllegalArgumentException("invalid timezone offset: $text")
         }
-        val hours = (text[1] - '0') * 10 + (text[2] - '0')
-        val minutes = (text[3] - '0') * 10 + (text[4] - '0')
-        if (minutes !in 0..59) throw IllegalArgumentException("invalid timezone offset: $text")
+        return parseOffsetParts(sign, text.substring(1, 3), text.substring(3, 5))
+    }
+
+    private fun parseOffsetParts(sign: String, hoursText: String, minutesText: String): Int {
+        if (sign != "+" && sign != "-") {
+            throw IllegalArgumentException("invalid timezone sign: $sign")
+        }
+        if (hoursText.length != 2 || minutesText.length != 2 ||
+            hoursText.any { it !in '0'..'9' } || minutesText.any { it !in '0'..'9' }
+        ) {
+            throw IllegalArgumentException("invalid timezone offset: $sign$hoursText$minutesText")
+        }
+        val hours = hoursText.toInt()
+        val minutes = minutesText.toInt()
+        if (minutes !in 0..59) {
+            throw IllegalArgumentException("invalid timezone offset: $sign$hoursText$minutesText")
+        }
         val total = hours * 60 + minutes
         if (total > GitDateValue.MAX_OFFSET_MINUTES) {
-            throw IllegalArgumentException("timezone offset out of range: $text")
+            throw IllegalArgumentException("timezone offset out of range: $sign$hoursText$minutesText")
         }
-        return sign * total
+        return if (sign == "-") -total else total
+    }
+
+    private fun daysFromCivil(year: Long, month: Int, day: Int): Long {
+        // Howard Hinnant, inverse of civilFromDays.
+        val adjustedYear = if (month <= 2) year - 1 else year
+        val era = floorDiv(adjustedYear, 400L)
+        val yearOfEra = adjustedYear - era * 400L
+        val monthPrime = if (month > 2) month - 3 else month + 9
+        val dayOfYear = (153L * monthPrime + 2L) / 5L + day - 1L
+        val dayOfEra = yearOfEra * 365L + yearOfEra / 4L - yearOfEra / 100L + dayOfYear
+        return era * 146_097L + dayOfEra - 719_468L
     }
 
     private fun civilFromDays(daysSinceEpoch: Long): Triple<Long, Int, Int> {
@@ -232,4 +359,20 @@ object GitDate {
         if (value in 0..9) "0$value" else value.toString()
 
     private const val SECONDS_PER_DAY: Long = 86_400L
+
+    private val ISO_DATE = Regex(
+        "^(\\d{4})-(\\d{2})-(\\d{2})[T ](\\d{2}):(\\d{2}):(\\d{2})" +
+            "(?:\\.\\d+)?(Z|([+-])(\\d{2}):?(\\d{2}))$",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val RFC_2822 = Regex(
+        "^(([A-Za-z]{3}),\\s*)?(\\d{1,2})\\s+([A-Za-z]{3})\\s+(\\d{4})\\s+" +
+            "(\\d{2}):(\\d{2}):(\\d{2})\\s+([+-]\\d{4})$"
+    )
+
+    private val DEFAULT_DATE = Regex(
+        "^([A-Za-z]{3})\\s+([A-Za-z]{3})\\s+(\\d{1,2})\\s+" +
+            "(\\d{2}):(\\d{2}):(\\d{2})\\s+(\\d{4})\\s+([+-]\\d{4})$"
+    )
 }

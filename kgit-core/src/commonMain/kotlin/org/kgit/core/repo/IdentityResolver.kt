@@ -19,9 +19,10 @@ import org.kgit.core.util.GitDateValue
  * committer's value, which in the usual case is also the shared `user.*`
  * configuration.
  *
- * Dates must use Git's raw format (`@<epoch> <+HHMM>` or `<epoch> <+HHMM>`).
- * Time is injected rather than read from a platform clock so this class stays
- * pure common code and is deterministic in tests.
+ * Dates accept Git's raw format (`@<epoch> <+HHMM>` or `<epoch> <+HHMM>`),
+ * ISO 8601, RFC 2822 and Git's default `EEE MMM d HH:mm:ss yyyy +HHMM` form;
+ * see [GitDate.parse]. Time is injected rather than read from a platform clock
+ * so this class stays pure common code and is deterministic in tests.
  */
 class IdentityResolver(
     private val config: GitConfig,

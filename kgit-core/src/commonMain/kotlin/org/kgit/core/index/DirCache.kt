@@ -176,10 +176,14 @@ class DirCache(
         /** Extensions that Git regenerates and that must not survive an edit. */
         private val DROPPED_EXTENSIONS = setOf("TREE", "EOIE", "IEOT", "UNTR", "FSMN")
 
-        /** Optional extensions kGit understands well enough to preserve. */
-        private val KNOWN_OPTIONAL_EXTENSIONS = setOf(
-            "TREE", "REUC", "EOIE", "IEOT", "UNTR", "FSMN"
-        )
+        /**
+         * Git's extension contract: signatures starting with A-Z are optional
+         * (a reader may ignore them, so unknown upper-case extensions are kept
+         * byte-for-byte), while lower-case signatures are mandatory. kGit has
+         * no supported mandatory extension besides rejecting `link`, so the
+         * set is empty.
+         */
+        private val KNOWN_MANDATORY_EXTENSIONS = emptySet<String>()
 
         private val ENTRY_ORDER = Comparator<DirCacheEntry> { left, right ->
             val byPath = compareUnsigned(left.rawPathBytes(), right.rawPathBytes())
@@ -234,6 +238,17 @@ class DirCache(
                 entries.add(entry.entry)
                 offset = entry.nextOffset
                 entryIndex++
+            }
+            // A serialized index must already be in canonical (raw path, stage)
+            // order. Sorting here would silently repair a corrupt or hostile
+            // file and hide the inconsistency from the caller.
+            for (index in 1 until entries.size) {
+                if (ENTRY_ORDER.compare(entries[index - 1], entries[index]) >= 0) {
+                    throw CorruptIndexException(
+                        "index entries are not in canonical order at entry $index " +
+                            "('${entries[index].path}')"
+                    )
+                }
             }
 
             val extensions = ArrayList<IndexExtension>()
@@ -449,7 +464,10 @@ class DirCache(
                 )
             }
             val first = signature.firstOrNull() ?: return
-            if (first in 'A'..'Z' && signature !in KNOWN_OPTIONAL_EXTENSIONS) {
+            // Git: optional extensions start with A-Z; mandatory extensions
+            // start with a-z. Unknown mandatory data changes index semantics,
+            // so it cannot be ignored or preserved safely.
+            if (first in 'a'..'z' && signature !in KNOWN_MANDATORY_EXTENSIONS) {
                 throw CorruptIndexException(
                     "unknown mandatory index extension '$signature'"
                 )
@@ -474,6 +492,13 @@ class DirCache(
             val stageZero = entries.filter { it.stage == 0 }
                 .map { PathKey(it.rawPathBytes()) }
                 .toHashSet()
+            for (entry in entries) {
+                if (entry.stage != 0 && PathKey(entry.rawPathBytes()) in stageZero) {
+                    throw IllegalArgumentException(
+                        "index path '${entry.path}' has both stage 0 and conflict stages"
+                    )
+                }
+            }
             for (key in stageZero) {
                 val path = key.bytes
                 var slash = path.indexOf('/'.code.toByte())

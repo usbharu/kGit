@@ -13,15 +13,16 @@ class CliStage2UnitTest {
             assertEquals(0, runKg(directory, "init", "-q").exitCode)
 
             val noAddSpec = runKg(directory, "add")
-            assertEquals(128, noAddSpec.exitCode)
-            assertTrue(noAddSpec.stderr.contains("Nothing specified"))
+            assertEquals(0, noAddSpec.exitCode)
+            assertEquals("Nothing specified, nothing added.\n", noAddSpec.stdoutText())
 
             val noRmSpec = runKg(directory, "rm")
             assertEquals(128, noRmSpec.exitCode)
 
             val empty = runKg(directory, "ls-files")
-            assertEquals(1, empty.exitCode)
+            assertEquals(0, empty.exitCode)
             assertEquals("", empty.stdoutText())
+            assertEquals(0, runKg(directory, "ls-files", "nope").exitCode)
 
             Files.writeString(directory.resolve("a.txt"), "alpha\n")
             val add = runKg(directory, "add", ".")
@@ -40,11 +41,13 @@ class CliStage2UnitTest {
 
             Files.delete(directory.resolve("a.txt"))
             assertEquals("a.txt\n", runKg(directory, "ls-files", "-d").stdoutText())
-            assertEquals(1, runKg(directory, "ls-files", "-m").exitCode)
+            assertEquals(0, runKg(directory, "ls-files", "-m").exitCode)
+            assertEquals("", runKg(directory, "ls-files", "-m").stdoutText())
 
             val rm = runKg(directory, "rm", "a.txt")
             assertEquals(0, rm.exitCode, rm.stderr)
-            assertEquals(1, runKg(directory, "ls-files").exitCode)
+            assertEquals("rm 'a.txt'\n", rm.stdoutText())
+            assertEquals(0, runKg(directory, "ls-files").exitCode)
         }
     }
 
@@ -114,11 +117,16 @@ class CliStage2UnitTest {
             assertEquals(128, add.exitCode)
             assertTrue(add.stderr.contains("work tree"))
 
+            // Even the no-op form still requires a work tree, like git.
+            val emptyAdd = runKg(bare, "add")
+            assertEquals(128, emptyAdd.exitCode)
+            assertTrue(emptyAdd.stderr.contains("work tree"))
+
             val rm = runKg(bare, "rm", "x")
             assertEquals(128, rm.exitCode)
             assertTrue(rm.stderr.contains("work tree"))
 
-            assertEquals(1, runKg(bare, "ls-files").exitCode)
+            assertEquals(0, runKg(bare, "ls-files").exitCode)
         }
     }
 

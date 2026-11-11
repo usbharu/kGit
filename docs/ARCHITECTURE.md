@@ -39,8 +39,12 @@ JVM では `java.nio.file`、共通コードとテストではメモリ実装を
   `HEAD` は `ref: refs/heads/main` のシンボリック ref をサポートする。
 - index: dircache v2/v3。エントリは path 昇順、stat 情報、stage、mode、blob ID を持ち、
   末尾に SHA-1 チェックサムを付ける。v3 の extended flags (skip-worktree /
-  intent-to-add) を読み書きし、未知の lower-case 拡張は保持する。TREE などの
-  揮発性拡張は index 更新時に破棄する。v4 と split index (`link`) は未対応。
+  intent-to-add) を読み書きする。拡張の分類は Git の規約に従い、upper-case
+  (A-Z) は optional として未知でもバイト列を保持し、lower-case (a-z) は
+  mandatory として未知なら拒否する。TREE などの揮発性拡張は index 更新時に
+  破棄する。v4 と split index (`link`) は未対応。読み込み時はエントリの
+  シリアライズ順序と stage の整合性 (stage 0 と 1..3 の共存禁止) を検証し、
+  壊れた index を黙って並べ替えない。
 - pack: `PACK` v2/v3 の読み込み (ofs-delta / ref-delta 解決)、idx v2 の読み書き、
   pack 書き出し (delta なし) を実装する。CRC32 は Pure Kotlin。
 - 文字コード: path は UTF-8 バイト列として扱い、core.quotepath 相当の表示は CLI 層で行う。
@@ -70,6 +74,19 @@ JVM では `java.nio.file`、共通コードとテストではメモリ実装を
   互換は後続ステージで検証する。
 - gitlink (submodule) エントリは index 上で読み書き・表示できるが、`add`/`rm` の
   作業ツリー操作は submodule の更新を解決しない。Stage 2 の範囲外とする。
+- 非 UTF-8 の作業ツリーパスには既知の制限がある。index と tree 内の path は raw
+  bytes のまま保持し、オブジェクトの読み書きでは失われない。`ls-files` は index
+  エントリを raw bytes のまま出力し、`-z`・クォート表示・呼び出しディレクトリ
+  からの相対化もバイト単位で行う。しかし作業ツリー操作は `FileStore` の String
+  パスを経由するため、UTF-8 として同じ文字列にデコードされる異なるバイト列の
+  ファイル名 (invalid UTF-8) を `status` や `status --porcelain -z`、untracked の
+  `ls-files` で忠実に区別・再現できない。バイト列単位の filesystem API を導入する
+  までは、そのような名前の完全なサポートは主張しない。
+- `core.excludesFile` はリポジトリ設定の値を読み、作業ツリーからの相対パス、
+  絶対パス、`~/...` / `~` に対応する。ホームディレクトリは `Repository.homeDirectory`
+  を境界としてプラットフォーム側 (JVM は `user.home`) が設定し、テストでは
+  一時ディレクトリを注入できる。`~user` 形式はアカウントデータベースが必要なため
+  未対応であり、その値は無視する。
 
 ## テスト方針
 

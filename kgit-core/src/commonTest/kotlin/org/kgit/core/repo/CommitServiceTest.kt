@@ -2,6 +2,7 @@ package org.kgit.core.repo
 
 import org.kgit.core.ObjectId
 import org.kgit.core.ObjectType
+import org.kgit.core.fs.FileStore
 import org.kgit.core.fs.MemoryFileStore
 import org.kgit.core.objects.Commit
 import org.kgit.core.objects.PersonIdent
@@ -12,6 +13,7 @@ import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
@@ -156,6 +158,80 @@ class CommitServiceTest {
     }
 
     @Test
+    fun reflogMoveFailureAfterRefPublicationIsAWarningNotAFailedCommit() {
+        val delegate = MemoryFileStore()
+        val store = FailingReflogMoveStore(delegate)
+        val workTree = MemoryFileStore()
+        val repository = Repository.init(store, workTree)
+        val service = CommitService(repository)
+        workTree.write("a.txt", "one\n".encodeToByteArray())
+        IndexOperations(repository).add(listOf("."))
+
+        // The first reflog move (the branch log) succeeds; the second (HEAD)
+        // fails after the branch ref has already advanced.
+        store.failOnReflogMove = 2
+        val result = service.commit(
+            author,
+            committer,
+            "first\n".encodeToByteArray(),
+            reflogMessage = "commit (initial): first"
+        )
+
+        assertEquals(result.id, repository.headCommitId())
+        assertEquals(result.id, repository.refDatabase.resolve("refs/heads/main"))
+        assertEquals(1, result.warnings.size, result.warnings.toString())
+        assertTrue(result.warnings.single().contains("reflog"), result.warnings.single())
+        // The branch reflog was published; the failed HEAD log did not delete it
+        // and left no lock behind.
+        assertTrue(delegate.isFile("logs/refs/heads/main"))
+        assertTrue(delegate.read("logs/refs/heads/main").decodeToString().contains(result.id.name()))
+        assertFalse(delegate.exists("logs/HEAD"))
+        assertFalse(delegate.exists("logs/HEAD.lock"))
+        assertFalse(delegate.exists("logs/refs/heads/main.lock"))
+        assertFalse(delegate.exists("HEAD.lock"))
+    }
+
+    @Test
+    fun detachedHeadIsPublishedThroughHeadLockAndReflogFailureOnlyWarns() {
+        val delegate = MemoryFileStore()
+        val store = FailingReflogMoveStore(delegate)
+        val workTree = MemoryFileStore()
+        val repository = Repository.init(store, workTree)
+        val service = CommitService(repository)
+        workTree.write("a.txt", "one\n".encodeToByteArray())
+        IndexOperations(repository).add(listOf("."))
+        val first = service.commit(author, committer, "first\n".encodeToByteArray())
+
+        repository.refDatabase.setHeadDetached(first.id)
+        store.headMoves = 0
+        store.reflogMoves = 0
+        workTree.write("a.txt", "two\n".encodeToByteArray())
+        IndexOperations(repository).add(listOf("."))
+        store.failOnReflogMove = 1
+        val detached = service.commit(
+            author,
+            committer,
+            "detached\n".encodeToByteArray(),
+            reflogMessage = "commit: detached"
+        )
+
+        assertEquals(detached.id, repository.headCommitId())
+        assertEquals(first.id, repository.refDatabase.resolve("refs/heads/main"))
+        assertEquals(1, detached.warnings.size, detached.warnings.toString())
+        assertTrue(detached.warnings.single().contains("reflog"))
+        // The detached HEAD id was published by renaming HEAD.lock, never by
+        // writing HEAD in place.
+        assertEquals(1, store.headMoves)
+        assertFalse(delegate.exists("HEAD.lock"))
+        assertFalse(delegate.exists("logs/HEAD.lock"))
+        // A failed reflog publication must not delete the existing HEAD log,
+        // which still ends at the previous commit.
+        val headLog = delegate.read("logs/HEAD").decodeToString()
+        assertTrue(headLog.contains(first.id.name()))
+        assertFalse(headLog.contains(detached.id.name()))
+    }
+
+    @Test
     fun existingHeadLockIsNeverStolenAndNothingAdvances() {
         val fixture = Fixture()
         fixture.workTree.write("a.txt", "a\n".encodeToByteArray())
@@ -244,6 +320,24 @@ class CommitServiceTest {
         )
         assertEquals("Fix the bug", CommitMessage.subject("Fix the bug\n\nBody"))
         assertEquals("One two", CommitMessage.subject("One\ntwo\n\nBody"))
+    }
+
+    private class FailingReflogMoveStore(private val delegate: FileStore) :
+        FileStore by delegate {
+        var failOnReflogMove: Int = 0
+        var reflogMoves: Int = 0
+        var headMoves: Int = 0
+
+        override fun move(from: String, to: String) {
+            if (from.startsWith("logs/")) {
+                reflogMoves++
+                if (failOnReflogMove != 0 && reflogMoves == failOnReflogMove) {
+                    throw IllegalStateException("injected reflog move failure")
+                }
+            }
+            if (to == "HEAD") headMoves++
+            delegate.move(from, to)
+        }
     }
 
     @Test

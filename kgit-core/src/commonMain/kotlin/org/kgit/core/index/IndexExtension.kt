@@ -7,10 +7,13 @@ package org.kgit.core.index
  * opaque so round-tripping an index never loses data that a later Git command
  * may understand.
  *
- * Stage 2A treats known upper-case signatures (`TREE`, `REUC`, `EOIE`, `IEOT`,
- * `UNTR`, `FSMN`) as optional and preserves them; unknown upper-case signatures
- * are rejected as mandatory, while unknown lower-case signatures are preserved.
- * The volatile upper-case extensions are dropped when an index is rewritten.
+ * Git's contract is that upper-case signatures (`A`-`Z`) are optional: readers
+ * may ignore them, so unknown upper-case extensions are preserved
+ * byte-for-byte (with `TREE`/`EOIE`/`IEOT`/`UNTR`/`FSMN` dropped when an index
+ * is rewritten because Git regenerates them). Lower-case signatures are
+ * mandatory; an unknown one must be rejected because ignoring it could change
+ * index semantics. Split index (`link`) is the known mandatory extension that
+ * kGit does not support and therefore rejects.
  *
  * @property signature the four-character extension signature.
  */

@@ -171,6 +171,44 @@ class CliStage2BInteropTest {
     }
 
     @Test
+    fun commitTreeAcceptsTheSameDateFormatsAsGit() {
+        requireGit()
+        withTempDir { root ->
+            val repo = root.resolve("repo")
+            initGitRepository(repo)
+            Files.writeString(repo.resolve("a.txt"), "a\n")
+            git(repo, "add", ".")
+            val tree = git(repo, "write-tree").trim()
+
+            val dates = listOf(
+                "@1700000000 +0900",
+                "1700000000 +0900",
+                "2023-11-14T22:13:20+09:00",
+                "2023-11-14T22:13:20Z",
+                "Tue, 14 Nov 2023 22:13:20 +0900",
+                "Tue Nov 14 22:13:20 2023 +0900"
+            )
+            for (date in dates) {
+                val environment = identityEnv + mapOf(
+                    "GIT_AUTHOR_DATE" to date,
+                    "GIT_COMMITTER_DATE" to date
+                )
+                val expected = runGit(
+                    repo, "commit-tree", tree, "-m", "date format",
+                    environment = environment
+                )
+                assertEquals(0, expected.exitCode, "$date: ${expected.stderr}")
+                val actual = runKg(
+                    repo, "commit-tree", tree, "-m", "date format",
+                    env = environment
+                )
+                assertEquals(0, actual.exitCode, "$date: ${actual.stderr}")
+                assertEquals(expected.stdoutText(), actual.stdoutText(), date)
+            }
+        }
+    }
+
+    @Test
     fun writeTreeRejectsUnmergedIndexWithTheAffectedPaths() {
         requireGit()
         withTempDir { root ->

@@ -2,6 +2,7 @@ package org.kgit.core.index
 
 import org.kgit.core.ObjectId
 import org.kgit.core.objects.FileMode
+import org.kgit.core.util.ByteArrayBuilder
 import org.kgit.core.util.Sha1
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
@@ -111,25 +112,29 @@ class DirCacheTest {
             listOf(
                 entry("b.txt"),
                 entry("a.txt", stage = 2),
-                entry("a.txt", stage = 1),
-                entry("a.txt", stage = 0)
+                entry("a.txt", stage = 1)
             )
         )
         assertEquals(
-            listOf("a.txt", "a.txt", "a.txt", "b.txt"),
+            listOf("a.txt", "a.txt", "b.txt"),
             cache.entries.map { it.path }
         )
-        assertEquals(listOf(0, 1, 2), cache.getEntries("a.txt").map { it.stage })
+        assertEquals(listOf(1, 2), cache.getEntries("a.txt").map { it.stage })
+        assertNull(cache.getEntry("a.txt", 0))
         assertNull(cache.getEntry("a.txt", 3))
-        assertEquals(4, cache.size)
-        assertEquals(3, cache.entries("a.txt").size)
-        assertEquals(4, cache.entries(pathspec = "").size)
+        assertEquals(3, cache.size)
+        assertEquals(2, cache.entries("a.txt").size)
+        assertEquals(3, cache.entries(pathspec = "").size)
 
         assertFailsWith<IllegalArgumentException> {
             DirCache(listOf(entry("a"), entry("a")))
         }
         assertFailsWith<IllegalArgumentException> {
             DirCache(listOf(entry("a"), entry("a/b")))
+        }
+        // Stage 0 and conflict stages for the same path are mutually exclusive.
+        assertFailsWith<IllegalArgumentException> {
+            DirCache(listOf(entry("a"), entry("a", stage = 1)))
         }
         // Conflict stages are allowed to share paths, and only stage 0 takes
         // part in file/directory conflict validation.
@@ -158,37 +163,52 @@ class DirCacheTest {
         }
         val tree = extensionBytes("TREE", byteArrayOf(1, 2))
         val reuc = extensionBytes("REUC", byteArrayOf(3))
-        val unknownLower = extensionBytes("zzzz", byteArrayOf(4))
-        val rawPayload = payload + tree + reuc + unknownLower
+        val unknownUpper = extensionBytes("ZZZZ", byteArrayOf(4))
+        val rawPayload = payload + tree + reuc + unknownUpper
         val raw = rawPayload + Sha1.digest(rawPayload)
 
         val cache = DirCache.read(raw)
-        assertEquals(listOf("TREE", "REUC", "zzzz"), cache.extensions.map { it.signature })
+        assertEquals(listOf("TREE", "REUC", "ZZZZ"), cache.extensions.map { it.signature })
 
         val reencoded = cache.encode()
         assertFalse(containsBytes(reencoded, "TREE".encodeToByteArray()))
         assertTrue(containsBytes(reencoded, "REUC".encodeToByteArray()))
-        assertTrue(containsBytes(reencoded, "zzzz".encodeToByteArray()))
+        assertTrue(containsBytes(reencoded, "ZZZZ".encodeToByteArray()))
         assertEquals(
-            listOf("REUC", "zzzz"),
+            listOf("REUC", "ZZZZ"),
             DirCache.read(reencoded).extensions.map { it.signature }
         )
     }
 
     @Test
-    fun unknownMandatoryAndSplitIndexExtensionsAreRejected() {
+    fun optionalUppercaseExtensionsArePreservedButMandatoryLowercaseAreRejected() {
+        // Upper-case signatures are optional: Git permits a reader to ignore
+        // them, so an unknown one must round-trip unchanged.
+        val optional = DirCache.read(indexWithExtension("QOPT", byteArrayOf(9, 8, 7)))
+        assertEquals(listOf("QOPT"), optional.extensions.map { it.signature })
+        assertContentEquals(byteArrayOf(9, 8, 7), optional.extensions.single().data)
+        assertEquals(
+            "QOPT",
+            DirCache.read(optional.encode()).extensions.single().signature
+        )
+
+        // Lower-case signatures are mandatory. Ignoring one would rewrite an
+        // index whose semantics kGit does not understand.
         assertFailsWith<CorruptIndexException> {
-            DirCache.read(indexWithExtension("ZZZZ", byteArrayOf(1)))
+            DirCache.read(indexWithExtension("abcd", byteArrayOf(1)))
         }.also { assertTrue(it.message!!.contains("unknown mandatory")) }
 
+        // `link` is the known mandatory split-index extension and is not
+        // supported, so it gets a specific diagnostic.
         assertFailsWith<CorruptIndexException> {
             DirCache.read(indexWithExtension("link", byteArrayOf(1)))
         }.also { assertTrue(it.message!!.contains("split index")) }
 
-        // Optional lower-case extensions are preserved byte-for-byte.
-        val cache = DirCache.read(indexWithExtension("abcd", byteArrayOf(9, 8, 7)))
-        assertEquals(listOf("abcd"), cache.extensions.map { it.signature })
-        assertContentEquals(byteArrayOf(9, 8, 7), cache.extensions.single().data)
+        // TREE is a known optional extension and is accepted (then dropped on
+        // rewrite because Git regenerates it).
+        val withTree = DirCache.read(indexWithExtension("TREE", byteArrayOf(1, 2)))
+        assertEquals(listOf("TREE"), withTree.extensions.map { it.signature })
+        assertFalse(containsBytes(withTree.encode(), "TREE".encodeToByteArray()))
     }
 
     @Test
@@ -218,6 +238,55 @@ class DirCacheTest {
         val raw = payload + Sha1.digest(payload)
         val failure = assertFailsWith<CorruptIndexException> { DirCache.read(raw) }
         assertEquals("index version 4 is not supported", failure.message)
+    }
+
+    @Test
+    fun serializedEntriesMustAlreadyBeInCanonicalOrder() {
+        val a = entry("a.txt")
+        val b = entry("b.txt")
+
+        assertFailsWith<CorruptIndexException> {
+            DirCache.read(rawIndex(listOf(b, a)))
+        }.also { assertTrue(it.message!!.contains("canonical order")) }
+
+        val stageOne = entry("a.txt", stage = 1)
+        val stageTwo = entry("a.txt", stage = 2)
+        assertFailsWith<CorruptIndexException> {
+            DirCache.read(rawIndex(listOf(stageTwo, stageOne)))
+        }
+
+        assertFailsWith<CorruptIndexException> {
+            DirCache.read(rawIndex(listOf(a, a)))
+        }
+
+        // The same conflict stages in canonical order are accepted; stage 0
+        // and conflict stages may not coexist for one path, so `a` is omitted.
+        val valid = DirCache.read(rawIndex(listOf(stageOne, stageTwo, b)))
+        assertEquals(listOf("a.txt", "a.txt", "b.txt"), valid.entries.map { it.path })
+    }
+
+    @Test
+    fun stageZeroAndConflictStagesCannotCoexistOnDisk() {
+        val failure = assertFailsWith<CorruptIndexException> {
+            DirCache.read(rawIndex(listOf(entry("a.txt"), entry("a.txt", stage = 1))))
+        }
+        assertTrue(failure.message!!.contains("both stage 0 and conflict stages"))
+    }
+
+    @Test
+    fun nameLengthFlagsMustAgreeWithTheStoredPath() {
+        val encoded = DirCache(listOf(entry("abcdef"))).encode()
+        val flagsOffset = 12 + 60
+
+        val tooShort = encoded.copyOf()
+        writeUInt16(tooShort, flagsOffset, 3)
+        rechecksum(tooShort)
+        assertFailsWith<CorruptIndexException> { DirCache.read(tooShort) }
+
+        val longMarker = encoded.copyOf()
+        writeUInt16(longMarker, flagsOffset, 0x0FFF)
+        rechecksum(longMarker)
+        assertFailsWith<CorruptIndexException> { DirCache.read(longMarker) }
     }
 
     @Test
@@ -349,6 +418,54 @@ class DirCacheTest {
         val payload = DirCache(emptyList()).encode().let { it.copyOfRange(0, it.size - 20) }
         val body = payload + extensionBytes(signature, data)
         return body + Sha1.digest(body)
+    }
+
+    /**
+     * Serializes [entries] exactly as given, without the canonical sorting the
+     * public [DirCache] constructor applies, so malformed order can be tested.
+     */
+    private fun rawIndex(entries: List<DirCacheEntry>, version: Int = 2): ByteArray {
+        val writer = ByteArrayBuilder()
+        writer.writeAscii("DIRC")
+        writer.writeInt32Be(version)
+        writer.writeInt32Be(entries.size)
+        for (entry in entries) writeEntry(writer, entry)
+        val payload = writer.toByteArray()
+        return payload + Sha1.digest(payload)
+    }
+
+    private fun writeEntry(writer: ByteArrayBuilder, entry: DirCacheEntry) {
+        writer.writeInt32Be(entry.ctimeSeconds)
+        writer.writeInt32Be(entry.ctimeNanos)
+        writer.writeInt32Be(entry.mtimeSeconds)
+        writer.writeInt32Be(entry.mtimeNanos)
+        writer.writeInt32Be(entry.dev)
+        writer.writeInt32Be(entry.ino)
+        writer.writeInt32Be(entry.mode.bits)
+        writer.writeInt32Be(entry.uid)
+        writer.writeInt32Be(entry.gid)
+        writer.writeInt32Be(entry.size.toInt())
+        writer.write(entry.objectId.toByteArray())
+        val pathBytes = entry.pathBytes
+        val extended = entry.skipWorktree || entry.intentToAdd
+        require(!extended)
+        val flags = (entry.stage shl 12) or minOf(pathBytes.size, 0x0FFF)
+        writer.writeByte((flags ushr 8) and 0xFF)
+        writer.writeByte(flags and 0xFF)
+        writer.write(pathBytes)
+        val total = (62 + pathBytes.size + 8) and 0x7FFFFFF8
+        repeat(total - 62 - pathBytes.size) { writer.writeByte(0) }
+    }
+
+    private fun writeUInt16(bytes: ByteArray, offset: Int, value: Int) {
+        bytes[offset] = ((value ushr 8) and 0xFF).toByte()
+        bytes[offset + 1] = (value and 0xFF).toByte()
+    }
+
+    private fun rechecksum(bytes: ByteArray) {
+        val checksumOffset = bytes.size - 20
+        val digest = Sha1.digest(bytes, 0, checksumOffset)
+        digest.copyInto(bytes, checksumOffset)
     }
 
     private fun containsBytes(haystack: ByteArray, needle: ByteArray): Boolean {

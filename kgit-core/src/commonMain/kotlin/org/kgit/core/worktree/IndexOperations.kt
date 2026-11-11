@@ -6,8 +6,19 @@ import org.kgit.core.fs.FileStorePaths
 import org.kgit.core.index.DirCache
 import org.kgit.core.index.DirCacheBuilder
 import org.kgit.core.index.DirCacheEntry
+import org.kgit.core.objects.Commit
 import org.kgit.core.objects.FileMode
+import org.kgit.core.objects.TreeFlattener
 import org.kgit.core.repo.Repository
+
+/**
+ * Thrown when `rm` refuses to remove one or more paths because doing so would
+ * discard staged or unstaged work without `-f`/`--cached`.
+ *
+ * The message is already formatted like Git's multi-line report and is printed
+ * verbatim by the CLI; the command exits with status 1, not the generic 128.
+ */
+class RemoveRefusedException(message: String) : RuntimeException(message)
 
 /**
  * High-level `add` and `rm` operations that keep the index, object database and
@@ -20,7 +31,13 @@ import org.kgit.core.repo.Repository
 class IndexOperations(private val repository: Repository) {
     private val workTree = repository.workTree
         ?: throw IllegalStateException("this operation must be run in a work tree")
-    private val ignoreRules = IgnoreRules(repository.gitDir, workTree)
+    private val ignoreRules = IgnoreRules(
+        repository.gitDir,
+        workTree,
+        repository.config,
+        repository.externalFileReader,
+        repository.homeDirectory
+    )
     private val workingTree = WorkingTree(workTree, ignoreRules)
     private val fileModeTrusted: Boolean =
         repository.config.getBoolean("core", null, "filemode") ?: true
@@ -39,28 +56,32 @@ class IndexOperations(private val repository: Repository) {
         all: Boolean = false,
         force: Boolean = false
     ): Int {
-        val requested = pathspecs.map { FileStorePaths.normalize(it) }.distinct()
+        val requested = pathspecs.map { Pathspec.normalize(it) }.distinct()
         if (requested.isEmpty() && !updateOnly && !all) {
             throw IllegalArgumentException("Nothing specified, nothing added.")
         }
         val specs = if (requested.isEmpty()) listOf("") else requested
+        val compiledSpecs = specs.map { Pathspec.compile(it) }
         // `all` is a superset of `update`; if both are supplied, new files are
         // included rather than silently ignored.
         val updateOnlyEffective = updateOnly && !all
         var affected = 0
 
         repository.indexFile.update { index ->
-            rejectExplicitIgnoredPaths(specs, index, force)
+            rejectExplicitIgnoredPaths(specs, compiledSpecs, index, force)
             val trackedPaths = linkedSetOf<String>()
             for (entry in index.entries) trackedPaths.add(entry.path)
             val workFiles = workingTree.walk(specs, includeIgnored = force)
             val builder = DirCacheBuilder(index.version, index.extensions)
             val processed = HashSet<String>()
             val matchedSpecs = HashSet<String>()
-            for (spec in specs) {
+            for ((position, spec) in specs.withIndex()) {
+                val pathspec = compiledSpecs[position]
+                val literal = pathspec.literalPath
                 if (spec.isEmpty() ||
-                    workTree.exists(spec) ||
-                    index.entries.any { matchesPathspec(it.path, spec) }
+                    (literal.isNotEmpty() && workTree.exists(literal)) ||
+                    index.entries.any { matchesPathspec(it.path, spec) } ||
+                    workFiles.any { matchesPathspec(it.path, spec) }
                 ) {
                     matchedSpecs.add(spec)
                 }
@@ -72,17 +93,24 @@ class IndexOperations(private val repository: Repository) {
 
             // Preserve everything outside the pathspecs untouched.
             for (entry in index.entries) {
-                if (!covered(entry.path, specs)) builder.add(entry)
+                if (!covered(entry.path, compiledSpecs)) builder.add(entry)
             }
 
             // Tracked paths are processed even when their names are ignored:
             // Git never applies ignore rules to files that are already tracked.
             for (path in trackedPaths) {
-                if (!covered(path, specs)) continue
+                if (!covered(path, compiledSpecs)) continue
                 processed.add(path)
                 val oldEntries = index.getEntries(path)
                 val file = trackedWorkTreeFile(path)
                 if (file == null) {
+                    // Sparse-checkout entries are intentionally absent from the
+                    // working tree. `add -A`/`commit -a` must not turn that into
+                    // a staged deletion.
+                    if (oldEntries.any { it.skipWorktree }) {
+                        for (entry in oldEntries) builder.add(entry)
+                        continue
+                    }
                     if (oldEntries.isNotEmpty()) {
                         builder.remove(path)
                         affected++
@@ -97,7 +125,7 @@ class IndexOperations(private val repository: Repository) {
             if (!updateOnlyEffective) {
                 for (file in workFiles) {
                     if (file.path in processed) continue
-                    if (!covered(file.path, specs)) continue
+                    if (!covered(file.path, compiledSpecs)) continue
                     val entry = entryFor(file, index.getEntry(file.path, 0))
                     builder.add(entry)
                     affected++
@@ -112,55 +140,68 @@ class IndexOperations(private val repository: Repository) {
     /**
      * Removes paths from the index and, unless [cached], from the working tree.
      *
-     * Without [force], a tracked file whose worktree content differs from the
-     * index is not removed.
+     * Safety rules mirror Git 2.56. Let `A` mean the index differs from HEAD and
+     * `B` mean the working-tree file differs from the index (a missing file is
+     * not a modification):
      *
+     * - without `--cached`, refuse when `A` or `B`;
+     * - with `--cached`, refuse only when both `A` and `B` hold.
+     *
+     * Every offending path is reported before anything is modified.
+     *
+     * @param force ignore the safety checks.
+     * @param recursive allow a literal directory pathspec to select its subtree.
+     * @param onRemoved invoked once for each path removed from the index, in
+     * index order (the CLI uses it for Git's `rm '<path>'` output).
      * @return the number of paths removed from the index.
      */
     fun remove(
         pathspecs: List<String>,
         cached: Boolean = false,
         force: Boolean = false,
-        recursive: Boolean = false
+        recursive: Boolean = false,
+        onRemoved: (String) -> Unit = {}
     ): Int {
-        val specs = pathspecs.map { FileStorePaths.normalize(it) }.distinct()
+        val specs = pathspecs.map { Pathspec.normalize(it) }.distinct()
         if (specs.isEmpty()) {
             throw IllegalArgumentException("No pathspec was given. Which files should I remove?")
         }
+        val compiledSpecs = specs.map { Pathspec.compile(it) }
 
         var removed = 0
         val removedPaths = linkedSetOf<String>()
         repository.indexFile.update { index ->
             val toRemove = linkedSetOf<String>()
-            for (spec in specs) {
-                val matches = index.entries.filter { matchesPathspec(it.path, spec) }
+            for ((position, spec) in specs.withIndex()) {
+                val pathspec = compiledSpecs[position]
+                val matches = index.entries.filter { pathspec.matches(it.path) }
                 if (matches.isEmpty()) {
                     throw IllegalArgumentException("pathspec '$spec' did not match any files")
                 }
-                if (!recursive && matches.any { it.path != spec }) {
+                // Compare with the unescaped literal path: `rm 'a\*b'` names a
+                // single file called `a*b`, not a directory selection.
+                val literal = pathspec.literalPath
+                if (!recursive && !pathspec.hasWildcard &&
+                    matches.any { it.path != literal }
+                ) {
                     throw IllegalArgumentException("not removing '$spec' recursively without -r")
                 }
                 for (entry in matches) toRemove.add(entry.path)
             }
 
-            if (!force && !cached) {
-                for (path in toRemove) {
-                    val entry = index.getEntry(path, 0) ?: continue
-                    if (!workTree.exists(path) || workTree.isDirectory(path)) continue
-                    if (!workingTree.contentEquals(entry)) {
-                        throw IllegalArgumentException(
-                            "'$path' has local changes; use -f to remove it"
-                        )
-                    }
-                }
+            // Report and remove in index order regardless of the order the
+            // pathspecs were supplied, matching git's `rm 'path'` output.
+            val ordered = toRemove.sortedWith(PATH_ORDER)
+            if (!force) {
+                checkRemovalSafety(index, ordered, cached)
             }
 
             val builder = DirCacheBuilder(index.version, index.extensions)
             for (entry in index.entries) {
                 if (entry.path !in toRemove) builder.add(entry)
             }
-            removed = toRemove.size
-            removedPaths.addAll(toRemove)
+            removed = ordered.size
+            removedPaths.addAll(ordered)
             builder.build()
         }
 
@@ -169,21 +210,116 @@ class IndexOperations(private val repository: Repository) {
                 deleteWorkTreeFile(path)
             }
         }
+        for (path in removedPaths) onRemoved(path)
         return removed
+    }
+
+    private fun checkRemovalSafety(
+        index: DirCache,
+        toRemove: Collection<String>,
+        cached: Boolean
+    ) {
+        val headItems = headTreeItems()
+        val staged = ArrayList<String>()
+        val local = ArrayList<String>()
+        val divergent = ArrayList<String>()
+
+        for (path in toRemove) {
+            val entry = index.getEntry(path, 0) ?: continue
+            val head = headItems[path]
+            val indexDiffersFromHead = head == null ||
+                head.mode != entry.mode || head.id != entry.objectId
+            val worktreeExists = workTree.exists(path)
+            val worktreeDiffersFromIndex = worktreeExists && !workingTree.isUpToDate(entry)
+
+            when {
+                indexDiffersFromHead && worktreeDiffersFromIndex -> divergent.add(path)
+                // A staged change is only at risk when a working-tree file
+                // would also be deleted. If the file is already gone, `rm`
+                // simply records the deletion.
+                indexDiffersFromHead && worktreeExists && !cached -> staged.add(path)
+                worktreeDiffersFromIndex && !cached -> local.add(path)
+            }
+        }
+
+        if (staged.isEmpty() && local.isEmpty() && divergent.isEmpty()) return
+
+        val report = StringBuilder()
+        appendRemovalGroup(
+            report,
+            divergent,
+            singular = "has staged content different from both the",
+            plural = "have staged content different from both the",
+            headerSuffix = "\nfile and the HEAD:",
+            hint = "(use -f to force removal)"
+        )
+        appendRemovalGroup(
+            report,
+            staged,
+            singular = "has changes staged in the index:",
+            plural = "have changes staged in the index:",
+            headerSuffix = "",
+            hint = "(use --cached to keep the file, or -f to force removal)"
+        )
+        appendRemovalGroup(
+            report,
+            local,
+            singular = "has local modifications:",
+            plural = "have local modifications:",
+            headerSuffix = "",
+            hint = "(use --cached to keep the file, or -f to force removal)"
+        )
+        throw RemoveRefusedException(report.toString().trimEnd('\n'))
+    }
+
+    private fun appendRemovalGroup(
+        report: StringBuilder,
+        paths: List<String>,
+        singular: String,
+        plural: String,
+        headerSuffix: String,
+        hint: String
+    ) {
+        if (paths.isEmpty()) return
+        report.append("error: the following ")
+        report.append(if (paths.size == 1) "file " else "files ")
+        report.append(if (paths.size == 1) singular else plural)
+        report.append(headerSuffix)
+        report.append('\n')
+        for (path in paths) {
+            report.append("    ").append(path).append('\n')
+        }
+        report.append(hint).append('\n')
+    }
+
+    private fun headTreeItems(): Map<String, org.kgit.core.objects.TreeItem> {
+        val head = repository.headCommitId() ?: return emptyMap()
+        val raw = repository.objectDatabase.readRaw(head)
+        if (raw.type != ObjectType.COMMIT) return emptyMap()
+        val commit = Commit.parse(raw.data)
+        return TreeFlattener(repository.objectDatabase)
+            .flatten(commit.tree)
+            .associateBy { it.path }
     }
 
     private fun rejectExplicitIgnoredPaths(
         specs: List<String>,
+        compiledSpecs: List<Pathspec>,
         index: DirCache,
         force: Boolean
     ) {
         if (force) return
         val ignored = ArrayList<String>()
-        for (spec in specs) {
-            if (spec.isEmpty() || !workTree.exists(spec)) continue
-            if (!ignoreRules.isIgnored(spec, workTree.isDirectory(spec))) continue
+        for ((position, spec) in specs.withIndex()) {
+            val pathspec = compiledSpecs[position]
+            // Wildcards select what Git's traversal offers; ignored matches are
+            // simply absent, so only literal paths get the explicit warning.
+            if (pathspec.hasWildcard || pathspec.matchesEverything) continue
+            val literal = pathspec.literalPath
+            if (!workTree.exists(literal)) continue
+            if (!ignoreRules.isIgnored(literal, workTree.isDirectory(literal))) continue
             if (index.entries.any { matchesPathspec(it.path, spec) }) continue
-            ignored.add(spec)
+            ignored.add(literal)
         }
         if (ignored.isNotEmpty()) {
             throw IllegalArgumentException(
@@ -272,9 +408,24 @@ class IndexOperations(private val repository: Repository) {
         }
     }
 
-    private fun covered(path: String, specs: List<String>): Boolean =
-        specs.any { matchesPathspec(path, it) }
+    private fun covered(path: String, specs: List<Pathspec>): Boolean =
+        Pathspec.matchesAny(path, specs)
 
     private fun matchesPathspec(path: String, spec: String): Boolean =
-        spec.isEmpty() || path == spec || path.startsWith("$spec/")
+        Pathspec.compile(spec).matches(path)
+
+    private companion object {
+        val PATH_ORDER = Comparator<String> { left, right ->
+            val a = left.encodeToByteArray()
+            val b = right.encodeToByteArray()
+            val common = minOf(a.size, b.size)
+            var index = 0
+            while (index < common) {
+                val difference = (a[index].toInt() and 0xFF) - (b[index].toInt() and 0xFF)
+                if (difference != 0) return@Comparator difference
+                index++
+            }
+            a.size - b.size
+        }
+    }
 }
