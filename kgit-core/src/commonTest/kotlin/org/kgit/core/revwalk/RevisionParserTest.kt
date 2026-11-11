@@ -1,0 +1,233 @@
+package org.kgit.core.revwalk
+
+import org.kgit.core.ObjectId
+import org.kgit.core.ObjectType
+import org.kgit.core.errors.NoSuchObjectException
+import org.kgit.core.fs.MemoryFileStore
+import org.kgit.core.objects.Commit
+import org.kgit.core.objects.FileMode
+import org.kgit.core.objects.PersonIdent
+import org.kgit.core.objects.Tag
+import org.kgit.core.objects.Tree
+import org.kgit.core.objects.TreeEntry
+import org.kgit.core.repo.Repository
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertTrue
+
+class RevisionParserTest {
+    private class Fixture {
+        val gitStore = MemoryFileStore()
+        val workTree = MemoryFileStore()
+        val repository = Repository.init(gitStore, workTree)
+        val objects = repository.objectDatabase
+        val parser = RevisionParser(repository)
+
+        val fileBlob = objects.insert(ObjectType.BLOB, "file\n".encodeToByteArray())
+        val innerBlob = objects.insert(ObjectType.BLOB, "inner\n".encodeToByteArray())
+        val dirTree = objects.insert(
+            Tree(listOf(TreeEntry(FileMode.REGULAR_FILE, "inner.txt", innerBlob)))
+        )
+        val rootTree = objects.insert(
+            Tree(
+                listOf(
+                    TreeEntry(FileMode.REGULAR_FILE, "file.txt", fileBlob),
+                    TreeEntry(FileMode.TREE, "dir", dirTree)
+                )
+            )
+        )
+
+        fun commit(
+            time: Long,
+            parents: List<ObjectId> = emptyList(),
+            tree: ObjectId = rootTree,
+            message: String = "commit $time"
+        ): ObjectId = objects.insert(
+            Commit(
+                tree = tree,
+                parents = parents,
+                author = PersonIdent("A", "a@example.com", time, 0),
+                committer = PersonIdent("A", "a@example.com", time, 0),
+                message = message
+            )
+        )
+
+        fun tag(target: ObjectId, name: String): ObjectId = objects.insert(
+            Tag(
+                objectId = target,
+                objectType = ObjectType.COMMIT,
+                tagName = name,
+                tagger = PersonIdent("A", "a@example.com", 500, 0),
+                message = "tag $name\n"
+            )
+        )
+
+        val first = commit(100)
+        val second = commit(200, listOf(first))
+        val head = commit(300, listOf(second))
+        val annotated = tag(second, "v1")
+
+        init {
+            repository.refDatabase.update("refs/heads/main", head)
+            repository.refDatabase.update("refs/tags/v1", annotated)
+        }
+    }
+
+    @Test
+    fun resolvesHeadFullAndAbbreviatedIds() {
+        val fixture = Fixture()
+        assertEquals(fixture.head, fixture.parser.resolve("HEAD"))
+        assertEquals(fixture.head, fixture.parser.resolve("@"))
+        assertEquals(fixture.head, fixture.parser.resolve(fixture.head.name()))
+        assertEquals(
+            fixture.head,
+            fixture.parser.resolve(fixture.head.name().substring(0, 7))
+        )
+        assertEquals("refs/heads/main", fixture.parser.resolveRefName("main"))
+    }
+
+    @Test
+    fun resolvesParentAndFirstParentSuffixes() {
+        val fixture = Fixture()
+        assertEquals(fixture.second, fixture.parser.resolve("HEAD^"))
+        assertEquals(fixture.head, fixture.parser.resolve("HEAD^0"))
+        assertEquals(fixture.second, fixture.parser.resolve("HEAD^1"))
+        assertEquals(fixture.first, fixture.parser.resolve("HEAD~2"))
+        assertEquals(fixture.first, fixture.parser.resolve("HEAD^1~1"))
+        assertEquals(fixture.head, fixture.parser.resolveCommit("HEAD"))
+
+        val tooManyParents = assertFailsWith<IllegalArgumentException> {
+            fixture.parser.resolve("HEAD^2")
+        }
+        assertTrue("parent" in tooManyParents.message!!)
+        val tooManyFirstParents = assertFailsWith<IllegalArgumentException> {
+            fixture.parser.resolve("HEAD~9")
+        }
+        assertTrue("parent" in tooManyFirstParents.message!!)
+    }
+
+    @Test
+    fun peelsAnnotatedTagsAndKeepsObjectIdentity() {
+        val fixture = Fixture()
+        assertEquals(fixture.annotated, fixture.parser.resolve("v1"))
+        assertEquals(fixture.second, fixture.parser.resolve("v1^{}"))
+        assertEquals(fixture.second, fixture.parser.resolve("v1^{commit}"))
+        assertEquals(fixture.annotated, fixture.parser.resolve("v1^{tag}"))
+        assertEquals(fixture.annotated, fixture.parser.resolve("v1^{object}"))
+        assertEquals(fixture.rootTree, fixture.parser.resolve("v1^{tree}"))
+        assertEquals(fixture.second, fixture.parser.resolve("v1^0"))
+        assertEquals(fixture.first, fixture.parser.resolve("v1^"))
+        assertEquals(fixture.first, fixture.parser.resolve("v1~1"))
+
+        val wrongType = assertFailsWith<IllegalArgumentException> {
+            fixture.parser.resolve("HEAD^{tag}")
+        }
+        assertTrue("not a tag" in wrongType.message!!)
+    }
+
+    @Test
+    fun readsTreePathsIncludingEmptyAndSubdirectories() {
+        val fixture = Fixture()
+        assertEquals(fixture.rootTree, fixture.parser.resolve("HEAD:"))
+        assertEquals(fixture.rootTree, fixture.parser.resolve("HEAD^{tree}:"))
+        assertEquals(fixture.fileBlob, fixture.parser.resolve("HEAD:file.txt"))
+        assertEquals(fixture.dirTree, fixture.parser.resolve("HEAD:dir"))
+        assertEquals(fixture.innerBlob, fixture.parser.resolve("HEAD:dir/inner.txt"))
+        assertEquals(
+            fixture.innerBlob,
+            fixture.parser.resolve("HEAD^{tree}:dir/inner.txt")
+        )
+
+        val missing = assertFailsWith<IllegalArgumentException> {
+            fixture.parser.resolve("HEAD:nope")
+        }
+        assertTrue("does not exist" in missing.message!!)
+        assertFailsWith<IllegalArgumentException> {
+            fixture.parser.resolve("HEAD:file.txt/child")
+        }
+    }
+
+    @Test
+    fun parsesRangesAndExclusions() {
+        val fixture = Fixture()
+        val range = fixture.parser.resolveRange("${fixture.first.name()}..${fixture.head.name()}")
+        assertEquals(fixture.first, range.fromExclusive)
+        assertEquals(fixture.head, range.toInclusive)
+        assertEquals(false, range.symmetric)
+
+        val symmetric = fixture.parser.resolveRange(
+            "${fixture.first.name()}...${fixture.head.name()}"
+        )
+        assertEquals(true, symmetric.symmetric)
+        assertEquals(fixture.first, symmetric.fromExclusive)
+        assertEquals(fixture.head, symmetric.toInclusive)
+
+        val defaulted = fixture.parser.resolveRange("${fixture.first.name()}..")
+        assertEquals(fixture.head, defaulted.toInclusive)
+
+        assertEquals(fixture.second, fixture.parser.resolveExclusion("^${fixture.second.name()}"))
+        assertFailsWith<IllegalArgumentException> { fixture.parser.resolveExclusion("HEAD") }
+    }
+
+    @Test
+    fun fullHexIdsAreAcceptedWithoutObjectsButSuffixesNeedThem() {
+        val fixture = Fixture()
+        val missing = ObjectId.fromString("1234567890123456789012345678901234567890")
+        assertEquals(missing, fixture.parser.resolve(missing.name()))
+        assertFailsWith<NoSuchObjectException> {
+            fixture.parser.resolve("${missing.name()}^{}")
+        }
+        assertFailsWith<NoSuchObjectException> {
+            fixture.parser.resolve("${missing.name()}:file")
+        }
+    }
+
+    @Test
+    fun refPrecedenceMatchesGitDwwimOrder() {
+        val fixture = Fixture()
+        fixture.repository.refDatabase.update("refs/tags/main", fixture.first)
+        // refs/tags/main has higher precedence than refs/heads/main.
+        assertEquals(fixture.first, fixture.parser.resolve("main"))
+        assertEquals("refs/tags/main", fixture.parser.resolveRefName("main"))
+    }
+
+    @Test
+    fun missingAbbreviationsAndRefsFailClearly() {
+        val fixture = Fixture()
+        val missing = assertFailsWith<IllegalArgumentException> {
+            fixture.parser.resolve("deadbeef")
+        }
+        assertTrue("unknown revision" in missing.message!!)
+        val dangling = assertFailsWith<IllegalArgumentException> {
+            fixture.parser.resolve("no-such-branch")
+        }
+        assertTrue("unknown revision" in dangling.message!!)
+    }
+
+    @Test
+    fun packedRefsAreVisibleToTheRevisionParser() {
+        val fixture = Fixture()
+        fixture.gitStore.write(
+            "packed-refs",
+            ("# pack-refs with: peeled fully-peeled sorted\n" +
+                "${fixture.first.name()} refs/heads/packed\n").encodeToByteArray()
+        )
+        assertEquals(fixture.first, fixture.parser.resolve("packed"))
+        assertEquals("refs/heads/packed", fixture.parser.resolveRefName("packed"))
+    }
+
+    @Test
+    fun allRefCommitsIncludesTagsBranchesAndDetachedHead() {
+        val fixture = Fixture()
+        val detached = fixture.commit(400, listOf(fixture.head), message = "detached")
+        fixture.repository.refDatabase.setHeadDetached(detached)
+
+        val all = fixture.parser.allRefCommits()
+        assertEquals(
+            listOf(fixture.head, fixture.second, detached),
+            all
+        )
+        assertTrue(fixture.annotated !in all)
+    }
+}

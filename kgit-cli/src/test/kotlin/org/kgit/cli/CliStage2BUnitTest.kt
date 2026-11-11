@@ -232,8 +232,8 @@ class CliStage2BUnitTest {
             assertTrue(fields[9].isNotEmpty())
 
             val range = runKg(repo, "log", "HEAD..HEAD")
-            assertEquals(128, range.exitCode)
-            assertTrue(range.stderr.contains("ranges"))
+            assertEquals(0, range.exitCode, range.stderr)
+            assertEquals("", range.stdoutText())
         }
     }
 

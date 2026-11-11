@@ -2,6 +2,9 @@ package org.kgit.cli
 
 import org.kgit.core.ObjectId
 import org.kgit.core.ObjectType
+import org.kgit.core.diff.DiffService
+import org.kgit.core.diff.UnifiedDiffFormatter
+import org.kgit.core.diff.UnifiedDiffOptions
 import org.kgit.core.errors.AmbiguousObjectException
 import org.kgit.core.errors.IdentityException
 import org.kgit.core.errors.NoSuchFileException
@@ -28,11 +31,13 @@ import org.kgit.core.repo.Ref
 import org.kgit.core.repo.RefDatabase
 import org.kgit.core.repo.Repository
 import org.kgit.core.repo.SymbolicRef
+import org.kgit.core.revwalk.RevisionRange
 import org.kgit.core.revwalk.RevCommit
 import org.kgit.core.revwalk.RevSort
 import org.kgit.core.revwalk.RevWalk
 import org.kgit.core.util.ByteArrayBuilder
 import org.kgit.core.util.GitDate
+import org.kgit.core.util.GitPathQuote
 import org.kgit.core.worktree.IgnoreRules
 import org.kgit.core.worktree.IndexOperations
 import org.kgit.core.worktree.Pathspec
@@ -194,6 +199,8 @@ object Cli {
             )
             "commit" -> commandCommit(rest, workDir, gitDirOption, out, err, stdin, env)
             "log" -> commandLog(rest, workDir, gitDirOption, out)
+            "diff" -> commandDiff(rest, workDir, gitDirOption, out)
+            "show" -> commandShow(rest, workDir, gitDirOption, out)
             "status" -> commandStatus(rest, workDir, gitDirOption, out)
             "help" -> {
                 out.text(HELP)
@@ -525,10 +532,42 @@ object Cli {
         }
 
         val parser = RevisionParser(repository)
+        if (shortLength != null && revisions.size > 1 &&
+            revisions.none { parser.isRange(it) }
+        ) {
+            // Git's --short implies a single-revision request unless a range is
+            // part of the argument list.
+            throw CliFailure("Needed a single revision")
+        }
         for (spec in revisions) {
             if (abbrevRef) {
                 if (verify) parser.resolve(spec)
                 out.line(parser.abbreviateRefName(spec))
+                continue
+            }
+            if (parser.isRange(spec)) {
+                val range = try {
+                    parser.resolveRange(spec)
+                } catch (exception: IllegalArgumentException) {
+                    throw CliFailure("unknown revision: $spec (${exception.message})")
+                }
+                if (range.symmetric) {
+                    throw CliFailure(
+                        "symmetric revision range is not supported until merge-base " +
+                            "support (Stage 3C): $spec"
+                    )
+                }
+                if (shortLength != null) {
+                    out.line(abbreviate(repository, range.toInclusive, shortLength))
+                    range.fromExclusive?.let {
+                        out.line("^${abbreviate(repository, it, shortLength)}")
+                    }
+                    if (revisions.size == 1) throw CliFailure("Needed a single revision")
+                } else {
+                    out.line(range.toInclusive.name())
+                    range.fromExclusive?.let { out.line("^${it.name()}") }
+                }
+                if (verify) throw CliFailure("Needed a single revision")
                 continue
             }
             val id = parser.resolve(spec)
@@ -1307,6 +1346,7 @@ object Cli {
         var firstParent = false
         var maxCount: Int? = null
         var format: String? = null
+        var allRefs = false
         var afterTerminator = false
         val revisions = mutableListOf<String>()
         var index = 0
@@ -1321,6 +1361,7 @@ object Cli {
                 argument == "--" -> afterTerminator = true
                 argument == "--oneline" -> oneline = true
                 argument == "--first-parent" -> firstParent = true
+                argument == "--all" -> allRefs = true
                 argument == "-n" -> {
                     maxCount = parseCount(requiredOptionValue(args, index, argument))
                     index++
@@ -1343,7 +1384,8 @@ object Cli {
                     format = argument.substringAfter("--pretty=format:")
                 argument == "-h" || argument == "--help" -> throw CliFailure(
                     "usage: kgit log [--oneline] [-n <n>|--max-count=<n>] " +
-                        "[--first-parent] [--format=<fmt>] [<rev>]"
+                        "[--first-parent] [--format=<fmt>] [--all] " +
+                        "[<rev>...|A..B|^A]"
                 )
                 argument.startsWith("-") -> throw CliFailure("unknown option: $argument")
                 else -> revisions.add(argument)
@@ -1351,31 +1393,64 @@ object Cli {
             index++
         }
 
-        if (revisions.size > 1) {
-            throw CliFailure("multiple revisions are not supported yet (Stage 3)")
-        }
-        val spec = revisions.firstOrNull() ?: "HEAD"
-        if (".." in spec) {
-            throw CliFailure("revision ranges are not supported yet (Stage 3): $spec")
+        val repository = openRepository(workDir, gitDirOption)
+        val parser = RevisionParser(repository)
+        val explicitRevision = revisions.isNotEmpty()
+        if (!explicitRevision && !allRefs) {
+            if (repository.headCommitId() == null) {
+                val branch = repository.headBranchName() ?: "HEAD"
+                throw CliFailure("your current branch '$branch' does not have any commits yet")
+            }
         }
 
-        val repository = openRepository(workDir, gitDirOption)
-        if (repository.headCommitId() == null && spec == "HEAD") {
-            val branch = repository.headBranchName() ?: "HEAD"
-            throw CliFailure("your current branch '$branch' does not have any commits yet")
+        val starts = LinkedHashSet<ObjectId>()
+        val exclusions = LinkedHashSet<ObjectId>()
+        if (allRefs) {
+            starts.addAll(parser.allRefCommits())
         }
-        val parser = RevisionParser(repository)
-        val start = try {
-            parser.resolve("$spec^{commit}")
-        } catch (exception: IllegalArgumentException) {
-            throw CliFailure("unknown revision: $spec (${exception.message})")
+        if (revisions.isEmpty() && !allRefs) {
+            starts.add(resolveCommitRevision(parser, "HEAD", "HEAD"))
         }
+        for (spec in revisions) {
+            when {
+                parser.isRange(spec) -> {
+                    val range = try {
+                        parser.resolveRange(spec)
+                    } catch (exception: IllegalArgumentException) {
+                        throw CliFailure("unknown revision: $spec (${exception.message})")
+                    }
+                    if (range.symmetric) {
+                        throw CliFailure(
+                            "symmetric revision range is not supported until merge-base " +
+                                "support (Stage 3C): $spec"
+                        )
+                    }
+                    range.fromExclusive?.let { exclusions.add(it) }
+                    starts.add(resolveCommitRevision(parser, range.toInclusive, spec))
+                }
+                spec.startsWith("^") -> {
+                    val id = try {
+                        parser.resolveExclusion(spec)
+                    } catch (exception: IllegalArgumentException) {
+                        throw CliFailure("unknown revision: $spec (${exception.message})")
+                    }
+                    exclusions.add(resolveCommitRevision(parser, id, spec))
+                }
+                else -> {
+                    starts.add(resolveCommitRevision(parser, spec, spec))
+                }
+            }
+        }
+
+        if (starts.isEmpty()) return 0
 
         val walk = RevWalk(repository)
-        walk.markStart(start)
+        for (start in starts) walk.markStart(start)
+        for (exclusion in exclusions) walk.markUninteresting(exclusion)
         walk.sort(if (firstParent) RevSort.FIRST_PARENT else RevSort.COMMIT_TIME_DESC)
         val limit = maxCount ?: Int.MAX_VALUE
         var printed = 0
+        var previousDefaultHadMessage = false
         while (printed < limit) {
             val commit = walk.next() ?: break
             when {
@@ -1388,11 +1463,389 @@ object Cli {
                     "${abbreviate(repository, commit.id, 7)} " +
                         CommitMessage.subject(commit.commit.message)
                 )
-                else -> printDefaultLogCommit(out, commit)
+                else -> {
+                    if (printed > 0 && previousDefaultHadMessage) out.line()
+                    printDefaultLogCommit(out, commit)
+                    previousDefaultHadMessage =
+                        commit.commit.message.trimEnd('\n').isNotEmpty()
+                }
             }
             printed++
         }
         return 0
+    }
+
+    private fun commandDiff(
+        args: List<String>,
+        workDir: Path,
+        gitDirOption: Path?,
+        out: Output
+    ): Int {
+        var cached = false
+        var stat = false
+        var nameOnly = false
+        var nameStatus = false
+        var contextLines = 3
+        val beforeTerminator = mutableListOf<String>()
+        val afterTerminator = mutableListOf<String>()
+        var after = false
+        var index = 0
+        while (index < args.size) {
+            val argument = args[index]
+            if (after) {
+                afterTerminator.add(argument)
+                index++
+                continue
+            }
+            when {
+                argument == "--" -> after = true
+                argument == "--cached" || argument == "--staged" -> cached = true
+                argument == "--stat" -> stat = true
+                argument == "--name-only" -> nameOnly = true
+                argument == "--name-status" -> nameStatus = true
+                argument == "--no-color" -> Unit
+                argument == "-U" -> {
+                    contextLines = parseContextLines(
+                        requiredOptionValue(args, index, argument)
+                    )
+                    index++
+                }
+                argument.startsWith("-U") && argument.length > 2 ->
+                    contextLines = parseContextLines(argument.substring(2))
+                argument == "--unified" -> {
+                    contextLines = parseContextLines(
+                        requiredOptionValue(args, index, argument)
+                    )
+                    index++
+                }
+                argument.startsWith("--unified=") ->
+                    contextLines = parseContextLines(argument.substringAfter('='))
+                argument == "-h" || argument == "--help" -> throw CliFailure(
+                    "usage: kgit diff [--cached|--staged] [--stat] [--name-only] " +
+                        "[--name-status] [-U<n>] [--no-color] [<commit>] " +
+                        "[<commit2>|A..B] [--] [<pathspec>...]",
+                    exitCode = 129,
+                    prefix = "error"
+                )
+                argument.startsWith("-") -> throw CliFailure(
+                    "unknown option: $argument",
+                    exitCode = 129,
+                    prefix = "error"
+                )
+                else -> beforeTerminator.add(argument)
+            }
+            index++
+        }
+
+        val repository = openRepository(workDir, gitDirOption)
+        val parser = RevisionParser(repository)
+        val prefix = invocationPrefix(workDir, repository)
+        val revisionSpecs = mutableListOf<String>()
+        val pathSpecs = mutableListOf<String>()
+        for (argument in beforeTerminator) {
+            if (revisionSpecs.size >= 2) {
+                pathSpecs.add(argument)
+            } else if (parser.isRange(argument)) {
+                revisionSpecs.add(argument)
+            } else {
+                try {
+                    parser.resolve(argument)
+                    revisionSpecs.add(argument)
+                } catch (_: IllegalArgumentException) {
+                    val resolvedPath = resolvePathspec(prefix, argument)
+                    if (isKnownDiffPath(repository, resolvedPath) ||
+                        Pathspec.compile(Pathspec.normalize(resolvedPath)).hasWildcard ||
+                        resolvedPath == "."
+                    ) {
+                        pathSpecs.add(argument)
+                    } else {
+                        // Let the normal revision error path report the failure;
+                        // silently treating a bad revision as a non-matching
+                        // pathspec is not what Git does.
+                        revisionSpecs.add(argument)
+                    }
+                }
+            }
+        }
+        pathSpecs.addAll(afterTerminator)
+
+        val pathspecs = compilePathspecs(resolvePathspecs(pathSpecs, prefix))
+        val service = DiffService(repository)
+        if (!cached && revisionSpecs.isEmpty() && repository.workTree == null) {
+            throw CliFailure("this operation must be run in a work tree")
+        }
+        if (!cached && revisionSpecs.size == 1 &&
+            !parser.isRange(revisionSpecs.single()) && repository.workTree == null
+        ) {
+            throw CliFailure("this operation must be run in a work tree")
+        }
+        val entries = when {
+            cached -> {
+                when (revisionSpecs.size) {
+                    0 -> service.headToIndex(pathspecs)
+                    1 -> {
+                        val spec = revisionSpecs.single()
+                        if (parser.isRange(spec)) {
+                            throw CliFailure(
+                                "--cached with a revision range is not supported: $spec",
+                                exitCode = 129,
+                                prefix = "error"
+                            )
+                        }
+                        service.commitToIndex(
+                            resolveCommitRevision(parser, spec, spec),
+                            pathspecs
+                        )
+                    }
+                    else -> throw CliFailure(
+                        "--cached accepts at most one revision",
+                        exitCode = 129,
+                        prefix = "error"
+                    )
+                }
+            }
+            revisionSpecs.isEmpty() -> service.indexToWorktree(pathspecs)
+            revisionSpecs.size == 1 -> {
+                val spec = revisionSpecs.single()
+                if (parser.isRange(spec)) {
+                    val range = resolveDiffRange(parser, spec)
+                    service.commitToCommit(
+                        resolveCommitRevision(parser, range.fromExclusive!!, spec),
+                        resolveCommitRevision(parser, range.toInclusive, spec),
+                        pathspecs
+                    )
+                } else {
+                    service.commitToWorktree(
+                        resolveCommitRevision(parser, spec, spec),
+                        pathspecs
+                    )
+                }
+            }
+            revisionSpecs.size == 2 -> {
+                if (parser.isRange(revisionSpecs[0]) || parser.isRange(revisionSpecs[1])) {
+                    throw CliFailure("a revision range cannot be combined with another revision")
+                }
+                service.commitToCommit(
+                    resolveCommitRevision(parser, revisionSpecs[0], revisionSpecs[0]),
+                    resolveCommitRevision(parser, revisionSpecs[1], revisionSpecs[1]),
+                    pathspecs
+                )
+            }
+            else -> throw CliFailure("too many revisions")
+        }
+
+        val quotePaths = repository.config.getBoolean("core", null, "quotepath") ?: true
+        val formatter = UnifiedDiffFormatter(
+            UnifiedDiffOptions(
+                contextLines = contextLines,
+                nameOnly = nameOnly,
+                nameStatus = nameStatus,
+                stat = stat,
+                quotePaths = quotePaths
+            )
+        )
+        out.bytes(formatter.format(entries))
+        return 0
+    }
+
+    private fun commandShow(
+        args: List<String>,
+        workDir: Path,
+        gitDirOption: Path?,
+        out: Output
+    ): Int {
+        var stat = false
+        var nameOnly = false
+        var nameStatus = false
+        var contextLines = 3
+        var format: String? = null
+        val revisions = mutableListOf<String>()
+        val pathSpecs = mutableListOf<String>()
+        var after = false
+        var index = 0
+        while (index < args.size) {
+            val argument = args[index]
+            if (after) {
+                pathSpecs.add(argument)
+                index++
+                continue
+            }
+            when {
+                argument == "--" -> after = true
+                argument == "--stat" -> stat = true
+                argument == "--name-only" -> nameOnly = true
+                argument == "--name-status" -> nameStatus = true
+                argument == "--no-color" -> Unit
+                argument == "-U" -> {
+                    contextLines = parseContextLines(
+                        requiredOptionValue(args, index, argument)
+                    )
+                    index++
+                }
+                argument.startsWith("-U") && argument.length > 2 ->
+                    contextLines = parseContextLines(argument.substring(2))
+                argument == "--unified" -> {
+                    contextLines = parseContextLines(
+                        requiredOptionValue(args, index, argument)
+                    )
+                    index++
+                }
+                argument.startsWith("--unified=") ->
+                    contextLines = parseContextLines(argument.substringAfter('='))
+                argument == "--format" -> {
+                    format = requiredOptionValue(args, index, argument)
+                    index++
+                }
+                argument.startsWith("--format=") -> format = argument.substringAfter('=')
+                argument == "-h" || argument == "--help" -> throw CliFailure(
+                    "usage: kgit show [--stat] [--name-only] [--name-status] " +
+                        "[-U<n>] [--format=<fmt>] [<rev>] [--] [<pathspec>...]",
+                    exitCode = 129,
+                    prefix = "error"
+                )
+                argument.startsWith("-") -> throw CliFailure(
+                    "unknown option: $argument",
+                    exitCode = 129,
+                    prefix = "error"
+                )
+                else -> revisions.add(argument)
+            }
+            index++
+        }
+        if (revisions.isEmpty()) revisions.add("HEAD")
+
+        val repository = openRepository(workDir, gitDirOption)
+        val parser = RevisionParser(repository)
+        val prefix = invocationPrefix(workDir, repository)
+        val pathspecs = compilePathspecs(resolvePathspecs(pathSpecs, prefix))
+        val quotePaths = repository.config.getBoolean("core", null, "quotepath") ?: true
+        val service = DiffService(repository)
+        val formatter = UnifiedDiffFormatter(
+            UnifiedDiffOptions(
+                contextLines = contextLines,
+                nameOnly = nameOnly,
+                nameStatus = nameStatus,
+                stat = stat,
+                quotePaths = quotePaths
+            )
+        )
+
+        for ((specIndex, spec) in revisions.withIndex()) {
+            if (specIndex > 0) out.line()
+            if (parser.isRange(spec)) {
+                throw CliFailure("show requires a single revision, not a range: $spec")
+            }
+            val commitId = resolveCommitRevision(parser, spec, spec)
+            val commit = Commit.parse(repository.objectDatabase.readRaw(commitId).data)
+            val entries = service.commitToParent(commitId, pathspecs)
+            val diffOutput = formatter.format(entries)
+            if (format != null) {
+                val text = formatCommit(repository, RevCommit(commitId, commit), format)
+                out.text(text)
+                // The pretty formatter always terminates its output with a
+                // newline; show adds one separator blank line when a diff or
+                // stat follows.
+                out.line()
+                if (diffOutput.isNotEmpty()) out.line()
+            } else {
+                printDefaultLogCommit(out, RevCommit(commitId, commit))
+                if (diffOutput.isNotEmpty()) out.line()
+            }
+            if (diffOutput.isNotEmpty()) out.bytes(diffOutput)
+        }
+        return 0
+    }
+
+    private fun parseContextLines(value: String): Int {
+        val count = value.toIntOrNull()
+            ?: throw CliFailure("invalid context length: $value", exitCode = 129, prefix = "error")
+        if (count < 0) {
+            throw CliFailure(
+                "context length must not be negative: $value",
+                exitCode = 129,
+                prefix = "error"
+            )
+        }
+        return count
+    }
+
+    private fun resolveDiffRange(parser: RevisionParser, spec: String): RevisionRange {
+        val range = try {
+            parser.resolveRange(spec)
+        } catch (exception: IllegalArgumentException) {
+            throw CliFailure("unknown revision: $spec (${exception.message})")
+        }
+        if (range.symmetric) {
+            throw CliFailure(
+                "symmetric revision range is not supported until merge-base support " +
+                    "(Stage 3C): $spec"
+            )
+        }
+        if (range.fromExclusive == null) {
+            throw CliFailure("revision range is missing its left endpoint: $spec")
+        }
+        return range
+    }
+
+    private fun compilePathspecs(values: List<String>): List<Pathspec> =
+        values.map { Pathspec.compile(Pathspec.normalize(it)) }
+
+    /**
+     * Distinguishes a failed revision argument from a pathspec. Git reports an
+     * error for a name that is neither a revision nor a tracked/working-tree
+     * path; silently diffing nothing would hide typos.
+     */
+    private fun isKnownDiffPath(repository: Repository, path: String): Boolean {
+        if (path.isEmpty() || path == ".") return true
+        val normalized = try {
+            Pathspec.normalize(path)
+        } catch (_: IllegalArgumentException) {
+            return false
+        }
+        if (normalized.isEmpty()) return true
+        val literal = Pathspec.compile(normalized).literalPath
+        val workTree = repository.workTree
+        if (workTree != null && workTree.exists(literal)) return true
+
+        val index = repository.indexFile.read()
+        if (index.entries.any {
+                it.path == literal || it.path.startsWith("$literal/")
+            }
+        ) {
+            return true
+        }
+
+        val head = repository.headCommitId() ?: return false
+        val raw = repository.objectDatabase.readRaw(head)
+        if (raw.type != ObjectType.COMMIT) return false
+        val tree = Commit.parse(raw.data).tree
+        return TreeFlattener(repository.objectDatabase).flatten(tree).any {
+            it.path == literal || it.path.startsWith("$literal/")
+        }
+    }
+
+    private fun resolveCommitRevision(
+        parser: RevisionParser,
+        spec: String,
+        display: String
+    ): ObjectId {
+        return try {
+            parser.resolveCommit(spec)
+        } catch (exception: IllegalArgumentException) {
+            throw CliFailure("unknown revision: $display (${exception.message})")
+        }
+    }
+
+    private fun resolveCommitRevision(
+        parser: RevisionParser,
+        id: ObjectId,
+        display: String
+    ): ObjectId {
+        return try {
+            parser.peelToCommit(id, display)
+        } catch (exception: IllegalArgumentException) {
+            throw CliFailure("unknown revision: $display (${exception.message})")
+        }
     }
 
     private fun commandStatus(
@@ -1726,6 +2179,13 @@ object Cli {
     private fun printDefaultLogCommit(out: Output, revCommit: RevCommit) {
         val commit = revCommit.commit
         out.line("commit ${revCommit.id.name()}")
+        if (commit.parents.size > 1) {
+            out.line(
+                "Merge: " + commit.parents.joinToString(" ") {
+                    abbreviateId(it, 7)
+                }
+            )
+        }
         out.line("Author: ${commit.author.name} <${commit.author.email}>")
         out.line(
             "Date:   " + GitDate.formatDefault(
@@ -1738,7 +2198,6 @@ object Cli {
         if (message.isNotEmpty()) {
             for (line in message.split('\n')) out.line("    $line")
         }
-        out.line()
     }
 
     private fun formatCommit(
@@ -1938,8 +2397,7 @@ object Cli {
 
     private fun abbreviate(repository: Repository, id: ObjectId, length: Int): String {
         if (length >= ObjectId.HEX_CHARS) return id.name()
-        if (length < 4) return id.name().substring(0, length)
-        var current = length
+        var current = maxOf(length, 4)
         while (current < ObjectId.HEX_CHARS) {
             val prefix = id.name().substring(0, current)
             val matches = repository.objectDatabase.resolveAbbrev(prefix)
@@ -1949,6 +2407,9 @@ object Cli {
         return id.name()
     }
 
+    private fun abbreviateId(id: ObjectId, length: Int): String =
+        id.name().substring(0, minOf(length, ObjectId.HEX_CHARS))
+
     private fun shortenRef(name: String): String = when {
         name.startsWith("refs/heads/") -> name.removePrefix("refs/heads/")
         name.startsWith("refs/tags/") -> name.removePrefix("refs/tags/")
@@ -1957,50 +2418,8 @@ object Cli {
         else -> name
     }
 
-    private fun quotePathBytes(bytes: ByteArray, quoteHighBytes: Boolean): ByteArray {
-        var needsQuoting = false
-        for (byte in bytes) {
-            val value = byte.toInt() and 0xFF
-            if (value < 0x20 || value == '"'.code || value == '\\'.code) {
-                needsQuoting = true
-                break
-            }
-            if (quoteHighBytes && value >= 0x7F) {
-                needsQuoting = true
-                break
-            }
-        }
-        if (!needsQuoting) return bytes
-
-        val result = ByteArrayBuilder(bytes.size + 8)
-        result.writeByte('"'.code)
-        for (byte in bytes) {
-            val value = byte.toInt() and 0xFF
-            when (value) {
-                0x07 -> result.writeAscii("\\a")
-                0x08 -> result.writeAscii("\\b")
-                0x09 -> result.writeAscii("\\t")
-                0x0A -> result.writeAscii("\\n")
-                0x0B -> result.writeAscii("\\v")
-                0x0C -> result.writeAscii("\\f")
-                0x0D -> result.writeAscii("\\r")
-                '"'.code -> result.writeAscii("\\\"")
-                '\\'.code -> result.writeAscii("\\\\")
-                else -> {
-                    if (value < 0x20 || (quoteHighBytes && value >= 0x7F)) {
-                        result.writeByte('\\'.code)
-                        result.writeByte('0'.code + ((value shr 6) and 0x07))
-                        result.writeByte('0'.code + ((value shr 3) and 0x07))
-                        result.writeByte('0'.code + (value and 0x07))
-                    } else {
-                        result.writeByte(value)
-                    }
-                }
-            }
-        }
-        result.writeByte('"'.code)
-        return result.toByteArray()
-    }
+    private fun quotePathBytes(bytes: ByteArray, quoteHighBytes: Boolean): ByteArray =
+        GitPathQuote.quote(bytes, quoteHighBytes)
 
     private fun matchesPattern(name: String, pattern: String): Boolean {
         if (name == pattern || name.endsWith("/$pattern")) return true
@@ -2119,6 +2538,8 @@ object Cli {
           commit-tree   Create a commit object from a tree
           commit        Record changes to the repository
           log           Show commit logs
+          diff          Show changes between commits, the index and worktree
+          show          Show a commit and its changes
           status        Show the working tree status
 
         Options:

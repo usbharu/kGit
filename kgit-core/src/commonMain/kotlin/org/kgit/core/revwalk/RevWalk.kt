@@ -56,6 +56,7 @@ class RevWalk(private val reader: ObjectReader) {
     private val emitted = HashSet<ObjectId>()
     private var materialized: List<RevCommit>? = null
     private var materializedIndex = 0
+    private var nextQueueOrder = 0L
 
     /** Replaces the active sort options. Calling with no values resets to date order. */
     fun sort(vararg values: RevSort) {
@@ -137,7 +138,7 @@ class RevWalk(private val reader: ObjectReader) {
             for (parent in parentsToFollow(item.commit)) {
                 if (parent in uninteresting || parent in emitted || parent in scheduled) continue
                 scheduled.add(parent)
-                queue.add(QueuedCommit(parent, readCommit(parent)))
+                queue.add(QueuedCommit(parent, readCommit(parent), nextQueueOrder++))
             }
             if (item.id in uninteresting) continue
             return RevCommit(item.id, item.commit)
@@ -150,7 +151,7 @@ class RevWalk(private val reader: ObjectReader) {
         for (id in starts) {
             if (id in uninteresting || id in scheduled) continue
             scheduled.add(id)
-            queue.add(QueuedCommit(id, readCommit(id)))
+            queue.add(QueuedCommit(id, readCommit(id), nextQueueOrder++))
         }
         dateQueue = queue
         return queue
@@ -254,9 +255,14 @@ class RevWalk(private val reader: ObjectReader) {
         emitted.clear()
         materialized = null
         materializedIndex = 0
+        nextQueueOrder = 0L
     }
 
-    private class QueuedCommit(val id: ObjectId, val commit: Commit)
+    private class QueuedCommit(
+        val id: ObjectId,
+        val commit: Commit,
+        val order: Long = 0L
+    )
 
     /** Binary max-heap ordered by committer time and then object id. */
     private class CommitHeap {
@@ -300,6 +306,10 @@ class RevWalk(private val reader: ObjectReader) {
             val leftTime = left.commit.committer.whenSeconds
             val rightTime = right.commit.committer.whenSeconds
             if (leftTime != rightTime) return leftTime > rightTime
+            // Git's date-sorted commit list preserves insertion order for equal
+            // dates, so multiple starts and merge parents stay in the order the
+            // caller/commit supplied rather than being reordered by object id.
+            if (left.order != right.order) return left.order < right.order
             return left.id.name() < right.id.name()
         }
 

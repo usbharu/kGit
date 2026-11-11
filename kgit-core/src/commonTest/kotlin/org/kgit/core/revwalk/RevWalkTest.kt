@@ -88,7 +88,7 @@ class RevWalkTest {
     }
 
     @Test
-    fun tieBreakingIsStableByObjectId() {
+    fun tieBreakingPreservesStartOrderForEqualDates() {
         val fixture = Fixture()
         val base = fixture.commit(100)
         val first = fixture.commit(200, listOf(base), "first")
@@ -97,8 +97,9 @@ class RevWalkTest {
         val walk = fixture.walk()
         walk.markStart(first)
         walk.markStart(second)
-        val expected = listOf(first, second).sortedBy { it.name() } + base
-        assertEquals(expected, generate(walk).map { it.id })
+        // Git's date-sorted list is stable: equal timestamps keep insertion
+        // order instead of being reordered by object id.
+        assertEquals(listOf(first, second, base), generate(walk).map { it.id })
     }
 
     @Test
