@@ -1,5 +1,7 @@
 package org.kgit.core.util
 
+import org.kgit.core.errors.ObjectTooLargeException
+
 /**
  * Result of inflating one zlib stream that may be embedded in a larger buffer.
  *
@@ -113,23 +115,37 @@ object Zlib {
         return result.toByteArray()
     }
 
-    /** Inflates a zlib stream, ignoring any trailing bytes. */
-    fun inflate(input: ByteArray): ByteArray = inflate(input, 0, input.size).data
+    /**
+     * Inflates a zlib stream, ignoring any trailing bytes.
+     *
+     * @param maxOutputSize maximum number of decompressed bytes to produce.
+     * @throws ObjectTooLargeException when the stream expands beyond [maxOutputSize].
+     */
+    fun inflate(input: ByteArray, maxOutputSize: Int = Int.MAX_VALUE): ByteArray =
+        inflate(input, 0, input.size, maxOutputSize).data
 
     /**
      * Inflates one zlib stream starting at [offset] and consuming at most [length]
      * input bytes.
      *
      * Trailing bytes are permitted and are not included in
-     * [InflateResult.bytesConsumed].
+     * [InflateResult.bytesConsumed]. [maxOutputSize] is enforced while decoding,
+     * so a malicious stream cannot force an unbounded allocation.
      *
      * @throws IllegalArgumentException for malformed headers, blocks or checksums.
+     * @throws ObjectTooLargeException when the stream expands beyond [maxOutputSize].
      * @throws IllegalStateException if the stream is truncated.
      */
-    fun inflate(input: ByteArray, offset: Int, length: Int): InflateResult {
+    fun inflate(
+        input: ByteArray,
+        offset: Int,
+        length: Int,
+        maxOutputSize: Int = Int.MAX_VALUE
+    ): InflateResult {
         require(offset >= 0 && offset <= input.size && length >= 0 && length <= input.size - offset) {
             "invalid range: offset=$offset, length=$length, size=${input.size}"
         }
+        require(maxOutputSize >= 0) { "maxOutputSize must not be negative: $maxOutputSize" }
         if (length < 2) throw IllegalStateException("truncated zlib stream: missing header")
 
         val cmf = input[offset].toInt() and 0xFF
@@ -143,15 +159,24 @@ object Zlib {
 
         val end = offset + length
         val reader = BitReader(input, offset + 2, end)
-        val output = ByteArrayBuilder(maxOf(64, length * 3))
+        // The initial capacity is derived only from bounded, trusted input: never
+        // from the declared object size, which is attacker-controlled.
+        val initialCapacity = minOf(maxOutputSize, maxOf(64, minOf(length, 64 * 1024)))
+        val output = ByteArrayBuilder(initialCapacity)
         var lastBlock = false
 
         while (!lastBlock) {
             lastBlock = reader.readBits(1) == 1
             when (reader.readBits(2)) {
-                0 -> readStoredBlock(reader, output)
-                1 -> readHuffmanBlock(reader, output, FIXED_LITERAL_TREE, FIXED_DISTANCE_TREE)
-                2 -> readDynamicBlock(reader, output)
+                0 -> readStoredBlock(reader, output, maxOutputSize)
+                1 -> readHuffmanBlock(
+                    reader,
+                    output,
+                    FIXED_LITERAL_TREE,
+                    FIXED_DISTANCE_TREE,
+                    maxOutputSize
+                )
+                2 -> readDynamicBlock(reader, output, maxOutputSize)
                 else -> throw IllegalArgumentException("invalid deflate block type: 3")
             }
         }
@@ -174,13 +199,18 @@ object Zlib {
         return InflateResult(output.toByteArray(), trailerOffset + 4 - offset)
     }
 
-    private fun readStoredBlock(reader: BitReader, output: ByteArrayBuilder) {
+    private fun readStoredBlock(
+        reader: BitReader,
+        output: ByteArrayBuilder,
+        maxOutputSize: Int
+    ) {
         reader.alignToByte()
         val length = reader.readBits(16)
         val complement = reader.readBits(16)
         if ((length xor 0xFFFF) != complement) {
             throw IllegalArgumentException("invalid stored block length/complement")
         }
+        ensureAdditionalOutput(output, length, maxOutputSize)
         repeat(length) {
             output.writeByte(reader.readBits(8))
         }
@@ -190,12 +220,13 @@ object Zlib {
         reader: BitReader,
         output: ByteArrayBuilder,
         literalTree: Huffman,
-        distanceTree: Huffman
+        distanceTree: Huffman,
+        maxOutputSize: Int
     ) {
         while (true) {
             val symbol = literalTree.decode(reader)
             when {
-                symbol < 256 -> output.writeByte(symbol)
+                symbol < 256 -> writeOutputByte(output, symbol, maxOutputSize)
                 symbol == 256 -> return
                 symbol <= 285 -> {
                     val lengthIndex = symbol - 257
@@ -212,6 +243,7 @@ object Zlib {
                             "invalid back-reference distance $distance for output size ${output.size}"
                         )
                     }
+                    ensureAdditionalOutput(output, matchLength, maxOutputSize)
                     var remaining = matchLength
                     while (remaining > 0) {
                         output.writeByte(output[output.size - distance].toInt())
@@ -223,7 +255,26 @@ object Zlib {
         }
     }
 
-    private fun readDynamicBlock(reader: BitReader, output: ByteArrayBuilder) {
+    private fun writeOutputByte(output: ByteArrayBuilder, value: Int, maxOutputSize: Int) {
+        if (output.size >= maxOutputSize) throw ObjectTooLargeException(maxOutputSize)
+        output.writeByte(value)
+    }
+
+    private fun ensureAdditionalOutput(
+        output: ByteArrayBuilder,
+        additional: Int,
+        maxOutputSize: Int
+    ) {
+        if (additional < 0 || output.size > maxOutputSize - additional) {
+            throw ObjectTooLargeException(maxOutputSize)
+        }
+    }
+
+    private fun readDynamicBlock(
+        reader: BitReader,
+        output: ByteArrayBuilder,
+        maxOutputSize: Int
+    ) {
         val literalCount = reader.readBits(5) + 257
         val distanceCount = reader.readBits(5) + 1
         val codeLengthCount = reader.readBits(4) + 4
@@ -276,7 +327,7 @@ object Zlib {
         }
         val literalTree = Huffman.fromLengths(literalLengths, 15)
         val distanceTree = Huffman.fromLengths(distanceLengths, 15, allowEmpty = true)
-        readHuffmanBlock(reader, output, literalTree, distanceTree)
+        readHuffmanBlock(reader, output, literalTree, distanceTree, maxOutputSize)
     }
 
     private fun writeStoredBlocks(writer: BitWriter, input: ByteArray) {

@@ -1,0 +1,144 @@
+package org.kgit.core.fs
+
+import org.junit.jupiter.api.AfterEach
+import org.junit.jupiter.api.Assumptions.assumeTrue
+import org.kgit.core.errors.FileTooLargeException
+import java.io.IOException
+import java.nio.file.FileSystems
+import java.nio.file.Files
+import java.nio.file.Path
+import java.util.Comparator
+import kotlin.test.Test
+import kotlin.test.assertContentEquals
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
+
+class NioFileStoreTest : FileStoreContractTest() {
+    private val temporaryDirectories = mutableListOf<Path>()
+
+    override fun newStore(): FileStore {
+        val directory = Files.createTempDirectory("kgit-nio-store-")
+        temporaryDirectories.add(directory)
+        return NioFileStore(directory)
+    }
+
+    @AfterEach
+    fun cleanUp() {
+        for (directory in temporaryDirectories) {
+            deleteRecursively(directory)
+        }
+        temporaryDirectories.clear()
+    }
+
+    @Test
+    fun executableBitIsAppliedOnPosixFilesystems() {
+        assumeTrue(
+            "posix" in FileSystems.getDefault().supportedFileAttributeViews(),
+            "POSIX permissions are not supported"
+        )
+        val root = Files.createTempDirectory("kgit-nio-exec-")
+        temporaryDirectories.add(root)
+        val store = NioFileStore(root)
+
+        store.write("run.sh", "#!/bin/sh\n".encodeToByteArray(), executable = true)
+        assertTrue(Files.isExecutable(root.resolve("run.sh")))
+        store.setExecutable("run.sh", false)
+        assertFalse(Files.isExecutable(root.resolve("run.sh")))
+        store.setExecutable("run.sh", true)
+        assertTrue(Files.isExecutable(root.resolve("run.sh")))
+    }
+
+    @Test
+    fun writeRefusesSymbolicLinksThatEscapeTheRoot() {
+        assumeTrue(supportsSymlinks(), "symbolic links are not supported")
+        val root = Files.createTempDirectory("kgit-nio-symlink-root-")
+        val outside = Files.createTempDirectory("kgit-nio-symlink-outside-")
+        temporaryDirectories.add(root)
+        temporaryDirectories.add(outside)
+        val store = NioFileStore(root)
+
+        Files.createSymbolicLink(root.resolve("escape"), outside)
+        assertFailsWith<IOException> {
+            store.write("escape/planted", "bad".encodeToByteArray())
+        }
+        assertFalse(Files.exists(outside.resolve("planted")))
+
+        Files.writeString(outside.resolve("victim"), "keep me")
+        assertFailsWith<IOException> {
+            store.delete("escape/victim")
+        }
+        assertTrue(Files.exists(outside.resolve("victim")))
+        assertFailsWith<IOException> {
+            store.list("escape")
+        }
+
+        Files.writeString(outside.resolve("target"), "outside")
+        Files.createSymbolicLink(root.resolve("link"), outside.resolve("target"))
+        assertFailsWith<IOException> {
+            store.write("link", "overwrite".encodeToByteArray())
+        }
+        assertEquals("outside", Files.readString(outside.resolve("target")))
+    }
+
+    @Test
+    fun readsThroughSymlinksInsideTheRoot() {
+        assumeTrue(supportsSymlinks(), "symbolic links are not supported")
+        val root = Files.createTempDirectory("kgit-nio-symlink-inside-")
+        temporaryDirectories.add(root)
+        val store = NioFileStore(root)
+        store.write("real", "content".encodeToByteArray())
+        Files.createSymbolicLink(root.resolve("alias"), root.resolve("real"))
+        assertContentEquals("content".encodeToByteArray(), store.read("alias"))
+    }
+
+    @Test
+    fun listReportsNestedDirectoriesAndSizes() {
+        val root = Files.createTempDirectory("kgit-nio-list-")
+        temporaryDirectories.add(root)
+        val store = NioFileStore(root)
+        store.write("dir/a", byteArrayOf(1, 2, 3))
+        store.write("dir/b", byteArrayOf(4))
+        store.mkdirs("dir/empty")
+
+        val entries = store.list("dir")
+        assertEquals(listOf("a", "b", "empty"), entries.map { it.name })
+        assertEquals(3L, entries.first { it.name == "a" }.size)
+        assertEquals(0L, entries.first { it.name == "empty" }.size)
+        assertTrue(entries.first { it.name == "empty" }.isDirectory)
+    }
+
+    @Test
+    fun readLimitedStopsOneByteBeyondTheLimitWithoutReadingTheRest() {
+        val root = Files.createTempDirectory("kgit-nio-limited-")
+        temporaryDirectories.add(root)
+        val store = NioFileStore(root)
+        store.write("large", ByteArray(100_000) { (it * 17).toByte() })
+
+        val failure = assertFailsWith<FileTooLargeException> {
+            store.readLimited("large", 4096)
+        }
+        assertEquals(4097L, failure.size, "the reader must stop at maxBytes + 1")
+        assertEquals(4096L, failure.maxBytes)
+    }
+
+    private fun supportsSymlinks(): Boolean = try {
+        val probe = Files.createTempDirectory("kgit-symlink-probe-")
+        try {
+            Files.createSymbolicLink(probe.resolve("link"), probe.resolve("target"))
+            true
+        } finally {
+            deleteRecursively(probe)
+        }
+    } catch (_: Exception) {
+        false
+    }
+
+    private fun deleteRecursively(path: Path) {
+        if (!Files.exists(path)) return
+        Files.walk(path).use { stream ->
+            stream.sorted(Comparator.reverseOrder()).forEach { Files.deleteIfExists(it) }
+        }
+    }
+}

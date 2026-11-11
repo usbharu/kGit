@@ -51,6 +51,18 @@ JVM では `java.nio.file`、共通コードとテストではメモリ実装を
 - tree エントリの並びは Git のツリーソート規則 (ディレクトリ名は `/` 付きで比較) に従う。
 - タイムゾーンは `+0900` 形式のオフセットとして保持し、エポック秒と分離する。
 
+## 既知の制限
+
+- linked worktree (`git worktree add`) は Stage 1 では明示的に未対応である。`.git` ファイルの
+  `gitdir:` は追従するが、per-worktree の管理ディレクトリに置かれる `commondir` を読まず、
+  `objects` と共通 refs を共通ディレクトリから解決しない。通常の linked worktree は
+  `Repository.isGitDir` の検査で拒否される。`commondir` の分離は後続ステージで行う
+  (Stage 1 のスコープには含めない)。
+- `NioFileStore` のシンボリックリンク検査は「検査してから操作する」方式であり、
+  検査と実際のファイル操作の間に親ディレクトリを外部への symlink に差し替えられると
+  競合 (TOCTOU) が成立する。POSIX の `openat(2)` / `O_NOFOLLOW` 相当を共通 API に
+  持ち込むまでの既知の制限とし、ストアルート外への書き込みは通常経路では拒否する。
+
 ## テスト方針
 
 - 共通テスト: 既知の SHA-1 / zlib ベクタ、オブジェクトのラウンドトリップ、tree ソート、

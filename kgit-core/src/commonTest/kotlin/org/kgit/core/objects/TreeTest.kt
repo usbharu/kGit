@@ -107,6 +107,58 @@ class TreeTest {
     }
 
     @Test
+    fun nonUtf8EntryNamesAreReadableAndRoundTripExactly() {
+        val rawName = byteArrayOf(
+            'b'.code.toByte(),
+            'a'.code.toByte(),
+            'd'.code.toByte(),
+            0xFF.toByte(),
+            '.'.code.toByte(),
+            't'.code.toByte(),
+            'x'.code.toByte(),
+            't'.code.toByte()
+        )
+        val payload = ByteArrayBuilder().apply {
+            writeAscii("100644 ")
+            write(rawName)
+            writeByte(0)
+            write(blob.toByteArray())
+        }.toByteArray()
+
+        val tree = Tree.parse(payload)
+        val entry = tree.entries.single()
+        assertContentEquals(rawName, entry.nameBytes)
+        assertTrue('\uFFFD' in entry.name, "display name should use replacement characters")
+        assertContentEquals(payload, tree.encode())
+        assertEquals(
+            GitObjectCodec.hashObject(ObjectType.TREE, payload),
+            GitObjectCodec.hashObject(tree)
+        )
+    }
+
+    @Test
+    fun stringConstructedEntriesUseUtf8Bytes() {
+        val entry = TreeEntry(FileMode.REGULAR_FILE, "é.txt", blob)
+        assertContentEquals("é.txt".encodeToByteArray(), entry.nameBytes)
+        assertEquals("é.txt", entry.name)
+    }
+
+    @Test
+    fun entriesWithTheSameRawBytesAreDuplicatesEvenIfDisplayStringsDiffer() {
+        val first = TreeEntry(FileMode.REGULAR_FILE, byteArrayOf(0xFF.toByte()), emptyBlob)
+        val second = TreeEntry(FileMode.REGULAR_FILE, byteArrayOf(0xFE.toByte()), emptyBlob)
+        assertEquals(first.name, second.name)
+        assertFailsWith<IllegalArgumentException> {
+            Tree(
+                listOf(
+                    TreeEntry(FileMode.REGULAR_FILE, byteArrayOf(0xFF.toByte()), emptyBlob),
+                    TreeEntry(FileMode.REGULAR_FILE, byteArrayOf(0xFF.toByte()), emptyBlob)
+                )
+            )
+        }
+    }
+
+    @Test
     fun constructorSortsAndRejectsDuplicateNames() {
         val tree = Tree(
             listOf(
@@ -198,6 +250,35 @@ class TreeTest {
         assertFailsWith<IllegalArgumentException> {
             Tree.parse("100644 bad\u0000".encodeToByteArray() + ByteArray(21))
         }
+    }
+
+    @Test
+    fun mutatingReturnedNameBytesCannotChangeTheEntryOrTree() {
+        val input = "a".encodeToByteArray()
+        val entry = TreeEntry(FileMode.REGULAR_FILE, input, emptyBlob)
+        val other = TreeEntry(FileMode.REGULAR_FILE, "a", emptyBlob)
+        input[0] = 'z'.code.toByte()
+
+        assertEquals("a", entry.name)
+        assertEquals(other, entry)
+        assertEquals(other.hashCode(), entry.hashCode())
+
+        val tree = Tree(
+            listOf(
+                TreeEntry(FileMode.REGULAR_FILE, "b", emptyBlob),
+                entry
+            )
+        )
+        val encodedBefore = tree.encode()
+        val orderBefore = tree.entries.map { it.name }
+
+        entry.nameBytes[0] = 'z'.code.toByte()
+
+        assertContentEquals(encodedBefore, tree.encode())
+        assertEquals(orderBefore, tree.entries.map { it.name })
+        assertEquals(listOf("a", "b"), orderBefore)
+        assertEquals(other, entry)
+        assertEquals(other.hashCode(), entry.hashCode())
     }
 
     @Test

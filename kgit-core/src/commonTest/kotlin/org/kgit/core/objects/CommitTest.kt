@@ -2,10 +2,12 @@ package org.kgit.core.objects
 
 import org.kgit.core.ObjectId
 import org.kgit.core.ObjectType
+import org.kgit.core.util.ByteArrayBuilder
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertTrue
 
 class CommitTest {
     private val treeId = ObjectId.fromString("ce013625030ba8dba906f756967f9e9ca394464a")
@@ -186,6 +188,95 @@ class CommitTest {
                 }.encodeToByteArray()
             )
         }
+    }
+
+    @Test
+    fun nonUtf8MessageAndHeaderValuesParseAndReencodeExactly() {
+        val rawMessage = byteArrayOf(
+            'o'.code.toByte(),
+            'k'.code.toByte(),
+            ' '.code.toByte(),
+            0xFF.toByte(),
+            0xFE.toByte(),
+            '\n'.code.toByte()
+        )
+        val asciiIdentity = PersonIdent("A", "a@example.com", 1_700_000_000, 0)
+        val payload = ByteArrayBuilder().apply {
+            writeAscii("tree ${treeId.name()}\n")
+            writeAscii("author ${asciiIdentity.toGitString()}\n")
+            writeAscii("committer ${asciiIdentity.toGitString()}\n")
+            writeAscii("custom ")
+            writeByte(0xFF)
+            writeByte('\n'.code)
+            writeByte('\n'.code)
+            write(rawMessage)
+        }.toByteArray()
+
+        val commit = Commit.parse(payload)
+        assertContentEquals(payload, commit.encode())
+        assertContentEquals(rawMessage, commit.messageBytes)
+        assertTrue('\uFFFD' in commit.message)
+        assertEquals("commit", commit.type.label)
+        assertEquals(commit.tree, treeId)
+        assertContentEquals(payload, Commit.parse(commit.encode()).encode())
+    }
+
+    @Test
+    fun rejectsHeadersOutOfGitCanonicalOrder() {
+        fun payload(vararg headers: String): ByteArray =
+            (headers.joinToString("") + "\nmessage").encodeToByteArray()
+
+        val treeLine = "tree ${treeId.name()}\n"
+        val authorLine = "author ${author.toGitString()}\n"
+        val committerLine = "committer ${committer.toGitString()}\n"
+
+        // Unknown header before the committer.
+        assertFailsWith<IllegalArgumentException> {
+            Commit.parse(payload(treeLine, authorLine, "gpgsig x\n", committerLine))
+        }
+        // committer before author.
+        assertFailsWith<IllegalArgumentException> {
+            Commit.parse(payload(treeLine, committerLine, authorLine))
+        }
+        // parent after author.
+        assertFailsWith<IllegalArgumentException> {
+            Commit.parse(payload(treeLine, authorLine, "parent ${parent1.name()}\n", committerLine))
+        }
+        // encoding before committer.
+        assertFailsWith<IllegalArgumentException> {
+            Commit.parse(payload(treeLine, authorLine, "encoding UTF-8\n", committerLine))
+        }
+        // duplicate tree after the first header.
+        assertFailsWith<IllegalArgumentException> {
+            Commit.parse(payload(treeLine, treeLine, authorLine, committerLine))
+        }
+    }
+
+    @Test
+    fun mutatingReturnedMessageBytesCannotChangeAParsedCommit() {
+        val payload = realWorldPayload()
+        val commit = Commit.parse(payload)
+        val encodedBefore = commit.encode()
+        val messageBefore = commit.message
+
+        commit.messageBytes[0] = 'X'.code.toByte()
+
+        assertEquals(messageBefore, commit.message)
+        assertContentEquals(encodedBefore, commit.encode())
+        assertContentEquals(payload, commit.encode())
+    }
+
+    @Test
+    fun mutatingInputAndReturnedMessageBytesCannotChangeAConstructedCommit() {
+        val input = "hello\n".encodeToByteArray()
+        val commit = Commit(treeId, emptyList(), author, committer, input)
+        val encodedBefore = commit.encode()
+        input[0] = 'X'.code.toByte()
+
+        commit.messageBytes[0] = 'X'.code.toByte()
+
+        assertEquals("hello\n", commit.message)
+        assertContentEquals(encodedBefore, commit.encode())
     }
 
     @Test

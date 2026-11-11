@@ -1,0 +1,388 @@
+package org.kgit.core.fs
+
+import org.kgit.core.errors.FileTooLargeException
+import org.kgit.core.errors.NoSuchFileException as KgitNoSuchFileException
+import java.io.ByteArrayOutputStream
+import java.io.IOException
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.FileAlreadyExistsException
+import java.nio.file.FileVisitResult
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.Path
+import java.nio.file.SimpleFileVisitor
+import java.nio.file.StandardCopyOption
+import java.nio.file.StandardOpenOption
+import java.nio.file.attribute.BasicFileAttributes
+import java.nio.file.attribute.PosixFileAttributeView
+import java.nio.file.attribute.PosixFilePermission
+import java.nio.file.attribute.PosixFilePermissions
+import java.nio.file.NoSuchFileException as JavaNoSuchFileException
+
+/**
+ * A [FileStore] backed by `java.nio.file`.
+ *
+ * The constructor creates [root] when necessary. All paths are validated by the
+ * shared [FileStorePaths] rules, and operations refuse to write through symbolic
+ * links that resolve outside the store root. Writes use a temporary file in the
+ * destination directory followed by an atomic rename where the filesystem
+ * supports it.
+ */
+class NioFileStore(val root: Path) : FileStore {
+    private val absoluteRoot: Path = root.toAbsolutePath().normalize()
+    private val realRoot: Path
+
+    init {
+        if (!Files.exists(absoluteRoot)) {
+            Files.createDirectories(absoluteRoot)
+        }
+        if (!Files.isDirectory(absoluteRoot)) {
+            throw IllegalArgumentException("file store root is not a directory: $absoluteRoot")
+        }
+        realRoot = absoluteRoot.toRealPath()
+    }
+
+    override fun exists(path: String): Boolean = Files.exists(resolve(path))
+
+    override fun isDirectory(path: String): Boolean = Files.isDirectory(resolve(path))
+
+    override fun isFile(path: String): Boolean = Files.isRegularFile(resolve(path))
+
+    override fun read(path: String): ByteArray {
+        val target = resolve(path)
+        ensureReadableInsideRoot(target, path)
+        return try {
+            Files.readAllBytes(target)
+        } catch (exception: JavaNoSuchFileException) {
+            throw KgitNoSuchFileException(path)
+        }
+    }
+
+    override fun readLimited(path: String, maxBytes: Long): ByteArray {
+        require(maxBytes >= 0) { "maxBytes must not be negative: $maxBytes" }
+        val target = resolve(path)
+        ensureReadableInsideRoot(target, path)
+
+        // Read from the same open stream so a concurrent rewrite cannot make us
+        // allocate an unbounded array after a separate size check. At most one
+        // byte beyond the limit is consumed, which is enough to prove overflow.
+        val bytesAllowed = if (maxBytes == Long.MAX_VALUE) Long.MAX_VALUE else maxBytes + 1
+        val output = ByteArrayOutputStream()
+        val chunk = ByteArray(8192)
+        var total = 0L
+        try {
+            Files.newInputStream(target).use { stream ->
+                while (total < bytesAllowed) {
+                    val wanted = minOf(chunk.size.toLong(), bytesAllowed - total).toInt()
+                    val read = stream.read(chunk, 0, wanted)
+                    if (read < 0) break
+                    total += read
+                    if (total > maxBytes) throw FileTooLargeException(path, total, maxBytes)
+                    output.write(chunk, 0, read)
+                }
+            }
+        } catch (exception: JavaNoSuchFileException) {
+            throw KgitNoSuchFileException(path)
+        }
+        return output.toByteArray()
+    }
+
+    override fun write(path: String, data: ByteArray, executable: Boolean) {
+        val target = resolve(path)
+        if (target == absoluteRoot) throw IllegalArgumentException("cannot write to the store root")
+        if (Files.isDirectory(target)) {
+            throw IOException("cannot write to a directory: $path")
+        }
+        if (Files.exists(target, LinkOption.NOFOLLOW_LINKS) && Files.isSymbolicLink(target)) {
+            throw IOException("refusing to write through symbolic link: $path")
+        }
+
+        val parent = target.parent ?: absoluteRoot
+        ensureWritablePathInsideRoot(parent, path)
+        Files.createDirectories(parent)
+
+        val temporary = Files.createTempFile(parent, ".kgit-", ".tmp")
+        try {
+            Files.write(temporary, data)
+            applyPermissions(temporary, executable)
+            try {
+                Files.move(
+                    temporary,
+                    target,
+                    StandardCopyOption.ATOMIC_MOVE,
+                    StandardCopyOption.REPLACE_EXISTING
+                )
+            } catch (_: AtomicMoveNotSupportedException) {
+                Files.move(temporary, target, StandardCopyOption.REPLACE_EXISTING)
+            }
+        } finally {
+            Files.deleteIfExists(temporary)
+        }
+    }
+
+    override fun createNew(path: String, data: ByteArray, executable: Boolean): Boolean {
+        val target = resolve(path)
+        if (target == absoluteRoot) throw IllegalArgumentException("cannot create the store root")
+        if (Files.isDirectory(target)) return false
+        if (Files.exists(target, LinkOption.NOFOLLOW_LINKS) && Files.isSymbolicLink(target)) {
+            return false
+        }
+
+        val parent = target.parent ?: absoluteRoot
+        ensureWritablePathInsideRoot(parent, path)
+        Files.createDirectories(parent)
+
+        val stream = try {
+            Files.newOutputStream(
+                target,
+                StandardOpenOption.CREATE_NEW,
+                StandardOpenOption.WRITE
+            )
+        } catch (_: FileAlreadyExistsException) {
+            return false
+        }
+        try {
+            stream.use { it.write(data) }
+            applyPermissions(target, executable)
+        } catch (exception: Throwable) {
+            // Only the file this call just created is removed; a competing
+            // owner can never reach this branch because CREATE_NEW failed.
+            try {
+                Files.deleteIfExists(target)
+            } catch (_: IOException) {
+                // Preserve the original failure.
+            }
+            throw exception
+        }
+        return true
+    }
+
+    override fun mkdirs(path: String) {
+        val target = resolve(path)
+        ensureWritablePathInsideRoot(target, path)
+        try {
+            Files.createDirectories(target)
+        } catch (exception: JavaNoSuchFileException) {
+            throw KgitNoSuchFileException(path)
+        }
+    }
+
+    override fun list(path: String): List<FileInfo> {
+        val directory = resolve(path)
+        if (!Files.exists(directory)) throw KgitNoSuchFileException(path)
+        if (!Files.isDirectory(directory)) throw IllegalArgumentException("not a directory: $path")
+        ensureReadableInsideRoot(directory, path)
+
+        val entries = ArrayList<FileInfo>()
+        Files.newDirectoryStream(directory).use { stream ->
+            for (entry in stream) {
+                val name = entry.fileName.toString()
+                if (name == "." || name == "..") continue
+                val isDirectory = Files.isDirectory(entry)
+                val size = if (isDirectory) {
+                    0L
+                } else {
+                    try {
+                        Files.size(entry)
+                    } catch (_: IOException) {
+                        0L
+                    }
+                }
+                val modified = try {
+                    Files.getLastModifiedTime(entry).toMillis()
+                } catch (_: IOException) {
+                    0L
+                }
+                entries.add(FileInfo(name, isDirectory, size, modified))
+            }
+        }
+        entries.sortBy { it.name }
+        return entries
+    }
+
+    override fun delete(path: String) {
+        val target = resolve(path)
+        if (target == absoluteRoot) throw IllegalArgumentException("cannot delete the store root")
+        if (!Files.exists(target, LinkOption.NOFOLLOW_LINKS)) {
+            throw KgitNoSuchFileException(path)
+        }
+        ensureWritablePathInsideRoot(target.parent ?: absoluteRoot, path)
+        try {
+            Files.delete(target)
+        } catch (exception: JavaNoSuchFileException) {
+            throw KgitNoSuchFileException(path)
+        }
+    }
+
+    override fun deleteRecursively(path: String) {
+        val target = resolve(path)
+        if (target == absoluteRoot) {
+            val children = Files.newDirectoryStream(absoluteRoot).use { stream ->
+                stream.map { it.fileName.toString() }
+            }
+            for (child in children) deleteRecursively(child)
+            return
+        }
+        if (!Files.exists(target, LinkOption.NOFOLLOW_LINKS)) return
+        ensureWritablePathInsideRoot(target.parent ?: absoluteRoot, path)
+
+        Files.walkFileTree(target, object : SimpleFileVisitor<Path>() {
+            override fun visitFile(file: Path, attributes: BasicFileAttributes): FileVisitResult {
+                Files.deleteIfExists(file)
+                return FileVisitResult.CONTINUE
+            }
+
+            override fun postVisitDirectory(directory: Path, exception: IOException?): FileVisitResult {
+                if (exception != null) throw exception
+                Files.deleteIfExists(directory)
+                return FileVisitResult.CONTINUE
+            }
+        })
+    }
+
+    override fun move(from: String, to: String) {
+        val source = resolve(from)
+        val target = resolve(to)
+        if (source == absoluteRoot || target == absoluteRoot) {
+            throw IllegalArgumentException("cannot move the store root")
+        }
+        if (!Files.exists(source, LinkOption.NOFOLLOW_LINKS)) {
+            throw KgitNoSuchFileException(from)
+        }
+        ensureWritablePathInsideRoot(source.parent ?: absoluteRoot, from)
+        val parent = target.parent ?: absoluteRoot
+        ensureWritablePathInsideRoot(parent, to)
+        Files.createDirectories(parent)
+        try {
+            Files.move(
+                source,
+                target,
+                StandardCopyOption.ATOMIC_MOVE,
+                StandardCopyOption.REPLACE_EXISTING
+            )
+        } catch (_: AtomicMoveNotSupportedException) {
+            Files.move(source, target, StandardCopyOption.REPLACE_EXISTING)
+        }
+    }
+
+    override fun size(path: String): Long {
+        val target = resolve(path)
+        if (!Files.exists(target)) throw KgitNoSuchFileException(path)
+        ensureReadableInsideRoot(target, path)
+        if (Files.isDirectory(target)) return 0L
+        return try {
+            Files.size(target)
+        } catch (exception: JavaNoSuchFileException) {
+            throw KgitNoSuchFileException(path)
+        }
+    }
+
+    override fun lastModified(path: String): Long {
+        val target = resolve(path)
+        ensureReadableInsideRoot(target, path)
+        return try {
+            Files.getLastModifiedTime(target).toMillis()
+        } catch (exception: JavaNoSuchFileException) {
+            throw KgitNoSuchFileException(path)
+        }
+    }
+
+    override fun setExecutable(path: String, executable: Boolean) {
+        val target = resolve(path)
+        if (!Files.exists(target, LinkOption.NOFOLLOW_LINKS)) {
+            throw KgitNoSuchFileException(path)
+        }
+        ensureReadableInsideRoot(target, path)
+        applyPermissions(target, executable)
+    }
+
+    private fun resolve(path: String): Path {
+        val canonical = FileStorePaths.normalize(path)
+        if (canonical.isEmpty()) return absoluteRoot
+        val resolved = absoluteRoot.resolve(canonical).normalize()
+        if (!resolved.startsWith(absoluteRoot)) {
+            throw IllegalArgumentException("path escapes the store root: $path")
+        }
+        return resolved
+    }
+
+    /**
+     * Verifies that [path] and every existing ancestor up to the root do not
+     * resolve outside [realRoot] through a symbolic link.
+     */
+    private fun ensureWritablePathInsideRoot(path: Path, displayPath: String) {
+        if (!path.startsWith(absoluteRoot)) {
+            throw IllegalArgumentException("path escapes the store root: $displayPath")
+        }
+        var current = absoluteRoot
+        val relative = try {
+            absoluteRoot.relativize(path)
+        } catch (_: IllegalArgumentException) {
+            throw IllegalArgumentException("path escapes the store root: $displayPath")
+        }
+        for (component in relative) {
+            current = current.resolve(component)
+            if (!Files.exists(current, LinkOption.NOFOLLOW_LINKS)) break
+            if (Files.isSymbolicLink(current)) {
+                val real = try {
+                    current.toRealPath()
+                } catch (_: IOException) {
+                    throw IOException("cannot resolve symbolic link in path: $current")
+                }
+                if (!real.startsWith(realRoot)) {
+                    throw IOException("symbolic link escapes the store root: $current")
+                }
+            } else {
+                val real = current.toRealPath()
+                if (!real.startsWith(realRoot)) {
+                    throw IOException("path escapes the store root: $current")
+                }
+            }
+        }
+    }
+
+    private fun ensureReadableInsideRoot(target: Path, displayPath: String) {
+        val real = try {
+            target.toRealPath()
+        } catch (exception: JavaNoSuchFileException) {
+            throw KgitNoSuchFileException(displayPath)
+        } catch (exception: IOException) {
+            throw exception
+        }
+        if (!real.startsWith(realRoot)) {
+            throw IOException("path escapes the store root through a symbolic link: $displayPath")
+        }
+    }
+
+    private fun applyPermissions(path: Path, executable: Boolean) {
+        try {
+            val view = Files.getFileAttributeView(path, PosixFileAttributeView::class.java)
+            if (view != null) {
+                val permissions = view.readAttributes().permissions().toMutableSet()
+                val executeBits = setOf(
+                    PosixFilePermission.OWNER_EXECUTE,
+                    PosixFilePermission.GROUP_EXECUTE,
+                    PosixFilePermission.OTHERS_EXECUTE
+                )
+                permissions.add(PosixFilePermission.OWNER_READ)
+                permissions.add(PosixFilePermission.GROUP_READ)
+                permissions.add(PosixFilePermission.OTHERS_READ)
+                if (executable) {
+                    permissions.addAll(executeBits)
+                } else {
+                    permissions.removeAll(executeBits)
+                }
+                view.setPermissions(permissions)
+                return
+            }
+        } catch (_: UnsupportedOperationException) {
+            // Fall through to the java.io fallback.
+        }
+
+        try {
+            path.toFile().setExecutable(executable, false)
+        } catch (_: Exception) {
+            // Executable bits are best effort on filesystems that lack them.
+        }
+    }
+}

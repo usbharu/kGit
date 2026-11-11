@@ -1,5 +1,6 @@
 package org.kgit.core.util
 
+import org.kgit.core.errors.ObjectTooLargeException
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
@@ -10,6 +11,27 @@ import kotlin.test.assertTrue
 class ZlibTest {
     private val sizes = listOf(0, 1, 2, 3, 100, 65_535, 65_536, 200_000)
     private val levels = listOf(0, 1, 6, 9)
+
+    private val DYNAMIC_BLOCK_STREAM_HEX =
+        "78daedcab10d80200004c05558ed85104d046d2cd8decade012eb9f2b2d57c4a5b33e3a8657f7a1f99e5ce3aafb412499224" +
+            "4992244992244992244992244992244992244992244992244992244992244992244992244992244992244992244992244992" +
+            "2449922449922449922449922449922449922449922449922449922449922449922449922449922449922449922449922449" +
+            "9224499224499224499224499224499224499224499224499224499224499224499224499224499224499224499224499224" +
+            "4992244992244992244992244992244992244992244992244992244992244992244992244992244992244992244992244992" +
+            "2449922449922449922449922449922449922449922449922449922449922449922449922449922449922449922449922449" +
+            "9224499224499224499224499224499224499224499224499224499224499224499224499224499224499224499224499224" +
+            "4992244992244992244992244992244992244992244992244992244992244992244992244992244992244992244992244992" +
+            "2449922449922449922449922449922449922449922449922449922449922449922449922449922449922449922449922449" +
+            "9224499224499224499224499224499224499224499224499224499224499224499224499224499224499224499224499224" +
+            "4992244992244992244992244992244992244992244992244992244992244992244992244992244992244992244992244992" +
+            "2449922449922449922449922449922449922449922449922449922449922449922449922449922449922449922449922449" +
+            "9224499224499224499224499224499224499224499224499224499224499224499224499224499224499224499224499224" +
+            "4992244992244992244992244992244992244992244992244992244992244992244992244992244992244992244992244992" +
+            "2449922449922449922449922449922449922449922449922449922449922449922449922449922449922449922449922449" +
+            "9224499224499224499224499224499224499224499224499224499224499224499224499224499224499224499224499224" +
+            "4992244992244992244992244992244992244992244992244992244992244992244992244992244992244992244992244992" +
+            "2449922449922449922449922449922449922449922449922449922449922449922449922449922449922449922449922449" +
+            "92244992244992fea41748764042"
 
     @Test
     fun roundTripRandomDataAtAllSizesAndLevels() {
@@ -85,6 +107,36 @@ class ZlibTest {
         val exact = Zlib.inflate(buffer, prefix.size, stream.size)
         assertContentEquals(input, exact.data)
         assertEquals(stream.size, exact.bytesConsumed)
+    }
+
+    @Test
+    fun maxOutputSizeIsEnforcedForStoredAndFixedBlocks() {
+        val input = repetitiveBytes(100_000)
+        for (level in listOf(0, 6)) {
+            val stream = Zlib.deflate(input, level)
+            assertFailsWith<ObjectTooLargeException>("level=$level") {
+                Zlib.inflate(stream, 1_000)
+            }
+            assertFailsWith<ObjectTooLargeException>("level=$level") {
+                Zlib.inflate(stream, input.size - 1)
+            }
+            assertContentEquals(input, Zlib.inflate(stream, input.size))
+            val result = Zlib.inflate(stream, 0, stream.size, input.size)
+            assertContentEquals(input, result.data)
+            assertEquals(stream.size, result.bytesConsumed)
+        }
+    }
+
+    @Test
+    fun maxOutputSizeIsEnforcedForDynamicHuffmanBlocks() {
+        // Generated with Python's zlib at level 9 from 296_000 bytes of a
+        // repeating pattern. The first deflate block uses BTYPE=2 (dynamic).
+        val stream = Hex.decode(DYNAMIC_BLOCK_STREAM_HEX)
+        assertEquals(2, (stream[2].toInt() ushr 1) and 0x03)
+        assertEquals(296_000, Zlib.inflate(stream).size)
+        assertFailsWith<ObjectTooLargeException> { Zlib.inflate(stream, 1_000) }
+        assertFailsWith<ObjectTooLargeException> { Zlib.inflate(stream, 295_999) }
+        assertEquals(296_000, Zlib.inflate(stream, 296_000).size)
     }
 
     @Test

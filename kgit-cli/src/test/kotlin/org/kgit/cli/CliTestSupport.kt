@@ -1,0 +1,132 @@
+package org.kgit.cli
+
+import org.junit.jupiter.api.Assumptions.assumeTrue
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.nio.file.Files
+import java.nio.file.Path
+import java.util.Comparator
+
+internal data class CliResult(
+    val exitCode: Int,
+    val stdout: ByteArray,
+    val stderr: String
+) {
+    fun stdoutText(): String = stdout.decodeToString()
+}
+
+internal fun runKg(
+    cwd: Path,
+    vararg args: String,
+    stdin: ByteArray = ByteArray(0)
+): CliResult {
+    val stdout = ByteArrayOutputStream()
+    val stderr = ByteArrayOutputStream()
+    val exitCode = Cli.execute(
+        args = args.toList(),
+        cwd = cwd,
+        stdout = stdout,
+        stderr = stderr,
+        stdin = ByteArrayInputStream(stdin)
+    )
+    return CliResult(exitCode, stdout.toByteArray(), stderr.toString(Charsets.UTF_8))
+}
+
+internal data class GitResult(
+    val exitCode: Int,
+    val stdout: ByteArray,
+    val stderr: String
+) {
+    fun stdoutText(): String = stdout.decodeToString()
+}
+
+internal fun runGit(
+    directory: Path,
+    vararg args: String,
+    input: ByteArray? = null,
+    environment: Map<String, String> = emptyMap()
+): GitResult {
+    val builder = ProcessBuilder(listOf("git") + args)
+    builder.directory(directory.toFile())
+    builder.environment().apply {
+        put("GIT_CONFIG_NOSYSTEM", "1")
+        put("GIT_CONFIG_GLOBAL", emptyGlobalConfig.toString())
+        put("GIT_TERMINAL_PROMPT", "0")
+        put("GIT_PAGER", "cat")
+        remove("GIT_DIR")
+        remove("GIT_WORK_TREE")
+        remove("GIT_INDEX_FILE")
+        remove("GIT_OBJECT_DIRECTORY")
+        remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+        putAll(environment)
+    }
+    val process = builder.start()
+    if (input != null) {
+        process.outputStream.use { it.write(input) }
+    } else {
+        process.outputStream.close()
+    }
+    val stdout = process.inputStream.readBytes()
+    val stderr = process.errorStream.readBytes().decodeToString()
+    val exitCode = process.waitFor()
+    return GitResult(exitCode, stdout, stderr)
+}
+
+internal fun git(directory: Path, vararg args: String, input: ByteArray? = null): String {
+    val result = runGit(directory, *args, input = input)
+    check(result.exitCode == 0) {
+        "git ${args.joinToString(" ")} failed with ${result.exitCode}: ${result.stderr}"
+    }
+    return result.stdoutText()
+}
+
+internal fun <T> withTempDir(block: (Path) -> T): T {
+    val directory = Files.createTempDirectory("kgit-cli-test-")
+    try {
+        return block(directory)
+    } finally {
+        if (Files.exists(directory)) {
+            Files.walk(directory).use { stream ->
+                stream.sorted(Comparator.reverseOrder()).forEach { Files.deleteIfExists(it) }
+            }
+        }
+    }
+}
+
+internal fun requireGit() {
+    val available = try {
+        val process = ProcessBuilder("git", "--version").redirectErrorStream(true).start()
+        process.inputStream.readBytes()
+        process.waitFor() == 0
+    } catch (_: Exception) {
+        false
+    }
+    assumeTrue(available, "git CLI is not available")
+}
+
+internal fun initGitRepository(directory: Path) {
+    Files.createDirectories(directory)
+    git(directory, "init", "-q", "-b", "main")
+    git(directory, "config", "user.name", "Alice Ünïcode")
+    git(directory, "config", "user.email", "alice@example.com")
+}
+
+internal fun commitFile(
+    directory: Path,
+    fileName: String = "hello.txt",
+    contents: String = "hello\n",
+    message: String = "initial"
+) {
+    Files.writeString(directory.resolve(fileName), contents)
+    git(directory, "add", fileName)
+    git(
+        directory,
+        "-c", "commit.gpgsign=false",
+        "commit", "-q", "-m", message
+    )
+}
+
+private val emptyGlobalConfig: Path = Files.createTempFile("kgit-empty-gitconfig", ".conf").also {
+    Files.writeString(it, "")
+    it.toFile().deleteOnExit()
+}

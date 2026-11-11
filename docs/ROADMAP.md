@@ -14,6 +14,10 @@
 
 ## Stage 1: オブジェクトデータベースとリポジトリ初期化
 
+状態: 完了 (2026-11-12)。JVM 234 tests + CLI 30 tests + JS/Wasm/macOS 184 tests。
+Codex レビュー 2 回の指摘 (ref ロック、展開爆弾、非 UTF-8 オブジェクト、config 重複節など) を反映済み。
+linked worktree の `commondir` と NIO の TOCTOU は既知の制限として後続へ延期。
+
 実装:
 - Pure Kotlin の SHA-1、zlib (inflate / deflate)、CRC32
 - `ObjectId`, `ObjectType`, `Blob`, `Tree`/`TreeEntry`, `Commit`, `Tag`, `PersonIdent`

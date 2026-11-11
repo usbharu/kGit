@@ -1,0 +1,145 @@
+package org.kgit.core.repo
+
+import org.kgit.core.errors.RepositoryNotFoundException
+import org.kgit.core.fs.FileStore
+import org.kgit.core.storage.ObjectDatabase
+
+/**
+ * The entry point to a Git repository: a Git directory and an optional working
+ * tree.
+ *
+ * @property gitDir filesystem rooted at the Git directory (`.git` or a bare
+ * repository directory).
+ * @property workTree filesystem rooted at the working tree, or `null` for a bare
+ * repository.
+ * @property isBare true when there is no working tree.
+ */
+class Repository private constructor(
+    val gitDir: FileStore,
+    val workTree: FileStore?,
+    val isBare: Boolean
+) {
+    /** The loose-object database. Pack files are added in a later stage. */
+    val objectDatabase: ObjectDatabase = ObjectDatabase(gitDir)
+
+    /** The ref database. */
+    val refDatabase: RefDatabase = RefDatabase(gitDir)
+
+    /**
+     * The repository configuration, loaded during [open] and [init].
+     *
+     * Mutating the returned object does not write it back automatically; call
+     * [saveConfig] when persistence is required. Assigning a new [GitConfig]
+     * instance does persist it immediately.
+     */
+    var config: GitConfig = GitConfig.load(gitDir, CONFIG, missingOk = true)
+        set(value) {
+            field = value
+            value.save(gitDir, CONFIG)
+        }
+
+    /** Writes [config] back to `<gitDir>/config`. */
+    fun saveConfig() {
+        config.save(gitDir, CONFIG)
+    }
+
+    /** Releases resources. This implementation has none, but the method keeps
+     * callers compatible with future pack-mapped databases. */
+    fun close() {
+        // Nothing to release yet.
+    }
+
+    companion object {
+        private const val CONFIG = "config"
+
+        /**
+         * Creates or reopens a repository in [gitDir].
+         *
+         * A newly created repository gets `HEAD`, a minimal config, and the
+         * standard directory layout. Reopening an existing repository preserves
+         * `HEAD` and the config unless [reinitialize] is true.
+         */
+        fun init(
+            gitDir: FileStore,
+            workTree: FileStore?,
+            initialBranch: String = "main",
+            reinitialize: Boolean = false
+        ): Repository {
+            val bare = workTree == null
+            if (!RefDatabase(gitDir).isValidRefName("refs/heads/$initialBranch")) {
+                throw IllegalArgumentException("invalid initial branch name: $initialBranch")
+            }
+
+            val existed = isGitDir(gitDir)
+            if (!existed || reinitialize) {
+                writeInitialConfig(gitDir, bare)
+                gitDir.write("HEAD", "ref: refs/heads/$initialBranch\n".encodeToByteArray())
+            } else if (!gitDir.exists(CONFIG)) {
+                writeInitialConfig(gitDir, bare)
+            }
+
+            ensureLayout(gitDir)
+            return open(gitDir, workTree)
+        }
+
+        /**
+         * Opens an existing repository.
+         *
+         * @throws RepositoryNotFoundException when [gitDir] does not contain a
+         * Git directory.
+         * @throws IllegalStateException when the repository format version is
+         * not supported.
+         */
+        fun open(gitDir: FileStore, workTree: FileStore? = null): Repository {
+            if (!isGitDir(gitDir)) {
+                throw RepositoryNotFoundException("not a git repository: missing HEAD, objects or refs")
+            }
+            val config = GitConfig.load(gitDir, CONFIG, missingOk = true)
+            val version = config.getInt("core", null, "repositoryformatversion") ?: 0
+            if (version != 0) {
+                throw IllegalStateException(
+                    "unsupported repository format version: $version (only 0 is supported)"
+                )
+            }
+            return Repository(gitDir, workTree, workTree == null)
+        }
+
+        /** Returns true when [store] looks like a Git directory. */
+        fun isGitDir(store: FileStore): Boolean =
+            store.isFile("HEAD") && store.isDirectory("objects") && store.isDirectory("refs")
+
+        private fun writeInitialConfig(gitDir: FileStore, bare: Boolean) {
+            val config = GitConfig()
+            config.setString("core", null, "repositoryformatversion", "0")
+            config.setString("core", null, "filemode", "true")
+            config.setString("core", null, "bare", if (bare) "true" else "false")
+            if (!bare) {
+                config.setString("core", null, "logallrefupdates", "true")
+            }
+            config.save(gitDir, CONFIG)
+        }
+
+        private fun ensureLayout(gitDir: FileStore) {
+            gitDir.mkdirs("objects/info")
+            gitDir.mkdirs("objects/pack")
+            gitDir.mkdirs("refs/heads")
+            gitDir.mkdirs("refs/tags")
+            gitDir.mkdirs("info")
+            gitDir.mkdirs("hooks")
+
+            if (!gitDir.exists("description")) {
+                gitDir.write(
+                    "description",
+                    "Unnamed repository; edit this file 'description' to name the repository.\n"
+                        .encodeToByteArray()
+                )
+            }
+            if (!gitDir.exists("info/exclude")) {
+                gitDir.write(
+                    "info/exclude",
+                    "# Exclude patterns for kGit, one per line.\n".encodeToByteArray()
+                )
+            }
+        }
+    }
+}

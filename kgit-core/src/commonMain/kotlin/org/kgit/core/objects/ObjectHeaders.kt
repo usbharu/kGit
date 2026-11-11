@@ -5,51 +5,56 @@ import org.kgit.core.util.ByteArrayBuilder
 /**
  * Parsed header lines and message body of a commit or tag object.
  *
+ * Values and the message are decoded leniently for display; the original message
+ * bytes are retained so callers can expose or re-encode the payload exactly.
  * Continuation lines (lines starting with a space) are folded back into the
  * preceding header value, retaining the newline and the leading space so that
  * re-serialization is byte-for-byte compatible with Git (for example `gpgsig`).
  */
 internal class HeaderBlock(
     val headers: List<Pair<String, String>>,
-    val message: String
-)
+    val messageBytes: ByteArray
+) {
+    /** Lenient display decoding of [messageBytes]. */
+    val message: String get() = messageBytes.decodeToString()
+}
 
 internal object ObjectHeaders {
     fun parse(payload: ByteArray): HeaderBlock {
-        val text = try {
-            payload.decodeToString(throwOnInvalidSequence = true)
-        } catch (exception: Exception) {
-            throw IllegalArgumentException("object headers/message are not valid UTF-8", exception)
-        }
-        val separator = text.indexOf("\n\n")
+        val separator = indexOfBlankLine(payload)
         if (separator < 0) {
             throw IllegalArgumentException("object payload has no blank line between headers and message")
         }
-        val headerText = text.substring(0, separator)
-        val message = text.substring(separator + 2)
-        if (headerText.isEmpty()) throw IllegalArgumentException("object payload has no headers")
+        val messageBytes = payload.copyOfRange(separator + 2, payload.size)
+        if (separator == 0) throw IllegalArgumentException("object payload has no headers")
 
         val headers = ArrayList<Pair<String, String>>()
-        for (line in headerText.split('\n')) {
-            if (line.startsWith(' ')) {
+        var position = 0
+        while (position <= separator) {
+            var lineEnd = indexOf(payload, '\n'.code.toByte(), position)
+            if (lineEnd < 0 || lineEnd > separator) lineEnd = separator
+            val lineText = payload.decodeToString(position, lineEnd)
+            position = lineEnd + 1
+
+            if (lineText.startsWith(' ')) {
                 if (headers.isEmpty()) {
                     throw IllegalArgumentException("header continuation without a preceding header")
                 }
                 val last = headers.lastIndex
                 val (name, value) = headers[last]
-                headers[last] = name to (value + "\n" + line)
+                headers[last] = name to (value + "\n" + lineText)
                 continue
             }
             // Git commit/tag headers use `name SP value` (not `name: value`).
-            val space = line.indexOf(' ')
-            if (space <= 0) throw IllegalArgumentException("malformed object header: $line")
-            val name = line.substring(0, space)
+            val space = lineText.indexOf(' ')
+            if (space <= 0) throw IllegalArgumentException("malformed object header: $lineText")
+            val name = lineText.substring(0, space)
             validateName(name)
-            val value = line.substring(space + 1)
+            val value = lineText.substring(space + 1)
             validateValue(name, value)
             headers.add(name to value)
         }
-        return HeaderBlock(headers, message)
+        return HeaderBlock(headers, messageBytes)
     }
 
     fun writeHeader(builder: ByteArrayBuilder, name: String, value: String) {
@@ -87,7 +92,31 @@ internal object ObjectHeaders {
     }
 
     fun writeHeaderLinkage(builder: ByteArrayBuilder, message: String) {
+        writeHeaderLinkage(builder, message.encodeToByteArray())
+    }
+
+    fun writeHeaderLinkage(builder: ByteArrayBuilder, message: ByteArray) {
         builder.writeByte('\n'.code)
-        builder.writeUtf8(message)
+        builder.write(message)
+    }
+
+    private fun indexOfBlankLine(data: ByteArray): Int {
+        var index = 0
+        while (index + 1 < data.size) {
+            if (data[index] == '\n'.code.toByte() && data[index + 1] == '\n'.code.toByte()) {
+                return index
+            }
+            index++
+        }
+        return -1
+    }
+
+    private fun indexOf(data: ByteArray, value: Byte, start: Int): Int {
+        var index = start
+        while (index < data.size) {
+            if (data[index] == value) return index
+            index++
+        }
+        return -1
     }
 }

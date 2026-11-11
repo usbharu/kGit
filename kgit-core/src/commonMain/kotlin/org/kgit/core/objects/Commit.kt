@@ -12,14 +12,19 @@ import org.kgit.core.util.ByteArrayBuilder
  * and the message. Unknown headers such as `gpgsig` or `mergetag` are preserved in
  * [extraHeaders] and may contain continuation lines (newline followed by a space).
  *
+ * Git does not require object payload text to be UTF-8. [message] is a lenient
+ * decoding for display; [messageBytes] is the canonical message content. A commit
+ * created by [parse] keeps its original payload and [encode] returns it verbatim,
+ * so reading and re-serializing never changes the object id.
+ *
  * @param tree the root tree.
  * @param parents parent commits in order; merge commits have more than one.
  * @param author the author identity.
  * @param committer the committer identity.
- * @param message the commit message, which may be empty.
+ * @param messageBytes the raw commit message, which may be empty.
  * @param encoding optional `encoding` header value, e.g. `UTF-8`. The header is
- * preserved, but message/header text is currently decoded as UTF-8 rather than being
- * transcoded according to this value.
+ * preserved, but message/header text is currently decoded leniently as UTF-8
+ * rather than being transcoded according to this value.
  * @param extraHeaders additional unknown headers in serialization order.
  */
 class Commit(
@@ -27,15 +32,46 @@ class Commit(
     parents: List<ObjectId>,
     val author: PersonIdent,
     val committer: PersonIdent,
-    val message: String,
+    messageBytes: ByteArray,
     val encoding: String? = null,
     extraHeaders: List<Pair<String, String>> = emptyList()
 ) : GitObject {
+    /** Immutable backing array; never exposed outside this module. */
+    private val messageStorage: ByteArray = messageBytes.copyOf()
+
+    /** Returns a defensive copy of the raw commit message bytes. */
+    val messageBytes: ByteArray get() = messageStorage.copyOf()
+
+    /** Lenient UTF-8 decoding of [messageBytes], for display. */
+    val message: String get() = messageStorage.decodeToString()
+
     /** Parent commits in order, as an immutable copy. */
     val parents: List<ObjectId> = parents.toList()
 
     /** Unknown headers in serialization order, as an immutable copy. */
     val extraHeaders: List<Pair<String, String>> = extraHeaders.toList()
+
+    /** Set by [parse] so [encode] can reproduce the original payload exactly. */
+    private var rawPayload: ByteArray? = null
+
+    /** Creates a commit from a UTF-8 [message]. */
+    constructor(
+        tree: ObjectId,
+        parents: List<ObjectId>,
+        author: PersonIdent,
+        committer: PersonIdent,
+        message: String,
+        encoding: String? = null,
+        extraHeaders: List<Pair<String, String>> = emptyList()
+    ) : this(
+        tree,
+        parents,
+        author,
+        committer,
+        message.encodeToByteArray(),
+        encoding,
+        extraHeaders
+    )
 
     init {
         if (encoding != null) {
@@ -54,7 +90,9 @@ class Commit(
         get() = ObjectType.COMMIT
 
     override fun encode(): ByteArray {
-        val builder = ByteArrayBuilder(256 + message.length)
+        rawPayload?.let { return it.copyOf() }
+
+        val builder = ByteArrayBuilder(256 + messageStorage.size)
         builder.writeAscii("tree ")
         builder.writeAscii(tree.name())
         builder.writeByte('\n'.code)
@@ -71,7 +109,7 @@ class Commit(
         for ((name, value) in extraHeaders) {
             ObjectHeaders.writeHeader(builder, name, value)
         }
-        ObjectHeaders.writeHeaderLinkage(builder, message)
+        ObjectHeaders.writeHeaderLinkage(builder, messageStorage)
         return builder.toByteArray()
     }
 
@@ -82,8 +120,12 @@ class Commit(
         private val RESERVED_HEADERS = setOf("tree", "parent", "author", "committer", "encoding")
 
         /**
-         * Parses a raw commit payload. Required headers (`tree`, `author`,
-         * `committer`) must be present exactly once; parent order is preserved.
+         * Parses a raw commit payload.
+         *
+         * Git's canonical order is enforced: exactly one `tree`, then zero or more
+         * `parent`, then `author`, then `committer`, then optional `encoding` and
+         * unknown headers. Header values and the message are decoded leniently so
+         * valid non-UTF-8 objects remain readable.
          */
         fun parse(payload: ByteArray): Commit {
             val block = ObjectHeaders.parse(payload)
@@ -94,38 +136,68 @@ class Commit(
             var encoding: String? = null
             val extras = ArrayList<Pair<String, String>>()
 
+            // 0: tree, 1: parents/author, 2: committer, 3: encoding/extras.
+            var state = 0
             for ((name, value) in block.headers) {
                 when (name) {
                     "tree" -> {
-                        if (tree != null) throw IllegalArgumentException("duplicate tree header in commit")
+                        if (state != 0) {
+                            throw IllegalArgumentException("tree header must be first and appear exactly once")
+                        }
                         tree = ObjectId.fromString(value)
+                        state = 1
                     }
-                    "parent" -> parents.add(ObjectId.fromString(value))
+                    "parent" -> {
+                        if (state != 1) {
+                            throw IllegalArgumentException("parent header must appear after tree and before author")
+                        }
+                        parents.add(ObjectId.fromString(value))
+                    }
                     "author" -> {
-                        if (author != null) throw IllegalArgumentException("duplicate author header in commit")
+                        if (state != 1) {
+                            throw IllegalArgumentException("author header must appear once, after parents")
+                        }
                         author = PersonIdent.parse(value)
+                        state = 2
                     }
                     "committer" -> {
-                        if (committer != null) throw IllegalArgumentException("duplicate committer header in commit")
+                        if (state != 2) {
+                            throw IllegalArgumentException("committer header must appear once, after author")
+                        }
                         committer = PersonIdent.parse(value)
+                        state = 3
                     }
                     "encoding" -> {
-                        if (encoding != null) throw IllegalArgumentException("duplicate encoding header in commit")
+                        if (state != 3) {
+                            throw IllegalArgumentException("encoding header must appear after committer")
+                        }
+                        if (encoding != null) {
+                            throw IllegalArgumentException("duplicate encoding header in commit")
+                        }
                         encoding = value
                     }
-                    else -> extras.add(name to value)
+                    else -> {
+                        if (state != 3) {
+                            throw IllegalArgumentException(
+                                "unexpected commit header '$name' before committer"
+                            )
+                        }
+                        extras.add(name to value)
+                    }
                 }
             }
 
-            return Commit(
+            val commit = Commit(
                 tree = tree ?: throw IllegalArgumentException("commit is missing the tree header"),
                 parents = parents,
                 author = author ?: throw IllegalArgumentException("commit is missing the author header"),
                 committer = committer ?: throw IllegalArgumentException("commit is missing the committer header"),
-                message = block.message,
+                messageBytes = block.messageBytes,
                 encoding = encoding,
                 extraHeaders = extras
             )
+            commit.rawPayload = payload.copyOf()
+            return commit
         }
     }
 }

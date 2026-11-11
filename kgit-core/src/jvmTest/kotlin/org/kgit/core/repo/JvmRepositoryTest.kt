@@ -1,0 +1,123 @@
+package org.kgit.core.repo
+
+import org.kgit.core.errors.RepositoryNotFoundException
+import org.kgit.core.fs.NioFileStore
+import java.nio.file.Files
+import java.nio.file.Path
+import java.util.Comparator
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+
+class JvmRepositoryTest {
+    @Test
+    fun initAndOpenResolveGitDirectoryAndWorkTree() {
+        withTempDirectory { root ->
+            val workTree = root.resolve("project")
+            val repository = JvmRepository.init(workTree)
+
+            val gitDir = (repository.gitDir as NioFileStore).root
+            val resolvedWorkTree = (repository.workTree as NioFileStore).root
+            assertEquals(workTree.resolve(".git").toAbsolutePath().normalize(), gitDir)
+            assertEquals(workTree.toAbsolutePath().normalize(), resolvedWorkTree)
+            assertFalse(repository.isBare)
+
+            val reopened = JvmRepository.open(workTree)
+            assertEquals(gitDir, (reopened.gitDir as NioFileStore).root)
+            assertEquals(repository.refDatabase.head(), reopened.refDatabase.head())
+
+            val openedByGitDir = JvmRepository.openGitDir(workTree.resolve(".git"))
+            assertEquals(gitDir, (openedByGitDir.gitDir as NioFileStore).root)
+            assertFalse(openedByGitDir.isBare)
+        }
+    }
+
+    @Test
+    fun discoverWalksUpFromNestedDirectories() {
+        withTempDirectory { root ->
+            val workTree = root.resolve("project")
+            JvmRepository.init(workTree)
+            val nested = workTree.resolve("a/b/c")
+            Files.createDirectories(nested)
+
+            val discovered = JvmRepository.discover(nested)
+            assertEquals(
+                workTree.resolve(".git").toAbsolutePath().normalize(),
+                (discovered.gitDir as NioFileStore).root
+            )
+            assertEquals(
+                workTree.toAbsolutePath().normalize(),
+                (discovered.workTree as NioFileStore).root
+            )
+        }
+    }
+
+    @Test
+    fun discoverFindsBareRepositories() {
+        withTempDirectory { root ->
+            val bare = root.resolve("bare.git")
+            val repository = JvmRepository.init(bare, bare = true)
+            assertTrue(repository.isBare)
+            assertNull(repository.workTree)
+
+            val discovered = JvmRepository.discover(bare)
+            assertTrue(discovered.isBare)
+            assertEquals(
+                bare.toAbsolutePath().normalize(),
+                (discovered.gitDir as NioFileStore).root
+            )
+        }
+    }
+
+    @Test
+    fun gitDirFileIndirectionIsFollowed() {
+        withTempDirectory { root ->
+            val original = root.resolve("original")
+            JvmRepository.init(original)
+            val linkedWorkTree = root.resolve("linked")
+            Files.createDirectories(linkedWorkTree)
+            val realGitDir = original.resolve(".git").toAbsolutePath().normalize()
+            Files.writeString(
+                linkedWorkTree.resolve(".git"),
+                "gitdir: ${realGitDir}\n"
+            )
+
+            val discovered = JvmRepository.discover(linkedWorkTree)
+            assertEquals(realGitDir, (discovered.gitDir as NioFileStore).root)
+            assertEquals(
+                linkedWorkTree.toAbsolutePath().normalize(),
+                (discovered.workTree as NioFileStore).root
+            )
+
+            val opened = JvmRepository.open(linkedWorkTree)
+            assertEquals(realGitDir, (opened.gitDir as NioFileStore).root)
+        }
+    }
+
+    @Test
+    fun discoverThrowsAtFilesystemRootWhenNoRepositoryExists() {
+        withTempDirectory { root ->
+            val empty = root.resolve("empty/sub")
+            Files.createDirectories(empty)
+            assertFailsWith<RepositoryNotFoundException> {
+                JvmRepository.discover(empty)
+            }
+        }
+    }
+
+    private fun withTempDirectory(block: (Path) -> Unit) {
+        val directory = Files.createTempDirectory("kgit-jvmrepo-")
+        try {
+            block(directory)
+        } finally {
+            if (Files.exists(directory)) {
+                Files.walk(directory).use { stream ->
+                    stream.sorted(Comparator.reverseOrder()).forEach { Files.deleteIfExists(it) }
+                }
+            }
+        }
+    }
+}

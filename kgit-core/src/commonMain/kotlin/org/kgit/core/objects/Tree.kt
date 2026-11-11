@@ -7,13 +7,13 @@ import org.kgit.core.util.ByteArrayBuilder
 /**
  * A Git tree object: a sorted list of [TreeEntry] values.
  *
- * Entries are sorted using Git's tree ordering rule: names are compared as UTF-8
+ * Entries are sorted using Git's tree ordering rule: names are compared as raw
  * bytes, and a directory is compared as if its name had a trailing `/`. Duplicate
  * names are rejected because they make the object ambiguous.
  *
  * The constructor sorts entries defensively; [entries] is always canonical. Entry
- * names are stored as Kotlin strings and encoded as UTF-8, matching the project's
- * path model; malformed UTF-8 in a raw tree payload is rejected.
+ * names are stored as raw bytes because Git allows non-UTF-8 names; [TreeEntry.name]
+ * is only a lenient display decoding.
  */
 class Tree(entries: List<TreeEntry>) : GitObject {
     /** Canonically sorted entries. */
@@ -23,7 +23,9 @@ class Tree(entries: List<TreeEntry>) : GitObject {
         val sorted = entries.sortedWith(TREE_ENTRY_ORDER)
         var index = 1
         while (index < sorted.size) {
-            require(sorted[index - 1].name != sorted[index].name) {
+            require(
+                !sorted[index - 1].immutableNameBytes.contentEquals(sorted[index].immutableNameBytes)
+            ) {
                 "duplicate tree entry name: ${sorted[index].name}"
             }
             index++
@@ -39,7 +41,7 @@ class Tree(entries: List<TreeEntry>) : GitObject {
         for (entry in entries) {
             builder.writeAscii(entry.mode.toString())
             builder.writeByte(' '.code)
-            builder.writeUtf8(entry.name)
+            builder.write(entry.immutableNameBytes)
             builder.writeByte(0)
             builder.write(entry.id.toByteArray())
         }
@@ -64,14 +66,16 @@ class Tree(entries: List<TreeEntry>) : GitObject {
                 val nul = indexOf(payload, 0.toByte(), nameStart)
                 if (nul < 0) throw IllegalArgumentException("tree entry name is not NUL-terminated")
                 if (nul == nameStart) throw IllegalArgumentException("tree entry name must not be empty")
-                val name = decodeUtf8(payload, nameStart, nul)
+                val nameBytes = payload.copyOfRange(nameStart, nul)
 
                 val idStart = nul + 1
                 if (idStart + ObjectId.RAW_BYTES > payload.size) {
-                    throw IllegalArgumentException("truncated object id in tree entry '$name'")
+                    throw IllegalArgumentException(
+                        "truncated object id in tree entry '${nameBytes.decodeToString()}'"
+                    )
                 }
                 val id = ObjectId.fromRaw(payload.copyOfRange(idStart, idStart + ObjectId.RAW_BYTES))
-                entries.add(TreeEntry(mode, name, id))
+                entries.add(TreeEntry(mode, nameBytes, id))
                 position = idStart + ObjectId.RAW_BYTES
             }
 
@@ -109,14 +113,6 @@ class Tree(entries: List<TreeEntry>) : GitObject {
                 index++
             }
             return chars.concatToString()
-        }
-
-        private fun decodeUtf8(data: ByteArray, start: Int, end: Int): String {
-            return try {
-                data.decodeToString(start, end, throwOnInvalidSequence = true)
-            } catch (exception: Exception) {
-                throw IllegalArgumentException("tree entry name is not valid UTF-8", exception)
-            }
         }
     }
 }

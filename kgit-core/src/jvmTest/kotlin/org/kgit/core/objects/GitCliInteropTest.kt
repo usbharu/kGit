@@ -3,6 +3,8 @@ package org.kgit.core.objects
 import org.junit.jupiter.api.Assumptions.assumeTrue
 import org.kgit.core.ObjectId
 import org.kgit.core.ObjectType
+import org.kgit.core.fs.NioFileStore
+import org.kgit.core.storage.ObjectDatabase
 import org.kgit.core.util.Zlib
 import java.nio.file.Files
 import java.nio.file.Path
@@ -231,6 +233,62 @@ class GitCliInteropTest {
             val inflated = Zlib.inflate(compressed)
             val expected = "blob ${content.size}\u0000".encodeToByteArray() + content
             assertContentEquals(expected, inflated)
+        }
+    }
+
+    @Test
+    fun readsNonUtf8TreeAndCommitObjectsWrittenByGit() {
+        requireGit()
+        withTempDirectory { directory ->
+            initRepository(directory)
+            createInitialCommit(directory)
+            val database = ObjectDatabase(NioFileStore(directory.resolve(".git")))
+            val blobId = runGit(directory, "rev-parse", "HEAD:hello.txt").stdoutText().trim()
+
+            val treeName = byteArrayOf(
+                'b'.code.toByte(), 'a'.code.toByte(), 'd'.code.toByte(),
+                0xFF.toByte(), '.'.code.toByte(), 't'.code.toByte(),
+                'x'.code.toByte(), 't'.code.toByte()
+            )
+            val treePayload = "100644 ".encodeToByteArray() + treeName + byteArrayOf(0) +
+                ObjectId.fromString(blobId).toByteArray()
+            val treeId = runGit(
+                directory,
+                "hash-object", "-w", "--literally", "-t", "tree", "--stdin",
+                input = treePayload
+            ).stdoutText().trim()
+            val treeObjectId = ObjectId.fromString(treeId)
+            val treeRaw = database.readRaw(treeObjectId)
+            assertContentEquals(treePayload, treeRaw.data)
+            val tree = database.read(treeObjectId) as Tree
+            assertContentEquals(treeName, tree.entries.single().nameBytes)
+            assertContentEquals(treePayload, tree.encode())
+            assertContentEquals(treePayload, runGit(directory, "cat-file", "tree", treeId).stdout)
+
+            val commitMessage = byteArrayOf(
+                'b'.code.toByte(), 'a'.code.toByte(), 'd'.code.toByte(),
+                0xFF.toByte(), 0xFE.toByte(), '\n'.code.toByte()
+            )
+            val commitPayload = buildString {
+                append("tree $treeId\n")
+                append("author A <a@example.com> 1700000000 +0000\n")
+                append("committer A <a@example.com> 1700000000 +0000\n")
+                append("\n")
+            }.encodeToByteArray() + commitMessage
+            val commitId = runGit(
+                directory,
+                "hash-object", "-w", "--literally", "-t", "commit", "--stdin",
+                input = commitPayload
+            ).stdoutText().trim()
+            val commitObjectId = ObjectId.fromString(commitId)
+            val commit = database.read(commitObjectId) as Commit
+            assertContentEquals(commitMessage, commit.messageBytes)
+            assertTrue('\uFFFD' in commit.message)
+            assertContentEquals(commitPayload, commit.encode())
+            assertContentEquals(
+                runGit(directory, "cat-file", "commit", commitId).stdout,
+                commit.encode()
+            )
         }
     }
 

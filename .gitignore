@@ -2,6 +2,7 @@
 build/
 out/
 .kotlin/
+kotlin-js-store/
 *.log
 .DS_Store
 local.properties

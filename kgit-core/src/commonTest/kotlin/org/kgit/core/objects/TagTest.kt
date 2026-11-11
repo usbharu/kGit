@@ -2,10 +2,12 @@ package org.kgit.core.objects
 
 import org.kgit.core.ObjectId
 import org.kgit.core.ObjectType
+import org.kgit.core.util.ByteArrayBuilder
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertTrue
 
 class TagTest {
     private val target = ObjectId.fromString("1111111111111111111111111111111111111111")
@@ -127,6 +129,82 @@ class TagTest {
         assertFailsWith<IllegalArgumentException> {
             Tag.parse("object ${target.name()}\ntype commit\ntag v1\n".encodeToByteArray())
         }
+    }
+
+    @Test
+    fun nonUtf8MessageAndHeaderValuesParseAndReencodeExactly() {
+        val rawMessage = byteArrayOf(0xFF.toByte(), 0xFE.toByte(), '\n'.code.toByte())
+        val asciiTagger = PersonIdent("A", "a@example.com", 1_700_000_000, 0)
+        val payload = ByteArrayBuilder().apply {
+            writeAscii("object ${target.name()}\n")
+            writeAscii("type commit\n")
+            writeAscii("tag v")
+            writeByte(0xFF)
+            writeByte('\n'.code)
+            writeAscii("tagger ${asciiTagger.toGitString()}\n")
+            writeByte('\n'.code)
+            write(rawMessage)
+        }.toByteArray()
+
+        val tag = Tag.parse(payload)
+        assertContentEquals(payload, tag.encode())
+        assertContentEquals(rawMessage, tag.messageBytes)
+        assertTrue('\uFFFD' in tag.message)
+        assertTrue('\uFFFD' in tag.tagName)
+    }
+
+    @Test
+    fun rejectsHeadersOutOfGitCanonicalOrder() {
+        fun payload(vararg headers: String): ByteArray =
+            (headers.joinToString("") + "\nmessage").encodeToByteArray()
+
+        val objectLine = "object ${target.name()}\n"
+        val typeLine = "type commit\n"
+        val tagLine = "tag v1\n"
+        val taggerLine = "tagger ${tagger.toGitString()}\n"
+
+        assertFailsWith<IllegalArgumentException> {
+            Tag.parse(payload(typeLine, objectLine, tagLine))
+        }
+        assertFailsWith<IllegalArgumentException> {
+            Tag.parse(payload(objectLine, tagLine, typeLine))
+        }
+        assertFailsWith<IllegalArgumentException> {
+            Tag.parse(payload(objectLine, typeLine, taggerLine, tagLine))
+        }
+        assertFailsWith<IllegalArgumentException> {
+            Tag.parse(payload(objectLine, typeLine, tagLine, "custom x\n", taggerLine))
+        }
+        assertFailsWith<IllegalArgumentException> {
+            Tag.parse(payload(objectLine, typeLine, tagLine, "custom x\n", "object ${target.name()}\n"))
+        }
+    }
+
+    @Test
+    fun mutatingReturnedMessageBytesCannotChangeAParsedTag() {
+        val payload = payload()
+        val tag = Tag.parse(payload)
+        val encodedBefore = tag.encode()
+        val messageBefore = tag.message
+
+        tag.messageBytes[0] = 'X'.code.toByte()
+
+        assertEquals(messageBefore, tag.message)
+        assertContentEquals(encodedBefore, tag.encode())
+        assertContentEquals(payload, tag.encode())
+    }
+
+    @Test
+    fun mutatingInputAndReturnedMessageBytesCannotChangeAConstructedTag() {
+        val input = "hello\n".encodeToByteArray()
+        val tag = Tag(target, ObjectType.COMMIT, "v1", tagger, input)
+        val encodedBefore = tag.encode()
+        input[0] = 'X'.code.toByte()
+
+        tag.messageBytes[0] = 'X'.code.toByte()
+
+        assertEquals("hello\n", tag.message)
+        assertContentEquals(encodedBefore, tag.encode())
     }
 
     @Test
