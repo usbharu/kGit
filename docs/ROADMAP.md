@@ -112,8 +112,10 @@ kGit が書いた pack を `git verify-pack` / `git fsck` が受理すること�
 
 ## Stage 5: 仕上げ
 
-状態: 進行中 (2026-11-12)。CLI の help / usage / 終了コード、README、互換性文書、
-相互運用スモークテストを整備した。全体の Codex レビューは未実施。
+状態: 完了 (2026-11-12)。JVM 668 tests + CLI 143 tests + JS/Wasm/macOS 590 tests。
+CLI の help / usage / 終了コード、README、互換性文書、相互運用スモークテストを整備。
+Codex による全体レビューを 3 回実施し、公開順序のトランザクション、rollback、
+gc prune、clone ownership、ref lock の解放を修正済み。
 
 - [x] CLI のエラーメッセージと終了コードの整備
   - 全コマンドの `-h` / `--help` を stdout・終了 0 に統一
@@ -121,10 +123,10 @@ kGit が書いた pack を `git verify-pack` / `git fsck` が受理すること�
   - 不明オプションを終了 129 にし、コマンドの usage を表示
   - usage 文字列を `Cli.kt` のコマンド表に集約
 - [x] JS / Wasm / Native のコンパイル検証 (2026-11-12 時点で JS / Wasm / macOS の
-  テスト 555 件が成功)
+  テスト 590 件が成功、Linux x64 / MinGW x64 はコンパイル成功)
 - [x] API ドキュメント、README、利用例
   - [README.md](../README.md) を刷新し、[docs/COMPATIBILITY.md](COMPATIBILITY.md) を追加
-- [ ] 全体の Codex レビューと修正
+- [x] 全体の Codex レビューと修正
 - [x] パフォーマンスの基礎確認 (10,000 ファイルの add / status の概算を README に記載)
 
 受け入れ条件:
