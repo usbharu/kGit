@@ -8,6 +8,7 @@ import org.kgit.core.errors.NoSuchObjectException
 import org.kgit.core.errors.RefUpdateException
 import org.kgit.core.errors.RepositoryNotFoundException
 import org.kgit.core.fs.NioFileStore
+import org.kgit.core.objects.FileMode
 import org.kgit.core.objects.GitObjectCodec
 import org.kgit.core.objects.Tree
 import org.kgit.core.repo.DirectRef
@@ -18,6 +19,9 @@ import org.kgit.core.repo.RefDatabase
 import org.kgit.core.repo.Repository
 import org.kgit.core.repo.SymbolicRef
 import org.kgit.core.util.ByteArrayBuilder
+import org.kgit.core.worktree.IgnoreRules
+import org.kgit.core.worktree.IndexOperations
+import org.kgit.core.worktree.WorkingTree
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
@@ -151,6 +155,9 @@ object Cli {
             "update-ref" -> commandUpdateRef(rest, workDir, gitDirOption)
             "symbolic-ref" -> commandSymbolicRef(rest, workDir, gitDirOption, out)
             "show-ref" -> commandShowRef(rest, workDir, gitDirOption, out, err)
+            "add" -> commandAdd(rest, workDir, gitDirOption)
+            "rm" -> commandRemove(rest, workDir, gitDirOption)
+            "ls-files" -> commandLsFiles(rest, workDir, gitDirOption, out)
             "help" -> {
                 out.text(HELP)
                 0
@@ -725,6 +732,284 @@ object Cli {
         return if (printed == 0) 1 else 0
     }
 
+    private fun commandAdd(
+        args: List<String>,
+        workDir: Path,
+        gitDirOption: Path?
+    ): Int {
+        var all = false
+        var update = false
+        var force = false
+        var afterTerminator = false
+        val pathspecs = mutableListOf<String>()
+        for (argument in args) {
+            if (afterTerminator) {
+                pathspecs.add(argument)
+                continue
+            }
+            when {
+                argument == "--" -> afterTerminator = true
+                argument == "-A" || argument == "--all" -> all = true
+                argument == "-u" || argument == "--update" -> update = true
+                argument == "-f" || argument == "--force" -> force = true
+                argument == "-h" || argument == "--help" -> throw CliFailure(
+                    "usage: kgit add [-A|--all] [-u|--update] [-f|--force] [--] <pathspec>..."
+                )
+                argument.startsWith("--") -> throw CliFailure("unknown option: $argument")
+                argument.startsWith("-") && argument.length > 1 -> {
+                    for (flag in argument.substring(1)) {
+                        when (flag) {
+                            'A' -> all = true
+                            'u' -> update = true
+                            'f' -> force = true
+                            else -> throw CliFailure("unknown option: -$flag")
+                        }
+                    }
+                }
+                else -> pathspecs.add(argument)
+            }
+        }
+
+        if (all && update) {
+            throw CliFailure("options '-u/--update' and '-A/--all' cannot be used together")
+        }
+
+        val repository = openRepository(workDir, gitDirOption)
+        IndexOperations(repository).add(
+            pathspecs = pathspecs,
+            updateOnly = update,
+            all = all,
+            force = force
+        )
+        return 0
+    }
+
+    private fun commandRemove(
+        args: List<String>,
+        workDir: Path,
+        gitDirOption: Path?
+    ): Int {
+        var recursive = false
+        var cached = false
+        var force = false
+        var afterTerminator = false
+        val pathspecs = mutableListOf<String>()
+        for (argument in args) {
+            if (afterTerminator) {
+                pathspecs.add(argument)
+                continue
+            }
+            when {
+                argument == "--" -> afterTerminator = true
+                argument == "-r" || argument == "--recursive" -> recursive = true
+                argument == "--cached" -> cached = true
+                argument == "-f" || argument == "--force" -> force = true
+                argument == "-h" || argument == "--help" -> throw CliFailure(
+                    "usage: kgit rm [-r] [--cached] [-f] [--] <pathspec>..."
+                )
+                argument.startsWith("--") -> throw CliFailure("unknown option: $argument")
+                argument.startsWith("-") && argument.length > 1 -> {
+                    for (flag in argument.substring(1)) {
+                        when (flag) {
+                            'r' -> recursive = true
+                            'f' -> force = true
+                            else -> throw CliFailure("unknown option: -$flag")
+                        }
+                    }
+                }
+                else -> pathspecs.add(argument)
+            }
+        }
+
+        val repository = openRepository(workDir, gitDirOption)
+        IndexOperations(repository).remove(
+            pathspecs = pathspecs,
+            cached = cached,
+            force = force,
+            recursive = recursive
+        )
+        return 0
+    }
+
+    private fun commandLsFiles(
+        args: List<String>,
+        workDir: Path,
+        gitDirOption: Path?,
+        out: Output
+    ): Int {
+        var showStage = false
+        var showCached = false
+        var showOthers = false
+        var showDeleted = false
+        var showModified = false
+        var zeroTerminated = false
+        var excludeStandard = false
+        var afterTerminator = false
+        val rawPathspecs = mutableListOf<String>()
+
+        for (argument in args) {
+            if (afterTerminator) {
+                rawPathspecs.add(argument)
+                continue
+            }
+            when {
+                argument == "--" -> afterTerminator = true
+                argument == "-s" || argument == "--stage" -> showStage = true
+                argument == "-c" || argument == "--cached" -> showCached = true
+                argument == "-o" || argument == "--others" -> showOthers = true
+                argument == "-d" || argument == "--deleted" -> showDeleted = true
+                argument == "-m" || argument == "--modified" -> showModified = true
+                argument == "-z" -> zeroTerminated = true
+                argument == "--exclude-standard" -> excludeStandard = true
+                argument == "-h" || argument == "--help" -> throw CliFailure(
+                    "usage: kgit ls-files [-s|--stage] [-c|--cached] [-o|--others] " +
+                        "[-d|--deleted] [-m|--modified] [--exclude-standard] [-z] [--] " +
+                        "[<pathspec>...]"
+                )
+                argument.startsWith("--") -> throw CliFailure("unknown option: $argument")
+                argument.startsWith("-") && argument.length > 1 -> {
+                    for (flag in argument.substring(1)) {
+                        when (flag) {
+                            's' -> showStage = true
+                            'c' -> showCached = true
+                            'o' -> showOthers = true
+                            'd' -> showDeleted = true
+                            'm' -> showModified = true
+                            'z' -> zeroTerminated = true
+                            else -> throw CliFailure("unknown option: -$flag")
+                        }
+                    }
+                }
+                else -> rawPathspecs.add(argument)
+            }
+        }
+
+        val specs = rawPathspecs.map { normalizePathspec(it) }.distinct()
+        val repository = openRepository(workDir, gitDirOption)
+        val index = repository.indexFile.read()
+        val quotePaths = repository.config.getBoolean("core", null, "quotepath") ?: true
+
+        fun inPathspec(path: String): Boolean =
+            specs.isEmpty() || specs.any { spec ->
+                spec.isEmpty() || path == spec || path.startsWith("$spec/")
+            }
+
+        val items = mutableListOf<LsItem>()
+        val anySelector = showOthers || showDeleted || showModified
+        if (showCached || !anySelector) {
+            for (entry in index.entries) {
+                if (!inPathspec(entry.path)) continue
+                items.add(LsItem(entry.pathBytes, entry.mode, entry.objectId, entry.stage))
+            }
+        }
+
+        if (showDeleted) {
+            val workTree = repository.workTree
+                ?: throw CliFailure("this operation must be run in a work tree")
+            for (entry in index.entries) {
+                if (entry.stage != 0 || !inPathspec(entry.path)) continue
+                val missing = !workTree.exists(entry.path) ||
+                    (!entry.mode.isGitlink && workTree.isDirectory(entry.path))
+                if (missing) {
+                    items.add(LsItem(entry.pathBytes, entry.mode, entry.objectId, entry.stage))
+                }
+            }
+        }
+
+        if (showModified) {
+            val workTree = repository.workTree
+                ?: throw CliFailure("this operation must be run in a work tree")
+            val workingTree = WorkingTree(workTree, IgnoreRules(repository.gitDir, workTree))
+            for (entry in index.entries) {
+                if (entry.stage != 0 || !inPathspec(entry.path)) continue
+                if (!workTree.exists(entry.path) || workTree.isDirectory(entry.path)) continue
+                if (!workingTree.isUpToDate(entry)) {
+                    items.add(LsItem(entry.pathBytes, entry.mode, entry.objectId, entry.stage))
+                }
+            }
+        }
+
+        if (showOthers) {
+            val workTree = repository.workTree
+                ?: throw CliFailure("this operation must be run in a work tree")
+            val workingTree = WorkingTree(workTree, IgnoreRules(repository.gitDir, workTree))
+            val tracked = index.entries.map { it.path }.toHashSet()
+            val files = workingTree.walk(
+                pathspecs = listOf(""),
+                includeIgnored = !excludeStandard
+            )
+            for (file in files) {
+                if (file.path in tracked || !inPathspec(file.path)) continue
+                val objectId = GitObjectCodec.hashObject(
+                    ObjectType.BLOB,
+                    workingTree.readContent(file)
+                )
+                items.add(
+                    LsItem(file.path.encodeToByteArray(), file.mode, objectId, 0)
+                )
+            }
+        }
+
+        if (items.isEmpty()) return 1
+
+        items.sortWith { left, right ->
+            val byPath = comparePathBytes(left.pathBytes, right.pathBytes)
+            if (byPath != 0) byPath else left.stage.compareTo(right.stage)
+        }
+
+        for (item in items) {
+            if (showStage) {
+                out.text(
+                    item.mode.toString().padStart(6, '0') + " " +
+                        item.objectId.name() + " " + item.stage + "\t"
+                )
+            }
+            if (zeroTerminated) {
+                out.bytes(item.pathBytes)
+                out.bytes(byteArrayOf(0))
+            } else {
+                out.bytes(quotePathBytes(item.pathBytes, quotePaths))
+                out.line()
+            }
+        }
+        return 0
+    }
+
+    private data class LsItem(
+        val pathBytes: ByteArray,
+        val mode: FileMode,
+        val objectId: ObjectId,
+        val stage: Int
+    )
+
+    private fun comparePathBytes(left: ByteArray, right: ByteArray): Int {
+        val common = minOf(left.size, right.size)
+        var index = 0
+        while (index < common) {
+            val a = left[index].toInt() and 0xFF
+            val b = right[index].toInt() and 0xFF
+            if (a != b) return a - b
+            index++
+        }
+        return left.size - right.size
+    }
+
+    private fun normalizePathspec(value: String): String {
+        require('\u0000' !in value) { "path must not contain NUL: $value" }
+        require(!value.startsWith("/") && !value.startsWith("\\")) {
+            "absolute paths are not allowed: $value"
+        }
+        val components = ArrayList<String>()
+        for (component in value.replace('\\', '/').split('/')) {
+            when (component) {
+                "", "." -> Unit
+                ".." -> throw IllegalArgumentException("path escapes the repository: $value")
+                else -> components.add(component)
+            }
+        }
+        return components.joinToString("/")
+    }
+
     private fun dereference(database: RefDatabase, name: String): String {
         var current = name
         var symbolicHops = 0
@@ -917,6 +1202,9 @@ object Cli {
           update-ref    Update or delete refs
           symbolic-ref  Read or write symbolic refs
           show-ref      List refs
+          add           Add file contents to the index
+          rm            Remove files from the working tree and index
+          ls-files      Show information about files in the index and working tree
 
         Options:
           -C <path>          Run as if started in <path>

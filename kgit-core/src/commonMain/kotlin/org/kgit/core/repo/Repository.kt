@@ -2,6 +2,7 @@ package org.kgit.core.repo
 
 import org.kgit.core.errors.RepositoryNotFoundException
 import org.kgit.core.fs.FileStore
+import org.kgit.core.index.DirCacheFile
 import org.kgit.core.storage.ObjectDatabase
 
 /**
@@ -24,6 +25,9 @@ class Repository private constructor(
 
     /** The ref database. */
     val refDatabase: RefDatabase = RefDatabase(gitDir)
+
+    /** Locked access to `<gitDir>/index`. */
+    val indexFile: DirCacheFile = DirCacheFile(gitDir)
 
     /**
      * The repository configuration, loaded during [open] and [init].

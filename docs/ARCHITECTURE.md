@@ -37,8 +37,10 @@ JVM では `java.nio.file`、共通コードとテストではメモリ実装を
   `.git/objects/ab/cdef...` に格納する。zlib 実装は commonMain の Pure Kotlin。
 - refs: loose ref (`refs/heads/main` 等) と `packed-refs` を読み、更新は loose ref に書く。
   `HEAD` は `ref: refs/heads/main` のシンボリック ref をサポートする。
-- index: dircache v2。エントリは path 昇順、stat 情報、stage、mode、blob ID を持ち、
-  末尾に SHA-1 チェックサムを付ける。未知の拡張は保持する。
+- index: dircache v2/v3。エントリは path 昇順、stat 情報、stage、mode、blob ID を持ち、
+  末尾に SHA-1 チェックサムを付ける。v3 の extended flags (skip-worktree /
+  intent-to-add) を読み書きし、未知の lower-case 拡張は保持する。TREE などの
+  揮発性拡張は index 更新時に破棄する。v4 と split index (`link`) は未対応。
 - pack: `PACK` v2/v3 の読み込み (ofs-delta / ref-delta 解決)、idx v2 の読み書き、
   pack 書き出し (delta なし) を実装する。CRC32 は Pure Kotlin。
 - 文字コード: path は UTF-8 バイト列として扱い、core.quotepath 相当の表示は CLI 層で行う。
@@ -62,6 +64,12 @@ JVM では `java.nio.file`、共通コードとテストではメモリ実装を
   検査と実際のファイル操作の間に親ディレクトリを外部への symlink に差し替えられると
   競合 (TOCTOU) が成立する。POSIX の `openat(2)` / `O_NOFOLLOW` 相当を共通 API に
   持ち込むまでの既知の制限とし、ストアルート外への書き込みは通常経路では拒否する。
+- index v4 (path の prefix compression) と split index (`link` 拡張) は未対応。
+  Git の既定 v2 と v3 のみ読み書きする。また `core.filemode=false` の環境では
+  実行ビットを index の既存モードから保持するが、Windows での完全な filemode
+  互換は後続ステージで検証する。
+- gitlink (submodule) エントリは index 上で読み書き・表示できるが、`add`/`rm` の
+  作業ツリー操作は submodule の更新を解決しない。Stage 2 の範囲外とする。
 
 ## テスト方針
 

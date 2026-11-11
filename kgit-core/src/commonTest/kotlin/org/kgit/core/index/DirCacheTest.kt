@@ -1,0 +1,370 @@
+package org.kgit.core.index
+
+import org.kgit.core.ObjectId
+import org.kgit.core.objects.FileMode
+import org.kgit.core.util.Sha1
+import kotlin.test.Test
+import kotlin.test.assertContentEquals
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertNotEquals
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+
+class DirCacheTest {
+    private fun id(value: Int): ObjectId = ObjectId(ByteArray(20) { (value + it).toByte() })
+
+    private fun entry(
+        path: String,
+        stage: Int = 0,
+        mode: FileMode = FileMode.REGULAR_FILE,
+        value: Int = 1
+    ): DirCacheEntry = DirCacheEntry(
+        path = path,
+        objectId = id(value),
+        mode = mode,
+        stage = stage
+    )
+
+    @Test
+    fun v2EntryLayoutAndChecksumAreCanonical() {
+        val entry = DirCacheEntry(
+            path = "a.txt",
+            objectId = id(1),
+            mode = FileMode.REGULAR_FILE,
+            ctimeSeconds = 11,
+            ctimeNanos = 22,
+            mtimeSeconds = 33,
+            mtimeNanos = 44,
+            dev = 55,
+            ino = 66,
+            uid = 77,
+            gid = 88,
+            size = 99
+        )
+        val encoded = DirCache(listOf(entry)).encode()
+
+        val entryLength = (62 + "a.txt".length + 8) and 0x7FFFFFF8
+        assertEquals(12 + entryLength + 20, encoded.size)
+        assertContentEquals("DIRC".encodeToByteArray(), encoded.copyOfRange(0, 4))
+        assertEquals(2, readInt(encoded, 4))
+        assertEquals(1, readInt(encoded, 8))
+
+        val base = 12
+        assertEquals(11, readInt(encoded, base))
+        assertEquals(22, readInt(encoded, base + 4))
+        assertEquals(33, readInt(encoded, base + 8))
+        assertEquals(44, readInt(encoded, base + 12))
+        assertEquals(55, readInt(encoded, base + 16))
+        assertEquals(66, readInt(encoded, base + 20))
+        assertEquals(FileMode.REGULAR_FILE.bits, readInt(encoded, base + 24))
+        assertEquals(77, readInt(encoded, base + 28))
+        assertEquals(88, readInt(encoded, base + 32))
+        assertEquals(99, readInt(encoded, base + 36))
+        assertContentEquals(id(1).toByteArray(), encoded.copyOfRange(base + 40, base + 60))
+        assertEquals(5, readShort(encoded, base + 60) and 0x0FFF)
+        assertContentEquals("a.txt".encodeToByteArray(), encoded.copyOfRange(base + 62, base + 67))
+        assertEquals(0, encoded[base + 67].toInt())
+
+        val checksumOffset = encoded.size - 20
+        assertContentEquals(
+            Sha1.digest(encoded, 0, checksumOffset),
+            encoded.copyOfRange(checksumOffset, encoded.size)
+        )
+
+        val decoded = DirCache.read(encoded)
+        assertEquals(2, decoded.version)
+        assertEquals(listOf(entry), decoded.entries)
+    }
+
+    @Test
+    fun assumeValidFitsInVersionTwoButExtendedFlagsRequireVersionThree() {
+        val assume = entry("valid", value = 2).withAssumeValidForTest()
+        val v2 = DirCache.read(DirCache(listOf(assume), version = 2).encode())
+        assertTrue(v2.entries.single().assumeValid)
+
+        val extended = DirCacheEntry(
+            path = "extended",
+            objectId = id(3),
+            mode = FileMode.REGULAR_FILE,
+            skipWorktree = true,
+            intentToAdd = true
+        )
+        assertFailsWith<IllegalArgumentException> {
+            DirCache(listOf(extended), version = 2).encode()
+        }
+
+        val encoded = DirCache(listOf(extended), version = 3).encode()
+        val flags = readShort(encoded, 12 + 60)
+        assertTrue(flags and 0x4000 != 0, "extended flag must be set")
+        val decoded = DirCache.read(encoded)
+        assertEquals(3, decoded.version)
+        assertEquals(extended, decoded.entries.single())
+        assertTrue(decoded.entries.single().skipWorktree)
+        assertTrue(decoded.entries.single().intentToAdd)
+    }
+
+    @Test
+    fun constructorSortsEntriesAndValidatesConflicts() {
+        val cache = DirCache(
+            listOf(
+                entry("b.txt"),
+                entry("a.txt", stage = 2),
+                entry("a.txt", stage = 1),
+                entry("a.txt", stage = 0)
+            )
+        )
+        assertEquals(
+            listOf("a.txt", "a.txt", "a.txt", "b.txt"),
+            cache.entries.map { it.path }
+        )
+        assertEquals(listOf(0, 1, 2), cache.getEntries("a.txt").map { it.stage })
+        assertNull(cache.getEntry("a.txt", 3))
+        assertEquals(4, cache.size)
+        assertEquals(3, cache.entries("a.txt").size)
+        assertEquals(4, cache.entries(pathspec = "").size)
+
+        assertFailsWith<IllegalArgumentException> {
+            DirCache(listOf(entry("a"), entry("a")))
+        }
+        assertFailsWith<IllegalArgumentException> {
+            DirCache(listOf(entry("a"), entry("a/b")))
+        }
+        // Conflict stages are allowed to share paths, and only stage 0 takes
+        // part in file/directory conflict validation.
+        DirCache(listOf(entry("a", stage = 1), entry("a/b", stage = 0)))
+    }
+
+    @Test
+    fun pathspecMatchingUsesDirectoryPrefixes() {
+        val cache = DirCache(
+            listOf(entry("a"), entry("dir/a.txt"), entry("dir/sub/b.txt"), entry("other/c.txt"))
+        )
+        assertEquals(listOf("dir/a.txt", "dir/sub/b.txt"), cache.entries("dir").map { it.path })
+        assertEquals(listOf("dir/a.txt"), cache.entries("dir/a.txt").map { it.path })
+        assertEquals(
+            listOf("dir/a.txt", "dir/sub/b.txt"),
+            cache.entries("dir/").map { it.path }
+        )
+        assertEquals(cache.entries, cache.entries("."))
+        assertTrue(cache.entries("missing").isEmpty())
+    }
+
+    @Test
+    fun extensionsAreReadPreservedAndVolatileOnesDroppedOnWrite() {
+        val payload = DirCache(emptyList()).encode().let {
+            it.copyOfRange(0, it.size - 20)
+        }
+        val tree = extensionBytes("TREE", byteArrayOf(1, 2))
+        val reuc = extensionBytes("REUC", byteArrayOf(3))
+        val unknownLower = extensionBytes("zzzz", byteArrayOf(4))
+        val rawPayload = payload + tree + reuc + unknownLower
+        val raw = rawPayload + Sha1.digest(rawPayload)
+
+        val cache = DirCache.read(raw)
+        assertEquals(listOf("TREE", "REUC", "zzzz"), cache.extensions.map { it.signature })
+
+        val reencoded = cache.encode()
+        assertFalse(containsBytes(reencoded, "TREE".encodeToByteArray()))
+        assertTrue(containsBytes(reencoded, "REUC".encodeToByteArray()))
+        assertTrue(containsBytes(reencoded, "zzzz".encodeToByteArray()))
+        assertEquals(
+            listOf("REUC", "zzzz"),
+            DirCache.read(reencoded).extensions.map { it.signature }
+        )
+    }
+
+    @Test
+    fun unknownMandatoryAndSplitIndexExtensionsAreRejected() {
+        assertFailsWith<CorruptIndexException> {
+            DirCache.read(indexWithExtension("ZZZZ", byteArrayOf(1)))
+        }.also { assertTrue(it.message!!.contains("unknown mandatory")) }
+
+        assertFailsWith<CorruptIndexException> {
+            DirCache.read(indexWithExtension("link", byteArrayOf(1)))
+        }.also { assertTrue(it.message!!.contains("split index")) }
+
+        // Optional lower-case extensions are preserved byte-for-byte.
+        val cache = DirCache.read(indexWithExtension("abcd", byteArrayOf(9, 8, 7)))
+        assertEquals(listOf("abcd"), cache.extensions.map { it.signature })
+        assertContentEquals(byteArrayOf(9, 8, 7), cache.extensions.single().data)
+    }
+
+    @Test
+    fun checksumCorruptionTruncationAndTrailingBytesAreRejected() {
+        val encoded = DirCache(listOf(entry("file"))).encode()
+
+        val corrupted = encoded.copyOf()
+        corrupted[20] = (corrupted[20].toInt() xor 0x01).toByte()
+        assertFailsWith<CorruptIndexException> { DirCache.read(corrupted) }
+
+        assertFailsWith<CorruptIndexException> {
+            DirCache.read(encoded.copyOfRange(0, encoded.size - 1))
+        }
+        assertFailsWith<CorruptIndexException> {
+            DirCache.read(encoded + byteArrayOf(0))
+        }
+        assertFailsWith<CorruptIndexException> { DirCache.read(ByteArray(0)) }
+    }
+
+    @Test
+    fun versionFourIsRejectedWithAClearMessage() {
+        val payload = byteArrayOf(
+            'D'.code.toByte(), 'I'.code.toByte(), 'R'.code.toByte(), 'C'.code.toByte(),
+            0, 0, 0, 4,
+            0, 0, 0, 0
+        )
+        val raw = payload + Sha1.digest(payload)
+        val failure = assertFailsWith<CorruptIndexException> { DirCache.read(raw) }
+        assertEquals("index version 4 is not supported", failure.message)
+    }
+
+    @Test
+    fun longPathsUseTheLengthMarkerAndRoundTrip() {
+        val path = "a".repeat(5000)
+        val cache = DirCache(listOf(DirCacheEntry(path, id(5), FileMode.REGULAR_FILE)))
+        val decoded = DirCache.read(cache.encode())
+        assertEquals(path, decoded.entries.single().path)
+        assertEquals(5000, decoded.entries.single().pathBytes.size)
+    }
+
+    @Test
+    fun pathStageModeAndSizeValidationRejectsInvalidEntries() {
+        for (path in listOf("", "/absolute", "a//b", "a/", ".", "a/./b", "a/../b")) {
+            assertFailsWith<IllegalArgumentException>("path '$path'") {
+                DirCacheEntry(path, id(1), FileMode.REGULAR_FILE)
+            }
+        }
+        assertFailsWith<IllegalArgumentException> {
+            DirCacheEntry("a\u0000b", id(1), FileMode.REGULAR_FILE)
+        }
+        assertFailsWith<IllegalArgumentException> {
+            DirCacheEntry("a", id(1), FileMode.REGULAR_FILE, stage = 4)
+        }
+        assertFailsWith<IllegalArgumentException> {
+            DirCacheEntry("a", id(1), FileMode.TREE)
+        }
+        assertFailsWith<IllegalArgumentException> {
+            DirCacheEntry("a", id(1), FileMode.REGULAR_FILE, size = -1)
+        }
+        assertFailsWith<IllegalArgumentException> {
+            DirCacheEntry("a", id(1), FileMode.REGULAR_FILE, size = DirCacheEntry.MAX_SIZE + 1)
+        }
+    }
+
+    @Test
+    fun withStatWithModeAndWithObjectIdPreserveOtherFields() {
+        val original = DirCacheEntry(
+            path = "file",
+            objectId = id(1),
+            mode = FileMode.REGULAR_FILE,
+            assumeValid = true,
+            ctimeSeconds = 7,
+            ctimeNanos = 8
+        )
+        val stat = original.withStat(1_234_567, 42)
+        assertEquals(1_234, stat.mtimeSeconds)
+        assertEquals(567_000_000, stat.mtimeNanos)
+        assertEquals(42, stat.size)
+        assertEquals(7, stat.ctimeSeconds)
+        assertEquals(8, stat.ctimeNanos)
+        assertTrue(stat.assumeValid)
+
+        val mode = stat.withMode(FileMode.EXECUTABLE_FILE)
+        assertEquals(FileMode.EXECUTABLE_FILE, mode.mode)
+        assertEquals(stat.size, mode.size)
+
+        val objectId = mode.withObjectId(id(2))
+        assertEquals(id(2), objectId.objectId)
+        assertEquals(FileMode.EXECUTABLE_FILE, objectId.mode)
+        assertEquals(42, objectId.size)
+        assertTrue(objectId.assumeValid)
+    }
+
+    @Test
+    fun equalityUsesAllSerializedFieldsAndRawPathBytes() {
+        val left = DirCacheEntry("file", id(1), FileMode.REGULAR_FILE, size = 3)
+        val right = DirCacheEntry("file", id(1), FileMode.REGULAR_FILE, size = 3)
+        assertEquals(left, right)
+        assertEquals(left.hashCode(), right.hashCode())
+        assertNotEquals(left, left.withStat(1000, 3))
+        assertNotEquals(left, DirCacheEntry("file", id(1), FileMode.EXECUTABLE_FILE, size = 3))
+
+        val bytes = left.pathBytes
+        bytes[0] = 'X'.code.toByte()
+        assertEquals("file", left.path, "pathBytes must return a defensive copy")
+    }
+
+    @Test
+    fun extensionDataIsDefensivelyCopied() {
+        val data = byteArrayOf(1, 2, 3)
+        val extension = IndexExtension("ABCD", data)
+        data[0] = 9
+        assertContentEquals(byteArrayOf(1, 2, 3), extension.data)
+        val copy = extension.data
+        copy[0] = 8
+        assertContentEquals(byteArrayOf(1, 2, 3), extension.data)
+    }
+
+    private fun DirCacheEntry.withAssumeValidForTest(): DirCacheEntry = DirCacheEntry(
+        pathBytes = pathBytes,
+        objectId = objectId,
+        mode = mode,
+        stage = stage,
+        ctimeSeconds = ctimeSeconds,
+        ctimeNanos = ctimeNanos,
+        mtimeSeconds = mtimeSeconds,
+        mtimeNanos = mtimeNanos,
+        dev = dev,
+        ino = ino,
+        uid = uid,
+        gid = gid,
+        size = size,
+        assumeValid = true
+    )
+
+    private fun readInt(bytes: ByteArray, offset: Int): Int =
+        ((bytes[offset].toInt() and 0xFF) shl 24) or
+            ((bytes[offset + 1].toInt() and 0xFF) shl 16) or
+            ((bytes[offset + 2].toInt() and 0xFF) shl 8) or
+            (bytes[offset + 3].toInt() and 0xFF)
+
+    private fun readShort(bytes: ByteArray, offset: Int): Int =
+        ((bytes[offset].toInt() and 0xFF) shl 8) or (bytes[offset + 1].toInt() and 0xFF)
+
+    private fun extensionBytes(signature: String, data: ByteArray): ByteArray {
+        val result = ByteArray(8 + data.size)
+        signature.encodeToByteArray().copyInto(result, 0)
+        val length = data.size
+        result[4] = (length ushr 24).toByte()
+        result[5] = (length ushr 16).toByte()
+        result[6] = (length ushr 8).toByte()
+        result[7] = length.toByte()
+        data.copyInto(result, 8)
+        return result
+    }
+
+    private fun indexWithExtension(signature: String, data: ByteArray): ByteArray {
+        val payload = DirCache(emptyList()).encode().let { it.copyOfRange(0, it.size - 20) }
+        val body = payload + extensionBytes(signature, data)
+        return body + Sha1.digest(body)
+    }
+
+    private fun containsBytes(haystack: ByteArray, needle: ByteArray): Boolean {
+        if (needle.isEmpty() || needle.size > haystack.size) return false
+        var start = 0
+        while (start <= haystack.size - needle.size) {
+            var matches = true
+            for (index in needle.indices) {
+                if (haystack[start + index] != needle[index]) {
+                    matches = false
+                    break
+                }
+            }
+            if (matches) return true
+            start++
+        }
+        return false
+    }
+}

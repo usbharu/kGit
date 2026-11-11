@@ -24,6 +24,11 @@ class NioFileStoreTest : FileStoreContractTest() {
         return NioFileStore(directory)
     }
 
+    override fun supportsSymbolicLinks(): Boolean = supportsSymlinks()
+
+    override fun supportsExecutableBit(): Boolean =
+        "posix" in FileSystems.getDefault().supportedFileAttributeViews()
+
     @AfterEach
     fun cleanUp() {
         for (directory in temporaryDirectories) {

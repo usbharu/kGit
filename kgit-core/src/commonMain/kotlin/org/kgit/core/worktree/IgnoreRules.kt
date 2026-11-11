@@ -1,0 +1,313 @@
+package org.kgit.core.worktree
+
+import org.kgit.core.errors.NoSuchFileException
+import org.kgit.core.fs.FileStore
+import org.kgit.core.fs.FileStorePaths
+
+/**
+ * Git-compatible `.gitignore` matching.
+ *
+ * Pattern sources, from lowest to highest precedence:
+ *
+ * 1. `<gitDir>/info/exclude` (root scope);
+ * 2. `.gitignore` in the working-tree root;
+ * 3. `.gitignore` in each deeper directory, in path order.
+ *
+ * Within and across these files the last matching pattern wins. A negation
+ * cannot re-include a path whose parent directory is already excluded, which
+ * mirrors Git's traversal behavior.
+ *
+ * Loaded pattern files are cached per directory. [reload] clears the cache for
+ * tests or after an external change.
+ */
+class IgnoreRules(
+    private val gitDir: FileStore,
+    private val workTree: FileStore
+) {
+    private val directoryRules = mutableMapOf<String, List<IgnoreRule>>()
+    private var excludeRules: List<IgnoreRule>? = null
+
+    /** Clears all cached pattern files. */
+    fun reload() {
+        directoryRules.clear()
+        excludeRules = null
+    }
+
+    /**
+     * Returns whether [path] (relative to the working tree) is ignored.
+     *
+     * @param isDirectory true when the caller is testing a directory. A pattern
+     * ending in `/` only matches directories; a file path does not match it.
+     */
+    fun isIgnored(path: String, isDirectory: Boolean): Boolean {
+        val normalized = FileStorePaths.normalize(path)
+        if (normalized.isEmpty()) return false
+
+        // Git refuses to re-include anything below an excluded directory even
+        // if a deeper pattern says "!". Checking each ancestor reproduces this.
+        val components = normalized.split('/')
+        var index = 1
+        while (index < components.size) {
+            val ancestor = components.subList(0, index).joinToString("/")
+            if (evaluate(ancestor, isDirectory = true)) return true
+            index++
+        }
+        return evaluate(normalized, isDirectory)
+    }
+
+    private fun evaluate(path: String, isDirectory: Boolean): Boolean {
+        var ignored = false
+        for (rule in excludePatterns()) {
+            if (rule.matches(path, isDirectory)) ignored = !rule.negated
+        }
+        for (directory in directoriesFor(path)) {
+            for (rule in rulesForDirectory(directory)) {
+                if (rule.matches(path, isDirectory)) ignored = !rule.negated
+            }
+        }
+        return ignored
+    }
+
+    private fun directoriesFor(path: String): List<String> {
+        val result = ArrayList<String>()
+        result.add("")
+        var slash = path.indexOf('/')
+        while (slash >= 0) {
+            val directory = path.substring(0, slash)
+            if (directory.isNotEmpty()) result.add(directory)
+            slash = path.indexOf('/', slash + 1)
+        }
+        return result
+    }
+
+    private fun excludePatterns(): List<IgnoreRule> =
+        excludeRules ?: loadPatternFile(gitDir, EXCLUDE_PATH, "").also { excludeRules = it }
+
+    private fun rulesForDirectory(directory: String): List<IgnoreRule> =
+        directoryRules.getOrPut(directory) {
+            val path = if (directory.isEmpty()) ".gitignore" else "$directory/.gitignore"
+            loadPatternFile(workTree, path, directory)
+        }
+
+    private fun loadPatternFile(store: FileStore, path: String, base: String): List<IgnoreRule> {
+        // isFile is deliberately NOFOLLOW: a symlinked .gitignore is not read.
+        if (!store.isFile(path)) return emptyList()
+        val text = try {
+            store.read(path).decodeToString()
+        } catch (_: NoSuchFileException) {
+            return emptyList()
+        }
+        val rules = ArrayList<IgnoreRule>()
+        for (line in text.lineSequence()) {
+            val rule = parseRule(base, line) ?: continue
+            rules.add(rule)
+        }
+        return rules
+    }
+
+    private fun parseRule(base: String, rawLine: String): IgnoreRule? {
+        var line = rawLine.removeSuffix("\r")
+        if (line.isEmpty() || line[0] == '#') return null
+        line = trimTrailingSpaces(line)
+        if (line.isEmpty() || line[0] == '#') return null
+
+        var negated = false
+        if (line[0] == '!') {
+            negated = true
+            line = line.substring(1)
+            if (line.isEmpty()) return null
+        }
+
+        var directoryOnly = false
+        if (line.endsWith("/") && !isEscaped(line, line.lastIndex)) {
+            directoryOnly = true
+            line = line.dropLast(1)
+            if (line.isEmpty()) return null
+        }
+
+        val leadingSlash = line.startsWith("/")
+        if (leadingSlash) line = line.substring(1)
+        if (line.isEmpty()) return null
+
+        val hasSlash = '/' in line
+        val basenameOnly = !leadingSlash && !hasSlash
+        val regexSource = translatePattern(line)
+        val regex = try {
+            Regex("^$regexSource$")
+        } catch (_: IllegalArgumentException) {
+            return null
+        }
+        return IgnoreRule(base, negated, directoryOnly, basenameOnly, regex)
+    }
+
+    private fun trimTrailingSpaces(line: String): String {
+        var end = line.length
+        while (end > 0 && line[end - 1] == ' ') {
+            var backslashes = 0
+            var index = end - 2
+            while (index >= 0 && line[index] == '\\') {
+                backslashes++
+                index--
+            }
+            if (backslashes % 2 == 1) break
+            end--
+        }
+        return line.substring(0, end)
+    }
+
+    private fun isEscaped(text: String, index: Int): Boolean {
+        var backslashes = 0
+        var current = index - 1
+        while (current >= 0 && text[current] == '\\') {
+            backslashes++
+            current--
+        }
+        return backslashes % 2 == 1
+    }
+
+    private fun translatePattern(pattern: String): String {
+        val result = StringBuilder(pattern.length * 2)
+        var index = 0
+        while (index < pattern.length) {
+            when (val character = pattern[index]) {
+                '\\' -> {
+                    if (index + 1 < pattern.length) {
+                        appendRegexLiteral(result, pattern[index + 1])
+                        index += 2
+                    } else {
+                        appendRegexLiteral(result, '\\')
+                        index++
+                    }
+                }
+                '*' -> {
+                    val doubleStar = index + 1 < pattern.length && pattern[index + 1] == '*'
+                    val componentStart = index == 0 || pattern[index - 1] == '/'
+                    val after = index + 2
+                    val componentEnd = after == pattern.length || pattern[after] == '/'
+                    if (doubleStar && componentStart && componentEnd) {
+                        if (after < pattern.length) {
+                            // "**/" matches zero or more complete directories.
+                            result.append("(?:.*/)?")
+                            index = after + 1
+                        } else {
+                            // Trailing "/**" matches every path below.
+                            result.append(".*")
+                            index = after
+                        }
+                        continue
+                    }
+                    result.append("[^/]*")
+                    index++
+                    while (index < pattern.length && pattern[index] == '*') index++
+                }
+                '?' -> {
+                    result.append("[^/]")
+                    index++
+                }
+                '[' -> {
+                    val parsed = translateCharacterClass(pattern, index)
+                    if (parsed == null) {
+                        appendRegexLiteral(result, '[')
+                        index++
+                    } else {
+                        result.append(parsed.first)
+                        index = parsed.second
+                    }
+                }
+                else -> {
+                    appendRegexLiteral(result, character)
+                    index++
+                }
+            }
+        }
+        return result.toString()
+    }
+
+    /**
+     * Translates `[...]` into a regular-expression class. Returns the class text
+     * and the index after the closing bracket, or `null` for an unterminated
+     * class (which Git treats as a literal `[`).
+     */
+    private fun translateCharacterClass(pattern: String, start: Int): Pair<String, Int>? {
+        var index = start + 1
+        if (index >= pattern.length) return null
+
+        val result = StringBuilder("[")
+        if (pattern[index] == '!' || pattern[index] == '^') {
+            result.append('^')
+            index++
+        }
+
+        var first = true
+        var closed = false
+        while (index < pattern.length) {
+            val character = pattern[index]
+            if (character == ']' && !first) {
+                result.append(']')
+                index++
+                closed = true
+                break
+            }
+            if (character == '/') {
+                // Wildcards never match the path separator.
+                index++
+                continue
+            }
+            if (character == '\\' && index + 1 < pattern.length) {
+                appendCharacterClassChar(result, pattern[index + 1])
+                index += 2
+                first = false
+                continue
+            }
+            result.append(character)
+            index++
+            first = false
+        }
+        if (!closed) return null
+        return result.toString() to index
+    }
+
+    private fun appendCharacterClassChar(result: StringBuilder, character: Char) {
+        when (character) {
+            '\\', ']', '[' -> {
+                result.append('\\')
+                result.append(character)
+            }
+            else -> result.append(character)
+        }
+    }
+
+    private fun appendRegexLiteral(result: StringBuilder, character: Char) {
+        if (character in REGEX_SPECIAL) result.append('\\')
+        result.append(character)
+    }
+
+    private class IgnoreRule(
+        val base: String,
+        val negated: Boolean,
+        val directoryOnly: Boolean,
+        val basenameOnly: Boolean,
+        val regex: Regex
+    ) {
+        fun matches(path: String, isDirectory: Boolean): Boolean {
+            if (directoryOnly && !isDirectory) return false
+            val relative = if (base.isEmpty()) {
+                path
+            } else {
+                if (!path.startsWith("$base/")) return false
+                path.substring(base.length + 1)
+            }
+            if (relative.isEmpty()) return false
+            val subject = if (basenameOnly) relative.substringAfterLast('/') else relative
+            return regex.matches(subject)
+        }
+    }
+
+    private companion object {
+        const val EXCLUDE_PATH = "info/exclude"
+
+        val REGEX_SPECIAL = setOf(
+            '\\', '.', '+', '*', '?', '(', ')', '[', ']', '{', '}', '^', '$', '|'
+        )
+    }
+}

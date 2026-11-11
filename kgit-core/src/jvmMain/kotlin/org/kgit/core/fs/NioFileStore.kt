@@ -42,11 +42,77 @@ class NioFileStore(val root: Path) : FileStore {
         realRoot = absoluteRoot.toRealPath()
     }
 
-    override fun exists(path: String): Boolean = Files.exists(resolve(path))
+    override fun exists(path: String): Boolean =
+        Files.exists(resolve(path), LinkOption.NOFOLLOW_LINKS)
 
-    override fun isDirectory(path: String): Boolean = Files.isDirectory(resolve(path))
+    override fun isDirectory(path: String): Boolean =
+        Files.isDirectory(resolve(path), LinkOption.NOFOLLOW_LINKS)
 
-    override fun isFile(path: String): Boolean = Files.isRegularFile(resolve(path))
+    override fun isFile(path: String): Boolean =
+        Files.isRegularFile(resolve(path), LinkOption.NOFOLLOW_LINKS)
+
+    override fun isSymbolicLink(path: String): Boolean =
+        Files.isSymbolicLink(resolve(path))
+
+    override fun readSymbolicLink(path: String): String {
+        val target = resolve(path)
+        if (!Files.isSymbolicLink(target)) {
+            if (!Files.exists(target, LinkOption.NOFOLLOW_LINKS)) {
+                throw KgitNoSuchFileException(path)
+            }
+            throw IllegalArgumentException("not a symbolic link: $path")
+        }
+        return try {
+            Files.readSymbolicLink(target).toString()
+        } catch (exception: JavaNoSuchFileException) {
+            throw KgitNoSuchFileException(path)
+        }
+    }
+
+    override fun writeSymbolicLink(path: String, target: String) {
+        val link = resolve(path)
+        if (link == absoluteRoot) {
+            throw IllegalArgumentException("cannot create a symbolic link at the store root")
+        }
+        if (Files.isDirectory(link, LinkOption.NOFOLLOW_LINKS)) {
+            throw IOException("cannot replace a directory with a symbolic link: $path")
+        }
+        val parent = link.parent ?: absoluteRoot
+        ensureWritablePathInsideRoot(parent, path)
+        Files.createDirectories(parent)
+        if (Files.exists(link, LinkOption.NOFOLLOW_LINKS)) {
+            Files.delete(link)
+        }
+        try {
+            Files.createSymbolicLink(link, Path.of(target))
+        } catch (exception: UnsupportedOperationException) {
+            throw UnsupportedOperationException(
+                "symbolic links are not supported on this filesystem: ${exception.message}",
+                exception
+            )
+        }
+    }
+
+    override fun isExecutable(path: String): Boolean {
+        val target = resolve(path)
+        if (!Files.isRegularFile(target, LinkOption.NOFOLLOW_LINKS)) return false
+        try {
+            val view = Files.getFileAttributeView(
+                target,
+                PosixFileAttributeView::class.java,
+                LinkOption.NOFOLLOW_LINKS
+            )
+            if (view != null) {
+                // Git's index mode only considers the owner execute bit
+                // (`mode & 0100`), not the group/other bits.
+                return PosixFilePermission.OWNER_EXECUTE in
+                    view.readAttributes().permissions()
+            }
+        } catch (_: UnsupportedOperationException) {
+            // Fall through to the java.io fallback.
+        }
+        return Files.isExecutable(target)
+    }
 
     override fun read(path: String): ByteArray {
         val target = resolve(path)
@@ -159,6 +225,9 @@ class NioFileStore(val root: Path) : FileStore {
 
     override fun mkdirs(path: String) {
         val target = resolve(path)
+        if (Files.isSymbolicLink(target)) {
+            throw IOException("cannot create a directory through a symbolic link: $path")
+        }
         ensureWritablePathInsideRoot(target, path)
         try {
             Files.createDirectories(target)
@@ -178,22 +247,20 @@ class NioFileStore(val root: Path) : FileStore {
             for (entry in stream) {
                 val name = entry.fileName.toString()
                 if (name == "." || name == "..") continue
-                val isDirectory = Files.isDirectory(entry)
-                val size = if (isDirectory) {
-                    0L
-                } else {
-                    try {
-                        Files.size(entry)
-                    } catch (_: IOException) {
-                        0L
-                    }
-                }
-                val modified = try {
-                    Files.getLastModifiedTime(entry).toMillis()
+                val symbolicLink = Files.isSymbolicLink(entry)
+                val isDirectory = !symbolicLink && Files.isDirectory(entry, LinkOption.NOFOLLOW_LINKS)
+                val attributes = try {
+                    Files.readAttributes(
+                        entry,
+                        BasicFileAttributes::class.java,
+                        LinkOption.NOFOLLOW_LINKS
+                    )
                 } catch (_: IOException) {
-                    0L
+                    null
                 }
-                entries.add(FileInfo(name, isDirectory, size, modified))
+                val size = if (isDirectory) 0L else attributes?.size() ?: 0L
+                val modified = attributes?.lastModifiedTime()?.toMillis() ?: 0L
+                entries.add(FileInfo(name, isDirectory, size, modified, symbolicLink))
             }
         }
         entries.sortBy { it.name }
@@ -267,9 +334,22 @@ class NioFileStore(val root: Path) : FileStore {
 
     override fun size(path: String): Long {
         val target = resolve(path)
-        if (!Files.exists(target)) throw KgitNoSuchFileException(path)
+        if (!Files.exists(target, LinkOption.NOFOLLOW_LINKS)) {
+            throw KgitNoSuchFileException(path)
+        }
+        if (Files.isSymbolicLink(target)) {
+            return try {
+                Files.readAttributes(
+                    target,
+                    BasicFileAttributes::class.java,
+                    LinkOption.NOFOLLOW_LINKS
+                ).size()
+            } catch (exception: JavaNoSuchFileException) {
+                throw KgitNoSuchFileException(path)
+            }
+        }
         ensureReadableInsideRoot(target, path)
-        if (Files.isDirectory(target)) return 0L
+        if (Files.isDirectory(target, LinkOption.NOFOLLOW_LINKS)) return 0L
         return try {
             Files.size(target)
         } catch (exception: JavaNoSuchFileException) {
@@ -279,9 +359,14 @@ class NioFileStore(val root: Path) : FileStore {
 
     override fun lastModified(path: String): Long {
         val target = resolve(path)
-        ensureReadableInsideRoot(target, path)
+        if (!Files.exists(target, LinkOption.NOFOLLOW_LINKS)) {
+            throw KgitNoSuchFileException(path)
+        }
+        if (!Files.isSymbolicLink(target)) {
+            ensureReadableInsideRoot(target, path)
+        }
         return try {
-            Files.getLastModifiedTime(target).toMillis()
+            Files.getLastModifiedTime(target, LinkOption.NOFOLLOW_LINKS).toMillis()
         } catch (exception: JavaNoSuchFileException) {
             throw KgitNoSuchFileException(path)
         }
@@ -291,6 +376,9 @@ class NioFileStore(val root: Path) : FileStore {
         val target = resolve(path)
         if (!Files.exists(target, LinkOption.NOFOLLOW_LINKS)) {
             throw KgitNoSuchFileException(path)
+        }
+        if (Files.isSymbolicLink(target)) {
+            throw IllegalArgumentException("not a regular file: $path")
         }
         ensureReadableInsideRoot(target, path)
         applyPermissions(target, executable)

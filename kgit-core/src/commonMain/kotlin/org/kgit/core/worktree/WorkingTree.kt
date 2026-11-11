@@ -1,0 +1,167 @@
+package org.kgit.core.worktree
+
+import org.kgit.core.ObjectType
+import org.kgit.core.errors.NoSuchFileException
+import org.kgit.core.fs.FileStore
+import org.kgit.core.fs.FileStorePaths
+import org.kgit.core.index.DirCacheEntry
+import org.kgit.core.objects.FileMode
+import org.kgit.core.objects.GitObjectCodec
+
+/** One file or symlink discovered in the working tree. */
+data class WorkTreeFile(
+    val path: String,
+    val mode: FileMode,
+    val size: Long,
+    val lastModifiedMillis: Long
+)
+
+/**
+ * Scans a working tree without following symbolic links.
+ *
+ * `.git` files and directories are skipped at every depth, ignored paths are
+ * omitted (unless explicitly requested), and symlinks are reported as
+ * [FileMode.SYMLINK] with their target length. Directories containing only
+ * ignored entries are not represented at all because Git's index has no
+ * directory entries.
+ */
+class WorkingTree(
+    private val workTree: FileStore,
+    private val ignore: IgnoreRules
+) {
+    /**
+     * Returns matching files sorted by path.
+     *
+     * @param pathspecs empty/`.` for everything, a file path, or a directory
+     * prefix. Absolute paths and `..` components are rejected.
+     * @param includeIgnored when true, ignore rules are not applied (used by
+     * `git add -f`).
+     */
+    fun walk(
+        pathspecs: List<String> = listOf(""),
+        includeIgnored: Boolean = false
+    ): List<WorkTreeFile> {
+        val specs = pathspecs.map { FileStorePaths.normalize(it) }
+        val all = specs.isEmpty() || specs.any { it.isEmpty() }
+        val result = ArrayList<WorkTreeFile>()
+
+        fun walkDirectory(directory: String) {
+            val children = try {
+                workTree.list(directory)
+            } catch (_: NoSuchFileException) {
+                return
+            }
+            for (info in children) {
+                if (info.name == DOT_GIT) continue
+                val path = if (directory.isEmpty()) info.name else "$directory/${info.name}"
+                if (!couldContain(path, specs, all)) continue
+
+                when {
+                    info.isSymbolicLink -> {
+                        if (!matchesAny(path, specs, all)) continue
+                        if (!includeIgnored && ignore.isIgnored(path, isDirectory = false)) continue
+                        val target = workTree.readSymbolicLink(path)
+                        result.add(
+                            WorkTreeFile(
+                                path = path,
+                                mode = FileMode.SYMLINK,
+                                size = target.encodeToByteArray().size.toLong(),
+                                lastModifiedMillis = info.lastModified
+                            )
+                        )
+                    }
+                    info.isDirectory -> {
+                        if (!includeIgnored && ignore.isIgnored(path, isDirectory = true)) continue
+                        walkDirectory(path)
+                    }
+                    else -> {
+                        if (!matchesAny(path, specs, all)) continue
+                        if (!includeIgnored && ignore.isIgnored(path, isDirectory = false)) continue
+                        val mode = if (workTree.isExecutable(path)) {
+                            FileMode.EXECUTABLE_FILE
+                        } else {
+                            FileMode.REGULAR_FILE
+                        }
+                        result.add(
+                            WorkTreeFile(
+                                path = path,
+                                mode = mode,
+                                size = info.size,
+                                lastModifiedMillis = info.lastModified
+                            )
+                        )
+                    }
+                }
+            }
+        }
+
+        walkDirectory("")
+        result.sortBy { it.path }
+        return result
+    }
+
+    /** Reads a regular file's bytes, or a symlink's target bytes. */
+    fun readContent(file: WorkTreeFile): ByteArray =
+        if (file.mode.isSymlink) {
+            workTree.readSymbolicLink(file.path).encodeToByteArray()
+        } else {
+            workTree.read(file.path)
+        }
+
+    /** Returns whether the worktree entry itself exists (dangling links count). */
+    fun exists(file: WorkTreeFile): Boolean = workTree.exists(file.path)
+
+    /**
+     * Returns true when the worktree still has the content and mode recorded in
+     * [entry]. Content is always hashed; stat data is only used as a cheap
+     * pre-check because a same-second rewrite can hide behind an unchanged
+     * mtime.
+     */
+    fun isUpToDate(entry: DirCacheEntry): Boolean {
+        val path = entry.path
+        if (!workTree.exists(path)) return false
+        if (entry.mode.isGitlink) return workTree.isDirectory(path)
+        if (workTree.isDirectory(path)) return false
+
+        val symbolicLink = workTree.isSymbolicLink(path)
+        if (entry.mode.isSymlink != symbolicLink) return false
+        if (!symbolicLink) {
+            if (entry.mode.isExecutableFile != workTree.isExecutable(path)) return false
+            if (entry.size != workTree.size(path)) return false
+        }
+        return contentEquals(entry)
+    }
+
+    /** Returns true when the worktree content hashes to the entry's blob id. */
+    fun contentEquals(entry: DirCacheEntry): Boolean {
+        if (entry.mode.isGitlink) return false
+        val data = try {
+            if (entry.mode.isSymlink) {
+                workTree.readSymbolicLink(entry.path).encodeToByteArray()
+            } else {
+                workTree.read(entry.path)
+            }
+        } catch (_: NoSuchFileException) {
+            return false
+        } catch (_: IllegalArgumentException) {
+            return false
+        }
+        return GitObjectCodec.hashObject(ObjectType.BLOB, data) == entry.objectId
+    }
+
+    private fun couldContain(path: String, specs: List<String>, all: Boolean): Boolean {
+        if (all) return true
+        return specs.any { spec ->
+            spec == path || spec.startsWith("$path/") || path.startsWith("$spec/")
+        }
+    }
+
+    private fun matchesAny(path: String, specs: List<String>, all: Boolean): Boolean {
+        if (all) return true
+        return specs.any { spec -> path == spec || path.startsWith("$spec/") }
+    }
+
+    private companion object {
+        const val DOT_GIT = ".git"
+    }
+}

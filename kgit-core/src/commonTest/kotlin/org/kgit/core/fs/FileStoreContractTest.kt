@@ -17,6 +17,12 @@ import kotlin.test.assertTrue
 abstract class FileStoreContractTest {
     abstract fun newStore(): FileStore
 
+    /** Platforms that cannot create symbolic links skip the link-specific tests. */
+    open fun supportsSymbolicLinks(): Boolean = true
+
+    /** Platforms without a POSIX executable bit skip executable-flag assertions. */
+    open fun supportsExecutableBit(): Boolean = true
+
     @Test
     fun rootExistsAndIsADirectory() {
         val store = newStore()
@@ -221,12 +227,101 @@ abstract class FileStoreContractTest {
 
     @Test
     fun executableFlagCanBeSetAndCleared() {
+        if (!supportsExecutableBit()) return
         val store = newStore()
         store.write("run.sh", "#!/bin/sh\n".encodeToByteArray(), executable = true)
         assertTrue(store.exists("run.sh"))
+        assertTrue(store.isExecutable("run.sh"))
         store.setExecutable("run.sh", false)
+        assertFalse(store.isExecutable("run.sh"))
         store.setExecutable("run.sh", true)
+        assertTrue(store.isExecutable("run.sh"))
+        store.write("plain.txt", byteArrayOf(1))
+        assertFalse(store.isExecutable("plain.txt"))
         assertContentEquals("#!/bin/sh\n".encodeToByteArray(), store.read("run.sh"))
+    }
+
+    @Test
+    fun symbolicLinksAreListedAsNonDirectories() {
+        if (!supportsSymbolicLinks()) return
+        val store = newStore()
+        store.write("target.txt", "target\n".encodeToByteArray())
+        store.mkdirs("directory")
+        store.writeSymbolicLink("file-link", "target.txt")
+        store.writeSymbolicLink("dir-link", "directory")
+
+        assertTrue(store.exists("file-link"))
+        assertTrue(store.isSymbolicLink("file-link"))
+        assertFalse(store.isFile("file-link"))
+        assertFalse(store.isDirectory("file-link"))
+        assertEquals("target.txt", store.readSymbolicLink("file-link"))
+
+        assertTrue(store.isSymbolicLink("dir-link"))
+        assertFalse(store.isDirectory("dir-link"), "a link to a directory must not be a directory")
+        assertFalse(store.isFile("dir-link"))
+
+        val entries = store.list("").associateBy { it.name }
+        val fileLink = entries.getValue("file-link")
+        assertTrue(fileLink.isSymbolicLink)
+        assertFalse(fileLink.isDirectory)
+        assertEquals("target.txt".encodeToByteArray().size.toLong(), fileLink.size)
+        assertFalse(entries.getValue("directory").isSymbolicLink)
+    }
+
+    @Test
+    fun symbolicLinksCanBeMovedAndDeletedWithoutTouchingTheirTargets() {
+        if (!supportsSymbolicLinks()) return
+        val store = newStore()
+        store.write("target.txt", "target\n".encodeToByteArray())
+        store.writeSymbolicLink("link", "target.txt")
+
+        store.move("link", "nested/moved-link")
+        assertFalse(store.exists("link"))
+        assertEquals("target.txt", store.readSymbolicLink("nested/moved-link"))
+
+        store.delete("nested/moved-link")
+        assertFalse(store.exists("nested/moved-link"))
+        assertTrue(store.exists("target.txt"))
+        assertContentEquals("target\n".encodeToByteArray(), store.read("target.txt"))
+    }
+
+    @Test
+    fun linkToMissingTargetExists() {
+        if (!supportsSymbolicLinks()) return
+        val store = newStore()
+        store.writeSymbolicLink("dangling", "missing-target")
+
+        assertTrue(store.exists("dangling"))
+        assertTrue(store.isSymbolicLink("dangling"))
+        assertFalse(store.isFile("dangling"))
+        assertFalse(store.isDirectory("dangling"))
+        assertEquals("missing-target", store.readSymbolicLink("dangling"))
+        assertEquals("missing-target".encodeToByteArray().size.toLong(), store.size("dangling"))
+
+        store.delete("dangling")
+        assertFalse(store.exists("dangling"))
+    }
+
+    @Test
+    fun writingThroughASymbolicLinkIsRefused() {
+        if (!supportsSymbolicLinks()) return
+        val store = newStore()
+        store.write("target.txt", "original".encodeToByteArray())
+        store.writeSymbolicLink("link", "target.txt")
+
+        assertFails { store.write("link", "replacement".encodeToByteArray()) }
+        assertEquals("target.txt", store.readSymbolicLink("link"))
+        assertContentEquals("original".encodeToByteArray(), store.read("target.txt"))
+    }
+
+    @Test
+    fun writeSymbolicLinkReplacesRegularFiles() {
+        if (!supportsSymbolicLinks()) return
+        val store = newStore()
+        store.write("path", "old".encodeToByteArray())
+        store.writeSymbolicLink("path", "../elsewhere")
+        assertTrue(store.isSymbolicLink("path"))
+        assertEquals("../elsewhere", store.readSymbolicLink("path"))
     }
 
     @Test

@@ -1,0 +1,151 @@
+package org.kgit.core.worktree
+
+import org.kgit.core.ObjectType
+import org.kgit.core.fs.MemoryFileStore
+import org.kgit.core.index.DirCacheEntry
+import org.kgit.core.objects.FileMode
+import org.kgit.core.objects.GitObjectCodec
+import kotlin.test.Test
+import kotlin.test.assertContentEquals
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
+
+class WorkingTreeTest {
+    private class Fixture {
+        val workTree = MemoryFileStore()
+        val ignore = IgnoreRules(MemoryFileStore(), workTree)
+        val tree = WorkingTree(workTree, ignore)
+
+        init {
+            workTree.write(".gitignore", "*.log\nignored-dir/\n".encodeToByteArray())
+            workTree.write("src/main.kt", "fun main() {}\n".encodeToByteArray())
+            workTree.write("bin/run", "#!/bin/sh\n".encodeToByteArray(), executable = true)
+            workTree.write("ignored.log", "ignored\n".encodeToByteArray())
+            workTree.write("ignored-dir/file.txt", "ignored\n".encodeToByteArray())
+            workTree.write("nested/.gitignore", "*.tmp\n".encodeToByteArray())
+            workTree.write("nested/keep.txt", "keep\n".encodeToByteArray())
+            workTree.write("nested/drop.tmp", "drop\n".encodeToByteArray())
+            workTree.write(".git/HEAD", "ref: refs/heads/main\n".encodeToByteArray())
+            workTree.write(".git/hooks/pre-commit", "hook\n".encodeToByteArray())
+            workTree.writeSymbolicLink("link.txt", "src/main.kt")
+            workTree.mkdirs("empty")
+        }
+    }
+
+    @Test
+    fun walkSkipsGitIgnoredAndEmptyDirectoriesAndReportsModes() {
+        val f = Fixture()
+        val files = f.tree.walk().associateBy { it.path }
+
+        assertEquals(
+            listOf(".gitignore", "bin/run", "link.txt", "nested/.gitignore", "nested/keep.txt", "src/main.kt"),
+            files.keys.sorted()
+        )
+        assertEquals(FileMode.EXECUTABLE_FILE, files.getValue("bin/run").mode)
+        assertEquals(FileMode.REGULAR_FILE, files.getValue("src/main.kt").mode)
+        assertEquals(FileMode.SYMLINK, files.getValue("link.txt").mode)
+        assertEquals("src/main.kt".encodeToByteArray().size.toLong(), files.getValue("link.txt").size)
+        assertTrue(files.keys.none { it.startsWith(".git/") })
+        assertFalse(".git" in files)
+        assertFalse("empty" in files)
+        assertFalse("ignored.log" in files)
+        assertFalse("ignored-dir/file.txt" in files)
+        assertFalse("nested/drop.tmp" in files)
+    }
+
+    @Test
+    fun pathspecsSelectFilesAndDirectoryPrefixes() {
+        val f = Fixture()
+        assertEquals(listOf("src/main.kt"), f.tree.walk(listOf("src")).map { it.path })
+        assertEquals(listOf("bin/run"), f.tree.walk(listOf("bin/run")).map { it.path })
+        assertEquals(emptyList(), f.tree.walk(listOf("missing")))
+        assertEquals(
+            listOf("nested/.gitignore", "nested/keep.txt"),
+            f.tree.walk(listOf("nested")).map { it.path }
+        )
+        assertEquals(f.tree.walk(), f.tree.walk(listOf(".")))
+        assertEquals(emptyList(), f.tree.walk(listOf("empty")))
+    }
+
+    @Test
+    fun invalidPathspecsAreRejected() {
+        val f = Fixture()
+        assertFailsWith<IllegalArgumentException> { f.tree.walk(listOf("../outside")) }
+        assertFailsWith<IllegalArgumentException> { f.tree.walk(listOf("/absolute")) }
+    }
+
+    @Test
+    fun includeIgnoredIsUsedByForce() {
+        val f = Fixture()
+        val files = f.tree.walk(includeIgnored = true).map { it.path }
+        assertTrue("ignored.log" in files)
+        assertTrue("ignored-dir/file.txt" in files)
+        assertTrue("nested/drop.tmp" in files)
+        assertTrue(files.none { it.startsWith(".git/") })
+    }
+
+    @Test
+    fun readContentReturnsBlobBytesOrLinkTarget() {
+        val f = Fixture()
+        val files = f.tree.walk().associateBy { it.path }
+        assertContentEquals(
+            "fun main() {}\n".encodeToByteArray(),
+            f.tree.readContent(files.getValue("src/main.kt"))
+        )
+        assertContentEquals(
+            "src/main.kt".encodeToByteArray(),
+            f.tree.readContent(files.getValue("link.txt"))
+        )
+        assertTrue(f.tree.exists(files.getValue("link.txt")))
+    }
+
+    @Test
+    fun isUpToDateHashesContentRatherThanTrustingMtime() {
+        val f = Fixture()
+        val file = f.tree.walk(listOf("src/main.kt")).single()
+        val content = f.tree.readContent(file)
+        val objectId = GitObjectCodec.hashObject(ObjectType.BLOB, content)
+        val entry = DirCacheEntry(
+            path = "src/main.kt",
+            objectId = objectId,
+            mode = FileMode.REGULAR_FILE
+        ).withStat(file.lastModifiedMillis, file.size)
+        assertTrue(f.tree.isUpToDate(entry))
+
+        // Same length, same in-memory mtime; only a content hash can notice.
+        val changed = "fun nope() {}\n".encodeToByteArray()
+        assertEquals(content.size, changed.size)
+        f.workTree.write("src/main.kt", changed)
+        f.workTree.setLastModified("src/main.kt", file.lastModifiedMillis)
+        assertFalse(f.tree.isUpToDate(entry))
+        assertFalse(f.tree.contentEquals(entry))
+
+        f.workTree.write("src/main.kt", content)
+        assertTrue(f.tree.isUpToDate(entry))
+        assertTrue(f.tree.contentEquals(entry))
+    }
+
+    @Test
+    fun isUpToDateDetectsModeTypeAndTargetChanges() {
+        val f = Fixture()
+        val run = f.tree.walk(listOf("bin/run")).single()
+        val runId = GitObjectCodec.hashObject(ObjectType.BLOB, f.tree.readContent(run))
+        val executable = DirCacheEntry("bin/run", runId, FileMode.EXECUTABLE_FILE)
+            .withStat(run.lastModifiedMillis, run.size)
+        assertTrue(f.tree.isUpToDate(executable))
+        assertFalse(f.tree.isUpToDate(executable.withMode(FileMode.REGULAR_FILE)))
+
+        val link = f.tree.walk(listOf("link.txt")).single()
+        val linkId = GitObjectCodec.hashObject(ObjectType.BLOB, f.tree.readContent(link))
+        val linkEntry = DirCacheEntry("link.txt", linkId, FileMode.SYMLINK)
+            .withStat(link.lastModifiedMillis, link.size)
+        assertTrue(f.tree.isUpToDate(linkEntry))
+        f.workTree.writeSymbolicLink("link.txt", "bin/run")
+        assertFalse(f.tree.isUpToDate(linkEntry))
+
+        f.workTree.delete("bin/run")
+        assertFalse(f.tree.isUpToDate(executable))
+    }
+}

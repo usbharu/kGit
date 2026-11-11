@@ -24,6 +24,11 @@ class MemoryFileStore(private var clock: () -> Long = { 0L }) : FileStore {
 
     private class DirectoryNode(override var lastModified: Long) : Node
 
+    private class SymlinkNode(
+        var target: String,
+        override var lastModified: Long
+    ) : Node
+
     /** Canonical relative path to node. `""` is the root directory. */
     private val nodes = linkedMapOf<String, Node>()
 
@@ -53,8 +58,7 @@ class MemoryFileStore(private var clock: () -> Long = { 0L }) : FileStore {
         node.lastModified = time
     }
 
-    /** Returns whether [path] was last written with the executable flag. */
-    fun isExecutable(path: String): Boolean {
+    override fun isExecutable(path: String): Boolean {
         val key = canonical(path)
         return (nodes[key] as? FileNode)?.executable ?: false
     }
@@ -65,9 +69,30 @@ class MemoryFileStore(private var clock: () -> Long = { 0L }) : FileStore {
 
     override fun isFile(path: String): Boolean = nodes[canonical(path)] is FileNode
 
-    override fun read(path: String): ByteArray {
+    override fun isSymbolicLink(path: String): Boolean = nodes[canonical(path)] is SymlinkNode
+
+    override fun readSymbolicLink(path: String): String {
         val key = canonical(path)
         val node = nodes[key] ?: throw NoSuchFileException(key)
+        if (node !is SymlinkNode) throw IllegalArgumentException("not a symbolic link: $key")
+        return node.target
+    }
+
+    override fun writeSymbolicLink(path: String, target: String) {
+        val key = canonical(path)
+        require(key.isNotEmpty()) { "cannot create a symbolic link at the store root" }
+        val parent = FileStorePaths.parent(key)
+        ensureDirectory(parent)
+        if (nodes[key] is DirectoryNode) {
+            throw IllegalArgumentException("cannot replace directory with symbolic link: $key")
+        }
+        nodes[key] = SymlinkNode(target, now())
+        touch(parent)
+    }
+
+    override fun read(path: String): ByteArray {
+        val key = canonical(path)
+        val node = resolveForRead(key, path)
         if (node !is FileNode) throw IllegalArgumentException("not a file: $key")
         return node.data.copyOf()
     }
@@ -75,7 +100,7 @@ class MemoryFileStore(private var clock: () -> Long = { 0L }) : FileStore {
     override fun readLimited(path: String, maxBytes: Long): ByteArray {
         require(maxBytes >= 0) { "maxBytes must not be negative: $maxBytes" }
         val key = canonical(path)
-        val node = nodes[key] ?: throw NoSuchFileException(key)
+        val node = resolveForRead(key, path)
         if (node !is FileNode) throw IllegalArgumentException("not a file: $key")
         val size = node.data.size.toLong()
         if (size > maxBytes) throw FileTooLargeException(key, size, maxBytes)
@@ -90,6 +115,9 @@ class MemoryFileStore(private var clock: () -> Long = { 0L }) : FileStore {
 
         val existing = nodes[key]
         if (existing is DirectoryNode) throw IllegalArgumentException("cannot write to directory: $key")
+        if (existing is SymlinkNode) {
+            throw IllegalArgumentException("refusing to write through symbolic link: $key")
+        }
         nodes[key] = FileNode(data.copyOf(), now(), executable)
         touch(parent)
     }
@@ -132,8 +160,13 @@ class MemoryFileStore(private var clock: () -> Long = { 0L }) : FileStore {
                 FileInfo(
                     name = remainder,
                     isDirectory = child is DirectoryNode,
-                    size = if (child is FileNode) child.data.size.toLong() else 0L,
-                    lastModified = child.lastModified
+                    size = when (child) {
+                        is FileNode -> child.data.size.toLong()
+                        is SymlinkNode -> child.target.encodeToByteArray().size.toLong()
+                        is DirectoryNode -> 0L
+                    },
+                    lastModified = child.lastModified,
+                    isSymbolicLink = child is SymlinkNode
                 )
             )
         }
@@ -183,9 +216,9 @@ class MemoryFileStore(private var clock: () -> Long = { 0L }) : FileStore {
         val target = nodes[targetKey]
         if (target != null) {
             when {
-                source is FileNode && target is DirectoryNode ->
+                source !is DirectoryNode && target is DirectoryNode ->
                     throw IllegalArgumentException("cannot replace directory with file: $targetKey")
-                source is DirectoryNode && target is FileNode ->
+                source is DirectoryNode && target !is DirectoryNode ->
                     throw IllegalArgumentException("cannot replace file with directory: $targetKey")
                 source is DirectoryNode && target is DirectoryNode && hasChildren(targetKey) ->
                     throw IllegalArgumentException("cannot replace non-empty directory: $targetKey")
@@ -225,6 +258,7 @@ class MemoryFileStore(private var clock: () -> Long = { 0L }) : FileStore {
         val key = canonical(path)
         return when (val node = nodes[key] ?: throw NoSuchFileException(key)) {
             is FileNode -> node.data.size.toLong()
+            is SymlinkNode -> node.target.encodeToByteArray().size.toLong()
             is DirectoryNode -> 0L
         }
     }
@@ -237,8 +271,50 @@ class MemoryFileStore(private var clock: () -> Long = { 0L }) : FileStore {
     override fun setExecutable(path: String, executable: Boolean) {
         val key = canonical(path)
         val node = nodes[key] ?: throw NoSuchFileException(key)
-        if (node !is FileNode) throw IllegalArgumentException("not a file: $key")
+        if (node !is FileNode) throw IllegalArgumentException("not a regular file: $key")
         node.executable = executable
+    }
+
+    /**
+     * Follows in-store symbolic links for reads, mirroring the NIO store's
+     * "reads may follow links that stay inside the root" behavior. Cycles and
+     * escaping targets are rejected.
+     */
+    private fun resolveForRead(key: String, displayPath: String): Node {
+        var current = key
+        var hops = 0
+        while (true) {
+            val node = nodes[current] ?: throw NoSuchFileException(displayPath)
+            if (node !is SymlinkNode) return node
+            if (hops++ >= MAX_SYMLINK_HOPS) {
+                throw IllegalArgumentException("too many symbolic links: $displayPath")
+            }
+            current = resolveLinkTarget(current, node.target, displayPath)
+        }
+    }
+
+    private fun resolveLinkTarget(linkKey: String, target: String, displayPath: String): String {
+        val stack = if (target.startsWith("/") || target.startsWith("\\")) {
+            mutableListOf()
+        } else {
+            val parent = FileStorePaths.parent(linkKey)
+            if (parent.isEmpty()) mutableListOf() else parent.split('/').toMutableList()
+        }
+        for (component in target.replace('\\', '/').split('/')) {
+            when (component) {
+                "", "." -> Unit
+                ".." -> {
+                    if (stack.isEmpty()) {
+                        throw IllegalArgumentException(
+                            "symbolic link escapes the store root: $displayPath"
+                        )
+                    }
+                    stack.removeAt(stack.lastIndex)
+                }
+                else -> stack.add(component)
+            }
+        }
+        return stack.joinToString("/")
     }
 
     private fun canonical(path: String): String = FileStorePaths.normalize(path)
@@ -253,7 +329,8 @@ class MemoryFileStore(private var clock: () -> Long = { 0L }) : FileStore {
             when (val node = nodes[current]) {
                 null -> nodes[current] = DirectoryNode(now())
                 is DirectoryNode -> Unit
-                is FileNode -> throw IllegalArgumentException("not a directory: $current")
+                is FileNode, is SymlinkNode ->
+                    throw IllegalArgumentException("not a directory: $current")
             }
         }
         nodes[path]?.lastModified = now()
@@ -266,5 +343,9 @@ class MemoryFileStore(private var clock: () -> Long = { 0L }) : FileStore {
 
     private fun touch(path: String) {
         (nodes[path] as? DirectoryNode)?.lastModified = now()
+    }
+
+    private companion object {
+        const val MAX_SYMLINK_HOPS = 40
     }
 }

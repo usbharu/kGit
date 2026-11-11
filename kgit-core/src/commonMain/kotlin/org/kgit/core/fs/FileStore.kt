@@ -5,17 +5,24 @@ import org.kgit.core.errors.FileTooLargeException
 /**
  * Metadata for one direct child of a directory in a [FileStore].
  *
+ * Symbolic links are never reported as directories: [isDirectory] is `false`
+ * and [isSymbolicLink] is `true` even when the link target is a directory.
+ * Directory listings and tree walks therefore never traverse links.
+ *
  * @property name the child's file name (not a path).
- * @property isDirectory whether the entry is a directory. Symbolic links are
- * reported according to their target where the platform supports links.
- * @property size size in bytes for files, `0` for directories.
+ * @property isDirectory whether the entry is a real directory (links are not
+ * followed).
+ * @property size size in bytes for files and the length of the target path for
+ * symbolic links, `0` for directories.
  * @property lastModified last modification time in milliseconds since the epoch.
+ * @property isSymbolicLink whether the entry itself is a symbolic link.
  */
 data class FileInfo(
     val name: String,
     val isDirectory: Boolean,
     val size: Long,
-    val lastModified: Long
+    val lastModified: Long,
+    val isSymbolicLink: Boolean = false
 )
 
 /**
@@ -37,6 +44,40 @@ interface FileStore {
 
     /** Returns true when [path] is a regular file. Missing paths return false. */
     fun isFile(path: String): Boolean
+
+    /**
+     * Returns true when [path] itself is a symbolic link, without following it.
+     * Missing paths return false.
+     */
+    fun isSymbolicLink(path: String): Boolean
+
+    /**
+     * Returns the target stored in the symbolic link at [path] as text.
+     *
+     * The target is returned exactly as stored (relative or absolute); it is not
+     * resolved. The target is decoded as UTF-8 because Git stores link targets as
+     * raw path bytes.
+     *
+     * @throws org.kgit.core.errors.NoSuchFileException if [path] does not exist.
+     * @throws IllegalArgumentException if [path] is not a symbolic link.
+     */
+    fun readSymbolicLink(path: String): String
+
+    /**
+     * Creates or replaces a symbolic link at [path] whose stored target is
+     * [target]. Parent directories are created as needed. The target path is not
+     * resolved or validated against the store root: it is repository content.
+     *
+     * @throws UnsupportedOperationException when the platform cannot create
+     * symbolic links.
+     */
+    fun writeSymbolicLink(path: String, target: String)
+
+    /**
+     * Returns true when [path] is a regular file with at least one executable
+     * permission bit. Symbolic links and directories return false.
+     */
+    fun isExecutable(path: String): Boolean
 
     /**
      * Reads the complete contents of [path].
