@@ -74,7 +74,17 @@ class RepositoryNotFoundException(val start: String?) :
  * Thrown when a ref update cannot be applied, for example because the expected
  * old value does not match or because the ref is symbolic.
  */
-class RefUpdateException(message: String) : RuntimeException(message)
+open class RefUpdateException(message: String, cause: Throwable? = null) :
+    RuntimeException(message, cause)
+
+/**
+ * Thrown when a ref changed since an operation captured its expected value.
+ *
+ * This is a [RefUpdateException] so existing callers still fail the operation,
+ * while transactional callers can translate it into a concurrent-modification
+ * error.
+ */
+class RefExpectedValueException(message: String) : RefUpdateException(message)
 
 /**
  * Thrown when an abbreviated object id matches more than one object.

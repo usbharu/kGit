@@ -7,9 +7,10 @@ DirCache / RevWalk / Diff / Pack) を参考にしていますが、実装は Git
 実際の挙動をもとにした独自実装です。jGit / Eclipse のソースコードはコピーして
 いません。
 
-> 開発版 0.1.0。ロードマップは [docs/ROADMAP.md](docs/ROADMAP.md)、設計は
-> [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)、git との互換性の詳細は
-> [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) を参照してください。
+> 開発版 0.1.0。バージョンは `org.kgit.VERSION` (Gradle project version と一致) です。ロードマップは
+> [docs/ROADMAP.md](docs/ROADMAP.md)、設計は
+> [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)、git との互換性と破壊的操作の
+> crash window は [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) を参照してください。
 
 ## 主な機能
 
@@ -28,6 +29,22 @@ DirCache / RevWalk / Diff / Pack) を参考にしていますが、実装は Git
   `merge --abort`、`--no-commit`
 - **保守**: `gc`、`count-objects`、`verify-pack`
 - **clone**: ローカルファイルシステムのパスからの clone (通常 / bare)
+
+## 破壊的操作の安全性
+
+checkout / reset / merge は、HEAD または branch の ref ロックと reflog ロックを
+作業ツリー更新より先に取得し、期待する旧値を検証します。ロック競合や並行変更は
+index / 作業ツリーを変更する前に失敗します。ref の公開に失敗した場合は、作業ツリーと
+index を操作前の HEAD tree へ強制復元し、復元にも失敗した場合は成功を報告しません。
+conflict / `--no-commit` merge は `ORIG_HEAD` などの merge state を conflict の
+作業ツリー公開より先に確定します。
+
+`gc --prune=now` は操作中の merge state も到達可能性の根に含め、削除直前に refs /
+HEAD / index / reflogs / state をロックして再検証します。並行変更を検出した場合は
+削除を skip して警告します。
+
+プロセス強制終了時など、複数ファイルの公開境界をまたぐ crash window は残ります。
+詳細と既知の制限は [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) を参照してください。
 
 ## 対応コマンド
 
@@ -221,8 +238,9 @@ kGit は Git のオブジェクト形式・ref 形式・index 形式・pack 形�
 観測可能な挙動をもとに書かれた独自実装です。jGit は層構造の参考にしているだけで、
 ソースコードのコピーはありません。
 
-本リポジトリには LICENSE ファイルがありません。ライセンスは未定 (TBD) です。
-開発版 0.1.0 として公開しています。
+本リポジトリには LICENSE ファイルがありません。ライセンスは未定 (TBD) であり、
+第三者向けにリリースする前のリリース判断事項です。開発版 0.1.0 として公開しています。
+バージョン文字列は Gradle の project version と `org.kgit.VERSION` で一致させています。
 
 ## ドキュメント
 

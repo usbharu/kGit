@@ -10,8 +10,8 @@ import org.kgit.core.objects.Tag
 import org.kgit.core.objects.Tree
 
 /**
- * Computes the set of objects reachable from refs, `HEAD`, the index, and
- * reflogs.
+ * Computes the set of objects reachable from refs, `HEAD`, the index, reflogs,
+ * and in-progress operation state files (`MERGE_HEAD`, `ORIG_HEAD`, etc.).
  *
  * The walk follows Git's object graph:
  *
@@ -108,7 +108,28 @@ class Reachability(
         addHeadRoot(roots)
         addIndexRoots(roots)
         addReflogRoots(roots)
+        addOperationStateRoots(roots)
         return collect(roots)
+    }
+
+    /**
+     * Adds ids recorded by in-progress or recovery operations. These files are
+     * not refs, but deleting their objects would make `merge --abort`,
+     * cherry-pick, revert or rebase recovery impossible.
+     */
+    private fun addOperationStateRoots(roots: MutableSet<ObjectId>) {
+        for (path in OPERATION_STATE_FILES) {
+            if (!repository.gitDir.isFile(path)) continue
+            val text = try {
+                repository.gitDir.read(path).decodeToString(throwOnInvalidSequence = false)
+            } catch (_: NoSuchFileException) {
+                continue
+            }
+            for (token in text.split(' ', '\t', '\r', '\n')) {
+                if (token.length != ObjectId.HEX_CHARS) continue
+                ObjectId.fromHexOrNull(token)?.let { roots.add(it) }
+            }
+        }
     }
 
     private fun addRefRoots(roots: MutableSet<ObjectId>) {
@@ -160,6 +181,8 @@ class Reachability(
                 continue
             }
             if (entry.isSymbolicLink) continue
+            // An in-flight reflog transaction's lock is not published content.
+            if (entry.name.endsWith(".lock")) continue
             val text = try {
                 gitDir.read(path).decodeToString(throwOnInvalidSequence = false)
             } catch (_: NoSuchFileException) {
@@ -182,6 +205,15 @@ class Reachability(
     companion object {
         private const val LOG_DIRECTORY = "logs"
         private const val DEFAULT_MAX_OBJECTS = 10_000_000
+
+        /** Files whose object ids keep an in-progress operation recoverable. */
+        val OPERATION_STATE_FILES: List<String> = listOf(
+            "MERGE_HEAD",
+            "ORIG_HEAD",
+            "CHERRY_PICK_HEAD",
+            "REVERT_HEAD",
+            "REBASE_HEAD"
+        )
 
         /**
          * Convenience form of [Reachability.collect] that creates a walker with

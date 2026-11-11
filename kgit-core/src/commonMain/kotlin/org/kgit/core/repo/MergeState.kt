@@ -1,6 +1,7 @@
 package org.kgit.core.repo
 
 import org.kgit.core.ObjectId
+import org.kgit.core.errors.RefUpdateException
 import org.kgit.core.fs.FileStore
 
 /**
@@ -68,6 +69,145 @@ class MergeState(private val gitDir: FileStore) {
         }
     }
 
+    /**
+     * Starts a transaction that snapshots the merge state, serializes merge-state
+     * writers with `MERGE_HEAD.lock`, and can restore the previous files if the
+     * operation fails after they were changed.
+     */
+    fun beginTransaction(): MergeStateTransaction {
+        if (!gitDir.createNew(MERGE_STATE_LOCK, ByteArray(0))) {
+            throw RefUpdateException(
+                "cannot lock merge state: $MERGE_STATE_LOCK already exists"
+            )
+        }
+        val previous = LinkedHashMap<String, ByteArray?>()
+        try {
+            for (path in SNAPSHOT_PATHS) {
+                previous[path] = if (gitDir.isFile(path)) gitDir.read(path) else null
+            }
+        } catch (failure: Throwable) {
+            try {
+                if (gitDir.isFile(MERGE_STATE_LOCK)) gitDir.delete(MERGE_STATE_LOCK)
+            } catch (_: Throwable) {
+                // Preserve the snapshot failure.
+            }
+            throw failure
+        }
+        return MergeStateTransaction(previous)
+    }
+
+    /**
+     * A locked merge-state snapshot. Content is written before worktree/index
+     * publication and restored by [abort] when a later step fails.
+     */
+    inner class MergeStateTransaction internal constructor(
+        private val previous: Map<String, ByteArray?>
+    ) {
+        private var finished = false
+
+        /** Writes `ORIG_HEAD`; a failure restores the previous state. */
+        fun writeOrigHead(id: ObjectId) {
+            writeOrRestore { gitDir.write(ORIG_HEAD, (id.name() + "\n").encodeToByteArray()) }
+        }
+
+        /**
+         * Writes the complete conflict/`--no-commit` state. `MERGE_HEAD` is
+         * written last, so a visible merge marker always has its `ORIG_HEAD`.
+         */
+        fun writeMergeState(
+            origHead: ObjectId,
+            mergeHead: ObjectId,
+            message: ByteArray,
+            mergeMode: ByteArray = ByteArray(0)
+        ) {
+            writeOrRestore {
+                gitDir.write(ORIG_HEAD, (origHead.name() + "\n").encodeToByteArray())
+                gitDir.write(MERGE_MSG, ensureTrailingNewline(message))
+                gitDir.write(MERGE_MODE, mergeMode)
+                gitDir.write(MERGE_HEAD, (mergeHead.name() + "\n").encodeToByteArray())
+            }
+        }
+
+        /** Removes the merge markers; `ORIG_HEAD` is intentionally preserved. */
+        fun clearMergeFiles() {
+            writeOrRestore {
+                for (path in MERGE_FILES) {
+                    if (gitDir.isFile(path)) gitDir.delete(path)
+                }
+            }
+        }
+
+        /** Releases the merge-state lock; the files now describe the operation. */
+        fun commit(): List<String> {
+            if (finished) return emptyList()
+            finished = true
+            return releaseLock()
+        }
+
+        /** Restores every state file to the snapshot and releases the lock. */
+        fun abort(): List<String> {
+            if (finished) return emptyList()
+            finished = true
+            val errors = ArrayList(restorePrevious())
+            errors.addAll(releaseLock())
+            return errors
+        }
+
+        private fun writeOrRestore(block: () -> Unit) {
+            try {
+                block()
+            } catch (failure: Throwable) {
+                val errors = restorePrevious()
+                throw RefUpdateException(
+                    buildString {
+                        append("unable to write merge state")
+                        failure.message?.let { append(": ").append(it) }
+                        if (errors.isNotEmpty()) {
+                            append("; merge-state rollback also failed: ")
+                            append(errors.joinToString("; "))
+                        }
+                    },
+                    failure
+                )
+            }
+        }
+
+        private fun restorePrevious(): List<String> {
+            val errors = ArrayList<String>()
+            for ((path, data) in previous) {
+                try {
+                    if (data == null) {
+                        if (gitDir.isFile(path)) gitDir.delete(path)
+                    } else {
+                        gitDir.write(path, data)
+                    }
+                } catch (exception: Throwable) {
+                    errors.add(
+                        "$path: " +
+                            (exception.message
+                                ?: exception::class.simpleName
+                                ?: "unknown error")
+                    )
+                }
+            }
+            return errors
+        }
+
+        private fun releaseLock(): List<String> {
+            return try {
+                if (gitDir.isFile(MERGE_STATE_LOCK)) gitDir.delete(MERGE_STATE_LOCK)
+                emptyList()
+            } catch (exception: Throwable) {
+                listOf(
+                    "$MERGE_STATE_LOCK: " +
+                        (exception.message
+                            ?: exception::class.simpleName
+                            ?: "unknown error")
+                )
+            }
+        }
+    }
+
     private fun ensureTrailingNewline(message: ByteArray): ByteArray {
         if (message.isEmpty()) return "\n".encodeToByteArray()
         if (message[message.size - 1] == '\n'.code.toByte()) return message.copyOf()
@@ -82,7 +222,9 @@ class MergeState(private val gitDir: FileStore) {
         const val MERGE_MSG = "MERGE_MSG"
         const val MERGE_MODE = "MERGE_MODE"
         const val ORIG_HEAD = "ORIG_HEAD"
+        const val MERGE_STATE_LOCK = "MERGE_HEAD.lock"
 
         val MERGE_FILES = listOf(MERGE_HEAD, MERGE_MSG, MERGE_MODE)
+        val SNAPSHOT_PATHS = listOf(ORIG_HEAD, MERGE_HEAD, MERGE_MSG, MERGE_MODE)
     }
 }

@@ -2,8 +2,49 @@ package org.kgit.core.repo
 
 import org.kgit.core.ObjectId
 import org.kgit.core.errors.NoSuchFileException
+import org.kgit.core.errors.RefExpectedValueException
 import org.kgit.core.errors.RefUpdateException
 import org.kgit.core.fs.FileStore
+import org.kgit.core.objects.PersonIdent
+
+/** One requested change in a [RefDatabase.beginTransaction]. */
+sealed class RefChange {
+    /** The full ref name (`HEAD`, `refs/heads/main`, ...). */
+    abstract val name: String
+
+    /** Publishes [newId] as a direct object id. */
+    data class Direct(
+        override val name: String,
+        val newId: ObjectId,
+        val expectedOld: ObjectId? = null
+    ) : RefChange()
+
+    /** Publishes `ref: <target>` (used for symbolic `HEAD` changes). */
+    data class Symbolic(
+        override val name: String,
+        val target: String,
+        val expectedCurrent: Ref? = null
+    ) : RefChange()
+
+    /**
+     * Locks [name] and verifies [expected] without publishing anything. The lock
+     * is held until the transaction is published or aborted, so a checkout can
+     * protect the branch it is about to check out.
+     */
+    data class Expect(
+        override val name: String,
+        val expected: Ref?
+    ) : RefChange()
+}
+
+/** One reflog line staged before a ref transaction may mutate the worktree. */
+data class ReflogEntry(
+    val refName: String,
+    val oldId: ObjectId,
+    val newId: ObjectId,
+    val ident: PersonIdent,
+    val message: String
+)
 
 /**
  * Reads and updates refs stored in a Git directory.
@@ -139,6 +180,180 @@ class RefDatabase(private val gitDir: FileStore) {
             expectedOld = null,
             allowSymbolicOverwrite = true
         )
+    }
+
+    /**
+     * Prepares and locks a set of ref changes so a caller can update the index
+     * and working tree first and publish the refs only after those updates
+     * succeed.
+     *
+     * All locks are taken and every expected value is verified before this
+     * method returns, before the caller can touch the worktree. Reflog locks are
+     * opened at the same time and their bytes are staged with
+     * [ReflogWriter.ReflogTransaction.prepare], so a disk-full failure cannot
+     * advance a ref without its reflog.
+     *
+     * @param checkHead lock `HEAD` even when [changes] does not modify it.
+     * @param expectedHead exact `HEAD` content to require when [checkHead].
+     * @param checkHeadId additionally require `HEAD` to resolve to this id
+     * (`null` means unborn).
+     */
+    fun beginTransaction(
+        changes: List<RefChange>,
+        reflogEntries: List<ReflogEntry> = emptyList(),
+        checkHead: Boolean = false,
+        expectedHead: Ref? = null,
+        expectedHeadId: ObjectId? = null,
+        checkHeadId: Boolean = false
+    ): RefTransaction {
+        val duplicate = changes.groupBy { it.name }.entries.firstOrNull { it.value.size > 1 }
+        if (duplicate != null) {
+            throw RefUpdateException("duplicate ref change: ${duplicate.key}")
+        }
+
+        val lockNames = LinkedHashSet<String>()
+        if (checkHead || changes.any { it.name == "HEAD" }) lockNames.add("HEAD")
+        changes.map { it.name }
+            .filter { it != "HEAD" }
+            .sorted()
+            .forEach { lockNames.add(it) }
+
+        val acquiredLocks = ArrayList<String>()
+        val reflogs = ArrayList<Pair<String, ReflogWriter.ReflogTransaction>>()
+        try {
+            for (name in lockNames) {
+                if (!isStorageRefName(name)) {
+                    throw RefUpdateException("invalid ref name: $name")
+                }
+                val lock = "$name.lock"
+                acquireLock(lock)
+                acquiredLocks.add(lock)
+            }
+
+            if (checkHead) {
+                val current = readCurrent("HEAD")
+                if (!sameRefValue(current, expectedHead)) {
+                    throw RefExpectedValueException(
+                        "HEAD changed while preparing the ref transaction " +
+                            "(expected ${describeRef(expectedHead)}, found ${describeRef(current)})"
+                    )
+                }
+                if (checkHeadId) {
+                    val currentId = resolve("HEAD")
+                    if (currentId != expectedHeadId) {
+                        throw RefExpectedValueException(
+                            "HEAD changed while preparing the ref transaction " +
+                                "(expected ${expectedHeadId?.name() ?: "unborn"}, " +
+                                "found ${currentId?.name() ?: "unborn"})"
+                        )
+                    }
+                }
+            }
+
+            val entries = ArrayList<LockedChange>()
+            for (change in changes) {
+                val current = readCurrent(change.name)
+                val content = when (change) {
+                    is RefChange.Direct -> {
+                        if (change.name != "HEAD" &&
+                            (!change.name.startsWith("refs/") || !isValidRefName(change.name))
+                        ) {
+                            throw RefUpdateException("invalid ref name: ${change.name}")
+                        }
+                        checkExpectedOld(change.name, current, change.expectedOld)
+                        (change.newId.name() + "\n").encodeToByteArray()
+                    }
+                    is RefChange.Symbolic -> {
+                        if (!isStorageRefName(change.name)) {
+                            throw RefUpdateException("invalid ref name: ${change.name}")
+                        }
+                        if (!change.target.startsWith("refs/") ||
+                            !isValidRefName(change.target)
+                        ) {
+                            throw RefUpdateException(
+                                "invalid symbolic ref target: ${change.target}"
+                            )
+                        }
+                        if (change.name == change.target) {
+                            throw RefUpdateException(
+                                "symbolic ref ${change.name} cannot point to itself"
+                            )
+                        }
+                        if (change.expectedCurrent != null &&
+                            !sameRefValue(current, change.expectedCurrent)
+                        ) {
+                            throw RefExpectedValueException(
+                                "ref ${change.name} changed while preparing the ref " +
+                                    "transaction (expected ${describeRef(change.expectedCurrent)}, " +
+                                    "found ${describeRef(current)})"
+                            )
+                        }
+                        ("ref: ${change.target}\n").encodeToByteArray()
+                    }
+                    is RefChange.Expect -> {
+                        if (!isStorageRefName(change.name)) {
+                            throw RefUpdateException("invalid ref name: ${change.name}")
+                        }
+                        if (!sameRefValue(current, change.expected)) {
+                            throw RefExpectedValueException(
+                                "ref ${change.name} changed while preparing the ref " +
+                                    "transaction (expected ${describeRef(change.expected)}, " +
+                                    "found ${describeRef(current)})"
+                            )
+                        }
+                        null
+                    }
+                }
+                entries.add(
+                    LockedChange(
+                        change = change,
+                        lockPath = "${change.name}.lock",
+                        previous = current,
+                        content = content
+                    )
+                )
+            }
+
+            // Stage every lock's content before the caller mutates the worktree.
+            for (entry in entries) {
+                val content = entry.content ?: continue
+                gitDir.write(entry.lockPath, content)
+            }
+
+            val grouped = reflogEntries.groupBy { it.refName }
+            val reflogOrder = grouped.keys.sortedWith(
+                compareBy<String> { if (it == "HEAD") "" else it }
+            )
+            for (name in reflogOrder) {
+                if (name != "HEAD" && !name.startsWith("refs/")) {
+                    throw RefUpdateException("invalid reflog ref name: $name")
+                }
+                val transaction = ReflogWriter(gitDir).open(name)
+                reflogs.add(name to transaction)
+                for (entry in grouped.getValue(name)) {
+                    transaction.append(
+                        entry.oldId,
+                        entry.newId,
+                        entry.ident,
+                        entry.message
+                    )
+                }
+                transaction.prepare()
+            }
+
+            val cleanupLocks = ArrayList<String>()
+            for (entry in entries) {
+                if (entry.change is RefChange.Expect) cleanupLocks.add(entry.lockPath)
+            }
+            if (checkHead && changes.none { it.name == "HEAD" }) {
+                cleanupLocks.add("HEAD.lock")
+            }
+            return RefTransaction(entries, cleanupLocks, reflogs)
+        } catch (failure: Throwable) {
+            for ((_, transaction) in reflogs.asReversed()) transaction.abort()
+            for (lock in acquiredLocks.asReversed()) removeOwnLock(lock)
+            throw failure
+        }
     }
 
     /**
@@ -401,14 +616,173 @@ class RefDatabase(private val gitDir: FileStore) {
         val current = (existing as? DirectRef)?.objectId
         if (expectedOld == ObjectId.ZERO) {
             if (current != null) {
-                throw RefUpdateException(
+                throw RefExpectedValueException(
                     "ref $name already exists at ${current.name()}, expected it to be absent"
                 )
             }
         } else if (current != expectedOld) {
-            throw RefUpdateException(
+            throw RefExpectedValueException(
                 "ref $name is at ${current?.name() ?: "missing"}, expected ${expectedOld.name()}"
             )
+        }
+    }
+
+    private fun sameRefValue(left: Ref?, right: Ref?): Boolean = when {
+        left is DirectRef && right is DirectRef -> left.objectId == right.objectId
+        left is SymbolicRef && right is SymbolicRef -> left.target == right.target
+        else -> left == null && right == null
+    }
+
+    private fun describeRef(ref: Ref?): String = when (ref) {
+        is DirectRef -> ref.objectId.name()
+        is SymbolicRef -> "ref: ${ref.target}"
+        null -> "missing"
+    }
+
+    internal class LockedChange(
+        val change: RefChange,
+        val lockPath: String,
+        val previous: Ref?,
+        val content: ByteArray?
+    )
+
+    /**
+     * Holds ref and reflog locks acquired by [beginTransaction] until the caller
+     * publishes or aborts the prepared update.
+     */
+    inner class RefTransaction internal constructor(
+        private val entries: List<LockedChange>,
+        private val cleanupLocks: List<String>,
+        private val reflogs: List<Pair<String, ReflogWriter.ReflogTransaction>>
+    ) {
+        private var finished = false
+
+        /**
+         * Publishes every prepared ref change, then commits the staged reflogs.
+         *
+         * A ref that has already been moved is best-effort restored if a later
+         * move fails. Reflog commit failures after all refs were published are
+         * returned as warnings: the ref move is the point of no return.
+         */
+        fun publish(): List<String> {
+            check(!finished) { "ref transaction is already finished" }
+            val warnings = ArrayList<String>()
+            val movable = entries
+                .filter { it.change !is RefChange.Expect }
+                .sortedBy { if (it.change.name == "HEAD") 1 else 0 }
+            val published = ArrayList<LockedChange>()
+            try {
+                for (entry in movable) {
+                    gitDir.move(entry.lockPath, entry.change.name)
+                    published.add(entry)
+                }
+            } catch (failure: Throwable) {
+                // The failing move may have completed before throwing. Treat an
+                // absent lock as published so it is included in recovery.
+                for (entry in movable) {
+                    if (entry !in published && !gitDir.isFile(entry.lockPath)) {
+                        published.add(entry)
+                    }
+                }
+                val recoveryErrors = ArrayList<String>()
+                for (entry in published.asReversed()) {
+                    recoveryErrors.addAll(revertPublished(entry))
+                }
+                for (entry in entries) {
+                    if (entry !in published) {
+                        try {
+                            if (gitDir.isFile(entry.lockPath)) gitDir.delete(entry.lockPath)
+                        } catch (_: Throwable) {
+                            // Preserve the publication failure.
+                        }
+                    }
+                }
+                releaseCleanupLocks()
+                abortReflogs()
+                finished = true
+                throw RefUpdateException(
+                    buildString {
+                        append("unable to publish ref update")
+                        failure.message?.let { append(": ").append(it) }
+                        if (recoveryErrors.isNotEmpty()) {
+                            append("; ref rollback also failed: ")
+                            append(recoveryErrors.joinToString("; "))
+                        }
+                    },
+                    failure
+                )
+            }
+
+            for ((name, transaction) in reflogs) {
+                try {
+                    transaction.commit()
+                } catch (exception: Throwable) {
+                    transaction.abort()
+                    warnings.add(
+                        "unable to update reflog for $name: " +
+                            (exception.message
+                                ?: exception::class.simpleName
+                                ?: "unknown error")
+                    )
+                }
+            }
+            // Keep the HEAD lock through reflog publication so a ref reader
+            // cannot observe a moved HEAD paired with an old reflog.
+            releaseCleanupLocks()
+            finished = true
+            return warnings
+        }
+
+        /** Releases every lock without changing a ref or reflog. */
+        fun abort() {
+            if (finished) return
+            finished = true
+            for (entry in entries) {
+                try {
+                    if (gitDir.isFile(entry.lockPath)) gitDir.delete(entry.lockPath)
+                } catch (_: Throwable) {
+                    // Best effort; the caller's failure is more important.
+                }
+            }
+            releaseCleanupLocks()
+            abortReflogs()
+        }
+
+        private fun revertPublished(entry: LockedChange): List<String> {
+            val name = entry.change.name
+            return try {
+                val previous = entry.previous
+                val current = readCurrent(name)
+                when (previous) {
+                    null -> {
+                        if (current != null) {
+                            val expected = (current as? DirectRef)?.objectId
+                            delete(name, expected)
+                        }
+                    }
+                    is DirectRef -> {
+                        val expected = (current as? DirectRef)?.objectId
+                        writeDirect(name, previous.objectId, expected)
+                    }
+                    is SymbolicRef -> {
+                        link(name, previous.target)
+                    }
+                }
+                emptyList()
+            } catch (exception: Throwable) {
+                listOf(
+                    "$name: " +
+                        (exception.message ?: exception::class.simpleName ?: "unknown error")
+                )
+            }
+        }
+
+        private fun releaseCleanupLocks() {
+            for (lock in cleanupLocks) removeOwnLock(lock)
+        }
+
+        private fun abortReflogs() {
+            for ((_, transaction) in reflogs) transaction.abort()
         }
     }
 

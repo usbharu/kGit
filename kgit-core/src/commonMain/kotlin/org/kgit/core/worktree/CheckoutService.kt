@@ -5,9 +5,13 @@ import org.kgit.core.ObjectType
 import org.kgit.core.objects.Commit
 import org.kgit.core.objects.PersonIdent
 import org.kgit.core.repo.BranchAlreadyExistsException
+import org.kgit.core.repo.DirectRef
 import org.kgit.core.repo.HeadUpdater
-import org.kgit.core.repo.ReflogWriter
+import org.kgit.core.repo.Ref
+import org.kgit.core.repo.RefChange
+import org.kgit.core.repo.ReflogEntry
 import org.kgit.core.repo.Repository
+import org.kgit.core.repo.SymbolicRef
 import org.kgit.core.revwalk.RevisionParser
 
 /** Result of a branch or detached-HEAD checkout. */
@@ -92,50 +96,73 @@ class CheckoutService(private val repository: Repository) {
         val warnings = ArrayList<String>()
         var update = WorktreeUpdateResult(0, 0)
         val headUpdater = HeadUpdater(repository)
-        if (targetCommit != null && (!alreadyOn || force)) {
-            // Verify before the first worktree mutation: a concurrent HEAD move
-            // must fail without touching files prepared for the old branch.
-            headUpdater.verify(state)
-            update = WorktreeUpdater(repository).updateToTree(
-                commitTree(targetCommit),
-                WorktreeUpdatePolicy(force = force)
-            )
-            warnings.addAll(update.warnings)
-        }
+        val previousHeadTree = state.headId?.let { commitTree(it) }
 
+        // Prepare every ref, reflog and lock before the first worktree write. A
+        // pre-existing lock or concurrent HEAD/branch change therefore fails
+        // without changing the index or working tree.
+        val changes = ArrayList<RefChange>()
+        val reflogs = ArrayList<ReflogEntry>()
         if (create && targetCommit != null) {
-            if (branchOldId == null) {
-                refs.update(branchRef, targetCommit, ObjectId.ZERO)
-                appendReflog(
+            changes.add(
+                RefChange.Direct(branchRef, targetCommit, branchOldId ?: ObjectId.ZERO)
+            )
+            reflogs.add(
+                ReflogEntry(
                     branchRef,
-                    ObjectId.ZERO,
+                    branchOldId ?: ObjectId.ZERO,
                     targetCommit,
                     ident,
-                    "branch: Created from $startDisplay",
-                    warnings
+                    if (branchOldId == null) {
+                        "branch: Created from $startDisplay"
+                    } else {
+                        "branch: Reset to $startDisplay"
+                    }
                 )
-            } else {
-                refs.update(branchRef, targetCommit, branchOldId)
-                appendReflog(
-                    branchRef,
-                    branchOldId,
-                    targetCommit,
-                    ident,
-                    "branch: Reset to $startDisplay",
-                    warnings
-                )
+            )
+        } else if (branchOldId != null) {
+            changes.add(RefChange.Expect(branchRef, DirectRef(branchRef, branchOldId)))
+        }
+        currentBranchExpectation(state)?.let { (name, expected) ->
+            if (changes.none { it.name == name }) {
+                changes.add(RefChange.Expect(name, expected))
             }
         }
-
-        headUpdater.linkCurrent(branchRef, state, checkHeadId = false)
+        changes.add(RefChange.Symbolic("HEAD", branchRef, expectedCurrent = state.ref))
         if (targetCommit != null) {
-            appendReflog(
-                "HEAD",
-                state.headId ?: ObjectId.ZERO,
-                targetCommit,
-                ident,
-                "checkout: moving from ${oldDisplay(state)} to $branchName",
-                warnings
+            reflogs.add(
+                ReflogEntry(
+                    "HEAD",
+                    state.headId ?: ObjectId.ZERO,
+                    targetCommit,
+                    ident,
+                    "checkout: moving from ${oldDisplay(state)} to $branchName"
+                )
+            )
+        }
+
+        val transaction = headUpdater.beginTransaction(changes, reflogs, state)
+        try {
+            if (targetCommit != null && (!alreadyOn || force)) {
+                update = WorktreeUpdater(repository).updateToTree(
+                    commitTree(targetCommit),
+                    WorktreeUpdatePolicy(force = force)
+                )
+                warnings.addAll(update.warnings)
+            }
+        } catch (failure: Throwable) {
+            transaction.abort()
+            throw failure
+        }
+
+        try {
+            warnings.addAll(transaction.publish())
+        } catch (failure: Throwable) {
+            transaction.abort()
+            throw rollbackCheckout(
+                failure,
+                previousHeadTree,
+                "checkout failed after updating the working tree"
             )
         }
 
@@ -169,34 +196,60 @@ class CheckoutService(private val repository: Repository) {
     ): CheckoutResult {
         val target = parser.peelToCommit(commit, commit.name())
         val state = repoState()
-        val alreadyDetachedAtTarget = state.ref is org.kgit.core.repo.DirectRef &&
+        val alreadyDetachedAtTarget = state.ref is DirectRef &&
             state.headId == target
         val warnings = ArrayList<String>()
         var update = WorktreeUpdateResult(0, 0)
         val headUpdater = HeadUpdater(repository)
-        if (!alreadyDetachedAtTarget || force) {
-            headUpdater.verify(state)
-            update = WorktreeUpdater(repository).updateToTree(
-                commitTree(target),
-                WorktreeUpdatePolicy(force = force)
-            )
-            warnings.addAll(update.warnings)
-        }
-        headUpdater.verify(state)
+        val previousHeadTree = state.headId?.let { commitTree(it) }
         val expectedOld = when (val ref = state.ref) {
-            is org.kgit.core.repo.DirectRef -> ref.objectId
+            is DirectRef -> ref.objectId
             null -> ObjectId.ZERO
-            is org.kgit.core.repo.SymbolicRef -> null
+            is SymbolicRef -> null
         }
-        refs.writeDirect("HEAD", target, expectedOld)
-        appendReflog(
-            "HEAD",
-            state.headId ?: ObjectId.ZERO,
-            target,
-            ident,
-            "checkout: moving from ${oldDisplay(state)} to ${displayArg ?: target.name()}",
-            warnings
+        val changes = ArrayList<RefChange>()
+        changes.add(RefChange.Direct("HEAD", target, expectedOld))
+        currentBranchExpectation(state)?.let { (name, expected) ->
+            if (changes.none { it.name == name }) {
+                changes.add(RefChange.Expect(name, expected))
+            }
+        }
+        val transaction = headUpdater.beginTransaction(
+            changes = changes,
+            reflogEntries = listOf(
+                ReflogEntry(
+                    "HEAD",
+                    state.headId ?: ObjectId.ZERO,
+                    target,
+                    ident,
+                    "checkout: moving from ${oldDisplay(state)} to " +
+                        (displayArg ?: target.name())
+                )
+            ),
+            expected = state
         )
+        try {
+            if (!alreadyDetachedAtTarget || force) {
+                update = WorktreeUpdater(repository).updateToTree(
+                    commitTree(target),
+                    WorktreeUpdatePolicy(force = force)
+                )
+                warnings.addAll(update.warnings)
+            }
+        } catch (failure: Throwable) {
+            transaction.abort()
+            throw failure
+        }
+        try {
+            warnings.addAll(transaction.publish())
+        } catch (failure: Throwable) {
+            transaction.abort()
+            throw rollbackCheckout(
+                failure,
+                previousHeadTree,
+                "detached checkout failed after updating the working tree"
+            )
+        }
         val raw = objects.readRaw(target)
         val parsed = Commit.parse(raw.data)
         val subject = org.kgit.core.repo.CommitMessage.subject(parsed.message)
@@ -236,21 +289,52 @@ class CheckoutService(private val repository: Repository) {
     private fun oldDisplay(state: HeadUpdater.State): String =
         state.branchName ?: state.headId?.name() ?: "HEAD"
 
-    private fun appendReflog(
-        refName: String,
-        oldId: ObjectId,
-        newId: ObjectId,
-        ident: PersonIdent,
-        message: String,
-        warnings: MutableList<String>
-    ) {
-        try {
-            ReflogWriter(repository.gitDir).append(refName, oldId, newId, ident, message)
-        } catch (exception: Throwable) {
-            warnings.add(
-                "unable to update reflog for $refName: " +
-                    (exception.message ?: exception::class.simpleName ?: "unknown error")
+    /**
+     * Locks the branch HEAD currently points at for the whole checkout. This
+     * keeps the reflog's expected-old value stable and makes a concurrent move
+     * of the current branch fail before the worktree changes.
+     */
+    private fun currentBranchExpectation(
+        state: HeadUpdater.State
+    ): Pair<String, Ref?>? {
+        val ref = state.ref as? SymbolicRef ?: return null
+        val expected = state.headId?.let { DirectRef(ref.target, it) }
+        return ref.target to expected
+    }
+
+    /**
+     * Restores the index and working tree to [previousTree] after a ref
+     * publication failure. Returns the failure unchanged when rollback succeeds,
+     * or a combined error that never claims the checkout succeeded.
+     */
+    private fun rollbackCheckout(
+        failure: Throwable,
+        previousTree: ObjectId?,
+        context: String
+    ): Throwable {
+        val tree = previousTree ?: TreeBuilder.EMPTY_TREE_ID
+        return try {
+            WorktreeUpdater(repository).updateToTree(
+                tree,
+                WorktreeUpdatePolicy(force = true)
             )
+            failure
+        } catch (rollbackFailure: Throwable) {
+            val combined = WorktreeUpdateException(
+                buildString {
+                    append(context)
+                    failure.message?.let { append(": ").append(it) }
+                    append("; restoring the previous HEAD tree also failed: ")
+                    append(
+                        rollbackFailure.message
+                            ?: rollbackFailure::class.simpleName
+                            ?: "unknown error"
+                    )
+                },
+                failure
+            )
+            combined.addSuppressed(rollbackFailure)
+            combined
         }
     }
 

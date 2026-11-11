@@ -22,6 +22,7 @@ import org.kgit.core.worktree.WorktreeFiles
 import org.kgit.core.worktree.WorktreePathValidator
 import org.kgit.core.worktree.WorktreeTransactions
 import org.kgit.core.worktree.WorktreeUpdateException
+import org.kgit.core.worktree.WorktreeUpdatePolicy
 import org.kgit.core.worktree.WorktreeUpdater
 
 /** Overall outcome of [MergeService.merge]. */
@@ -205,6 +206,7 @@ class MergeService(private val repository: Repository) {
                 previousHead,
                 targetCommitId,
                 targetCommit.tree,
+                headCommit.tree,
                 targetName,
                 committer,
                 headSnapshot
@@ -260,37 +262,54 @@ class MergeService(private val repository: Repository) {
         if (conflicts.isNotEmpty()) {
             preflightWrites(outcomes, ourItems)
             val messageBytes = normalizeMergeMessage(message, targetCommitId)
-            headUpdater.verify(headSnapshot)
-            // The conflict index and worktree are published under index.lock.
-            // MERGE_HEAD is written only afterwards, so a lock conflict cannot
-            // leave a merge recorded without its conflict state.
-            repository.indexFile.updateTransaction { currentIndex, publish ->
-                val plan = prepareConflictPlan(outcomes, ourItems)
-                val snapshots = WorktreeTransactions.capture(workTree, plan.mutationRoots)
-                try {
-                    val newIndex = applyConflictPlan(plan, currentIndex)
-                    publish(newIndex)
-                } catch (failure: Throwable) {
-                    val rollbackErrors = WorktreeTransactions.rollback(
-                        workTree,
-                        snapshots,
-                        plan.mutationRoots
-                    )
-                    throw WorktreeUpdateException(
-                        buildString {
-                            append("unable to write the conflict state")
-                            failure.message?.let { append(": ").append(it) }
-                            if (rollbackErrors.isNotEmpty()) {
-                                append("; rollback also failed: ")
-                                append(rollbackErrors.joinToString("; "))
-                            }
-                        },
-                        failure
-                    )
-                }
+            val guard = headUpdater.beginGuard(headSnapshot)
+            val stateTransaction = try {
+                state.beginTransaction()
+            } catch (failure: Throwable) {
+                guard.abort()
+                throw failure
             }
-            state.writeOrigHead(previousHead)
-            state.writeMergeFiles(targetCommitId, messageBytes)
+            try {
+                // The state files are written before any conflict entry reaches
+                // the index or working tree. A failure at any point restores the
+                // pre-merge state and leaves no half-recorded merge.
+                repository.indexFile.updateTransaction { currentIndex, publish ->
+                    stateTransaction.writeMergeState(
+                        previousHead,
+                        targetCommitId,
+                        messageBytes
+                    )
+                    val plan = prepareConflictPlan(outcomes, ourItems)
+                    val snapshots = WorktreeTransactions.capture(workTree, plan.mutationRoots)
+                    try {
+                        val newIndex = applyConflictPlan(plan, currentIndex)
+                        publish(newIndex)
+                    } catch (failure: Throwable) {
+                        val rollbackErrors = WorktreeTransactions.rollback(
+                            workTree,
+                            snapshots,
+                            plan.mutationRoots
+                        )
+                        throw WorktreeUpdateException(
+                            buildString {
+                                append("unable to write the conflict state")
+                                failure.message?.let { append(": ").append(it) }
+                                if (rollbackErrors.isNotEmpty()) {
+                                    append("; rollback also failed: ")
+                                    append(rollbackErrors.joinToString("; "))
+                                }
+                            },
+                            failure
+                        )
+                    }
+                }
+                guard.publish()
+                warnings.addAll(stateTransaction.commit())
+            } catch (failure: Throwable) {
+                guard.abort()
+                val stateErrors = stateTransaction.abort()
+                throw mergeFailure("unable to publish the conflict state", failure, stateErrors)
+            }
             return MergeResult(
                 status = MergeStatus.CONFLICT,
                 target = targetCommitId,
@@ -320,11 +339,31 @@ class MergeService(private val repository: Repository) {
         val parents = listOf(previousHead, targetCommitId)
 
         if (!commit) {
-            val update = updateWorktree(mergedTree, headSnapshot)
-            warnings.addAll(update)
-            // State is published only after the worktree and index are durable.
-            state.writeOrigHead(previousHead)
-            state.writeMergeFiles(targetCommitId, messageBytes)
+            val guard = headUpdater.beginGuard(headSnapshot)
+            val stateTransaction = try {
+                state.beginTransaction()
+            } catch (failure: Throwable) {
+                guard.abort()
+                throw failure
+            }
+            try {
+                // Publish the complete merge state before the worktree/index.
+                // WorktreeUpdater rolls its own changes back on failure; abort
+                // then removes the state files so no un-abortable merge remains.
+                stateTransaction.writeMergeState(
+                    previousHead,
+                    targetCommitId,
+                    messageBytes
+                )
+                val update = updateWorktree(mergedTree, headSnapshot)
+                warnings.addAll(update)
+                guard.publish()
+                warnings.addAll(stateTransaction.commit())
+            } catch (failure: Throwable) {
+                guard.abort()
+                val stateErrors = stateTransaction.abort()
+                throw mergeFailure("unable to publish the --no-commit merge", failure, stateErrors)
+            }
             return MergeResult(
                 status = MergeStatus.MERGED,
                 target = targetCommitId,
@@ -350,21 +389,42 @@ class MergeService(private val repository: Repository) {
             committer = committer,
             messageBytes = messageBytes
         )
-        val update = updateWorktree(mergedTree, headSnapshot)
-        warnings.addAll(update)
-        warnings.addAll(
-            headUpdater.moveCurrent(
-                mergeCommit,
-                committer,
-                "merge $targetName: Merge made by the 'ort' strategy.",
-                expected = headSnapshot
-            )
+        val transaction = headUpdater.beginMoveCurrent(
+            mergeCommit,
+            committer,
+            "merge $targetName: Merge made by the 'ort' strategy.",
+            expected = headSnapshot
         )
-        // The ref move above is the non-transactional boundary: the worktree and
-        // index are already at the merge result. ORIG_HEAD is recorded after the
-        // successful move, matching Git's observable state.
-        state.writeOrigHead(previousHead)
-        state.clearMergeFiles()
+        val stateTransaction = try {
+            state.beginTransaction()
+        } catch (failure: Throwable) {
+            transaction.abort()
+            throw failure
+        }
+        var worktreeUpdated = false
+        try {
+            stateTransaction.writeOrigHead(previousHead)
+            stateTransaction.clearMergeFiles()
+            val update = updateWorktree(mergedTree, headSnapshot)
+            worktreeUpdated = true
+            warnings.addAll(update)
+            warnings.addAll(transaction.publish())
+            warnings.addAll(stateTransaction.commit())
+        } catch (failure: Throwable) {
+            transaction.abort()
+            val stateErrors = stateTransaction.abort()
+            val rollbackFailure = if (worktreeUpdated) {
+                rollbackMergeWorktree(headCommit.tree)
+            } else {
+                null
+            }
+            throw mergeFailure(
+                "merge failed after preparing its result",
+                failure,
+                stateErrors,
+                rollbackFailure
+            )
+        }
         return MergeResult(
             status = MergeStatus.MERGED,
             target = targetCommitId,
@@ -464,71 +524,90 @@ class MergeService(private val repository: Repository) {
             }
         }
 
-        headUpdater.verify(headSnapshot)
-        val newIndex = IndexBuilder.fromTree(objects, origCommit.tree)
-        repository.indexFile.updateTransaction { _, publish ->
-            val snapshots = WorktreeTransactions.capture(workTree, mutationRoots)
-            try {
-                // Delete deepest paths first, then restore every involved path
-                // from ORIG_HEAD. Unrelated worktree files are never touched.
-                for (key in ordered.reversed()) {
-                    if (key in writes) continue
-                    if (workTree.exists(key.path)) {
-                        if (!WorktreeFiles.deletePath(workTree, key.path) &&
-                            workTree.isDirectory(key.path)
-                        ) {
-                            throw IllegalStateException(
-                                "error: cannot remove '${key.path}': directory is not empty"
-                            )
-                        }
-                    }
-                }
-                for (key in ordered) {
-                    val item = writes[key] ?: continue
-                    if (item.mode.isGitlink) continue
-                    if (workTree.isDirectory(item.path)) {
-                        if (workTree.list(item.path).isNotEmpty()) {
-                            throw IllegalStateException(
-                                "error: Updating '${item.path}' would lose untracked files in it"
-                            )
-                        }
-                        workTree.delete(item.path)
-                    }
-                    WorktreeFiles.writeFile(
-                        workTree,
-                        item.path,
-                        item.mode,
-                        writeData.getValue(key)
-                    )
-                }
-                publish(newIndex)
-            } catch (failure: Throwable) {
-                val rollbackErrors = WorktreeTransactions.rollback(
-                    workTree,
-                    snapshots,
-                    mutationRoots
-                )
-                throw WorktreeUpdateException(
-                    buildString {
-                        append("unable to abort the merge")
-                        failure.message?.let { append(": ").append(it) }
-                        if (rollbackErrors.isNotEmpty()) {
-                            append("; rollback also failed: ")
-                            append(rollbackErrors.joinToString("; "))
-                        }
-                    },
-                    failure
-                )
-            }
-        }
-
-        val warnings = headUpdater.moveCurrent(
+        val transaction = headUpdater.beginMoveCurrent(
             orig,
             ident,
             "reset: moving to HEAD",
             expected = headSnapshot
         )
-        state.clearMergeFiles()
+        val stateTransaction = try {
+            state.beginTransaction()
+        } catch (failure: Throwable) {
+            transaction.abort()
+            throw failure
+        }
+        val warnings = ArrayList<String>()
+        try {
+            stateTransaction.clearMergeFiles()
+            val newIndex = IndexBuilder.fromTree(objects, origCommit.tree)
+            repository.indexFile.updateTransaction { _, publish ->
+                val snapshots = WorktreeTransactions.capture(workTree, mutationRoots)
+                try {
+                    // Delete deepest paths first, then restore every involved path
+                    // from ORIG_HEAD. Unrelated worktree files are never touched.
+                    for (key in ordered.reversed()) {
+                        if (key in writes) continue
+                        if (workTree.exists(key.path)) {
+                            if (!WorktreeFiles.deletePath(workTree, key.path) &&
+                                workTree.isDirectory(key.path)
+                            ) {
+                                throw IllegalStateException(
+                                    "error: cannot remove '${key.path}': directory is not empty"
+                                )
+                            }
+                        }
+                    }
+                    for (key in ordered) {
+                        val item = writes[key] ?: continue
+                        if (item.mode.isGitlink) continue
+                        if (workTree.isDirectory(item.path)) {
+                            if (workTree.list(item.path).isNotEmpty()) {
+                                throw IllegalStateException(
+                                    "error: Updating '${item.path}' would lose untracked files in it"
+                                )
+                            }
+                            workTree.delete(item.path)
+                        }
+                        WorktreeFiles.writeFile(
+                            workTree,
+                            item.path,
+                            item.mode,
+                            writeData.getValue(key)
+                        )
+                    }
+                    publish(newIndex)
+                } catch (failure: Throwable) {
+                    val rollbackErrors = WorktreeTransactions.rollback(
+                        workTree,
+                        snapshots,
+                        mutationRoots
+                    )
+                    throw WorktreeUpdateException(
+                        buildString {
+                            append("unable to abort the merge")
+                            failure.message?.let { append(": ").append(it) }
+                            if (rollbackErrors.isNotEmpty()) {
+                                append("; rollback also failed: ")
+                                append(rollbackErrors.joinToString("; "))
+                            }
+                        },
+                        failure
+                    )
+                }
+            }
+            warnings.addAll(transaction.publish())
+            warnings.addAll(stateTransaction.commit())
+        } catch (failure: Throwable) {
+            transaction.abort()
+            val stateErrors = stateTransaction.abort()
+            val rollbackFailure = rollbackMergeWorktree(origCommit.tree)
+            throw mergeFailure(
+                "unable to abort the merge",
+                failure,
+                stateErrors,
+                rollbackFailure
+            )
+        }
         return MergeAbortResult(
             restoredHead = orig,
             previousHead = currentHead,
@@ -540,22 +619,47 @@ class MergeService(private val repository: Repository) {
         previousHead: ObjectId,
         targetCommitId: ObjectId,
         targetTree: ObjectId,
+        previousTree: ObjectId,
         targetName: String,
         committer: PersonIdent,
         headSnapshot: HeadUpdater.State
     ): MergeResult {
         val warnings = ArrayList<String>()
-        warnings.addAll(updateWorktree(targetTree, headSnapshot))
-        warnings.addAll(
-            HeadUpdater(repository).moveCurrent(
-                targetCommitId,
-                committer,
-                "merge $targetName: Fast-forward",
-                expected = headSnapshot
-            )
+        val transaction = HeadUpdater(repository).beginMoveCurrent(
+            targetCommitId,
+            committer,
+            "merge $targetName: Fast-forward",
+            expected = headSnapshot
         )
-        state.writeOrigHead(previousHead)
-        state.clearMergeFiles()
+        val stateTransaction = try {
+            state.beginTransaction()
+        } catch (failure: Throwable) {
+            transaction.abort()
+            throw failure
+        }
+        var worktreeUpdated = false
+        try {
+            stateTransaction.writeOrigHead(previousHead)
+            stateTransaction.clearMergeFiles()
+            warnings.addAll(updateWorktree(targetTree, headSnapshot))
+            worktreeUpdated = true
+            warnings.addAll(transaction.publish())
+            warnings.addAll(stateTransaction.commit())
+        } catch (failure: Throwable) {
+            transaction.abort()
+            val stateErrors = stateTransaction.abort()
+            val rollbackFailure = if (worktreeUpdated) {
+                rollbackMergeWorktree(previousTree)
+            } else {
+                null
+            }
+            throw mergeFailure(
+                "fast-forward merge failed after preparing its result",
+                failure,
+                stateErrors,
+                rollbackFailure
+            )
+        }
         return MergeResult(
             status = MergeStatus.FAST_FORWARD,
             target = targetCommitId,
@@ -567,6 +671,53 @@ class MergeService(private val repository: Repository) {
             conflicts = emptyList(),
             warnings = warnings
         )
+    }
+
+    /** Restores a merge's pre-operation tree/index, returning the failure if any. */
+    private fun rollbackMergeWorktree(tree: ObjectId): Throwable? {
+        return try {
+            WorktreeUpdater(repository).updateToTree(
+                tree,
+                WorktreeUpdatePolicy(force = true)
+            )
+            null
+        } catch (failure: Throwable) {
+            failure
+        }
+    }
+
+    /**
+     * Combines the original merge failure with merge-state and worktree rollback
+     * failures. The caller never receives a success result when recovery failed.
+     */
+    private fun mergeFailure(
+        context: String,
+        failure: Throwable,
+        stateErrors: List<String>,
+        rollbackFailure: Throwable? = null
+    ): Throwable {
+        if (stateErrors.isEmpty() && rollbackFailure == null) return failure
+        val combined = WorktreeUpdateException(
+            buildString {
+                append(context)
+                failure.message?.let { append(": ").append(it) }
+                if (rollbackFailure != null) {
+                    append("; worktree/index rollback also failed: ")
+                    append(
+                        rollbackFailure.message
+                            ?: rollbackFailure::class.simpleName
+                            ?: "unknown error"
+                    )
+                }
+                if (stateErrors.isNotEmpty()) {
+                    append("; merge-state rollback also failed: ")
+                    append(stateErrors.joinToString("; "))
+                }
+            },
+            failure
+        )
+        rollbackFailure?.let { combined.addSuppressed(it) }
+        return combined
     }
 
     private fun updateWorktree(

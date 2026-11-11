@@ -1,5 +1,6 @@
 package org.kgit.cli
 
+import org.kgit.VERSION
 import java.nio.file.Files
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
@@ -13,7 +14,9 @@ class CliUnitTest {
         withTempDir { directory ->
             val version = runKg(directory, "--version")
             assertEquals(0, version.exitCode)
-            assertEquals("kgit version 0.1.0\n", version.stdoutText())
+            assertEquals("kgit version $VERSION\n", version.stdoutText())
+            assertEquals("0.1.0", VERSION)
+            assertEquals(VERSION, KGIT_VERSION)
             assertEquals("", version.stderr)
 
             val help = runKg(directory, "--help")

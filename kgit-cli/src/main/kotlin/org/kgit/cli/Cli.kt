@@ -1,5 +1,6 @@
 package org.kgit.cli
 
+import org.kgit.VERSION
 import org.kgit.core.ObjectId
 import org.kgit.core.ObjectType
 import org.kgit.core.diff.DiffService
@@ -88,8 +89,8 @@ import java.nio.file.Path
 import java.nio.file.StandardCopyOption
 import java.util.Comparator
 
-/** Version reported by `kgit --version`. */
-const val KGIT_VERSION: String = "0.1.0"
+/** Version reported by `kgit --version`; mirrors the common [VERSION]. */
+const val KGIT_VERSION: String = VERSION
 
 /**
  * Command-line entry point. Commands write to the supplied streams so tests can
@@ -2991,6 +2992,9 @@ object Cli {
             if (pruneNow && result.removedUnreachable > 0) {
                 out.line("Removed ${result.removedUnreachable} unreachable loose objects.")
             }
+            for (warning in result.warnings) {
+                out.line("warning: $warning")
+            }
         }
         return 0
     }
@@ -3184,19 +3188,15 @@ object Cli {
         Files.createDirectories(parent)
         if (!quiet) err.line("Cloning into '$directory'...")
 
-        // Build a new destination beside the requested path and publish it with
-        // one rename. An existing empty directory is populated in place so its
-        // identity (permissions, mount point) is preserved; its contents are
-        // cleared on failure.
-        val staging = if (destinationExisted) {
-            target
-        } else {
-            Files.createTempDirectory(
-                parent,
-                ".${target.fileName ?: "repository"}.kgit-clone-"
-            )
-        }
-        var published = destinationExisted
+        // Always build in a sibling directory and publish with one rename. For a
+        // pre-existing empty destination the rename atomically replaces the
+        // empty directory; if another process put a file there in the meantime,
+        // the rename fails and that file is preserved.
+        val staging = Files.createTempDirectory(
+            parent,
+            ".${target.fileName ?: "repository"}.kgit-clone-"
+        )
+        var published = false
         try {
             val workTreeStore = if (bare) null else NioFileStore(staging)
             val gitDirStore = if (bare) {
@@ -3204,42 +3204,36 @@ object Cli {
             } else {
                 NioFileStore(staging.resolve(".git"))
             }
-            val result = CloneService.clone(
+            CloneService.clone(
                 source = source,
                 targetGitDir = gitDirStore,
                 targetWorkTree = workTreeStore,
                 bare = bare,
                 sourceUrl = sourcePath.toString().replace('\\', '/')
             )
-            if (!destinationExisted) {
-                try {
-                    Files.move(staging, target, StandardCopyOption.ATOMIC_MOVE)
-                } catch (_: AtomicMoveNotSupportedException) {
+            val options = if (destinationExisted) {
+                arrayOf(StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+            } else {
+                arrayOf(StandardCopyOption.ATOMIC_MOVE)
+            }
+            try {
+                Files.move(staging, target, *options)
+            } catch (_: AtomicMoveNotSupportedException) {
+                if (destinationExisted) {
+                    Files.move(staging, target, StandardCopyOption.REPLACE_EXISTING)
+                } else {
                     Files.move(staging, target)
                 }
-                published = true
             }
-            val finalRepository = if (published && !destinationExisted) {
-                JvmRepository.open(target)
-            } else {
-                result.repository
-            }
+            published = true
+            val finalRepository = JvmRepository.open(target)
             attachHostFileReader(finalRepository)
             return 0
         } catch (failure: Throwable) {
-            if (destinationExisted) {
-                clearDirectory(target)
-            } else {
-                deleteRecursively(if (published) target else staging)
-            }
+            // Only ever remove the staging tree. The requested destination is
+            // either untouched or was atomically replaced on success.
+            if (!published) deleteRecursively(staging)
             throw failure
-        }
-    }
-
-    private fun clearDirectory(directory: Path) {
-        if (!Files.isDirectory(directory)) return
-        Files.list(directory).use { stream ->
-            stream.forEach { child -> deleteRecursively(child) }
         }
     }
 

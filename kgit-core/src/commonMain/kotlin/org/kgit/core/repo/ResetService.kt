@@ -7,6 +7,8 @@ import org.kgit.core.objects.PersonIdent
 import org.kgit.core.revwalk.RevisionParser
 import org.kgit.core.worktree.IndexBuilder
 import org.kgit.core.worktree.StatusService
+import org.kgit.core.worktree.TreeBuilder
+import org.kgit.core.worktree.WorktreeUpdateException
 import org.kgit.core.worktree.WorktreeUpdatePolicy
 import org.kgit.core.worktree.WorktreeUpdater
 
@@ -96,66 +98,103 @@ class ResetService(private val repository: Repository) {
             throw IllegalStateException("Cannot do a soft reset in the middle of a merge.")
         }
 
-        when (mode) {
-            ResetMode.SOFT -> {
-                updater.verify(headState)
-            }
-            ResetMode.MIXED -> {
-                // Publish the new index before moving the branch: an index lock
-                // failure must leave HEAD and its reflog untouched.
-                updater.verify(headState)
-                val index = IndexBuilder.fromTree(objects, tree)
-                repository.indexFile.update { index }
-                if (repository.workTree != null) {
-                    unstaged = StatusService(repository).compute().unstaged.map {
-                        "${it.workTreeStatus}\t${it.path}"
+        // Prepare the ref/HEAD lock and reflogs before touching the index or
+        // working tree. A concurrent HEAD/branch move or an existing lock must
+        // fail without changing either.
+        val transaction = updater.beginMoveCurrent(
+            newId = commit,
+            ident = ident,
+            message = "reset: moving to $targetArg",
+            expected = headState
+        )
+        val stateTransaction = try {
+            mergeState.beginTransaction()
+        } catch (failure: Throwable) {
+            transaction.abort()
+            throw failure
+        }
+
+        var oldIndex: org.kgit.core.index.DirCache? = null
+        var indexUpdated = false
+        var worktreeUpdated = false
+        try {
+            // ORIG_HEAD and merge cleanup are published before any destructive
+            // worktree change; abort restores the previous state if reset fails.
+            headState.headId?.let { stateTransaction.writeOrigHead(it) }
+            stateTransaction.clearMergeFiles()
+
+            when (mode) {
+                ResetMode.SOFT -> Unit
+                ResetMode.MIXED -> {
+                    oldIndex = repository.indexFile.read()
+                    val index = IndexBuilder.fromTree(objects, tree)
+                    repository.indexFile.update { index }
+                    indexUpdated = true
+                    if (repository.workTree != null) {
+                        unstaged = StatusService(repository).compute().unstaged.map {
+                            "${it.workTreeStatus}\t${it.path}"
+                        }
                     }
                 }
-                warnings.addAll(
-                    updater.moveCurrent(
-                        commit,
-                        ident,
-                        "reset: moving to $targetArg",
-                        expected = headState
+                ResetMode.HARD -> {
+                    val update = WorktreeUpdater(repository).updateToTree(
+                        tree,
+                        WorktreeUpdatePolicy(force = true)
                     )
-                )
+                    updated = update.updated
+                    removed = update.removed
+                    warnings.addAll(update.warnings)
+                    worktreeUpdated = true
+                }
             }
-            ResetMode.HARD -> {
-                updater.verify(headState)
-                val update = WorktreeUpdater(repository).updateToTree(
-                    tree,
-                    WorktreeUpdatePolicy(force = true)
-                )
-                updated = update.updated
-                removed = update.removed
-                warnings.addAll(update.warnings)
-                warnings.addAll(
-                    updater.moveCurrent(
-                        commit,
-                        ident,
-                        "reset: moving to $targetArg",
-                        expected = headState
-                    )
-                )
-            }
-        }
 
-        if (mode == ResetMode.SOFT) {
-            warnings.addAll(
-                updater.moveCurrent(
-                    commit,
-                    ident,
-                    "reset: moving to $targetArg",
-                    expected = headState
-                )
+            warnings.addAll(transaction.publish())
+            warnings.addAll(stateTransaction.commit())
+        } catch (failure: Throwable) {
+            transaction.abort()
+            val stateErrors = stateTransaction.abort()
+            val rollbackFailure = restoreAfterFailedReset(
+                mode,
+                oldIndex,
+                indexUpdated,
+                worktreeUpdated,
+                headState.headId
             )
+            if (rollbackFailure != null) {
+                val combined = WorktreeUpdateException(
+                    buildString {
+                        append("reset failed")
+                        failure.message?.let { append(": ").append(it) }
+                        append("; rollback also failed: ")
+                        append(
+                            rollbackFailure.message
+                                ?: rollbackFailure::class.simpleName
+                                ?: "unknown error"
+                        )
+                        if (stateErrors.isNotEmpty()) {
+                            append("; merge-state rollback failed: ")
+                            append(stateErrors.joinToString("; "))
+                        }
+                    },
+                    failure
+                )
+                combined.addSuppressed(rollbackFailure)
+                throw combined
+            }
+            if (stateErrors.isNotEmpty()) {
+                val combined = IllegalStateException(
+                    buildString {
+                        append("reset failed")
+                        failure.message?.let { append(": ").append(it) }
+                        append("; merge-state rollback also failed: ")
+                        append(stateErrors.joinToString("; "))
+                    },
+                    failure
+                )
+                throw combined
+            }
+            throw failure
         }
-
-        // A successful reset always records the previous HEAD and concludes any
-        // in-progress merge, so a later commit cannot inherit stale MERGE_HEAD
-        // parents. Detached HEAD resets do the same.
-        headState.headId?.let { mergeState.writeOrigHead(it) }
-        mergeState.clearMergeFiles()
 
         val message = if (mode == ResetMode.HARD) {
             val parsed = Commit.parse(raw.data)
@@ -174,6 +213,40 @@ class ResetService(private val repository: Repository) {
             warnings = warnings,
             message = message
         )
+    }
+
+    private fun restoreAfterFailedReset(
+        mode: ResetMode,
+        oldIndex: org.kgit.core.index.DirCache?,
+        indexUpdated: Boolean,
+        worktreeUpdated: Boolean,
+        previousHead: ObjectId?
+    ): Throwable? {
+        return try {
+            when {
+                mode == ResetMode.HARD && worktreeUpdated -> {
+                    val tree = previousHead?.let { previous ->
+                        val raw = objects.readRaw(previous)
+                        if (raw.type != ObjectType.COMMIT) {
+                            throw IllegalStateException(
+                                "${previous.name()} is a ${raw.type.label}, not a commit"
+                            )
+                        }
+                        Commit.parse(raw.data).tree
+                    } ?: TreeBuilder.EMPTY_TREE_ID
+                    WorktreeUpdater(repository).updateToTree(
+                        tree,
+                        WorktreeUpdatePolicy(force = true)
+                    )
+                }
+                mode == ResetMode.MIXED && indexUpdated && oldIndex != null ->
+                    repository.indexFile.update { oldIndex }
+                else -> Unit
+            }
+            null
+        } catch (failure: Throwable) {
+            failure
+        }
     }
 
     private fun abbreviate(id: ObjectId): String {

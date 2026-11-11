@@ -388,6 +388,78 @@ class CloneServiceTest {
         assertTrue(targetWork.list("").isEmpty())
     }
 
+    @Test
+    fun aConcurrentGitDestinationFileSurvivesACloneFailure() {
+        val source = repositoryWithHistory()
+        val delegateGit = MemoryFileStore()
+        val targetGit = ConcurrentWriteStore(
+            delegateGit,
+            failPath = "HEAD",
+            concurrentPath = "concurrent.txt",
+            concurrentData = "keep\n"
+        )
+        val targetWork = MemoryFileStore()
+
+        assertFailsWith<IllegalStateException> {
+            CloneService.clone(
+                source = source.fixture.repository,
+                targetGitDir = targetGit,
+                targetWorkTree = targetWork,
+                bare = false,
+                sourceUrl = "/source/repo"
+            )
+        }
+
+        assertEquals("keep\n", delegateGit.read("concurrent.txt").decodeToString())
+        assertFalse(delegateGit.exists("HEAD"))
+        assertFalse(delegateGit.exists("config"))
+        assertTrue(targetWork.list("").isEmpty())
+    }
+
+    @Test
+    fun aConcurrentWorktreeFileSurvivesACloneFailure() {
+        val source = repositoryWithHistory()
+        val targetGit = MemoryFileStore()
+        val delegateWork = MemoryFileStore()
+        val targetWork = ConcurrentWriteStore(
+            delegateWork,
+            failPath = "file.txt",
+            concurrentPath = "intruder.txt",
+            concurrentData = "keep\n"
+        )
+
+        assertFailsWith<RuntimeException> {
+            CloneService.clone(
+                source = source.fixture.repository,
+                targetGitDir = targetGit,
+                targetWorkTree = targetWork,
+                bare = false,
+                sourceUrl = "/source/repo"
+            )
+        }
+
+        assertEquals("keep\n", delegateWork.read("intruder.txt").decodeToString())
+        assertFalse(delegateWork.exists("file.txt"))
+        assertTrue(targetGit.list("").isEmpty())
+    }
+
+    private class ConcurrentWriteStore(
+        private val delegate: FileStore,
+        private val failPath: String,
+        private val concurrentPath: String,
+        private val concurrentData: String
+    ) : FileStore by delegate {
+        override fun write(path: String, data: ByteArray, executable: Boolean) {
+            if (path == failPath) {
+                // Simulate another process creating a file between the clone's
+                // emptiness check and its cleanup.
+                delegate.write(concurrentPath, concurrentData.encodeToByteArray())
+                throw IllegalStateException("injected failure at $path")
+            }
+            delegate.write(path, data, executable)
+        }
+    }
+
     private class FailingStore(
         private val delegate: FileStore,
         private val shouldFail: (String) -> Boolean

@@ -416,6 +416,36 @@ class CliStage4BInteropTest {
             assertTrue(Files.isDirectory(emptyDestination))
             val entries = Files.list(emptyDestination).use { it.toList() }
             assertTrue(entries.isEmpty(), entries.toString())
+            val emptyLeftovers = Files.list(root).use { stream ->
+                stream.filter { it.fileName.toString().contains("kgit-clone-") }.toList()
+            }
+            assertTrue(emptyLeftovers.isEmpty(), emptyLeftovers.toString())
+        }
+    }
+
+    @Test
+    fun cloneIntoAnExistingEmptyDirectoryPublishesAtomically() {
+        requireGit()
+        withTempDir { root ->
+            val source = root.resolve("source")
+            initGitRepository(source)
+            commitFile(source, contents = "one\n")
+            val destination = root.resolve("existing-empty")
+            Files.createDirectories(destination)
+
+            kgOk(root, "clone", "-q", "source", "existing-empty")
+
+            assertEquals(
+                gitOk(source, "rev-parse", "HEAD").trim(),
+                gitOk(destination, "rev-parse", "HEAD").trim()
+            )
+            assertEquals("one\n", Files.readString(destination.resolve("hello.txt")))
+            assertEquals("", gitOk(destination, "status", "--porcelain"))
+            assertEquals(0, gitRun(destination, "fsck", "--strict", "--no-dangling").exitCode)
+            val leftovers = Files.list(root).use { stream ->
+                stream.filter { it.fileName.toString().contains("kgit-clone-") }.toList()
+            }
+            assertTrue(leftovers.isEmpty(), leftovers.toString())
         }
     }
 

@@ -2,6 +2,7 @@ package org.kgit.core.repo
 
 import org.kgit.core.ObjectId
 import org.kgit.core.ObjectType
+import org.kgit.core.fs.FileStore
 import org.kgit.core.objects.PersonIdent
 import org.kgit.core.objects.Tag
 import org.kgit.core.pack.PackWriter
@@ -260,5 +261,114 @@ class GcServiceTest {
         assertEquals(0, result.looseAfter)
         assertFalse(fixture.gitStore.isDirectory("objects/pack") &&
             fixture.gitStore.list("objects/pack").any { it.name.endsWith(".pack") })
+    }
+
+    @Test
+    fun pruneNowRetainsObjectsReachableOnlyFromOperationStateFiles() {
+        for (path in Reachability.OPERATION_STATE_FILES) {
+            val fixture = WorktreeFixture()
+            val mainTree = fixture.tree(listOf(TestFile.text("main.txt", "main\n")))
+            val main = fixture.commit(mainTree, message = "main")
+            fixture.initialise(main, mainTree)
+
+            val rescueTree = fixture.tree(
+                listOf(TestFile.text("rescue.txt", "rescue\n"))
+            )
+            val rescue = fixture.commit(rescueTree, message = "rescue")
+            fixture.gitStore.write(path, "${rescue.name()}\n".encodeToByteArray())
+
+            val result = GcService(fixture.repository).gc(pruneNow = true)
+
+            assertFalse(result.pruneSkipped, "$path: ${result.warnings}")
+            assertEquals(0, result.removedUnreachable, path)
+            assertTrue(fixture.objects.has(rescue), "$path: rescue commit was pruned")
+            assertEquals(rescue, fixture.objects.readRaw(rescue).id)
+            val rescueBlob = org.kgit.core.objects.Tree.parse(
+                fixture.objects.readRaw(rescueTree).data
+            ).entries.single().id
+            assertTrue(fixture.objects.has(rescueBlob), "$path: rescue blob was pruned")
+        }
+    }
+
+    @Test
+    fun aRefChangedDuringGcSkipsPruningInsteadOfDeletingNewlyReachableObjects() {
+        val fixture = WorktreeFixture()
+        val mainTree = fixture.tree(listOf(TestFile.text("main.txt", "main\n")))
+        val main = fixture.commit(mainTree, message = "main")
+        fixture.initialise(main, mainTree)
+
+        val rescueTree = fixture.tree(
+            listOf(TestFile.text("rescue.txt", "rescue\n"))
+        )
+        val rescue = fixture.commit(rescueTree, message = "rescue")
+        var changed = false
+        val git = HookStore(
+            fixture.gitStore,
+            onWrite = { path ->
+                if (!changed &&
+                    path.startsWith("objects/pack/") &&
+                    path.endsWith(".pack")
+                ) {
+                    changed = true
+                    fixture.repository.refDatabase.update(
+                        "refs/heads/main",
+                        rescue,
+                        main
+                    )
+                }
+            }
+        )
+        val repository = Repository.open(git, fixture.workTree)
+
+        val result = GcService(repository).gc(pruneNow = true)
+
+        assertTrue(changed)
+        assertTrue(result.pruneSkipped)
+        assertEquals(0, result.removedUnreachable)
+        assertTrue(
+            result.warnings.any { it.contains("changed during gc") },
+            result.warnings.toString()
+        )
+        assertTrue(fixture.objects.has(rescue))
+        assertEquals(rescue, fixture.objects.readRaw(rescue).id)
+        assertTrue(fixture.gitStore.isFile(ObjectStorageScan.loosePath(rescueTree)))
+        assertTrue(fixture.gitStore.isFile(ObjectStorageScan.loosePath(rescue)))
+    }
+
+    @Test
+    fun pruneNowRefusesToRunWhenARepositoryLockIsHeld() {
+        val fixture = WorktreeFixture()
+        val tree = fixture.tree(listOf(TestFile.text("main.txt", "main\n")))
+        val main = fixture.commit(tree, message = "main")
+        fixture.initialise(main, tree)
+        val unreachable = fixture.objects.insert(
+            ObjectType.BLOB,
+            "orphan\n".encodeToByteArray()
+        )
+        assertTrue(fixture.gitStore.createNew("index.lock", ByteArray(0)))
+
+        try {
+            val result = GcService(fixture.repository).gc(pruneNow = true)
+
+            assertTrue(result.pruneSkipped)
+            assertEquals(0, result.removedUnreachable)
+            assertTrue(
+                result.warnings.any { it.contains("locks are held") },
+                result.warnings.toString()
+            )
+            assertTrue(fixture.gitStore.isFile(ObjectStorageScan.loosePath(unreachable)))
+        } finally {
+            fixture.gitStore.delete("index.lock")
+        }
+    }
+
+    private class HookStore(
+        private val delegate: FileStore,
+        private val onWrite: (String) -> Unit
+    ) : FileStore by delegate {
+        override fun write(path: String, data: ByteArray, executable: Boolean) {
+            delegate.write(path, data, executable)
+            onWrite(path)
+        }
     }
 }

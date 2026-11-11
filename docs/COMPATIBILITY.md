@@ -29,13 +29,13 @@
 | `diff` | 対応 | はい | 代表ケースで unified diff が一致。`--cached` / `--stat` / `--name-only` |
 | `show` | 対応 | はい | commit と差分。`--stat` / `--name-only` / `--format` |
 | `status` | 対応 | はい | porcelain v1 / short / long。`-z`、`-b`、untracked mode |
-| `checkout` | 対応 | はい | branch / commit / path / `--detach` / `-b` / `-B` |
-| `switch` | 対応 | はい | `-c` / `-C` / `--detach` |
+| `checkout` | 部分対応 | はい | branch / commit / path / `--detach` / `-b` / `-B`。ref 公開は作業ツリー更新後。プロセス crash の境界は後述 |
+| `switch` | 部分対応 | はい | `-c` / `-C` / `--detach`。checkout と同じ公開順序 |
 | `branch` | 対応 | はい | 一覧、作成、削除、`-d` / `-D`、`-a` / `-v` |
-| `reset` | 対応 | はい | `--soft` / `--mixed` / `--hard` |
-| `merge` | 部分対応 | はい (単一 merge base) | ff / 3-way / conflict / `--abort` / `--no-commit`。制限は後述 |
+| `reset` | 部分対応 | はい | `--soft` / `--mixed` / `--hard`。ref 公開失敗時は index / 作業ツリーを復元。crash 境界は後述 |
+| `merge` | 部分対応 | はい (単一 merge base) | ff / 3-way / conflict / `--abort` / `--no-commit`。公開順序は後述 |
 | `tag` | 対応 | はい | lightweight / annotated、一覧、削除、`-f` |
-| `gc` | 部分対応 | はい | `git verify-pack` / `git fsck` が受理。非 delta、古い pack は削除しない |
+| `gc` | 部分対応 | はい | `git verify-pack` / `git fsck` が受理。非 delta、古い pack は削除しない。`--prune=now` は安全確認付き |
 | `count-objects` | 対応 | はい | `-v` / `-H`。loose `size` は割り当てブロックではなく論理サイズ |
 | `verify-pack` | 部分対応 | はい | delta chain の depth / base は一致。`size` 列は delta entry で差分あり |
 | `clone` | 部分対応 | はい (ローカル) | ローカルパスのみ。通常 / bare、ref 配置と worktree を git と比較 |
@@ -72,7 +72,7 @@
 | `status --porcelain` | 対応 | はい | add / commit / checkout / merge 後の clean 判定を比較 |
 | `.gitignore` / `core.excludesFile` | 対応 | はい | 相対・絶対・`~/` を解決。`~user` は未対応 |
 | 実行ビット / symlink | 対応 | はい (POSIX) | Windows の filemode 完全互換は未検証 |
-| checkout / reset の作業ツリー更新 | 対応 | はい | 失敗時の rollback と衝突検査を含む |
+| checkout / reset の作業ツリー更新 | 部分対応 | はい | 失敗時の rollback と衝突検査を含む。ref 公開後の crash は復旧しない |
 | リビジョン構文 | 対応 | はい | `^`、`~n`、`^{}`、`^{commit}`、`^{tree}`、`A..B`、`A...B`、`^A` |
 | index の `:path` 構文 | 未対応 | 対象外 | `commit:path` / `tree:path` は対応 |
 | unified diff | 対応 | はい | 代表ケースで `git diff` と一致。`-U<n>`、`--no-color` |
@@ -85,13 +85,13 @@
 | 機能 | 状態 | git 2.56.0 で検証 | 備考 |
 | --- | --- | --- | --- |
 | branch の作成・一覧・削除 | 対応 | はい | 現在ブランチ、未マージ削除の拒否、reflog |
-| checkout / switch | 対応 | はい | branch / commit / path / detach / force |
-| reset (soft / mixed / hard) | 対応 | はい | HEAD・index・作業ツリーの更新 |
+| checkout / switch | 部分対応 | はい | branch / commit / path / detach / force。公開失敗時は復元 |
+| reset (soft / mixed / hard) | 部分対応 | はい | HEAD・index・作業ツリーの更新。公開失敗時は復元 |
 | tag (lightweight / annotated) | 対応 | はい | 一覧、削除、force update、tagger |
-| fast-forward merge | 対応 | はい | HEAD・worktree・reflog を比較 |
-| 3-way merge | 対応 | はい (単一 base) | 非衝突 merge、同一ファイルの非重複変更 |
-| conflict marker / index stage | 対応 | はい | content / add-add / modify-delete / binary の代表形 |
-| `merge --abort` / `--no-commit` | 対応 | はい | merge state と作業ツリーの復元を比較 |
+| fast-forward merge | 部分対応 | はい | HEAD・worktree・reflog を比較。公開失敗時は復元 |
+| 3-way merge | 部分対応 | はい (単一 base) | 非衝突 merge、同一ファイルの非重複変更 |
+| conflict marker / index stage | 部分対応 | はい | content / add-add / modify-delete / binary の代表形 |
+| `merge --abort` / `--no-commit` | 部分対応 | はい | merge state と作業ツリーの復元を比較。state は作業ツリー更新前に確定 |
 | recursive merge base (criss-cross) | 未対応 | 対象外 | 複数 base を検出したら変更前に明示拒否 |
 | file/directory conflict | 未対応 | 対象外 | `p` と `p/...` が同時に現れるケースを拒否 |
 | rename detection | 未対応 | 対象外 | rename を add/delete として扱う |
@@ -102,6 +102,60 @@
 | `verify-pack` | 部分対応 | はい | pack / idx の検証。delta entry の `size` 列のみ git と異なる |
 | ローカル clone | 対応 | はい | 通常 / bare、HEAD branch、remotes、tags、worktree |
 | fetch / push / network transport | 未対応 | 対象外 | `clone` はローカルファイルシステムのパスのみ |
+
+## 破壊的操作の公開順序
+
+checkout / reset / merge は、ref と reflog のロックを取得して期待値を検証してから
+index / 作業ツリーを変更し、成功後に ref を公開します。失敗時の扱いは次のとおりです。
+
+1. **ロック取得・期待値検証の失敗**: index / 作業ツリー / HEAD / reflog は変更しません。
+   `HEAD.lock`、branch の `<ref>.lock`、reflog の `<log>.lock` のいずれかが既に存在する
+   場合や、操作中に HEAD / branch が変わった場合はここで失敗します。
+2. **作業ツリー / index 更新の失敗**: `WorktreeUpdater` が変更前の内容へロールバック
+   します。ref はまだ公開されていません。
+3. **ref 公開の失敗**: すでに公開した ref を可能な範囲で元に戻し、checkout / reset /
+   fast-forward / 完了済み merge では作業ツリーと index を操作前の HEAD tree へ強制
+   復元します。復元自体に失敗した場合は、元のエラーと復元エラーを合わせた例外を返し、
+   成功したとは報告しません。
+4. **reflog の公開失敗**: ref 公開後に reflog を書けなかった場合は警告として返します。
+   ref は既に移動しているため、reflog の欠落を理由に操作全体を失敗扱いにはしません。
+   reflog のロック取得自体は作業ツリー変更前に行うため、ロック競合時は何も変更されません。
+
+merge の conflict / `--no-commit` は、`ORIG_HEAD`、`MERGE_MSG`、`MERGE_MODE`、
+`MERGE_HEAD` を作業ツリー / index の公開より先に書きます。`ORIG_HEAD` を先、
+`MERGE_HEAD` を最後に書くため、`MERGE_HEAD` が存在すれば `ORIG_HEAD` も存在します。
+state の書き込みに失敗した場合は変更前の state に戻し、作業ツリー / index は触りません。
+state 公開後に conflict の index / 作業ツリー公開が失敗した場合は、state files を削除
+（元の state があれば復元）し、作業ツリー / index をロールバックします。
+
+`gc --prune=now` は refs、`HEAD`、index、reflogs、および `MERGE_HEAD` / `ORIG_HEAD` /
+`CHERRY_PICK_HEAD` / `REVERT_HEAD` / `REBASE_HEAD` を到達可能性の根として扱います。
+未到達 loose object を削除する直前に、HEAD / branch refs / reflogs / merge state /
+packed-refs / index のロックを取得し、スナップショットと再比較します。ロックが取れない、
+または refs / index / state が変わった場合は削除を中止し、`GcResult.warnings` と CLI の
+`warning:` 行で報告します。
+
+clone は生成したパスだけを所有権として記録し、失敗時もそのパスだけを削除します。
+CLI は常に宛先の兄弟ディレクトリに一時生成し、成功時に 1 回の rename で公開します。
+既存の空ディレクトリは空のままなら置換され、チェック後に別プロセスがファイルを
+作った場合は rename が失敗し、そのファイルを削除しません。
+
+### 残る crash window
+
+プロセスが強制終了した場合、次の境界は自動復旧しません。これはトランザクションの
+失敗処理ではなく、クラッシュリカバリ用ジャーナルを持たないことによる制限です。
+
+- checkout / reset / fast-forward / 完了済み merge で、index / 作業ツリーの公開後かつ
+  ref 公開前に crash すると、古い HEAD と新しい index / 作業ツリーが残る可能性があります。
+- merge では state files 公開後かつ worktree / index 公開前に crash すると、merge 状態だけが
+  残ります。`kgit merge --abort` は `MERGE_HEAD` と `ORIG_HEAD` から復旧できます。
+- ref 公開後かつ reflog 公開前に crash すると、ref は移動しているのに reflog entry が
+  欠ける可能性があります。
+- `gc --prune=now` がロックを保持したまま crash すると、次回の prune は安全側に倒れて
+  skip します。stale な `MERGE_HEAD.lock` が残った場合、merge / reset は失敗します。
+  実行中の操作がないことを確認したうえで手動で削除してください。
+- clone の一時ディレクトリは通常の失敗では削除しますが、SIGKILL では
+  `.kgit-clone-*` が残る可能性があります。
 
 ## 実行した相互運用テスト
 
@@ -115,6 +169,9 @@ git がある環境で実行され、git が無い環境ではスキップされ
 | `kgit-core` `PackInteropTest` | `git gc --aggressive` の pack 読み込み、複数 pack、破損検出 |
 | `kgit-core` `Stage4BPackInteropTest` | kGit pack を `git verify-pack` / `git fsck` が受理、count-objects |
 | `kgit-core` `MergeBaseInteropTest` | merge-base を git と比較 |
+| `kgit-core` `Checkout/Reset/MergePublicationOrderingTest` | ref/reflog ロック、公開失敗、merge state 書き込み失敗の rollback |
+| `kgit-core` `GcServiceTest` | `MERGE_HEAD` / `ORIG_HEAD` などの state root、並行 ref 変更時の prune skip |
+| `kgit-core` `CloneServiceTest` | 並行して作られた宛先ファイルを失敗時の cleanup が削除しないこと |
 | `kgit-cli` `CliStage2InteropTest` | add / rm / ls-files / status / index / pathspec / `.gitignore` |
 | `kgit-cli` `CliStage3AInteropTest` | revision / range / log / diff / show |
 | `kgit-cli` `CliStage3BInteropTest` | branch / checkout / switch / reset / tag |
@@ -154,6 +211,17 @@ git がある環境で実行され、git が無い環境ではスキップされ
   kGit は解決後のオブジェクトサイズを出します。
 - **reflog**: 書き込みは行いますが、`gc` による reflog の書き換えや期限切れ処理は
   行いません。
+- **checkout / reset / merge の原子性**: ref と reflog のロック、期待値検証、失敗時の
+  ロールバックは行いますが、複数ファイルの rename を 1 つの原子操作にはできません。
+  プロセス crash 時の復旧は上記の crash window の範囲に限られます。
+- **`gc --prune=now`**: 実行中に refs / index / state が変わった場合は削除を skip して
+  警告します。kGit 以外のプロセスがロックを無視して新しい ref を作る場合の完全な排除は
+  できません。未到達オブジェクトの即時削除は、通常の `git gc --prune=now` と同様に
+  慎重に扱ってください。
+- **clone**: ローカルパスのみです。宛先に別プロセスが作ったファイルは削除しませんが、
+  SIGKILL 時は一時ディレクトリが残る可能性があります。
+- **ライセンス**: `LICENSE` ファイルは未作成 (TBD) です。第三者向けリリース前の
+  リリース判断事項であり、本レビューでは決定していません。
 
 ## テスト数 (参考)
 
@@ -161,8 +229,10 @@ git がある環境で実行され、git が無い環境ではスキップされ
 
 | ターゲット | テスト数 |
 | --- | ---: |
-| core JVM | 633 |
-| core JS | 555 |
-| core WasmJs | 555 |
-| core macOS Arm64 | 555 |
-| CLI (JVM) | 141 |
+| core JVM | 662 |
+| core JS | 584 |
+| core WasmJs | 584 |
+| core macOS Arm64 | 584 |
+| CLI (JVM) | 142 |
+
+2026-11-12 の実行では、上記に加えて `scripts/interop-smoke.sh` がすべて成功しました。

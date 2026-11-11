@@ -163,10 +163,11 @@ JVM では `java.nio.file`、共通コードとテストではメモリ実装を
   branch のうち名前順で最初のものに接続し、該当 branch がなければ detached のままにする。
   bare clone は source head をローカル head、tag を tag としてコピーし、worktree、index、
   tracking ref、reflog を作らない。`remote.origin.url` は両方で設定する。
-- clone は destination が空であることを要求し、失敗時には作成した Git directory と
-  worktree の内容を削除する。CLI は新規 destination を sibling の一時 directory に構築し、
-  成功時に atomic rename で公開する。既存の空 directory へ clone する場合は同じ場所に書き、
-  失敗時に内容だけを削除して directory 自体は残す。
+- clone は destination が空であることを要求する。コアは作成したパスだけを所有権として
+  記録し、失敗時にもそのパスだけを削除するため、並行して作られたファイルは消さない。
+  CLI は新規・既存の空 destination のどちらも sibling の一時 directory に構築し、成功時に
+  atomic rename で公開する。既存の空 directory は rename で置換され、チェック後に別プロセスが
+  ファイルを追加した場合は rename が失敗してそのファイルを残す。
 - pack の変更検出は `objects/pack` のファイル名・サイズ・mtime のスナップショットに
   基づく。同じサイズと mtime のまま pack を差し替えた場合は、リポジトリを開き直す
   まで古い index / pack を使い続ける可能性がある。registry の refresh はロックで直列化し、

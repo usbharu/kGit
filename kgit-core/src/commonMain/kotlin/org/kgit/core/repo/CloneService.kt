@@ -4,6 +4,7 @@ import org.kgit.core.ObjectId
 import org.kgit.core.ObjectType
 import org.kgit.core.errors.CorruptObjectException
 import org.kgit.core.fs.FileStore
+import org.kgit.core.fs.OwnedPathsFileStore
 import org.kgit.core.objects.Commit
 import org.kgit.core.objects.PersonIdent
 import org.kgit.core.worktree.WorktreeUpdatePolicy
@@ -80,9 +81,12 @@ class CloneService(
     fun clone(): CloneResult {
         ensureTargetEmpty()
 
-        var initialized = false
+        // Track exactly what this clone creates. Cleanup after a failure never
+        // recurses over the destination as a whole, so a concurrent file is
+        // preserved instead of being deleted with the clone's own files.
+        val ownedGit = OwnedPathsFileStore(targetGitDir)
+        val ownedWork = targetWorkTree?.let { OwnedPathsFileStore(it) }
         try {
-            initialized = true
             val sourceHead = source.refDatabase.head()
             val sourceHeadId = source.refDatabase.resolve("HEAD")
             val sourceRefs = readSourceRefs()
@@ -109,8 +113,8 @@ class CloneService(
                 ?: DEFAULT_BRANCH
 
             val target = Repository.init(
-                gitDir = targetGitDir,
-                workTree = targetWorkTree,
+                gitDir = ownedGit,
+                workTree = ownedWork,
                 initialBranch = initialBranch
             )
 
@@ -177,8 +181,15 @@ class CloneService(
             configureRemotes(target, finalHeadBranch)
             writeInitialReflogs(target, headCommit, finalHeadBranch)
 
+            // Return a repository backed by the caller's stores, not the
+            // ownership-tracking decorator used during construction.
+            val finalRepository = Repository.open(
+                targetGitDir,
+                targetWorkTree,
+                target.limits
+            )
             return CloneResult(
-                repository = target,
+                repository = finalRepository,
                 headCommitId = headCommit,
                 headBranch = finalHeadBranch,
                 copiedObjects = reachable.size,
@@ -187,7 +198,20 @@ class CloneService(
                 bare = bare
             )
         } catch (failure: Throwable) {
-            if (initialized) cleanupTarget()
+            val cleanupFailures = ArrayList<String>()
+            cleanupFailures.addAll(ownedGit.cleanupOwned())
+            ownedWork?.let { cleanupFailures.addAll(it.cleanupOwned()) }
+            if (cleanupFailures.isNotEmpty()) {
+                throw IllegalStateException(
+                    buildString {
+                        append("clone failed")
+                        failure.message?.let { append(": ").append(it) }
+                        append("; cleanup also failed: ")
+                        append(cleanupFailures.joinToString("; "))
+                    },
+                    failure
+                )
+            }
             throw failure
         }
     }
@@ -232,33 +256,6 @@ class CloneService(
         require(unexpected.isEmpty()) {
             "destination working tree is not empty: " +
                 unexpected.joinToString { it.name }
-        }
-    }
-
-    /**
-     * Removes everything under the target stores after a failed clone. The store
-     * roots themselves remain (and may already be empty), matching the contract
-     * that the destination is absent or empty.
-     */
-    private fun cleanupTarget() {
-        val stores = if (bare) {
-            listOf(targetGitDir)
-        } else {
-            listOf(targetGitDir, targetWorkTree ?: targetGitDir)
-        }
-        for (store in stores) {
-            try {
-                for (entry in store.list("")) {
-                    try {
-                        store.deleteRecursively(entry.name)
-                    } catch (_: Throwable) {
-                        // Best effort: report the clone failure, not cleanup noise.
-                    }
-                }
-            } catch (_: Throwable) {
-                // The store root may already have been removed as part of the
-                // other store's directory tree.
-            }
         }
     }
 

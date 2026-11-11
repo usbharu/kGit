@@ -1,6 +1,7 @@
 package org.kgit.core.repo
 
 import org.kgit.core.ObjectId
+import org.kgit.core.errors.RefExpectedValueException
 import org.kgit.core.objects.PersonIdent
 
 /** Thrown when `HEAD` or its branch changed while an operation was prepared. */
@@ -70,6 +71,95 @@ class HeadUpdater(private val repository: Repository) {
                     "(was ${describe(expected)}, now ${describe(current)}); aborting"
             )
         }
+    }
+
+    /**
+     * Starts a ref transaction that verifies [expected] under `HEAD.lock` and
+     * keeps the relevant locks/reflogs until the caller publishes it.
+     */
+    fun beginTransaction(
+        changes: List<RefChange>,
+        reflogEntries: List<ReflogEntry> = emptyList(),
+        expected: State,
+        checkHeadId: Boolean = true
+    ): RefDatabase.RefTransaction {
+        try {
+            return repository.refDatabase.beginTransaction(
+                changes = changes,
+                reflogEntries = reflogEntries,
+                checkHead = true,
+                expectedHead = expected.ref,
+                expectedHeadId = if (checkHeadId) expected.headId else null,
+                checkHeadId = checkHeadId
+            )
+        } catch (exception: RefExpectedValueException) {
+            throw ConcurrentHeadChangeException(
+                "HEAD changed while preparing the operation: ${exception.message}"
+            )
+        }
+    }
+
+    /**
+     * Prepares the branch/`HEAD` move used by reset and merge. The returned
+     * transaction holds the branch lock, `HEAD.lock`, and both staged reflogs.
+     */
+    fun beginMoveCurrent(
+        newId: ObjectId,
+        ident: PersonIdent,
+        message: String,
+        expected: State
+    ): RefDatabase.RefTransaction {
+        val old = expected.headId ?: ObjectId.ZERO
+        return when (val ref = expected.ref) {
+            is SymbolicRef -> beginTransaction(
+                changes = listOf(
+                    RefChange.Direct(ref.target, newId, old)
+                ),
+                reflogEntries = listOf(
+                    ReflogEntry(ref.target, old, newId, ident, message),
+                    ReflogEntry("HEAD", old, newId, ident, message)
+                ),
+                expected = expected
+            )
+            is DirectRef -> beginTransaction(
+                changes = listOf(
+                    RefChange.Direct("HEAD", newId, ref.objectId)
+                ),
+                reflogEntries = listOf(
+                    ReflogEntry("HEAD", ref.objectId, newId, ident, message)
+                ),
+                expected = expected
+            )
+            null -> beginTransaction(
+                changes = listOf(
+                    RefChange.Direct("HEAD", newId, ObjectId.ZERO)
+                ),
+                reflogEntries = listOf(
+                    ReflogEntry("HEAD", ObjectId.ZERO, newId, ident, message)
+                ),
+                expected = expected
+            )
+        }
+    }
+
+    /**
+     * Locks `HEAD` and the current branch without planning a ref change. Merge
+     * conflict/`--no-commit` publication uses this so the worktree and index
+     * cannot be changed under a different `HEAD` mid-operation.
+     */
+    fun beginGuard(expected: State): RefDatabase.RefTransaction {
+        val changes = ArrayList<RefChange>()
+        val ref = expected.ref
+        if (ref is SymbolicRef && expected.headId != null) {
+            changes.add(
+                RefChange.Expect(ref.target, DirectRef(ref.target, expected.headId))
+            )
+        }
+        return beginTransaction(
+            changes = changes,
+            reflogEntries = emptyList(),
+            expected = expected
+        )
     }
 
     /**
