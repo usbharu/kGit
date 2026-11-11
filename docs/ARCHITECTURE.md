@@ -22,7 +22,7 @@ JVM では `java.nio.file`、共通コードとテストではメモリ実装を
 | --- | --- | --- |
 | `org.kgit.core.ObjectId` | `ObjectId` | SHA-1 オブジェクト ID |
 | `org.kgit.core.objects.*` | `RevBlob`, `RevTree`, `RevCommit`, `RevTag` | オブジェクトのエンコード/デコード |
-| `org.kgit.core.storage.ObjectDatabase` | `ObjectDatabase`, `FileObjectDatabase` | ルーズオブジェクト / パックの読み書き |
+| `org.kgit.core.storage.ObjectDatabase` | `ObjectDatabase`, `FileObjectDatabase` | ルーズオブジェクトの書き込み、ルーズ / pack の読み込み |
 | `org.kgit.core.repo.Repository` | `Repository` | リポジトリのエントリポイント |
 | `org.kgit.core.repo.RefDatabase` | `RefDatabase` | refs の解決・更新 |
 | `org.kgit.core.index.DirCache` | `DirCache` | index (dircache) v2 |
@@ -45,8 +45,10 @@ JVM では `java.nio.file`、共通コードとテストではメモリ実装を
   破棄する。v4 と split index (`link`) は未対応。読み込み時はエントリの
   シリアライズ順序と stage の整合性 (stage 0 と 1..3 の共存禁止) を検証し、
   壊れた index を黙って並べ替えない。
-- pack: `PACK` v2/v3 の読み込み (ofs-delta / ref-delta 解決)、idx v2 の読み書き、
-  pack 書き出し (delta なし) を実装する。CRC32 は Pure Kotlin。
+- pack: `PACK` v2/v3 の読み込み (ofs-delta / ref-delta 解決、CRC32・pack/idx チェックサム検証)、
+  idx v1/v2 の読み込みを実装する。ルーズオブジェクトを優先し、`objects/pack/pack-*.idx` と
+  同名の `.pack` を遅延検出して透過的に読む。pack の書き出し、idx v2 の書き出し、`gc`、
+  `clone` は Stage 4B で行う。CRC32 は Pure Kotlin。
 - 文字コード: path は UTF-8 バイト列として扱い、core.quotepath 相当の表示は CLI 層で行う。
 
 ## 整合性の原則
@@ -113,6 +115,25 @@ JVM では `java.nio.file`、共通コードとテストではメモリ実装を
   path のみ ORIG_HEAD から復元する。関与 path の作業ツリー編集は Git と同様に
   破棄し、非関与 path の unstaged 編集は保持する。関与 path が untracked file を
   含む directory に置き換えられている場合は、Git と同様に abort を拒否する。
+- pack 読み込みは `objects/pack/pack-*.idx` と同名の `.pack` の組だけを対象とする。
+  `multi-pack-index`、`.rev` (reverse index)、`.bitmap`、`.keep`、cruft pack の
+  `*.mtimes` は無視する。複数 pack はそれぞれの idx をロードして横断解決するが、
+  multi-pack-index による高速化や重複排除は行わない。`objects/info/alternates` も
+  未対応であり、alternate object directory の pack / loose object は参照しない。
+- idx は v2 に加えて v1 も読める。v1 には CRC32 がないため `crcAt` は 0 を返し、
+  エントリ CRC 検証は行わない。v1 の 32-bit offset 制限もそのまま適用される。
+  idx v2 の書き出しは Stage 4B で実装する。pack の読み込み時には pack 全体の
+  SHA-1 を 64 KiB ずつ検証し、先頭 12 byte のヘッダ、idx の fanout / ソート順 /
+  offset / large-offset 参照 / チェックサムを厳密に検査する。
+- pack の変更検出は `objects/pack` のファイル名・サイズ・mtime のスナップショットに
+  基づく。同じサイズと mtime のまま pack を差し替えた場合は、リポジトリを開き直す
+  まで古い index / pack を使い続ける可能性がある。
+- SHA-256 リポジトリ (`extensions.objectFormat = sha256`) は未対応である。オブジェクト
+  ID、pack の trailer、idx の checksum はすべて SHA-1 を前提とする。SHA-256 の pack を
+  読もうとした場合は object id 長やチェックサムの不一致として明示的に失敗する。
+- pack / idx の読み込みには既定で 1 GiB の idx サイズ上限と、`maxObjectSizeBytes`
+  (既定 256 MiB) のオブジェクトサイズ上限を適用する。上限を超える entry は
+  `CorruptPackException` として拒否し、無制限の allocation は行わない。
 
 - `core.excludesFile` はリポジトリ設定の値を読み、作業ツリーからの相対パス、
   絶対パス、`~/...` / `~` に対応する。ホームディレクトリは `Repository.homeDirectory`

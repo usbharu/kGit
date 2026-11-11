@@ -87,6 +87,28 @@ interface FileStore {
     fun read(path: String): ByteArray
 
     /**
+     * Reads exactly [length] bytes starting at [offset] without requiring the
+     * caller to load the rest of the file.
+     *
+     * `offset == size(path)` with `length == 0` is a valid empty read at the end
+     * of the file. Any range that is not fully inside the file is rejected.
+     *
+     * @throws org.kgit.core.errors.NoSuchFileException if the file does not exist.
+     * @throws IllegalArgumentException if [offset] or [length] is negative, the
+     * range overflows, or the range extends past the end of the file.
+     */
+    fun readRange(path: String, offset: Long, length: Int): ByteArray {
+        require(offset >= 0) { "offset must not be negative: $offset" }
+        require(length >= 0) { "length must not be negative: $length" }
+        require(offset <= Long.MAX_VALUE - length.toLong()) {
+            "range overflows: offset=$offset, length=$length"
+        }
+        val data = read(path)
+        FileStorePaths.requireRange(path, offset, length, data.size.toLong())
+        return data.copyOfRange(offset.toInt(), (offset + length).toInt())
+    }
+
+    /**
      * Reads at most [maxBytes] bytes from [path].
      *
      * Implementations must stop reading as soon as they can prove that the file
@@ -201,4 +223,16 @@ internal object FileStorePaths {
 
     /** Returns the parent path of a canonical path, or `""` for a root child. */
     fun parent(path: String): String = path.substringBeforeLast('/', "")
+
+    /** Validates a byte range against a known file size. */
+    fun requireRange(path: String, offset: Long, length: Int, size: Long) {
+        require(offset >= 0) { "offset must not be negative: $offset" }
+        require(length >= 0) { "length must not be negative: $length" }
+        require(offset <= Long.MAX_VALUE - length.toLong()) {
+            "range overflows: offset=$offset, length=$length"
+        }
+        require(offset <= size && length.toLong() <= size - offset) {
+            "range offset=$offset length=$length is outside $path (size $size)"
+        }
+    }
 }

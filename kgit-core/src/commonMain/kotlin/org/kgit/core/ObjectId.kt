@@ -24,6 +24,12 @@ class ObjectId(raw: ByteArray) {
     /** Returns a defensive copy of the 20 raw digest bytes. */
     fun toByteArray(): ByteArray = bytes.copyOf()
 
+    /** Returns one raw digest byte as an unsigned value, without copying. */
+    internal fun byteAt(index: Int): Int {
+        require(index in 0 until RAW_BYTES) { "object id byte index out of range: $index" }
+        return bytes[index].toInt() and 0xFF
+    }
+
     /** Returns the 40-character lowercase hexadecimal representation. */
     fun name(): String = Hex.encode(bytes)
 

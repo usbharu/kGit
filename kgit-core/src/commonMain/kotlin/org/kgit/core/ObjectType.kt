@@ -3,13 +3,14 @@ package org.kgit.core
 /**
  * The four object types stored in a Git object database.
  *
- * @property code the numeric type code used by pack files.
+ * @property code the numeric type code used by pack files, following Git's
+ * on-disk numbering rather than enum declaration order.
  * @property label the lowercase name used in loose object headers and on the wire.
  */
 enum class ObjectType(val code: Int, val label: String) {
-    BLOB(1, "blob"),
+    BLOB(3, "blob"),
     TREE(2, "tree"),
-    COMMIT(3, "commit"),
+    COMMIT(1, "commit"),
     TAG(4, "tag");
 
     override fun toString(): String = label

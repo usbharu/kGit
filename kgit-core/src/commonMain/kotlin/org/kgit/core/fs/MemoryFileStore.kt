@@ -107,6 +107,16 @@ class MemoryFileStore(private var clock: () -> Long = { 0L }) : FileStore {
         return node.data.copyOf()
     }
 
+    override fun readRange(path: String, offset: Long, length: Int): ByteArray {
+        require(offset >= 0) { "offset must not be negative: $offset" }
+        require(length >= 0) { "length must not be negative: $length" }
+        val key = canonical(path)
+        val node = resolveForRead(key, path)
+        if (node !is FileNode) throw IllegalArgumentException("not a file: $key")
+        FileStorePaths.requireRange(key, offset, length, node.data.size.toLong())
+        return node.data.copyOfRange(offset.toInt(), (offset + length).toInt())
+    }
+
     override fun write(path: String, data: ByteArray, executable: Boolean) {
         val key = canonical(path)
         require(key.isNotEmpty()) { "cannot write to the store root" }

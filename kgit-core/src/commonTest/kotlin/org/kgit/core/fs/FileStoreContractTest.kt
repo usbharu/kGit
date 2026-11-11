@@ -130,6 +130,44 @@ abstract class FileStoreContractTest {
     }
 
     @Test
+    fun readRangeReadsExactRangesWithoutChangingTheFile() {
+        val store = newStore()
+        val contents = ByteArray(10) { it.toByte() }
+        store.write("data.bin", contents)
+
+        assertContentEquals(contents, store.readRange("data.bin", 0, contents.size))
+        assertContentEquals(contents.copyOfRange(2, 6), store.readRange("data.bin", 2, 4))
+        assertContentEquals(
+            byteArrayOf(contents.last()),
+            store.readRange("data.bin", contents.size - 1L, 1)
+        )
+        // An empty read exactly at EOF is valid.
+        assertContentEquals(ByteArray(0), store.readRange("data.bin", contents.size.toLong(), 0))
+        assertContentEquals(contents, store.read("data.bin"))
+    }
+
+    @Test
+    fun readRangeRejectsRangesOutsideTheFileAndInvalidArguments() {
+        val store = newStore()
+        store.write("data.bin", ByteArray(10) { it.toByte() })
+
+        assertFailsWith<IllegalArgumentException> { store.readRange("data.bin", -1, 1) }
+        assertFailsWith<IllegalArgumentException> { store.readRange("data.bin", 0, -1) }
+        assertFailsWith<IllegalArgumentException> { store.readRange("data.bin", 10, 1) }
+        assertFailsWith<IllegalArgumentException> { store.readRange("data.bin", 11, 0) }
+        assertFailsWith<IllegalArgumentException> {
+            store.readRange("data.bin", Long.MAX_VALUE, 0)
+        }
+        assertFailsWith<IllegalArgumentException> {
+            store.readRange("data.bin", Long.MAX_VALUE - 3, 8)
+        }
+        assertFailsWith<NoSuchFileException> { store.readRange("missing", 0, 0) }
+        assertFailsWith<NoSuchFileException> { store.readRange("missing", 0, 1) }
+        store.mkdirs("directory")
+        assertFailsWith<IllegalArgumentException> { store.readRange("directory", 0, 0) }
+    }
+
+    @Test
     fun readLimitedAcceptsFilesUpToTheLimitAndRejectsLargerOnes() {
         val store = newStore()
         store.write("file", "hello\n".encodeToByteArray())

@@ -21,7 +21,7 @@ class Repository private constructor(
     val workTree: FileStore?,
     val isBare: Boolean
 ) {
-    /** The loose-object database. Pack files are added in a later stage. */
+    /** The loose and packed object database. */
     val objectDatabase: ObjectDatabase = ObjectDatabase(gitDir)
 
     /** The ref database. */
@@ -94,10 +94,10 @@ class Repository private constructor(
         ReflogWriter(gitDir).append(refName, oldId, newId, ident, message)
     }
 
-    /** Releases resources. This implementation has none, but the method keeps
-     * callers compatible with future pack-mapped databases. */
+    /** Releases resources. Pack readers open files per access and retain no
+     * handles, so this is currently a no-op. */
     fun close() {
-        // Nothing to release yet.
+        // Nothing to release.
     }
 
     companion object {

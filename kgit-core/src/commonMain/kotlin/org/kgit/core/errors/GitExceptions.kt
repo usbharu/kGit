@@ -9,6 +9,19 @@ class NoSuchObjectException(val objectId: ObjectId) :
     RuntimeException("object not found: ${objectId.name()}")
 
 /**
+ * Thrown when a pack file or its index is structurally invalid, fails a
+ * checksum, or contains an object that does not hash to its index entry.
+ */
+class CorruptPackException(message: String, cause: Throwable? = null) :
+    RuntimeException(message, cause)
+
+/**
+ * Thrown when a pack or index uses a format version kGit does not implement.
+ */
+class UnsupportedPackException(message: String, cause: Throwable? = null) :
+    RuntimeException(message, cause)
+
+/**
  * Thrown when stored object bytes are malformed, fail their checksum, or do not
  * match the expected object id.
  */

@@ -7,9 +7,10 @@ import kotlin.test.assertFailsWith
 class ObjectTypeTest {
     @Test
     fun codesAndLabels() {
-        assertEquals(1, ObjectType.BLOB.code)
+        // Git's pack type numbering: commit=1, tree=2, blob=3, tag=4.
+        assertEquals(3, ObjectType.BLOB.code)
         assertEquals(2, ObjectType.TREE.code)
-        assertEquals(3, ObjectType.COMMIT.code)
+        assertEquals(1, ObjectType.COMMIT.code)
         assertEquals(4, ObjectType.TAG.code)
 
         assertEquals("blob", ObjectType.BLOB.label)
@@ -21,9 +22,9 @@ class ObjectTypeTest {
 
     @Test
     fun fromCode() {
-        assertEquals(ObjectType.BLOB, ObjectType.fromCode(1))
+        assertEquals(ObjectType.COMMIT, ObjectType.fromCode(1))
         assertEquals(ObjectType.TREE, ObjectType.fromCode(2))
-        assertEquals(ObjectType.COMMIT, ObjectType.fromCode(3))
+        assertEquals(ObjectType.BLOB, ObjectType.fromCode(3))
         assertEquals(ObjectType.TAG, ObjectType.fromCode(4))
         assertFailsWith<IllegalArgumentException> { ObjectType.fromCode(0) }
         assertFailsWith<IllegalArgumentException> { ObjectType.fromCode(5) }

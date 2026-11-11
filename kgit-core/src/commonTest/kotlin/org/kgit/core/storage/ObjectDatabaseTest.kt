@@ -13,6 +13,8 @@ import org.kgit.core.objects.PersonIdent
 import org.kgit.core.objects.Tag
 import org.kgit.core.objects.Tree
 import org.kgit.core.objects.TreeEntry
+import org.kgit.core.pack.PackBuilder
+import org.kgit.core.pack.PackTestData
 import org.kgit.core.util.Sha1
 import org.kgit.core.util.Zlib
 import kotlin.test.Test
@@ -254,5 +256,94 @@ class ObjectDatabaseTest {
         assertFailsWith<IllegalArgumentException> { database.resolveAbbrev("abc") }
         assertFailsWith<IllegalArgumentException> { database.resolveAbbrev("gggg") }
         assertFailsWith<IllegalArgumentException> { database.resolveAbbrev("1".repeat(41)) }
+    }
+
+    @Test
+    fun readsBaseAndDeltaObjectsFromPacks() {
+        val store = MemoryFileStore()
+        val basePayload = "packed base contents\n".encodeToByteArray()
+        val baseId = PackTestData.objectId(ObjectType.BLOB, basePayload)
+        val ofsPayload = "packed base contents with more\n".encodeToByteArray()
+        val refPayload = "a different packed content\n".encodeToByteArray()
+        val builder = PackBuilder()
+        val baseOffset = builder.addBase(ObjectType.BLOB, basePayload)
+        builder.addOfsDelta(baseOffset, ofsPayload)
+        builder.addRefDelta(baseId, refPayload)
+        builder.build().writeTo(store)
+
+        val database = ObjectDatabase(store)
+        assertTrue(database.has(baseId))
+        assertTrue(database.has(PackTestData.objectId(ObjectType.BLOB, ofsPayload)))
+        assertTrue(database.has(PackTestData.objectId(ObjectType.BLOB, refPayload)))
+
+        assertContentEquals(basePayload, database.readRaw(baseId).data)
+        assertContentEquals(ofsPayload, database.readRaw(PackTestData.objectId(ObjectType.BLOB, ofsPayload)).data)
+        assertContentEquals(refPayload, database.readRaw(PackTestData.objectId(ObjectType.BLOB, refPayload)).data)
+        assertContentEquals(basePayload, (database.read(baseId) as Blob).data)
+
+        assertEquals(listOf(baseId), database.resolveAbbrev(baseId.name().substring(0, 7)))
+        assertEquals(listOf(baseId), database.resolveAbbrev(baseId.name()))
+    }
+
+    @Test
+    fun looseObjectsTakePrecedenceOverPackedCopies() {
+        val store = MemoryFileStore()
+        val payload = "same object\n".encodeToByteArray()
+        val id = PackTestData.objectId(ObjectType.BLOB, payload)
+        PackBuilder().apply { addBase(ObjectType.BLOB, payload) }.build().writeTo(store)
+        // A deliberately corrupt loose file must be reported instead of silently
+        // falling back to the valid packed copy.
+        store.write("objects/${id.name().substring(0, 2)}/${id.name().substring(2)}", byteArrayOf(1, 2, 3))
+
+        val database = ObjectDatabase(store)
+        assertFailsWith<CorruptObjectException> { database.readRaw(id) }
+    }
+
+    @Test
+    fun refDeltaBasesCanBeLooseObjects() {
+        val store = MemoryFileStore()
+        val loosePayload = "loose base for a packed delta\n".encodeToByteArray()
+        val looseId = PackTestData.objectId(ObjectType.BLOB, loosePayload)
+        val resultPayload = "the delta result\n".encodeToByteArray()
+        val resultId = PackTestData.objectId(ObjectType.BLOB, resultPayload)
+        PackBuilder().apply {
+            addRefDeltaById(looseId, ObjectType.BLOB, loosePayload.size, resultPayload)
+        }.build().writeTo(store)
+
+        val database = ObjectDatabase(store)
+        // Write the base as a loose object through the normal insert path.
+        assertEquals(looseId, database.insert(ObjectType.BLOB, loosePayload))
+        assertContentEquals(resultPayload, database.readRaw(resultId).data)
+    }
+
+    @Test
+    fun packsAppearingAfterConstructionAreDiscoveredOnDemand() {
+        val store = MemoryFileStore()
+        val firstPayload = "first\n".encodeToByteArray()
+        val secondPayload = "second\n".encodeToByteArray()
+        val firstId = PackTestData.objectId(ObjectType.BLOB, firstPayload)
+        val secondId = PackTestData.objectId(ObjectType.BLOB, secondPayload)
+        PackBuilder().apply { addBase(ObjectType.BLOB, firstPayload) }.build().writeTo(store, "pack-a")
+
+        val database = ObjectDatabase(store)
+        assertContentEquals(firstPayload, database.readRaw(firstId).data)
+        assertFailsWith<NoSuchObjectException> { database.readRaw(secondId) }
+
+        PackBuilder().apply { addBase(ObjectType.BLOB, secondPayload) }.build().writeTo(store, "pack-b")
+        assertContentEquals(secondPayload, database.readRaw(secondId).data)
+        assertEquals(2, database.packRegistry.packCount())
+    }
+
+    @Test
+    fun packedObjectsRespectTheConfiguredSizeLimit() {
+        val store = MemoryFileStore()
+        val payload = ByteArray(100) { it.toByte() }
+        val id = PackTestData.objectId(ObjectType.BLOB, payload)
+        PackBuilder().apply { addBase(ObjectType.BLOB, payload) }.build().writeTo(store)
+
+        val database = ObjectDatabase(store, maxObjectSizeBytes = 32)
+        assertFailsWith<org.kgit.core.errors.CorruptPackException> { database.readRaw(id) }
+        val larger = ObjectDatabase(store, maxObjectSizeBytes = payload.size)
+        assertContentEquals(payload, larger.readRaw(id).data)
     }
 }

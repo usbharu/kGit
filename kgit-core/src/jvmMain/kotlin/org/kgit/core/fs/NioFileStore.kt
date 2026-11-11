@@ -4,6 +4,8 @@ import org.kgit.core.errors.FileTooLargeException
 import org.kgit.core.errors.NoSuchFileException as KgitNoSuchFileException
 import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.nio.ByteBuffer
+import java.nio.channels.FileChannel
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.FileAlreadyExistsException
 import java.nio.file.FileVisitResult
@@ -119,6 +121,42 @@ class NioFileStore(val root: Path) : FileStore {
         ensureReadableInsideRoot(target, path)
         return try {
             Files.readAllBytes(target)
+        } catch (exception: JavaNoSuchFileException) {
+            throw KgitNoSuchFileException(path)
+        }
+    }
+
+    override fun readRange(path: String, offset: Long, length: Int): ByteArray {
+        require(offset >= 0) { "offset must not be negative: $offset" }
+        require(length >= 0) { "length must not be negative: $length" }
+        require(offset <= Long.MAX_VALUE - length.toLong()) {
+            "range overflows: offset=$offset, length=$length"
+        }
+        val target = resolve(path)
+        ensureReadableInsideRoot(target, path)
+        if (Files.isDirectory(target)) {
+            throw IllegalArgumentException("not a file: $path")
+        }
+        try {
+            FileChannel.open(target, StandardOpenOption.READ).use { channel ->
+                val size = channel.size()
+                FileStorePaths.requireRange(path, offset, length, size)
+                if (length == 0) return ByteArray(0)
+                val result = ByteArray(length)
+                channel.position(offset)
+                var total = 0
+                while (total < length) {
+                    val read = channel.read(ByteBuffer.wrap(result, total, length - total))
+                    if (read < 0) {
+                        throw IOException(
+                            "unexpected end of file while reading $path at " +
+                                "offset ${offset + total} (wanted $length bytes)"
+                        )
+                    }
+                    total += read
+                }
+                return result
+            }
         } catch (exception: JavaNoSuchFileException) {
             throw KgitNoSuchFileException(path)
         }

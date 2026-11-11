@@ -9,19 +9,20 @@ import org.kgit.core.errors.NoSuchObjectException
 import org.kgit.core.fs.FileStore
 import org.kgit.core.objects.GitObject
 import org.kgit.core.objects.GitObjectCodec
+import org.kgit.core.pack.PackRegistry
 import org.kgit.core.util.Sha1
 import org.kgit.core.util.Zlib
 
 /**
- * A loose-object store under `<gitDir>/objects/xx/yyyy...`.
+ * A Git object database backed by loose objects under
+ * `<gitDir>/objects/xx/yyyy...` and pack files under `<gitDir>/objects/pack`.
  *
  * Reads verify the zlib stream, the header type and size, and re-hash the exact
- * stored bytes, so corruption is reported rather than silently accepted. Writes
- * are compressed with the pure-Kotlin zlib implementation and delegated to
- * [FileStore.write], which is atomic where the platform supports it.
- *
- * Pack files are intentionally not read in this stage; [resolveAbbrev] only scans
- * loose object directories.
+ * stored bytes, so corruption is reported rather than silently accepted. Loose
+ * objects take precedence; packed objects are read through [packRegistry].
+ * Writes are always loose, compressed with the pure-Kotlin zlib implementation
+ * and delegated to [FileStore.write], which is atomic where the platform
+ * supports it.
  */
 class ObjectDatabase(
     private val gitDir: FileStore,
@@ -34,6 +35,9 @@ class ObjectDatabase(
         }
     }
 
+    /** Reader for `.pack`/`.idx` pairs under `<gitDir>/objects/pack`. */
+    val packRegistry: PackRegistry = PackRegistry(gitDir, maxObjectSizeBytes)
+
     // A valid zlib stream for an object of at most maxObjectSizeBytes compresses
     // to slightly more than the payload only for incompressible data. The slack
     // also bounds the initial allocation and rejects huge loose-object files
@@ -41,9 +45,27 @@ class ObjectDatabase(
     private val maxCompressedSizeBytes: Long =
         maxObjectSizeBytes.toLong() + maxOf(64L * 1024, maxObjectSizeBytes.toLong() / 1000)
 
-    override fun has(id: ObjectId): Boolean = gitDir.isFile(pathOf(id))
+    override fun has(id: ObjectId): Boolean =
+        gitDir.isFile(pathOf(id)) || packRegistry.has(id)
 
     override fun readRaw(id: ObjectId): RawObject {
+        readLooseRawOrNull(id)?.let { return it }
+        return packRegistry.readRaw(id) { baseId -> readLooseRawOrNull(baseId) }
+    }
+
+    /**
+     * Returns the loose object [id], or `null` when no loose file exists.
+     *
+     * This is also the loose-object resolver for ref-delta bases in packs. It
+     * deliberately does not consult packs so the pack registry remains the only
+     * place that coordinates cross-pack resolution and cycle detection.
+     */
+    private fun readLooseRawOrNull(id: ObjectId): RawObject? {
+        if (!gitDir.isFile(pathOf(id))) return null
+        return readLooseRaw(id)
+    }
+
+    private fun readLooseRaw(id: ObjectId): RawObject {
         val path = pathOf(id)
         if (!gitDir.isFile(path)) throw NoSuchObjectException(id)
 
@@ -188,20 +210,28 @@ class ObjectDatabase(
         val lower = prefix.lowercase()
         if (lower.length == ObjectId.HEX_CHARS) {
             val id = ObjectId.fromString(lower)
-            return if (has(id)) listOf(id) else emptyList()
+            return if (gitDir.isFile(pathOf(id)) || packRegistry.has(id)) {
+                listOf(id)
+            } else {
+                emptyList()
+            }
         }
 
-        val directory = "objects/${lower.substring(0, 2)}"
-        if (!gitDir.isDirectory(directory)) return emptyList()
-        val rest = lower.substring(2)
         val matches = linkedSetOf<String>()
-        for (info in gitDir.list(directory)) {
-            if (info.isDirectory) continue
-            val name = info.name
-            if (name.length != ObjectId.HEX_CHARS - 2) continue
-            if (!name.all { isHexChar(it) }) continue
-            if (!name.lowercase().startsWith(rest)) continue
-            matches.add(lower.substring(0, 2) + name.lowercase())
+        val directory = "objects/${lower.substring(0, 2)}"
+        if (gitDir.isDirectory(directory)) {
+            val rest = lower.substring(2)
+            for (info in gitDir.list(directory)) {
+                if (info.isDirectory) continue
+                val name = info.name
+                if (name.length != ObjectId.HEX_CHARS - 2) continue
+                if (!name.all { isHexChar(it) }) continue
+                if (!name.lowercase().startsWith(rest)) continue
+                matches.add(lower.substring(0, 2) + name.lowercase())
+            }
+        }
+        for (id in packRegistry.resolveAbbrev(lower)) {
+            matches.add(id.name())
         }
         return matches.map { ObjectId.fromString(it) }.sortedBy { it.name() }
     }
