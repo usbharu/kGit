@@ -1,0 +1,327 @@
+package org.kgit.core.revwalk
+
+import org.kgit.core.ObjectId
+import org.kgit.core.objects.Commit
+import org.kgit.core.repo.Repository
+import org.kgit.core.storage.ObjectReader
+
+/** Sort options understood by [RevWalk]. */
+enum class RevSort {
+    /** Newest committer timestamp first; ties are broken by object id. */
+    COMMIT_TIME_DESC,
+
+    /**
+     * Topological order: a commit is emitted before any of its parents. Among
+     * commits that are ready to be emitted, committer timestamps break ties.
+     */
+    TOPO,
+
+    /** Follow only the first parent of merge commits. */
+    FIRST_PARENT,
+
+    /** Return the walk in reverse order. */
+    REVERSE
+}
+
+/** A commit paired with the object id it was read from. */
+data class RevCommit(val id: ObjectId, val commit: Commit) {
+    /** Committer timestamp in seconds since the Unix epoch. */
+    val commitTimeSeconds: Long get() = commit.committer.whenSeconds
+}
+
+/**
+ * Walks commit history starting from one or more marked commits.
+ *
+ * At minimum [RevSort.COMMIT_TIME_DESC] and [RevSort.FIRST_PARENT] are exact
+ * for linear and simple merge histories. [RevSort.TOPO] is implemented as a
+ * full topological ordering (children before parents) with commit dates used
+ * only to choose between simultaneously ready commits. [RevSort.REVERSE]
+ * buffers the walk and returns it backwards, matching `git log --reverse`.
+ *
+ * Uninteresting commits and all of their ancestors are excluded. Malformed
+ * objects and non-commit objects fail with a clear exception instead of being
+ * silently skipped. A visited set makes the walk terminate even if a hostile
+ * object reader returns a cyclic commit graph.
+ */
+class RevWalk(private val reader: ObjectReader) {
+    constructor(repository: Repository) : this(repository.objectDatabase)
+
+    private val starts = LinkedHashSet<ObjectId>()
+    private val uninteresting = HashSet<ObjectId>()
+    private val commits = HashMap<ObjectId, Commit>()
+    private var sorts: Set<RevSort> = setOf(RevSort.COMMIT_TIME_DESC)
+
+    private var dateQueue: CommitHeap? = null
+    private val scheduled = HashSet<ObjectId>()
+    private val emitted = HashSet<ObjectId>()
+    private var materialized: List<RevCommit>? = null
+    private var materializedIndex = 0
+
+    /** Replaces the active sort options. Calling with no values resets to date order. */
+    fun sort(vararg values: RevSort) {
+        sorts = if (values.isEmpty()) {
+            setOf(RevSort.COMMIT_TIME_DESC)
+        } else {
+            values.toSet()
+        }
+        clearTraversal()
+    }
+
+    /** Marks [id] as a starting commit and returns its parsed form. */
+    fun markStart(id: ObjectId): RevCommit {
+        val commit = readCommit(id)
+        starts.add(id)
+        clearTraversal()
+        return RevCommit(id, commit)
+    }
+
+    /**
+     * Marks [id] and every ancestor as uninteresting, so they are excluded from
+     * the walk. This is the primitive used by `A ^B` revision ranges.
+     */
+    fun markUninteresting(id: ObjectId): RevCommit {
+        var result: RevCommit? = null
+        val stack = ArrayDeque<ObjectId>()
+        stack.addLast(id)
+        while (stack.isNotEmpty()) {
+            val current = stack.removeLast()
+            if (!uninteresting.add(current)) continue
+            val commit = readCommit(current)
+            if (current == id) result = RevCommit(current, commit)
+            for (parent in commit.parents) {
+                if (parent !in uninteresting) stack.addLast(parent)
+            }
+        }
+        clearTraversal()
+        return result ?: RevCommit(id, readCommit(id))
+    }
+
+    /** Returns the next commit, or `null` when the walk is exhausted. */
+    fun next(): RevCommit? {
+        if (RevSort.REVERSE in sorts) {
+            val list = ensureMaterialized()
+            val position = list.size - 1 - materializedIndex
+            if (position < 0) return null
+            materializedIndex++
+            return list[position]
+        }
+        if (RevSort.TOPO in sorts) {
+            val list = ensureMaterialized()
+            if (materializedIndex >= list.size) return null
+            return list[materializedIndex++]
+        }
+        return nextByDate()
+    }
+
+    /** Clears starts, uninteresting marks and all traversal state. */
+    fun reset() {
+        starts.clear()
+        uninteresting.clear()
+        commits.clear()
+        clearTraversal()
+    }
+
+    private fun ensureMaterialized(): List<RevCommit> {
+        materialized?.let { return it }
+        val list = if (RevSort.TOPO in sorts) buildTopoOrder() else buildDateOrder()
+        materialized = list
+        materializedIndex = 0
+        return list
+    }
+
+    private fun nextByDate(): RevCommit? {
+        val queue = dateQueue ?: initializeDateQueue()
+        while (queue.isNotEmpty()) {
+            val item = queue.poll() ?: break
+            if (!emitted.add(item.id)) continue
+            for (parent in parentsToFollow(item.commit)) {
+                if (parent in uninteresting || parent in emitted || parent in scheduled) continue
+                scheduled.add(parent)
+                queue.add(QueuedCommit(parent, readCommit(parent)))
+            }
+            if (item.id in uninteresting) continue
+            return RevCommit(item.id, item.commit)
+        }
+        return null
+    }
+
+    private fun initializeDateQueue(): CommitHeap {
+        val queue = CommitHeap()
+        for (id in starts) {
+            if (id in uninteresting || id in scheduled) continue
+            scheduled.add(id)
+            queue.add(QueuedCommit(id, readCommit(id)))
+        }
+        dateQueue = queue
+        return queue
+    }
+
+    private fun buildDateOrder(): List<RevCommit> {
+        val result = ArrayList<RevCommit>()
+        while (true) {
+            result.add(nextByDate() ?: break)
+        }
+        return result
+    }
+
+    private fun buildTopoOrder(): List<RevCommit> {
+        val collected = LinkedHashMap<ObjectId, Commit>()
+        val stack = ArrayDeque<ObjectId>()
+        for (id in starts) {
+            if (id !in uninteresting) stack.addLast(id)
+        }
+        val visited = HashSet<ObjectId>()
+        while (stack.isNotEmpty()) {
+            val id = stack.removeLast()
+            if (id in uninteresting || !visited.add(id)) continue
+            val commit = readCommit(id)
+            collected[id] = commit
+            for (parent in parentsToFollow(commit)) {
+                if (parent !in uninteresting && parent !in visited) stack.addLast(parent)
+            }
+        }
+
+        val childCount = HashMap<ObjectId, Int>()
+        for (id in collected.keys) childCount[id] = 0
+        for ((_, commit) in collected) {
+            for (parent in parentsToFollow(commit)) {
+                if (parent in collected) {
+                    childCount[parent] = (childCount[parent] ?: 0) + 1
+                }
+            }
+        }
+
+        val ready = CommitHeap()
+        for ((id, commit) in collected) {
+            if (childCount[id] == 0) ready.add(QueuedCommit(id, commit))
+        }
+
+        val result = ArrayList<RevCommit>(collected.size)
+        val done = HashSet<ObjectId>()
+        while (ready.isNotEmpty()) {
+            val item = ready.poll() ?: break
+            if (!done.add(item.id)) continue
+            result.add(RevCommit(item.id, item.commit))
+            for (parent in parentsToFollow(item.commit)) {
+                if (parent !in collected) continue
+                val remaining = (childCount[parent] ?: 0) - 1
+                childCount[parent] = remaining
+                if (remaining <= 0 && parent !in done) {
+                    // The parent may already be queued; done prevents duplicates
+                    // when a merge has several children.
+                    if (result.none { it.id == parent }) {
+                        ready.add(QueuedCommit(parent, collected.getValue(parent)))
+                    }
+                }
+            }
+        }
+
+        // A content-addressed Git graph cannot contain a cycle, but an
+        // adversarial ObjectReader can. Emit any leftovers in date order so
+        // iteration always terminates instead of looping forever.
+        if (result.size < collected.size) {
+            val leftovers = collected.entries
+                .filter { it.key !in done }
+                .map { RevCommit(it.key, it.value) }
+                .sortedWith(COMMIT_ORDER)
+            result.addAll(leftovers)
+        }
+        return result
+    }
+
+    private fun parentsToFollow(commit: Commit): List<ObjectId> =
+        if (RevSort.FIRST_PARENT in sorts) {
+            listOfNotNull(commit.parents.firstOrNull())
+        } else {
+            commit.parents
+        }
+
+    private fun readCommit(id: ObjectId): Commit {
+        commits[id]?.let { return it }
+        val objectValue = reader.read(id)
+        if (objectValue !is Commit) {
+            throw IllegalArgumentException(
+                "object ${id.name()} is a ${objectValue.type.label}, not a commit"
+            )
+        }
+        commits[id] = objectValue
+        return objectValue
+    }
+
+    private fun clearTraversal() {
+        dateQueue = null
+        scheduled.clear()
+        emitted.clear()
+        materialized = null
+        materializedIndex = 0
+    }
+
+    private class QueuedCommit(val id: ObjectId, val commit: Commit)
+
+    /** Binary max-heap ordered by committer time and then object id. */
+    private class CommitHeap {
+        private val items = ArrayList<QueuedCommit>()
+
+        fun isNotEmpty(): Boolean = items.isNotEmpty()
+
+        fun add(item: QueuedCommit) {
+            items.add(item)
+            var index = items.lastIndex
+            while (index > 0) {
+                val parent = (index - 1) / 2
+                if (!before(items[index], items[parent])) break
+                swap(index, parent)
+                index = parent
+            }
+        }
+
+        fun poll(): QueuedCommit? {
+            if (items.isEmpty()) return null
+            val result = items[0]
+            val last = items.removeAt(items.lastIndex)
+            if (items.isNotEmpty()) {
+                items[0] = last
+                var index = 0
+                while (true) {
+                    val left = index * 2 + 1
+                    if (left >= items.size) break
+                    val right = left + 1
+                    var best = left
+                    if (right < items.size && before(items[right], items[left])) best = right
+                    if (!before(items[best], items[index])) break
+                    swap(index, best)
+                    index = best
+                }
+            }
+            return result
+        }
+
+        private fun before(left: QueuedCommit, right: QueuedCommit): Boolean {
+            val leftTime = left.commit.committer.whenSeconds
+            val rightTime = right.commit.committer.whenSeconds
+            if (leftTime != rightTime) return leftTime > rightTime
+            return left.id.name() < right.id.name()
+        }
+
+        private fun swap(first: Int, second: Int) {
+            val value = items[first]
+            items[first] = items[second]
+            items[second] = value
+        }
+    }
+
+    companion object {
+        /** Convenience aliases so callers can write `RevWalk.COMMIT_TIME_DESC`. */
+        val COMMIT_TIME_DESC: RevSort = RevSort.COMMIT_TIME_DESC
+        val TOPO: RevSort = RevSort.TOPO
+        val FIRST_PARENT: RevSort = RevSort.FIRST_PARENT
+        val REVERSE: RevSort = RevSort.REVERSE
+
+        private val COMMIT_ORDER = Comparator<RevCommit> { left, right ->
+            val byTime = right.commit.committer.whenSeconds.compareTo(
+                left.commit.committer.whenSeconds
+            )
+            if (byTime != 0) byTime else left.id.name().compareTo(right.id.name())
+        }
+    }
+}

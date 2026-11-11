@@ -1,0 +1,204 @@
+package org.kgit.core.revwalk
+
+import org.kgit.core.ObjectId
+import org.kgit.core.ObjectType
+import org.kgit.core.fs.MemoryFileStore
+import org.kgit.core.objects.Commit
+import org.kgit.core.objects.PersonIdent
+import org.kgit.core.objects.Tree
+import org.kgit.core.storage.ObjectDatabase
+import org.kgit.core.storage.ObjectReader
+import org.kgit.core.storage.RawObject
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+
+class RevWalkTest {
+    private class Fixture {
+        val objects = ObjectDatabase(MemoryFileStore())
+        val tree: ObjectId = objects.insert(Tree(emptyList()))
+
+        fun commit(
+            time: Long,
+            parents: List<ObjectId> = emptyList(),
+            message: String = "commit"
+        ): ObjectId = objects.insert(
+            Commit(
+                tree = tree,
+                parents = parents,
+                author = PersonIdent("A", "a@example.com", time, 0),
+                committer = PersonIdent("A", "a@example.com", time, 0),
+                message = message
+            )
+        )
+
+        fun walk(): RevWalk = RevWalk(objects)
+    }
+
+    @Test
+    fun linearHistoryIsReturnedNewestFirst() {
+        val fixture = Fixture()
+        val first = fixture.commit(100)
+        val second = fixture.commit(200, listOf(first))
+        val third = fixture.commit(300, listOf(second))
+
+        val walk = fixture.walk()
+        walk.markStart(third)
+        assertEquals(listOf(third, second, first), generate(walk).map { it.id })
+        assertNull(walk.next())
+    }
+
+    @Test
+    fun firstParentSkipsSideBranchesOfASimpleMerge() {
+        val fixture = Fixture()
+        val base = fixture.commit(100)
+        val left = fixture.commit(200, listOf(base))
+        val right = fixture.commit(300, listOf(base))
+        val merge = fixture.commit(400, listOf(left, right))
+
+        val mergeCommit = fixture.objects.read(merge) as Commit
+        assertEquals(listOf(left, right), mergeCommit.parents)
+
+        val walk = fixture.walk()
+        walk.markStart(merge)
+        walk.sort(RevSort.FIRST_PARENT)
+        assertEquals(listOf(merge, left, base), generate(walk).map { it.id })
+
+        val all = fixture.walk()
+        all.markStart(merge)
+        all.sort(RevSort.COMMIT_TIME_DESC)
+        val allIds = generate(all).map { it.id }
+        assertEquals(setOf(merge, left, right, base), allIds.toSet())
+        assertEquals(4, allIds.size)
+    }
+
+    @Test
+    fun uninterestingCommitsExcludeTheirAncestors() {
+        val fixture = Fixture()
+        val first = fixture.commit(100)
+        val second = fixture.commit(200, listOf(first))
+        val third = fixture.commit(300, listOf(second))
+
+        val walk = fixture.walk()
+        walk.markStart(third)
+        walk.markUninteresting(second)
+        assertEquals(listOf(third), generate(walk).map { it.id })
+    }
+
+    @Test
+    fun tieBreakingIsStableByObjectId() {
+        val fixture = Fixture()
+        val base = fixture.commit(100)
+        val first = fixture.commit(200, listOf(base), "first")
+        val second = fixture.commit(200, listOf(base), "second")
+
+        val walk = fixture.walk()
+        walk.markStart(first)
+        walk.markStart(second)
+        val expected = listOf(first, second).sortedBy { it.name() } + base
+        assertEquals(expected, generate(walk).map { it.id })
+    }
+
+    @Test
+    fun reverseAndTopoOrdersAreUsableForLinearHistory() {
+        val fixture = Fixture()
+        val first = fixture.commit(100)
+        val second = fixture.commit(200, listOf(first))
+        val third = fixture.commit(300, listOf(second))
+
+        val reverse = fixture.walk()
+        reverse.markStart(third)
+        reverse.sort(RevSort.COMMIT_TIME_DESC, RevSort.REVERSE)
+        assertEquals(listOf(first, second, third), generate(reverse).map { it.id })
+
+        val topo = fixture.walk()
+        topo.markStart(third)
+        topo.sort(RevSort.TOPO)
+        assertEquals(listOf(third, second, first), generate(topo).map { it.id })
+    }
+
+    @Test
+    fun topoKeepsParentsAfterChildrenInAMerge() {
+        val fixture = Fixture()
+        val base = fixture.commit(100)
+        val left = fixture.commit(200, listOf(base))
+        val right = fixture.commit(300, listOf(base))
+        val merge = fixture.commit(400, listOf(left, right))
+
+        val walk = fixture.walk()
+        walk.markStart(merge)
+        walk.sort(RevSort.TOPO)
+        val ids = generate(walk).map { it.id }
+        assertEquals(merge, ids.first())
+        assertTrue(ids.indexOf(base) > ids.indexOf(left))
+        assertTrue(ids.indexOf(base) > ids.indexOf(right))
+    }
+
+    @Test
+    fun nonCommitStartObjectFailsClearly() {
+        val fixture = Fixture()
+        val blob = fixture.objects.insert(ObjectType.BLOB, "not a commit".encodeToByteArray())
+        val failure = assertFailsWith<IllegalArgumentException> {
+            fixture.walk().markStart(blob)
+        }
+        assertEquals(true, failure.message!!.contains("not a commit"))
+    }
+
+    @Test
+    fun resetClearsStartsAndMarks() {
+        val fixture = Fixture()
+        val first = fixture.commit(100)
+        val second = fixture.commit(200, listOf(first))
+        val walk = fixture.walk()
+        walk.markStart(second)
+        assertEquals(second, walk.next()!!.id)
+        walk.reset()
+        assertNull(walk.next())
+        walk.markStart(first)
+        assertEquals(first, walk.next()!!.id)
+    }
+
+    @Test
+    fun aCyclicCommitGraphTerminates() {
+        val a = ObjectId(ByteArray(20) { 1 })
+        val b = ObjectId(ByteArray(20) { 2 })
+        val tree = ObjectId(ByteArray(20) { 3 })
+        val commitA = Commit(
+            tree, listOf(b),
+            PersonIdent("A", "a@e", 200, 0),
+            PersonIdent("A", "a@e", 200, 0),
+            "a"
+        )
+        val commitB = Commit(
+            tree, listOf(a),
+            PersonIdent("A", "a@e", 100, 0),
+            PersonIdent("A", "a@e", 100, 0),
+            "b"
+        )
+        val reader = object : ObjectReader {
+            override fun has(id: ObjectId): Boolean = id == a || id == b
+            override fun readRaw(id: ObjectId): RawObject = when (id) {
+                a -> RawObject(a, ObjectType.COMMIT, commitA.encode())
+                b -> RawObject(b, ObjectType.COMMIT, commitB.encode())
+                else -> throw IllegalArgumentException("missing")
+            }
+            override fun read(id: ObjectId): org.kgit.core.objects.GitObject =
+                org.kgit.core.objects.GitObjectCodec.decode(readRaw(id).type, readRaw(id).data)
+            override fun resolveAbbrev(prefix: String): List<ObjectId> = emptyList()
+        }
+
+        val walk = RevWalk(reader)
+        walk.markStart(a)
+        val ids = generate(walk).map { it.id }
+        assertEquals(listOf(a, b), ids)
+        assertNull(walk.next())
+    }
+
+    private fun generate(walk: RevWalk): List<RevCommit> {
+        val result = ArrayList<RevCommit>()
+        while (true) result.add(walk.next() ?: break)
+        return result
+    }
+}

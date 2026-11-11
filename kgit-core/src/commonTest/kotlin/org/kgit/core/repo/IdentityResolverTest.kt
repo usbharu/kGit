@@ -1,0 +1,113 @@
+package org.kgit.core.repo
+
+import org.kgit.core.errors.IdentityException
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+
+class IdentityResolverTest {
+    private fun config(name: String? = null, email: String? = null): GitConfig =
+        GitConfig().apply {
+            if (name != null) setString("user", null, "name", name)
+            if (email != null) setString("user", null, "email", email)
+        }
+
+    private fun resolver(
+        config: GitConfig = config("Config Name", "config@example.com"),
+        env: Map<String, String> = emptyMap()
+    ): IdentityResolver = IdentityResolver(
+        config = config,
+        env = env,
+        nowEpochSeconds = 1_700_000_000,
+        localOffsetMinutes = 540
+    )
+
+    @Test
+    fun configIdentityAndFallbackClockAreUsedWhenNoEnvironmentIsPresent() {
+        val identities = resolver().resolveIdentities()
+        assertEquals("Config Name", identities.author.name)
+        assertEquals("config@example.com", identities.author.email)
+        assertEquals(1_700_000_000, identities.author.whenSeconds)
+        assertEquals(540, identities.author.tzOffsetMinutes)
+        assertEquals(identities.author, identities.committer)
+    }
+
+    @Test
+    fun environmentOverridesConfigAndDatesKeepTheirOwnOffsets() {
+        val identities = resolver(
+            env = mapOf(
+                "GIT_AUTHOR_NAME" to "Env Author",
+                "GIT_AUTHOR_EMAIL" to "author@example.com",
+                "GIT_AUTHOR_DATE" to "@1700000000 +0900",
+                "GIT_COMMITTER_NAME" to "Env Committer",
+                "GIT_COMMITTER_EMAIL" to "committer@example.com",
+                "GIT_COMMITTER_DATE" to "1700000100 -0530"
+            )
+        ).resolveIdentities()
+        assertEquals("Env Author", identities.author.name)
+        assertEquals("author@example.com", identities.author.email)
+        assertEquals(1_700_000_000, identities.author.whenSeconds)
+        assertEquals(540, identities.author.tzOffsetMinutes)
+        assertEquals("Env Committer", identities.committer.name)
+        assertEquals("committer@example.com", identities.committer.email)
+        assertEquals(1_700_000_100, identities.committer.whenSeconds)
+        assertEquals(-330, identities.committer.tzOffsetMinutes)
+    }
+
+    @Test
+    fun explicitAuthorOverridesNameAndEmailButNotDate() {
+        val identities = resolver(
+            env = mapOf("GIT_AUTHOR_DATE" to "@123 +0200")
+        ).resolveIdentities("Explicit Person <explicit@example.com>")
+        assertEquals("Explicit Person", identities.author.name)
+        assertEquals("explicit@example.com", identities.author.email)
+        assertEquals(123, identities.author.whenSeconds)
+        assertEquals(120, identities.author.tzOffsetMinutes)
+        assertEquals("Config Name", identities.committer.name)
+    }
+
+    @Test
+    fun sharedConfigWinsOverCommitterEnvironmentForTheAuthorJustLikeGit() {
+        val identities = resolver(
+            config = config("Config Name", "config@example.com"),
+            env = mapOf(
+                "GIT_COMMITTER_NAME" to "Committer Env",
+                "GIT_COMMITTER_EMAIL" to "committer@example.com"
+            )
+        ).resolveIdentities()
+        assertEquals("Config Name", identities.author.name)
+        assertEquals("config@example.com", identities.author.email)
+        assertEquals("Committer Env", identities.committer.name)
+        assertEquals("committer@example.com", identities.committer.email)
+    }
+
+    @Test
+    fun missingAuthorSpecificValuesFallBackToCommitterValues() {
+        val identities = resolver(
+            config = GitConfig(),
+            env = mapOf(
+                "GIT_COMMITTER_NAME" to "Only Committer",
+                "GIT_COMMITTER_EMAIL" to "only@example.com"
+            )
+        ).resolveIdentities()
+        assertEquals("Only Committer", identities.author.name)
+        assertEquals("only@example.com", identities.author.email)
+    }
+
+    @Test
+    fun missingIdentityIsReportedInsteadOfInventingAUsername() {
+        val failure = assertFailsWith<IdentityException> {
+            resolver(config = GitConfig()).resolveCommitter()
+        }
+        assertEquals(true, failure.message!!.contains("user.name"))
+    }
+
+    @Test
+    fun malformedExplicitAuthorIsRejected() {
+        for (value in listOf("No Email", "<only@example.com>", "Name <>")) {
+            assertFailsWith<IdentityException>(value) {
+                resolver().resolveAuthor(value)
+            }
+        }
+    }
+}

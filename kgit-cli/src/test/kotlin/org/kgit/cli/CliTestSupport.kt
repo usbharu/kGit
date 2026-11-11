@@ -18,7 +18,8 @@ internal data class CliResult(
 internal fun runKg(
     cwd: Path,
     vararg args: String,
-    stdin: ByteArray = ByteArray(0)
+    stdin: ByteArray = ByteArray(0),
+    env: Map<String, String> = emptyMap()
 ): CliResult {
     val stdout = ByteArrayOutputStream()
     val stderr = ByteArrayOutputStream()
@@ -27,7 +28,8 @@ internal fun runKg(
         cwd = cwd,
         stdout = stdout,
         stderr = stderr,
-        stdin = ByteArrayInputStream(stdin)
+        stdin = ByteArrayInputStream(stdin),
+        env = env
     )
     return CliResult(exitCode, stdout.toByteArray(), stderr.toString(Charsets.UTF_8))
 }

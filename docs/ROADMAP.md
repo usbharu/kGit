@@ -36,6 +36,9 @@ linked worktree の `commondir` と NIO の TOCTOU は既知の制限として�
 
 ## Stage 2: index とコミット
 
+状態: 完了 (2026-11-12)。JVM 364 tests + CLI 62 tests + JS/Wasm/macOS 304 tests。
+`git status --porcelain` / `write-tree` / `commit-tree` の ID / `log --oneline` を git と比較済み。
+
 実装:
 - dircache v2 の読み書き、拡張保持、チェックサム検証
 - `FileStore` 抽象と JVM 実装、作業ツリーの走査

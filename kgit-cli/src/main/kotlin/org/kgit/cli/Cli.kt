@@ -3,24 +3,43 @@ package org.kgit.cli
 import org.kgit.core.ObjectId
 import org.kgit.core.ObjectType
 import org.kgit.core.errors.AmbiguousObjectException
+import org.kgit.core.errors.IdentityException
 import org.kgit.core.errors.NoSuchFileException
 import org.kgit.core.errors.NoSuchObjectException
 import org.kgit.core.errors.RefUpdateException
 import org.kgit.core.errors.RepositoryNotFoundException
 import org.kgit.core.fs.NioFileStore
+import org.kgit.core.objects.Commit
 import org.kgit.core.objects.FileMode
 import org.kgit.core.objects.GitObjectCodec
+import org.kgit.core.objects.Tag
 import org.kgit.core.objects.Tree
+import org.kgit.core.objects.TreeFlattener
+import org.kgit.core.objects.TreeItem
+import org.kgit.core.repo.CommitBuilder
+import org.kgit.core.repo.CommitMessage
+import org.kgit.core.repo.CommitService
 import org.kgit.core.repo.DirectRef
 import org.kgit.core.repo.GitConfig
+import org.kgit.core.repo.IdentityResolver
 import org.kgit.core.repo.JvmRepository
+import org.kgit.core.repo.NothingToCommitException
 import org.kgit.core.repo.Ref
 import org.kgit.core.repo.RefDatabase
 import org.kgit.core.repo.Repository
 import org.kgit.core.repo.SymbolicRef
+import org.kgit.core.revwalk.RevCommit
+import org.kgit.core.revwalk.RevSort
+import org.kgit.core.revwalk.RevWalk
 import org.kgit.core.util.ByteArrayBuilder
+import org.kgit.core.util.GitDate
 import org.kgit.core.worktree.IgnoreRules
 import org.kgit.core.worktree.IndexOperations
+import org.kgit.core.worktree.Status
+import org.kgit.core.worktree.StatusEntry
+import org.kgit.core.worktree.StatusService
+import org.kgit.core.worktree.TreeBuilder
+import org.kgit.core.worktree.UntrackedFilesMode
 import org.kgit.core.worktree.WorkingTree
 import java.io.IOException
 import java.io.InputStream
@@ -43,12 +62,13 @@ object Cli {
         cwd: Path,
         stdout: OutputStream,
         stderr: OutputStream,
-        stdin: InputStream = System.`in`
+        stdin: InputStream = System.`in`,
+        env: Map<String, String> = System.getenv()
     ): Int {
         val out = Output(stdout)
         val err = Output(stderr)
         return try {
-            dispatch(args, cwd.toAbsolutePath().normalize(), out, err, stdin)
+            dispatch(args, cwd.toAbsolutePath().normalize(), out, err, stdin, env)
         } catch (failure: CliFailure) {
             if (!failure.message.isNullOrEmpty()) err.line("${failure.prefix}: ${failure.message}")
             failure.exitCode
@@ -65,6 +85,9 @@ object Cli {
             err.line("fatal: ${exception.message}")
             128
         } catch (exception: AmbiguousObjectException) {
+            err.line("fatal: ${exception.message}")
+            128
+        } catch (exception: IdentityException) {
             err.line("fatal: ${exception.message}")
             128
         } catch (exception: IllegalArgumentException) {
@@ -98,7 +121,8 @@ object Cli {
         initialCwd: Path,
         out: Output,
         err: Output,
-        stdin: InputStream
+        stdin: InputStream,
+        env: Map<String, String>
     ): Int {
         var workDir = initialCwd
         var gitDirOption: Path? = null
@@ -158,6 +182,13 @@ object Cli {
             "add" -> commandAdd(rest, workDir, gitDirOption)
             "rm" -> commandRemove(rest, workDir, gitDirOption)
             "ls-files" -> commandLsFiles(rest, workDir, gitDirOption, out)
+            "write-tree" -> commandWriteTree(rest, workDir, gitDirOption, out)
+            "commit-tree" -> commandCommitTree(
+                rest, workDir, gitDirOption, out, stdin, env
+            )
+            "commit" -> commandCommit(rest, workDir, gitDirOption, out, err, stdin, env)
+            "log" -> commandLog(rest, workDir, gitDirOption, out)
+            "status" -> commandStatus(rest, workDir, gitDirOption, out)
             "help" -> {
                 out.text(HELP)
                 0
@@ -975,6 +1006,423 @@ object Cli {
         return 0
     }
 
+    private fun commandWriteTree(
+        args: List<String>,
+        workDir: Path,
+        gitDirOption: Path?,
+        out: Output
+    ): Int {
+        if (args.any { it != "--" }) {
+            throw CliFailure("usage: kgit write-tree")
+        }
+        val repository = openRepository(workDir, gitDirOption)
+        val index = repository.indexFile.read()
+        val tree = TreeBuilder(repository.objectDatabase).writeTree(index)
+        out.line(tree.name())
+        return 0
+    }
+
+    private fun commandCommitTree(
+        args: List<String>,
+        workDir: Path,
+        gitDirOption: Path?,
+        out: Output,
+        stdin: InputStream,
+        env: Map<String, String>
+    ): Int {
+        val parents = mutableListOf<String>()
+        val messageParts = mutableListOf<CommitMessage.Input>()
+        var treeSpec: String? = null
+        var afterTerminator = false
+        var index = 0
+        while (index < args.size) {
+            val argument = args[index]
+            if (afterTerminator) {
+                if (treeSpec != null) throw CliFailure("too many arguments")
+                treeSpec = argument
+                index++
+                continue
+            }
+            when {
+                argument == "--" -> afterTerminator = true
+                argument == "-p" -> {
+                    parents.add(requiredOptionValue(args, index, argument))
+                    index++
+                }
+                argument.startsWith("-p") && argument.length > 2 ->
+                    parents.add(argument.substring(2))
+                argument == "-m" -> {
+                    messageParts.add(
+                        CommitMessage.message(requiredOptionValue(args, index, argument))
+                    )
+                    index++
+                }
+                argument == "-F" -> {
+                    val name = requiredOptionValue(args, index, argument)
+                    messageParts.add(
+                        CommitMessage.fileContent(readMessageFile(name, workDir, stdin))
+                    )
+                    index++
+                }
+                argument == "-h" || argument == "--help" -> throw CliFailure(
+                    "usage: kgit commit-tree <tree> [-p <parent>]... [-m <message>]... [-F <file>]"
+                )
+                argument.startsWith("-") -> throw CliFailure("unknown option: $argument")
+                else -> {
+                    if (treeSpec != null) throw CliFailure("too many arguments")
+                    treeSpec = argument
+                }
+            }
+            index++
+        }
+
+        val spec = treeSpec
+            ?: throw CliFailure(
+                "usage: kgit commit-tree <tree> [-p <parent>]... [-m <message>]... [-F <file>]"
+            )
+        val repository = openRepository(workDir, gitDirOption)
+        val parser = RevisionParser(repository)
+        val tree = try {
+            parser.resolve("$spec^{tree}")
+        } catch (exception: IllegalArgumentException) {
+            throw CliFailure("'$spec' is not a tree: ${exception.message}")
+        }
+        val parentIds = parents.map { parent ->
+            try {
+                parser.resolve("$parent^{commit}")
+            } catch (exception: IllegalArgumentException) {
+                throw CliFailure("'$parent' is not a commit: ${exception.message}")
+            }
+        }
+        val identities = IdentityResolver(
+            repository.config,
+            env,
+            currentEpochSeconds(),
+            currentOffsetMinutes()
+        ).resolveIdentities()
+        val message = if (messageParts.isEmpty()) {
+            // git commit-tree reads the message from standard input when no -m
+            // or -F option is supplied.
+            stdin.readBytes()
+        } else {
+            CommitMessage.compose(messageParts)
+        }
+        val commit = CommitBuilder(repository.objectDatabase).createCommit(
+            tree = tree,
+            parents = parentIds,
+            author = identities.author,
+            committer = identities.committer,
+            messageBytes = message
+        )
+        out.line(commit.name())
+        return 0
+    }
+
+    private fun commandCommit(
+        args: List<String>,
+        workDir: Path,
+        gitDirOption: Path?,
+        out: Output,
+        err: Output,
+        stdin: InputStream,
+        env: Map<String, String>
+    ): Int {
+        var all = false
+        var allowEmpty = false
+        var author: String? = null
+        var afterTerminator = false
+        val messageParts = mutableListOf<CommitMessage.Input>()
+        val pathspecs = mutableListOf<String>()
+        var index = 0
+        while (index < args.size) {
+            val argument = args[index]
+            if (afterTerminator) {
+                pathspecs.add(argument)
+                index++
+                continue
+            }
+            when {
+                argument == "--" -> afterTerminator = true
+                argument == "-a" || argument == "--all" -> all = true
+                argument == "--allow-empty" -> allowEmpty = true
+                argument == "--author" -> {
+                    author = requiredOptionValue(args, index, argument)
+                    index++
+                }
+                argument.startsWith("--author=") -> author = argument.substringAfter('=')
+                argument == "-m" -> {
+                    messageParts.add(
+                        CommitMessage.message(requiredOptionValue(args, index, argument))
+                    )
+                    index++
+                }
+                argument == "-F" -> {
+                    val name = requiredOptionValue(args, index, argument)
+                    messageParts.add(
+                        CommitMessage.fileContent(readMessageFile(name, workDir, stdin))
+                    )
+                    index++
+                }
+                argument == "-h" || argument == "--help" -> throw CliFailure(
+                    "usage: kgit commit [-a|--all] [--allow-empty] [-m <message>]... " +
+                        "[-F <file>] [--author=<author>]"
+                )
+                argument.startsWith("-") -> throw CliFailure("unknown option: $argument")
+                else -> pathspecs.add(argument)
+            }
+            index++
+        }
+
+        if (pathspecs.isNotEmpty()) {
+            throw CliFailure("partial commits with a pathspec are not supported yet")
+        }
+        if (messageParts.isEmpty()) {
+            throw CliFailure(
+                "no commit message was given (use -m or -F; interactive editors are not supported)"
+            )
+        }
+
+        val repository = openRepository(workDir, gitDirOption)
+        repository.workTree ?: throw CliFailure("this operation must be run in a work tree")
+        if (all) {
+            IndexOperations(repository).add(pathspecs = emptyList(), updateOnly = true)
+        }
+
+        val identities = IdentityResolver(
+            repository.config,
+            env,
+            currentEpochSeconds(),
+            currentOffsetMinutes()
+        ).resolveIdentities(author)
+        val message = CommitMessage.cleanupWhitespace(CommitMessage.compose(messageParts))
+        val subject = CommitMessage.subject(message)
+        val currentIndex = repository.indexFile.read()
+        val candidateTree = TreeBuilder(repository.objectDatabase).writeTree(currentIndex)
+        val baseTree = headTreeId(repository) ?: TreeBuilder.EMPTY_TREE_ID
+        if ((candidateTree != baseTree || allowEmpty) && message.isEmpty()) {
+            // Match git: an empty cleaned message is an error when a commit
+            // would be created, but "nothing to commit" wins over it otherwise.
+            err.line("Aborting commit due to empty commit message.")
+            return 1
+        }
+        val root = repository.headCommitId() == null
+        val reflogMessage = if (root) {
+            "commit (initial): $subject"
+        } else {
+            "commit: $subject"
+        }
+
+        val result = try {
+            CommitService(repository).commit(
+                author = identities.author,
+                committer = identities.committer,
+                messageBytes = message,
+                allowEmpty = allowEmpty,
+                reflogMessage = reflogMessage
+            )
+        } catch (exception: NothingToCommitException) {
+            out.line(exception.message ?: "nothing to commit, working tree clean")
+            return 1
+        }
+
+        val branch = repository.headBranchName() ?: "detached HEAD"
+        val rootMarker = if (result.isRoot) "(root-commit) " else ""
+        out.line(
+            "[$branch $rootMarker${abbreviate(repository, result.id, 7)}] $subject"
+        )
+        val changed = changedPathCount(repository, result.previousHead, result.tree)
+        if (changed > 0) {
+            out.line(" $changed file${if (changed == 1) "" else "s"} changed")
+        }
+        return 0
+    }
+
+    private fun commandLog(
+        args: List<String>,
+        workDir: Path,
+        gitDirOption: Path?,
+        out: Output
+    ): Int {
+        var oneline = false
+        var firstParent = false
+        var maxCount: Int? = null
+        var format: String? = null
+        var afterTerminator = false
+        val revisions = mutableListOf<String>()
+        var index = 0
+        while (index < args.size) {
+            val argument = args[index]
+            if (afterTerminator) {
+                revisions.add(argument)
+                index++
+                continue
+            }
+            when {
+                argument == "--" -> afterTerminator = true
+                argument == "--oneline" -> oneline = true
+                argument == "--first-parent" -> firstParent = true
+                argument == "-n" -> {
+                    maxCount = parseCount(requiredOptionValue(args, index, argument))
+                    index++
+                }
+                argument.startsWith("-n") && argument.length > 2 ->
+                    maxCount = parseCount(argument.substring(2))
+                argument == "--max-count" -> {
+                    maxCount = parseCount(requiredOptionValue(args, index, argument))
+                    index++
+                }
+                argument.startsWith("--max-count=") ->
+                    maxCount = parseCount(argument.substringAfter('='))
+                argument == "--format" -> {
+                    format = requiredOptionValue(args, index, argument)
+                    index++
+                }
+                argument.startsWith("--format=") -> format = argument.substringAfter('=')
+                argument.startsWith("--pretty=oneline") -> oneline = true
+                argument.startsWith("--pretty=format:") ->
+                    format = argument.substringAfter("--pretty=format:")
+                argument == "-h" || argument == "--help" -> throw CliFailure(
+                    "usage: kgit log [--oneline] [-n <n>|--max-count=<n>] " +
+                        "[--first-parent] [--format=<fmt>] [<rev>]"
+                )
+                argument.startsWith("-") -> throw CliFailure("unknown option: $argument")
+                else -> revisions.add(argument)
+            }
+            index++
+        }
+
+        if (revisions.size > 1) {
+            throw CliFailure("multiple revisions are not supported yet (Stage 3)")
+        }
+        val spec = revisions.firstOrNull() ?: "HEAD"
+        if (".." in spec) {
+            throw CliFailure("revision ranges are not supported yet (Stage 3): $spec")
+        }
+
+        val repository = openRepository(workDir, gitDirOption)
+        if (repository.headCommitId() == null && spec == "HEAD") {
+            val branch = repository.headBranchName() ?: "HEAD"
+            throw CliFailure("your current branch '$branch' does not have any commits yet")
+        }
+        val parser = RevisionParser(repository)
+        val start = try {
+            parser.resolve("$spec^{commit}")
+        } catch (exception: IllegalArgumentException) {
+            throw CliFailure("unknown revision: $spec (${exception.message})")
+        }
+
+        val walk = RevWalk(repository)
+        walk.markStart(start)
+        walk.sort(if (firstParent) RevSort.FIRST_PARENT else RevSort.COMMIT_TIME_DESC)
+        val limit = maxCount ?: Int.MAX_VALUE
+        var printed = 0
+        while (printed < limit) {
+            val commit = walk.next() ?: break
+            when {
+                format != null -> {
+                    val text = formatCommit(repository, commit, format)
+                    out.text(text)
+                    if (!text.endsWith("\n")) out.line()
+                }
+                oneline -> out.line(
+                    "${abbreviate(repository, commit.id, 7)} " +
+                        CommitMessage.subject(commit.commit.message)
+                )
+                else -> printDefaultLogCommit(out, commit)
+            }
+            printed++
+        }
+        return 0
+    }
+
+    private fun commandStatus(
+        args: List<String>,
+        workDir: Path,
+        gitDirOption: Path?,
+        out: Output
+    ): Int {
+        var porcelain = false
+        var zeroTerminated = false
+        var showBranch = false
+        var untrackedMode = UntrackedFilesMode.NORMAL
+        var afterTerminator = false
+        var positional = 0
+        var index = 0
+        while (index < args.size) {
+            val argument = args[index]
+            if (afterTerminator) {
+                positional++
+                index++
+                continue
+            }
+            when {
+                argument == "--" -> afterTerminator = true
+                argument == "--porcelain" -> porcelain = true
+                argument.startsWith("--porcelain=") -> {
+                    val version = argument.substringAfter('=')
+                    if (version != "v1") {
+                        throw CliFailure("unsupported porcelain version: $version")
+                    }
+                    porcelain = true
+                }
+                argument == "-s" || argument == "--short" -> porcelain = true
+                argument == "-z" -> {
+                    zeroTerminated = true
+                    porcelain = true
+                }
+                argument == "-b" || argument == "--branch" -> showBranch = true
+                // The argument is optional and this spelling (without '=')
+                // means "all", matching git.
+                argument == "--untracked-files" -> untrackedMode = UntrackedFilesMode.ALL
+                argument.startsWith("--untracked-files=") ->
+                    untrackedMode = parseUntrackedMode(argument.substringAfter('='))
+                argument == "-uno" -> untrackedMode = UntrackedFilesMode.NO
+                argument == "-unormal" -> untrackedMode = UntrackedFilesMode.NORMAL
+                argument == "-uall" -> untrackedMode = UntrackedFilesMode.ALL
+                argument == "-h" || argument == "--help" -> throw CliFailure(
+                    "usage: kgit status [--porcelain[=v1]] [-s|--short] [-z] [-b|--branch] " +
+                        "[--untracked-files=no|normal|all]"
+                )
+                argument.startsWith("-") -> throw CliFailure("unknown option: $argument")
+                else -> positional++
+            }
+            index++
+        }
+        if (positional > 0) {
+            throw CliFailure("status pathspecs are not supported yet")
+        }
+
+        val repository = openRepository(workDir, gitDirOption)
+        val status = StatusService(repository).compute(untrackedMode)
+        val quotePaths = repository.config.getBoolean("core", null, "quotepath") ?: true
+
+        if (porcelain) {
+            if (showBranch) {
+                writeStatusRecord(
+                    out,
+                    "## ${porcelainBranchHeader(status)}".encodeToByteArray(),
+                    null,
+                    zeroTerminated,
+                    quotePaths
+                )
+            }
+            for (entry in status.entries) {
+                val prefix = "${entry.indexStatus}${entry.workTreeStatus} ".encodeToByteArray()
+                writeStatusRecord(
+                    out,
+                    prefix,
+                    entry.pathBytes,
+                    zeroTerminated,
+                    quotePaths
+                )
+            }
+            return 0
+        }
+
+        printLongStatus(out, repository, status, quotePaths)
+        return 0
+    }
+
     private data class LsItem(
         val pathBytes: ByteArray,
         val mode: FileMode,
@@ -1008,6 +1456,277 @@ object Cli {
             }
         }
         return components.joinToString("/")
+    }
+
+    private fun requiredOptionValue(args: List<String>, index: Int, option: String): String =
+        args.getOrNull(index + 1) ?: throw CliFailure("option $option requires a value")
+
+    private fun parseCount(value: String): Int {
+        val count = value.toIntOrNull()
+            ?: throw CliFailure("invalid count: $value")
+        if (count < 0) throw CliFailure("count must not be negative: $value")
+        return count
+    }
+
+    private fun parseUntrackedMode(value: String): UntrackedFilesMode =
+        UntrackedFilesMode.parse(value)
+            ?: throw CliFailure(
+                "invalid untracked-files mode '$value' (expected no, normal or all)"
+            )
+
+    private fun readMessageFile(name: String, workDir: Path, stdin: InputStream): ByteArray {
+        if (name == "-") return stdin.readBytes()
+        val path = resolvePath(workDir, name)
+        if (!Files.isRegularFile(path)) {
+            throw CliFailure("could not read message file '$name'")
+        }
+        return try {
+            Files.readAllBytes(path)
+        } catch (exception: IOException) {
+            throw CliFailure("could not read message file '$name': ${exception.message}")
+        }
+    }
+
+    private fun currentEpochSeconds(): Long = System.currentTimeMillis() / 1000L
+
+    private fun currentOffsetMinutes(): Int =
+        java.util.TimeZone.getDefault().getOffset(System.currentTimeMillis()) / 60_000
+
+    private fun changedPathCount(
+        repository: Repository,
+        previousHead: ObjectId?,
+        newTree: ObjectId
+    ): Int {
+        val oldItems = previousHead?.let { treeItemsForCommit(repository, it) } ?: emptyMap()
+        val newItems = TreeFlattener(repository.objectDatabase)
+            .flatten(newTree)
+            .associateBy { it.path }
+        val paths = LinkedHashSet<String>()
+        paths.addAll(oldItems.keys)
+        paths.addAll(newItems.keys)
+        return paths.count { path ->
+            val old = oldItems[path]
+            val new = newItems[path]
+            old == null || new == null || old.mode != new.mode || old.id != new.id
+        }
+    }
+
+    private fun headTreeId(repository: Repository): ObjectId? {
+        val head = repository.headCommitId() ?: return null
+        val raw = repository.objectDatabase.readRaw(head)
+        if (raw.type != ObjectType.COMMIT) {
+            throw CliFailure("HEAD points at ${head.name()}, which is not a commit")
+        }
+        return Commit.parse(raw.data).tree
+    }
+
+    private fun treeItemsForCommit(
+        repository: Repository,
+        commitId: ObjectId
+    ): Map<String, TreeItem> {
+        val raw = repository.objectDatabase.readRaw(commitId)
+        if (raw.type != ObjectType.COMMIT) {
+            throw CliFailure("object ${commitId.name()} is not a commit")
+        }
+        val commit = Commit.parse(raw.data)
+        return TreeFlattener(repository.objectDatabase)
+            .flatten(commit.tree)
+            .associateBy { it.path }
+    }
+
+    private fun printDefaultLogCommit(out: Output, revCommit: RevCommit) {
+        val commit = revCommit.commit
+        out.line("commit ${revCommit.id.name()}")
+        out.line("Author: ${commit.author.name} <${commit.author.email}>")
+        out.line(
+            "Date:   " + GitDate.formatDefault(
+                commit.author.whenSeconds,
+                commit.author.tzOffsetMinutes
+            )
+        )
+        out.line()
+        val message = commit.message.trimEnd('\n')
+        if (message.isNotEmpty()) {
+            for (line in message.split('\n')) out.line("    $line")
+        }
+        out.line()
+    }
+
+    private fun formatCommit(
+        repository: Repository,
+        revCommit: RevCommit,
+        format: String
+    ): String {
+        val commit = revCommit.commit
+        val result = StringBuilder()
+        var index = 0
+        while (index < format.length) {
+            val character = format[index]
+            if (character != '%') {
+                result.append(character)
+                index++
+                continue
+            }
+            if (index + 1 >= format.length) {
+                result.append('%')
+                break
+            }
+            when {
+                format.startsWith("an", index + 1) -> {
+                    result.append(commit.author.name)
+                    index += 3
+                }
+                format.startsWith("ae", index + 1) -> {
+                    result.append(commit.author.email)
+                    index += 3
+                }
+                format.startsWith("at", index + 1) -> {
+                    result.append(commit.author.whenSeconds)
+                    index += 3
+                }
+                format.startsWith("cn", index + 1) -> {
+                    result.append(commit.committer.name)
+                    index += 3
+                }
+                format.startsWith("ce", index + 1) -> {
+                    result.append(commit.committer.email)
+                    index += 3
+                }
+                format.startsWith("ct", index + 1) -> {
+                    result.append(commit.committer.whenSeconds)
+                    index += 3
+                }
+                else -> {
+                    when (format[index + 1]) {
+                        '%' -> result.append('%')
+                        'n' -> result.append('\n')
+                        'H' -> result.append(revCommit.id.name())
+                        'h' -> result.append(abbreviate(repository, revCommit.id, 7))
+                        's' -> result.append(CommitMessage.subject(commit.message))
+                        'T' -> result.append(commit.tree.name())
+                        'P' -> result.append(
+                            commit.parents.joinToString(" ") { it.name() }
+                        )
+                        else -> throw CliFailure(
+                            "unknown log format placeholder: %${format[index + 1]}"
+                        )
+                    }
+                    index += 2
+                }
+            }
+        }
+        return result.toString()
+    }
+
+    private fun porcelainBranchHeader(status: Status): String {
+        val branch = status.branch
+        return when {
+            branch.detached -> "HEAD (no branch)"
+            !branch.hasCommits -> "No commits yet on ${branch.name ?: "HEAD"}"
+            else -> branch.name ?: "HEAD"
+        }
+    }
+
+    private fun writeStatusRecord(
+        out: Output,
+        prefix: ByteArray,
+        path: ByteArray?,
+        zeroTerminated: Boolean,
+        quotePaths: Boolean
+    ) {
+        if (zeroTerminated) {
+            out.bytes(prefix)
+            if (path != null) out.bytes(path)
+            out.bytes(byteArrayOf(0))
+        } else {
+            out.bytes(prefix)
+            if (path != null) out.bytes(quotePathBytes(path, quotePaths))
+            out.line()
+        }
+    }
+
+    private fun printLongStatus(
+        out: Output,
+        repository: Repository,
+        status: Status,
+        quotePaths: Boolean
+    ) {
+        val branch = status.branch
+        if (branch.detached) {
+            val id = branch.headId?.let { abbreviate(repository, it, 7) } ?: "unknown"
+            out.line("HEAD detached at $id")
+        } else {
+            out.line("On branch ${branch.name ?: "HEAD"}")
+        }
+        if (!branch.hasCommits) {
+            out.line()
+            out.line("No commits yet")
+        }
+
+        val unmerged = status.changed.filter { it.isUnmerged }
+        val staged = status.changed.filter { !it.isUnmerged && it.indexStatus != ' ' }
+        val unstaged = status.changed.filter { !it.isUnmerged && it.workTreeStatus != ' ' }
+        var printedSection = false
+
+        fun section(
+            title: String,
+            entries: List<StatusEntry>,
+            label: (StatusEntry) -> String
+        ) {
+            if (entries.isEmpty()) return
+            out.line()
+            out.line(title)
+            for (entry in entries) {
+                out.text("\t${label(entry)}")
+                out.bytes(quotePathBytes(entry.pathBytes, quotePaths))
+                out.line()
+            }
+            printedSection = true
+        }
+
+        section("Changes to be committed:", staged) { stagedLabel(it.indexStatus) }
+        section("Changes not staged for commit:", unstaged) {
+            unstagedLabel(it.workTreeStatus)
+        }
+        section("Unmerged paths:", unmerged) { "both modified:" }
+        if (status.untracked.isNotEmpty()) {
+            out.line()
+            out.line("Untracked files:")
+            for (entry in status.untracked) {
+                out.text("\t")
+                out.bytes(quotePathBytes(entry.pathBytes, quotePaths))
+                out.line()
+            }
+            printedSection = true
+        }
+
+        if (!printedSection) {
+            out.line()
+            if (branch.hasCommits) {
+                out.line("nothing to commit, working tree clean")
+            } else {
+                out.line("nothing to commit (create/copy files and use \"git add\" to track)")
+            }
+        } else if (staged.isEmpty() && branch.hasCommits) {
+            out.line()
+            out.line("no changes added to commit (use \"git add\" and/or \"git commit -a\")")
+        }
+    }
+
+    private fun stagedLabel(code: Char): String = when (code) {
+        'A' -> "new file:   "
+        'M' -> "modified:   "
+        'D' -> "deleted:    "
+        'T' -> "typechange: "
+        else -> "unmerged:   "
+    }
+
+    private fun unstagedLabel(code: Char): String = when (code) {
+        'A' -> "new file:   "
+        'M' -> "modified:   "
+        'D' -> "deleted:    "
+        'T' -> "typechange: "
+        else -> "unmerged:   "
     }
 
     private fun dereference(database: RefDatabase, name: String): String {
@@ -1205,6 +1924,11 @@ object Cli {
           add           Add file contents to the index
           rm            Remove files from the working tree and index
           ls-files      Show information about files in the index and working tree
+          write-tree    Create a tree object from the current index
+          commit-tree   Create a commit object from a tree
+          commit        Record changes to the repository
+          log           Show commit logs
+          status        Show the working tree status
 
         Options:
           -C <path>          Run as if started in <path>
@@ -1220,5 +1944,6 @@ fun execute(
     cwd: Path,
     stdout: OutputStream,
     stderr: OutputStream,
-    stdin: InputStream = System.`in`
-): Int = Cli.execute(args, cwd, stdout, stderr, stdin)
+    stdin: InputStream = System.`in`,
+    env: Map<String, String> = System.getenv()
+): Int = Cli.execute(args, cwd, stdout, stderr, stdin, env)

@@ -1,5 +1,6 @@
 package org.kgit.core.repo
 
+import org.kgit.core.ObjectId
 import org.kgit.core.errors.RepositoryNotFoundException
 import org.kgit.core.fs.FileStore
 import org.kgit.core.index.DirCacheFile
@@ -45,6 +46,33 @@ class Repository private constructor(
     /** Writes [config] back to `<gitDir>/config`. */
     fun saveConfig() {
         config.save(gitDir, CONFIG)
+    }
+
+    /** Resolves `HEAD` to a commit id, or `null` for an unborn/detached-missing HEAD. */
+    fun headCommitId(): ObjectId? = refDatabase.resolve("HEAD")
+
+    /**
+     * Returns the short branch name `HEAD` points at, or `null` when `HEAD` is
+     * detached or missing. Unborn branches still return their name.
+     */
+    fun headBranchName(): String? {
+        val head = refDatabase.head() as? SymbolicRef ?: return null
+        return if (head.target.startsWith("refs/heads/")) {
+            head.target.removePrefix("refs/heads/")
+        } else {
+            head.target
+        }
+    }
+
+    /** Appends a reflog line for [refName] (`HEAD` or a full ref name). */
+    fun writeReflog(
+        refName: String,
+        oldId: ObjectId,
+        newId: ObjectId,
+        ident: org.kgit.core.objects.PersonIdent,
+        message: String
+    ) {
+        ReflogWriter(gitDir).append(refName, oldId, newId, ident, message)
     }
 
     /** Releases resources. This implementation has none, but the method keeps
