@@ -288,7 +288,7 @@ class CliStage2BUnitTest {
     }
 
     @Test
-    fun statusBareRepositoryFailsAndUnknownOptionsAreFatal() {
+    fun statusBareRepositoryFailsAndUnknownOptionsUseUsageExitCode() {
         withTempDir { root ->
             assertEquals(0, runKg(root, "init", "-q", "--bare", "bare.git").exitCode)
             val bare = root.resolve("bare.git")
@@ -297,8 +297,9 @@ class CliStage2BUnitTest {
             assertTrue(status.stderr.contains("work tree"))
 
             val unknown = runKg(bare, "status", "--nope")
-            assertEquals(128, unknown.exitCode)
-            assertTrue(unknown.stderr.startsWith("fatal: "))
+            assertEquals(129, unknown.exitCode)
+            assertTrue(unknown.stderr.startsWith("error: "), unknown.stderr)
+            assertTrue(unknown.stderr.contains("usage: kgit status"), unknown.stderr)
         }
     }
 }

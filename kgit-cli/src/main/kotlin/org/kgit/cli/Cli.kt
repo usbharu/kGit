@@ -111,7 +111,14 @@ object Cli {
         return try {
             dispatch(args, cwd.toAbsolutePath().normalize(), out, err, stdin, env)
         } catch (failure: CliFailure) {
-            if (!failure.message.isNullOrEmpty()) err.line("${failure.prefix}: ${failure.message}")
+            val message = failure.message
+            if (!message.isNullOrEmpty()) {
+                if (failure.prefix.isEmpty()) {
+                    err.line(message)
+                } else {
+                    err.line("${failure.prefix}: $message")
+                }
+            }
             failure.exitCode
         } catch (exception: RemoveRefusedException) {
             // Report already formatted like Git and exit 1, not the generic 128.
@@ -197,61 +204,90 @@ object Cli {
                     index++
                 }
                 argument == "-h" || argument == "--help" -> {
-                    out.text(HELP)
+                    out.text(topLevelHelp())
                     return 0
                 }
                 argument == "--version" -> {
                     out.line("kgit version $KGIT_VERSION")
                     return 0
                 }
-                argument.startsWith("-") -> throw CliFailure("unknown option: $argument")
+                argument.startsWith("-") ->
+                    throw unknownGlobalOption(argument)
                 else -> break
             }
         }
 
         if (index >= args.size) {
-            err.line("usage: kgit [-C <path>] [--git-dir <path>] <command> [<args>]")
-            return 128
+            // git with no arguments prints its top-level usage on stdout and
+            // exits 1.
+            out.text(topLevelHelp())
+            return 1
         }
 
         val command = args[index]
         val rest = args.subList(index + 1, args.size)
-        return when (command) {
-            "init" -> commandInit(rest, workDir, gitDirOption, out)
-            "hash-object" -> commandHashObject(rest, workDir, gitDirOption, out, stdin)
-            "cat-file" -> commandCatFile(rest, workDir, gitDirOption, out)
-            "rev-parse" -> commandRevParse(rest, workDir, gitDirOption, out, err)
-            "update-ref" -> commandUpdateRef(rest, workDir, gitDirOption)
-            "symbolic-ref" -> commandSymbolicRef(rest, workDir, gitDirOption, out)
-            "show-ref" -> commandShowRef(rest, workDir, gitDirOption, out, err)
-            "add" -> commandAdd(rest, workDir, gitDirOption, out)
-            "rm" -> commandRemove(rest, workDir, gitDirOption, out)
-            "ls-files" -> commandLsFiles(rest, workDir, gitDirOption, out)
-            "write-tree" -> commandWriteTree(rest, workDir, gitDirOption, out)
-            "commit-tree" -> commandCommitTree(
-                rest, workDir, gitDirOption, out, stdin, env
-            )
-            "commit" -> commandCommit(rest, workDir, gitDirOption, out, err, stdin, env)
-            "log" -> commandLog(rest, workDir, gitDirOption, out)
-            "diff" -> commandDiff(rest, workDir, gitDirOption, out)
-            "show" -> commandShow(rest, workDir, gitDirOption, out)
-            "status" -> commandStatus(rest, workDir, gitDirOption, out)
-            "checkout" -> commandCheckout(rest, workDir, gitDirOption, out, err, env)
-            "switch" -> commandSwitch(rest, workDir, gitDirOption, out, err, env)
-            "branch" -> commandBranch(rest, workDir, gitDirOption, out, err, env)
-            "reset" -> commandReset(rest, workDir, gitDirOption, out, err, env)
-            "merge" -> commandMerge(rest, workDir, gitDirOption, out, err, env)
-            "tag" -> commandTag(rest, workDir, gitDirOption, out, err, stdin, env)
-            "gc" -> commandGc(rest, workDir, gitDirOption, out)
-            "count-objects" -> commandCountObjects(rest, workDir, gitDirOption, out)
-            "verify-pack" -> commandVerifyPack(rest, workDir, out, err)
-            "clone" -> commandClone(rest, workDir, out, err)
-            "help" -> {
-                out.text(HELP)
-                0
+        return try {
+            when (command) {
+                "init" -> commandInit(rest, workDir, gitDirOption, out)
+                "hash-object" -> commandHashObject(rest, workDir, gitDirOption, out, stdin)
+                "cat-file" -> commandCatFile(rest, workDir, gitDirOption, out)
+                "rev-parse" -> commandRevParse(rest, workDir, gitDirOption, out, err)
+                "update-ref" -> commandUpdateRef(rest, workDir, gitDirOption)
+                "symbolic-ref" -> commandSymbolicRef(rest, workDir, gitDirOption, out)
+                "show-ref" -> commandShowRef(rest, workDir, gitDirOption, out, err)
+                "add" -> commandAdd(rest, workDir, gitDirOption, out)
+                "rm" -> commandRemove(rest, workDir, gitDirOption, out)
+                "ls-files" -> commandLsFiles(rest, workDir, gitDirOption, out)
+                "write-tree" -> commandWriteTree(rest, workDir, gitDirOption, out)
+                "commit-tree" -> commandCommitTree(
+                    rest, workDir, gitDirOption, out, stdin, env
+                )
+                "commit" -> commandCommit(rest, workDir, gitDirOption, out, err, stdin, env)
+                "log" -> commandLog(rest, workDir, gitDirOption, out)
+                "diff" -> commandDiff(rest, workDir, gitDirOption, out)
+                "show" -> commandShow(rest, workDir, gitDirOption, out)
+                "status" -> commandStatus(rest, workDir, gitDirOption, out)
+                "checkout" -> commandCheckout(rest, workDir, gitDirOption, out, err, env)
+                "switch" -> commandSwitch(rest, workDir, gitDirOption, out, err, env)
+                "branch" -> commandBranch(rest, workDir, gitDirOption, out, err, env)
+                "reset" -> commandReset(rest, workDir, gitDirOption, out, err, env)
+                "merge" -> commandMerge(rest, workDir, gitDirOption, out, err, env)
+                "tag" -> commandTag(rest, workDir, gitDirOption, out, err, stdin, env)
+                "gc" -> commandGc(rest, workDir, gitDirOption, out)
+                "count-objects" -> commandCountObjects(rest, workDir, gitDirOption, out)
+                "verify-pack" -> commandVerifyPack(rest, workDir, out, err)
+                "clone" -> commandClone(rest, workDir, out, err)
+                "help" -> commandHelp(rest, out, err)
+                else -> {
+                    err.line("kgit: '$command' is not a kgit command.")
+                    1
+                }
             }
-            else -> throw CliFailure("unknown command: $command")
+        } catch (help: HelpRequested) {
+            out.text(commandUsage(help.command) + "\n")
+            0
         }
+    }
+
+    private fun commandHelp(args: List<String>, out: Output, err: Output): Int {
+        if (args.isEmpty() || args.all { it == "-h" || it == "--help" }) {
+            out.text(topLevelHelp())
+            return 0
+        }
+        if (args.size != 1) return usageFailure("help", exitCode = 129)
+        val name = args.single()
+        if (name.startsWith("-")) unknownOption("help", name)
+        if (name == "help") {
+            out.text(HELP_USAGE + "\n")
+            return 0
+        }
+        val spec = COMMANDS[name]
+        if (spec == null) {
+            err.line("kgit: '$name' is not a kgit command.")
+            return 1
+        }
+        out.text(spec.usage + "\n")
+        return 0
     }
 
     private fun commandInit(
@@ -283,6 +319,7 @@ object Cli {
                 argument.startsWith("--initial-branch=") -> {
                     initialBranch = argument.substringAfter('=')
                 }
+                argument == "-h" || argument == "--help" -> throw HelpRequested("init")
                 argument == "--" -> {
                     index++
                     while (index < args.size) {
@@ -292,7 +329,7 @@ object Cli {
                     }
                     break
                 }
-                argument.startsWith("-") -> throw CliFailure("unknown option: $argument")
+                argument.startsWith("-") -> unknownOption("init", argument)
                 else -> {
                     if (directory != null) throw CliFailure("too many arguments")
                     directory = argument
@@ -364,8 +401,8 @@ object Cli {
                     argument.startsWith("-t") && argument.length > 2 ->
                         type = parseObjectType(argument.substring(2))
                     argument == "-h" || argument == "--help" ->
-                        throw CliFailure("usage: kgit hash-object [-t <type>] [-w] [--stdin] [<file>...]")
-                    argument.startsWith("-") -> throw CliFailure("unknown option: $argument")
+                        throw HelpRequested("hash-object")
+                    argument.startsWith("-") -> unknownOption("hash-object", argument)
                     else -> files.add(argument)
                 }
             }
@@ -436,12 +473,10 @@ object Cli {
                     }
                     mode = requested
                 }
-                "-h", "--help" -> throw CliFailure(
-                    "usage: kgit cat-file (-t|-s|-p|-e) <object>"
-                )
+                "-h", "--help" -> throw HelpRequested("cat-file")
                 else -> {
                     if (argument.startsWith("-") && argument.length > 1) {
-                        throw CliFailure("unknown option: $argument")
+                        unknownOption("cat-file", argument)
                     }
                     if (objectSpec != null) throw CliFailure("too many arguments")
                     objectSpec = argument
@@ -449,9 +484,9 @@ object Cli {
             }
         }
         val selectedMode = mode
-            ?: throw CliFailure("usage: kgit cat-file (-t|-s|-p|-e) <object>")
+            ?: usageFailure("cat-file")
         val spec = objectSpec
-            ?: throw CliFailure("usage: kgit cat-file (-t|-s|-p|-e) <object>")
+            ?: usageFailure("cat-file")
 
         val repository = openRepository(workDir, gitDirOption)
         val id = RevisionParser(repository).resolve(spec)
@@ -526,11 +561,9 @@ object Cli {
                 argument == "--show-toplevel" -> showTopLevel = true
                 argument == "--is-inside-work-tree" -> isInsideWorkTree = true
                 argument == "--abbrev-ref" -> abbrevRef = true
-                argument == "-h" || argument == "--help" -> throw CliFailure(
-                    "usage: kgit rev-parse [--verify] [--short[=<n>]] [--git-dir] " +
-                        "[--show-toplevel] [--is-inside-work-tree] [--abbrev-ref] <args>"
-                )
-                argument.startsWith("-") -> throw CliFailure("unknown option: $argument")
+                argument == "-h" || argument == "--help" ->
+                    throw HelpRequested("rev-parse")
+                argument.startsWith("-") -> unknownOption("rev-parse", argument)
                 else -> revisions.add(argument)
             }
         }
@@ -567,10 +600,7 @@ object Cli {
 
         if (revisions.isEmpty()) {
             if (!showGitDir && !showTopLevel && !isInsideWorkTree) {
-                throw CliFailure(
-                    "usage: kgit rev-parse [--verify] [--short[=<n>]] [--git-dir] " +
-                        "[--show-toplevel] [--is-inside-work-tree] [--abbrev-ref] <args>"
-                )
+                return usageFailure("rev-parse")
             }
             return 0
         }
@@ -663,17 +693,14 @@ object Cli {
                 argument == "--" -> afterTerminator = true
                 argument == "-d" -> delete = true
                 argument == "--no-deref" -> noDeref = true
-                argument == "-h" || argument == "--help" -> throw CliFailure(
-                    "usage: kgit update-ref [-d] [--no-deref] <ref> [<newvalue> [<oldvalue>]]"
-                )
-                argument.startsWith("-") -> throw CliFailure("unknown option: $argument")
+                argument == "-h" || argument == "--help" ->
+                    throw HelpRequested("update-ref")
+                argument.startsWith("-") -> unknownOption("update-ref", argument)
                 else -> positional.add(argument)
             }
         }
         if (positional.isEmpty()) {
-            throw CliFailure(
-                "usage: kgit update-ref [-d] [--no-deref] <ref> [<newvalue> [<oldvalue>]]"
-            )
+            return usageFailure("update-ref")
         }
         if (delete && positional.size > 2) throw CliFailure("too many arguments")
         if (!delete && positional.size > 3) throw CliFailure("too many arguments")
@@ -726,15 +753,14 @@ object Cli {
                 argument == "--" -> afterTerminator = true
                 argument == "--short" -> short = true
                 argument == "-d" || argument == "--delete" -> delete = true
-                argument == "-h" || argument == "--help" -> throw CliFailure(
-                    "usage: kgit symbolic-ref [--short] [-d] <name> [<target>]"
-                )
-                argument.startsWith("-") -> throw CliFailure("unknown option: $argument")
+                argument == "-h" || argument == "--help" ->
+                    throw HelpRequested("symbolic-ref")
+                argument.startsWith("-") -> unknownOption("symbolic-ref", argument)
                 else -> positional.add(argument)
             }
         }
         if (positional.isEmpty() || positional.size > 2) {
-            throw CliFailure("usage: kgit symbolic-ref [--short] [-d] <name> [<target>]")
+            return usageFailure("symbolic-ref")
         }
         if (delete && positional.size != 1) throw CliFailure("too many arguments for -d")
 
@@ -800,11 +826,9 @@ object Cli {
                         throw CliFailure("hash length must be between 1 and 40")
                     }
                 }
-                argument == "-h" || argument == "--help" -> throw CliFailure(
-                    "usage: kgit show-ref [--head] [--heads] [--tags] [--verify] " +
-                        "[--hash[=<n>]|-s] [<ref>...]"
-                )
-                argument.startsWith("-") -> throw CliFailure("unknown option: $argument")
+                argument == "-h" || argument == "--help" ->
+                    throw HelpRequested("show-ref")
+                argument.startsWith("-") -> unknownOption("show-ref", argument)
                 else -> patterns.add(argument)
             }
         }
@@ -895,17 +919,16 @@ object Cli {
                 argument == "-A" || argument == "--all" -> all = true
                 argument == "-u" || argument == "--update" -> update = true
                 argument == "-f" || argument == "--force" -> force = true
-                argument == "-h" || argument == "--help" -> throw CliFailure(
-                    "usage: kgit add [-A|--all] [-u|--update] [-f|--force] [--] <pathspec>..."
-                )
-                argument.startsWith("--") -> throw CliFailure("unknown option: $argument")
+                argument == "-h" || argument == "--help" ->
+                    throw HelpRequested("add")
+                argument.startsWith("--") -> unknownOption("add", argument)
                 argument.startsWith("-") && argument.length > 1 -> {
                     for (flag in argument.substring(1)) {
                         when (flag) {
                             'A' -> all = true
                             'u' -> update = true
                             'f' -> force = true
-                            else -> throw CliFailure("unknown option: -$flag")
+                            else -> unknownOption("add", "-$flag")
                         }
                     }
                 }
@@ -957,16 +980,15 @@ object Cli {
                 argument == "-r" || argument == "--recursive" -> recursive = true
                 argument == "--cached" -> cached = true
                 argument == "-f" || argument == "--force" -> force = true
-                argument == "-h" || argument == "--help" -> throw CliFailure(
-                    "usage: kgit rm [-r] [--cached] [-f] [--] <pathspec>..."
-                )
-                argument.startsWith("--") -> throw CliFailure("unknown option: $argument")
+                argument == "-h" || argument == "--help" ->
+                    throw HelpRequested("rm")
+                argument.startsWith("--") -> unknownOption("rm", argument)
                 argument.startsWith("-") && argument.length > 1 -> {
                     for (flag in argument.substring(1)) {
                         when (flag) {
                             'r' -> recursive = true
                             'f' -> force = true
-                            else -> throw CliFailure("unknown option: -$flag")
+                            else -> unknownOption("rm", "-$flag")
                         }
                     }
                 }
@@ -1016,12 +1038,9 @@ object Cli {
                 argument == "-m" || argument == "--modified" -> showModified = true
                 argument == "-z" -> zeroTerminated = true
                 argument == "--exclude-standard" -> excludeStandard = true
-                argument == "-h" || argument == "--help" -> throw CliFailure(
-                    "usage: kgit ls-files [-s|--stage] [-c|--cached] [-o|--others] " +
-                        "[-d|--deleted] [-m|--modified] [--exclude-standard] [-z] [--] " +
-                        "[<pathspec>...]"
-                )
-                argument.startsWith("--") -> throw CliFailure("unknown option: $argument")
+                argument == "-h" || argument == "--help" ->
+                    throw HelpRequested("ls-files")
+                argument.startsWith("--") -> unknownOption("ls-files", argument)
                 argument.startsWith("-") && argument.length > 1 -> {
                     for (flag in argument.substring(1)) {
                         when (flag) {
@@ -1031,7 +1050,7 @@ object Cli {
                             'd' -> showDeleted = true
                             'm' -> showModified = true
                             'z' -> zeroTerminated = true
-                            else -> throw CliFailure("unknown option: -$flag")
+                            else -> unknownOption("ls-files", "-$flag")
                         }
                     }
                 }
@@ -1172,8 +1191,14 @@ object Cli {
         gitDirOption: Path?,
         out: Output
     ): Int {
+        if (args.any { it == "-h" || it == "--help" }) {
+            throw HelpRequested("write-tree")
+        }
+        args.firstOrNull { it.startsWith("-") && it != "--" }?.let {
+            unknownOption("write-tree", it)
+        }
         if (args.any { it != "--" }) {
-            throw CliFailure("usage: kgit write-tree")
+            return usageFailure("write-tree")
         }
         val repository = openRepository(workDir, gitDirOption)
         val index = repository.indexFile.read()
@@ -1224,10 +1249,9 @@ object Cli {
                     )
                     index++
                 }
-                argument == "-h" || argument == "--help" -> throw CliFailure(
-                    "usage: kgit commit-tree <tree> [-p <parent>]... [-m <message>]... [-F <file>]"
-                )
-                argument.startsWith("-") -> throw CliFailure("unknown option: $argument")
+                argument == "-h" || argument == "--help" ->
+                    throw HelpRequested("commit-tree")
+                argument.startsWith("-") -> unknownOption("commit-tree", argument)
                 else -> {
                     if (treeSpec != null) throw CliFailure("too many arguments")
                     treeSpec = argument
@@ -1237,9 +1261,7 @@ object Cli {
         }
 
         val spec = treeSpec
-            ?: throw CliFailure(
-                "usage: kgit commit-tree <tree> [-p <parent>]... [-m <message>]... [-F <file>]"
-            )
+            ?: usageFailure("commit-tree")
         val repository = openRepository(workDir, gitDirOption)
         val parser = RevisionParser(repository)
         val tree = try {
@@ -1323,11 +1345,9 @@ object Cli {
                     )
                     index++
                 }
-                argument == "-h" || argument == "--help" -> throw CliFailure(
-                    "usage: kgit commit [-a|--all] [--allow-empty] [-m <message>]... " +
-                        "[-F <file>] [--author=<author>]"
-                )
-                argument.startsWith("-") -> throw CliFailure("unknown option: $argument")
+                argument == "-h" || argument == "--help" ->
+                    throw HelpRequested("commit")
+                argument.startsWith("-") -> unknownOption("commit", argument)
                 else -> pathspecs.add(argument)
             }
             index++
@@ -1470,12 +1490,9 @@ object Cli {
                 argument.startsWith("--pretty=oneline") -> oneline = true
                 argument.startsWith("--pretty=format:") ->
                     format = argument.substringAfter("--pretty=format:")
-                argument == "-h" || argument == "--help" -> throw CliFailure(
-                    "usage: kgit log [--oneline] [-n <n>|--max-count=<n>] " +
-                        "[--first-parent] [--format=<fmt>] [--all] " +
-                        "[<rev>...|A..B|^A]"
-                )
-                argument.startsWith("-") -> throw CliFailure("unknown option: $argument")
+                argument == "-h" || argument == "--help" ->
+                    throw HelpRequested("log")
+                argument.startsWith("-") -> unknownOption("log", argument)
                 else -> revisions.add(argument)
             }
             index++
@@ -1618,18 +1635,9 @@ object Cli {
                 }
                 argument.startsWith("--unified=") ->
                     contextLines = parseContextLines(argument.substringAfter('='))
-                argument == "-h" || argument == "--help" -> throw CliFailure(
-                    "usage: kgit diff [--cached|--staged] [--stat] [--name-only] " +
-                        "[--name-status] [-U<n>] [--no-color] [<commit>] " +
-                        "[<commit2>|A..B] [--] [<pathspec>...]",
-                    exitCode = 129,
-                    prefix = "error"
-                )
-                argument.startsWith("-") -> throw CliFailure(
-                    "unknown option: $argument",
-                    exitCode = 129,
-                    prefix = "error"
-                )
+                argument == "-h" || argument == "--help" ->
+                    throw HelpRequested("diff")
+                argument.startsWith("-") -> unknownOption("diff", argument)
                 else -> beforeTerminator.add(argument)
             }
             index++
@@ -1813,17 +1821,9 @@ object Cli {
                     index++
                 }
                 argument.startsWith("--format=") -> format = argument.substringAfter('=')
-                argument == "-h" || argument == "--help" -> throw CliFailure(
-                    "usage: kgit show [--stat] [--name-only] [--name-status] " +
-                        "[-U<n>] [--format=<fmt>] [<rev>] [--] [<pathspec>...]",
-                    exitCode = 129,
-                    prefix = "error"
-                )
-                argument.startsWith("-") -> throw CliFailure(
-                    "unknown option: $argument",
-                    exitCode = 129,
-                    prefix = "error"
-                )
+                argument == "-h" || argument == "--help" ->
+                    throw HelpRequested("show")
+                argument.startsWith("-") -> unknownOption("show", argument)
                 else -> revisions.add(argument)
             }
             index++
@@ -2002,11 +2002,9 @@ object Cli {
                 argument == "-uno" -> untrackedMode = UntrackedFilesMode.NO
                 argument == "-unormal" -> untrackedMode = UntrackedFilesMode.NORMAL
                 argument == "-uall" -> untrackedMode = UntrackedFilesMode.ALL
-                argument == "-h" || argument == "--help" -> throw CliFailure(
-                    "usage: kgit status [--porcelain[=v1]] [-s|--short] [-z] [-b|--branch] " +
-                        "[--untracked-files=no|normal|all]"
-                )
-                argument.startsWith("-") -> throw CliFailure("unknown option: $argument")
+                argument == "-h" || argument == "--help" ->
+                    throw HelpRequested("status")
+                argument.startsWith("-") -> unknownOption("status", argument)
                 else -> positional++
             }
             index++
@@ -2087,14 +2085,9 @@ object Cli {
                 argument == "-f" || argument == "--force" -> force = true
                 argument == "--detach" -> detach = true
                 argument == "-q" || argument == "--quiet" -> quiet = true
-                argument == "-h" || argument == "--help" -> throw CliFailure(
-                    "usage: kgit checkout [-b <new>] [-B <new>] [-f|--force] " +
-                        "[--detach] [-q] <branch|commit>\n" +
-                        "   or: kgit checkout [-f] [<tree-ish>] -- <pathspec>...",
-                    exitCode = 129,
-                    prefix = "usage"
-                )
-                argument.startsWith("-") -> throw CliFailure("unknown option: $argument")
+                argument == "-h" || argument == "--help" ->
+                    throw HelpRequested("checkout")
+                argument.startsWith("-") -> unknownOption("checkout", argument)
                 else -> beforeTerminator.add(argument)
             }
             index++
@@ -2173,12 +2166,7 @@ object Cli {
         }
 
         val target = beforeTerminator.firstOrNull()
-            ?: throw CliFailure(
-                "usage: kgit checkout [-b <new>] [-B <new>] [-f|--force] " +
-                    "[--detach] [-q] <branch|commit>",
-                exitCode = 129,
-                prefix = "usage"
-            )
+            ?: usageFailure("checkout", exitCode = 129)
 
         if (detach) {
             val commit = resolveBranchOrCommit(repository, target)
@@ -2270,13 +2258,9 @@ object Cli {
                 argument == "-f" || argument == "--force" -> force = true
                 argument == "--detach" -> detach = true
                 argument == "-q" || argument == "--quiet" -> quiet = true
-                argument == "-h" || argument == "--help" -> throw CliFailure(
-                    "usage: kgit switch [-c|--create <new>] [-C <new>] [-f] " +
-                        "[--detach] <branch|commit>",
-                    exitCode = 129,
-                    prefix = "usage"
-                )
-                argument.startsWith("-") -> throw CliFailure("unknown option: $argument")
+                argument == "-h" || argument == "--help" ->
+                    throw HelpRequested("switch")
+                argument.startsWith("-") -> unknownOption("switch", argument)
                 else -> positional.add(argument)
             }
             index++
@@ -2317,12 +2301,7 @@ object Cli {
         }
 
         val target = positional.firstOrNull()
-            ?: throw CliFailure(
-                "usage: kgit switch [-c|--create <new>] [-C <new>] [-f] " +
-                    "[--detach] <branch|commit>",
-                exitCode = 129,
-                prefix = "usage"
-            )
+            ?: usageFailure("switch", exitCode = 129)
         val branchId = repository.refDatabase.resolve("refs/heads/$target")
         val unbornCurrent = repository.headBranchName() == target &&
             repository.headCommitId() == null
@@ -2443,14 +2422,9 @@ object Cli {
                 argument == "-v" -> verbose = true
                 argument == "-f" -> force = true
                 argument == "-q" -> quiet = true
-                argument == "-h" || argument == "--help" -> throw CliFailure(
-                    "usage: kgit branch [-a] [-v] [--list [<pattern>]] " +
-                        "[<name> [<start-point>]]\n" +
-                        "   or: kgit branch (-d|-D) <name>...",
-                    exitCode = 129,
-                    prefix = "usage"
-                )
-                argument.startsWith("--") -> throw CliFailure("unknown option: $argument")
+                argument == "-h" || argument == "--help" ->
+                    throw HelpRequested("branch")
+                argument.startsWith("--") -> unknownOption("branch", argument)
                 argument.startsWith("-") && argument.length > 1 -> {
                     for (flag in argument.substring(1)) {
                         when (flag) {
@@ -2464,7 +2438,7 @@ object Cli {
                             'f' -> force = true
                             'q' -> quiet = true
                             'l' -> list = true
-                            else -> throw CliFailure("unknown option: -$flag")
+                            else -> unknownOption("branch", "-$flag")
                         }
                     }
                 }
@@ -2478,7 +2452,7 @@ object Cli {
         if (delete) {
             if (list) throw CliFailure("options '-d' and '--list' cannot be used together")
             if (positional.isEmpty()) {
-                throw CliFailure("branch name required for deletion", exitCode = 129, prefix = "usage")
+                throw CliFailure("branch name required for deletion", exitCode = 129)
             }
             var failed = false
             for (name in positional) {
@@ -2520,8 +2494,7 @@ object Cli {
             if (positional.isEmpty() && force && !list) {
                 throw CliFailure(
                     "branch name required",
-                    exitCode = 129,
-                    prefix = "usage"
+                    exitCode = 129
                 )
             }
             val pattern = listPattern ?: positional.firstOrNull()
@@ -2576,13 +2549,9 @@ object Cli {
                 "--mixed" -> mode = ResetMode.MIXED
                 "--hard" -> mode = ResetMode.HARD
                 "-q", "--quiet" -> quiet = true
-                "-h", "--help" -> throw CliFailure(
-                    "usage: kgit reset [--soft|--mixed|--hard] [<commit>]",
-                    exitCode = 129,
-                    prefix = "usage"
-                )
+                "-h", "--help" -> throw HelpRequested("reset")
                 else -> {
-                    if (argument.startsWith("-")) throw CliFailure("unknown option: $argument")
+                    if (argument.startsWith("-")) unknownOption("reset", argument)
                     positional.add(argument)
                 }
             }
@@ -2648,14 +2617,9 @@ object Cli {
                 }
                 argument.startsWith("--message=") ->
                     messageParts.add(CommitMessage.message(argument.substringAfter('=')))
-                argument == "-h" || argument == "--help" -> throw CliFailure(
-                    "usage: kgit merge [-m <message>] [--no-ff] [--ff-only] " +
-                        "[--no-commit] <commit>\n" +
-                        "   or: kgit merge --abort",
-                    exitCode = 129,
-                    prefix = "usage"
-                )
-                argument.startsWith("-") -> throw CliFailure("unknown option: $argument")
+                argument == "-h" || argument == "--help" ->
+                    throw HelpRequested("merge")
+                argument.startsWith("-") -> unknownOption("merge", argument)
                 else -> {
                     if (targetSpec != null) throw CliFailure("octopus merges are not supported")
                     targetSpec = argument
@@ -2678,12 +2642,7 @@ object Cli {
         }
 
         val spec = targetSpec
-            ?: throw CliFailure(
-                "usage: kgit merge [-m <message>] [--no-ff] [--ff-only] " +
-                    "[--no-commit] <commit>",
-                exitCode = 129,
-                prefix = "usage"
-            )
+            ?: usageFailure("merge", exitCode = 129)
         val repository = openRepository(workDir, gitDirOption)
         repository.workTree ?: throw CliFailure("this operation must be run in a work tree")
         val parser = RevisionParser(repository)
@@ -2881,14 +2840,9 @@ object Cli {
                         CommitMessage.fileContent(readMessageFile(name, workDir, stdin))
                     )
                 }
-                argument == "-h" || argument == "--help" -> throw CliFailure(
-                    "usage: kgit tag [-a] [-m <message>] [-F <file>] [-f] <name> [<rev>]\n" +
-                        "   or: kgit tag -d <name>...\n" +
-                        "   or: kgit tag [-l [<pattern>]]",
-                    exitCode = 129,
-                    prefix = "usage"
-                )
-                argument.startsWith("--") -> throw CliFailure("unknown option: $argument")
+                argument == "-h" || argument == "--help" ->
+                    throw HelpRequested("tag")
+                argument.startsWith("--") -> unknownOption("tag", argument)
                 argument.startsWith("-") && argument.length > 1 -> {
                     for (flag in argument.substring(1)) {
                         when (flag) {
@@ -2896,7 +2850,7 @@ object Cli {
                             'd' -> delete = true
                             'a' -> annotate = true
                             'f' -> force = true
-                            else -> throw CliFailure("unknown option: -$flag")
+                            else -> unknownOption("tag", "-$flag")
                         }
                     }
                 }
@@ -2910,7 +2864,7 @@ object Cli {
         if (delete) {
             if (list) throw CliFailure("options '-d' and '-l' cannot be used together")
             if (positional.isEmpty()) {
-                throw CliFailure("tag name required for deletion", exitCode = 129, prefix = "usage")
+                throw CliFailure("tag name required for deletion", exitCode = 129)
             }
             var failed = false
             for (name in positional) {
@@ -2931,8 +2885,7 @@ object Cli {
             if (positional.isEmpty() && (annotate || force || messageParts.isNotEmpty()) && !list) {
                 throw CliFailure(
                     "tag name required",
-                    exitCode = 129,
-                    prefix = "usage"
+                    exitCode = 129
                 )
             }
             val pattern = listPattern ?: positional.firstOrNull()
@@ -3016,10 +2969,9 @@ object Cli {
                         "(only --prune=now is supported)"
                 )
                 argument == "-q" || argument == "--quiet" -> quiet = true
-                argument == "-h" || argument == "--help" -> throw CliFailure(
-                    "usage: kgit gc [--aggressive] [--prune=now] [-q]"
-                )
-                argument.startsWith("-") -> throw CliFailure("unknown option: $argument")
+                argument == "-h" || argument == "--help" ->
+                    throw HelpRequested("gc")
+                argument.startsWith("-") -> unknownOption("gc", argument)
                 else -> throw CliFailure("too many arguments")
             }
         }
@@ -3055,18 +3007,16 @@ object Cli {
             when {
                 argument == "-v" || argument == "--verbose" -> verbose = true
                 argument == "-H" -> human = true
-                argument == "-h" || argument == "--help" -> throw CliFailure(
-                    "usage: kgit count-objects [-v|--verbose] [-H]"
-                )
+                argument == "-h" || argument == "--help" ->
+                    throw HelpRequested("count-objects")
+                argument.startsWith("--") -> unknownOption("count-objects", argument)
                 argument.startsWith("-") && argument.length > 1 -> {
                     for (flag in argument.substring(1)) {
                         when (flag) {
                             'v' -> verbose = true
                             'H' -> human = true
-                            'h' -> throw CliFailure(
-                                "usage: kgit count-objects [-v|--verbose] [-H]"
-                            )
-                            else -> throw CliFailure("unknown option: -$flag")
+                            'h' -> throw HelpRequested("count-objects")
+                            else -> unknownOption("count-objects", "-$flag")
                         }
                     }
                 }
@@ -3099,15 +3049,15 @@ object Cli {
                 argument == "--" -> afterTerminator = true
                 argument == "-v" || argument == "--verbose" -> verbose = true
                 argument == "-s" || argument == "--stat-only" -> summaryOnly = true
-                argument == "-h" || argument == "--help" -> throw CliFailure(
-                    "usage: kgit verify-pack [-v] [-s] <idx>..."
-                )
+                argument == "-h" || argument == "--help" ->
+                    throw HelpRequested("verify-pack")
+                argument.startsWith("--") -> unknownOption("verify-pack", argument)
                 argument.startsWith("-") && argument.length > 1 -> {
                     for (flag in argument.substring(1)) {
                         when (flag) {
                             'v' -> verbose = true
                             's' -> summaryOnly = true
-                            else -> throw CliFailure("unknown option: -$flag")
+                            else -> unknownOption("verify-pack", "-$flag")
                         }
                     }
                 }
@@ -3115,7 +3065,7 @@ object Cli {
             }
         }
         if (indexArguments.isEmpty()) {
-            throw CliFailure("usage: kgit verify-pack [-v] [-s] <idx>...")
+            return usageFailure("verify-pack")
         }
 
         var failed = false
@@ -3188,15 +3138,14 @@ object Cli {
                 argument == "--" -> afterTerminator = true
                 argument == "--bare" -> bare = true
                 argument == "-q" || argument == "--quiet" -> quiet = true
-                argument == "-h" || argument == "--help" -> throw CliFailure(
-                    "usage: kgit clone [--bare] [-q] <source> [<directory>]"
-                )
-                argument.startsWith("-") -> throw CliFailure("unknown option: $argument")
+                argument == "-h" || argument == "--help" ->
+                    throw HelpRequested("clone")
+                argument.startsWith("-") -> unknownOption("clone", argument)
                 else -> positional.add(argument)
             }
         }
         if (positional.isEmpty() || positional.size > 2) {
-            throw CliFailure("usage: kgit clone [--bare] [-q] <source> [<directory>]")
+            return usageFailure("clone")
         }
 
         val sourceArgument = positional[0]
@@ -3966,44 +3915,228 @@ object Cli {
         val prefix: String = "fatal"
     ) : RuntimeException(message)
 
-    private val HELP = """
-        usage: kgit [-C <path>] [--git-dir <path>] <command> [<args>]
+    /** Thrown when a command parses `-h`/`--help`; caught in [dispatch]. */
+    private class HelpRequested(val command: String) : RuntimeException()
 
-        Commands:
-          init          Create an empty repository
-          hash-object   Compute object ids and optionally store blobs
-          cat-file      Inspect objects
-          rev-parse     Resolve revisions
-          update-ref    Update or delete refs
-          symbolic-ref  Read or write symbolic refs
-          show-ref      List refs
-          add           Add file contents to the index
-          rm            Remove files from the working tree and index
-          ls-files      Show information about files in the index and working tree
-          write-tree    Create a tree object from the current index
-          commit-tree   Create a commit object from a tree
-          commit        Record changes to the repository
-          log           Show commit logs
-          diff          Show changes between commits, the index and worktree
-          show          Show a commit and its changes
-          status        Show the working tree status
-          checkout      Switch branches or restore working tree files
-          switch        Switch branches
-          branch        List, create or delete branches
-          reset         Reset current HEAD to a state
-          merge         Join another branch into the current branch
-          tag           Create, list or delete tags
-          gc            Pack reachable objects and remove packed loose copies
-          count-objects Show object database statistics
-          verify-pack   Verify a pack index and its pack file
-          clone         Clone a repository from a local path
+    private data class CommandSpec(
+        val group: String,
+        val description: String,
+        val usage: String
+    )
 
-        Options:
-          -C <path>          Run as if started in <path>
-          --git-dir <path>   Use <path> as the Git directory
-          --version          Show the kGit version
-          -h, --help         Show this help
-    """.trimIndent() + "\n"
+    private const val TOP_LEVEL_USAGE =
+        "usage: kgit [-C <path>] [--git-dir <path>] <command> [<args>]"
+
+    private const val HELP_USAGE = "usage: kgit help [<command>]"
+
+    // Commands are ordered by help group. Keeping usage text here prevents the
+    // parser, help output and error messages from drifting apart.
+    private val COMMANDS: Map<String, CommandSpec> = linkedMapOf(
+        "init" to CommandSpec(
+            "Repository",
+            "Create an empty kGit repository",
+            "usage: kgit init [-q|--quiet] [--bare] " +
+                "[-b <branch>|--initial-branch=<branch>] [<directory>]"
+        ),
+        "hash-object" to CommandSpec(
+            "Object inspection",
+            "Compute object IDs and optionally store objects",
+            "usage: kgit hash-object [-t <type>] [-w] [--stdin] [--literally] " +
+                "[--] [<file>...]"
+        ),
+        "cat-file" to CommandSpec(
+            "Object inspection",
+            "Show the type, size or contents of an object",
+            "usage: kgit cat-file (-t|-s|-p|-e) <object>"
+        ),
+        "rev-parse" to CommandSpec(
+            "Object inspection",
+            "Resolve revisions and inspect repository paths",
+            "usage: kgit rev-parse [--verify] [--short[=<n>]] [--git-dir] " +
+                "[--show-toplevel] [--is-inside-work-tree] [--abbrev-ref] [--] <args>"
+        ),
+        "update-ref" to CommandSpec(
+            "Object inspection",
+            "Create, update or delete a ref",
+            "usage: kgit update-ref [-d] [--no-deref] [--] " +
+                "<ref> [<newvalue> [<oldvalue>]]"
+        ),
+        "symbolic-ref" to CommandSpec(
+            "Object inspection",
+            "Read, write or delete a symbolic ref",
+            "usage: kgit symbolic-ref [--short] [-d|--delete] [--] <name> [<target>]"
+        ),
+        "show-ref" to CommandSpec(
+            "Object inspection",
+            "List refs and their object IDs",
+            "usage: kgit show-ref [--head] [--heads] [--tags] [--verify] " +
+                "[-q|--quiet] [--hash[=<n>]|-s] [--] [<ref>...]"
+        ),
+        "write-tree" to CommandSpec(
+            "Object inspection",
+            "Create a tree object from the current index",
+            "usage: kgit write-tree"
+        ),
+        "commit-tree" to CommandSpec(
+            "Object inspection",
+            "Create a commit object from a tree",
+            "usage: kgit commit-tree <tree> [-p <parent>]... [-m <message>]... " +
+                "[-F <file>]"
+        ),
+        "add" to CommandSpec(
+            "Working tree",
+            "Add file contents to the index",
+            "usage: kgit add [-A|--all] [-u|--update] [-f|--force] [--] <pathspec>..."
+        ),
+        "rm" to CommandSpec(
+            "Working tree",
+            "Remove files from the working tree and the index",
+            "usage: kgit rm [-r|--recursive] [--cached] [-f|--force] [--] " +
+                "<pathspec>..."
+        ),
+        "ls-files" to CommandSpec(
+            "Working tree",
+            "Show index and working-tree paths",
+            "usage: kgit ls-files [-s|--stage] [-c|--cached] [-o|--others] " +
+                "[-d|--deleted] [-m|--modified] [--exclude-standard] [-z] [--] " +
+                "[<pathspec>...]"
+        ),
+        "status" to CommandSpec(
+            "Working tree",
+            "Show the working tree status",
+            "usage: kgit status [--porcelain[=v1]] [-s|--short] [-z] [-b|--branch] " +
+                "[--untracked-files[=no|normal|all]]"
+        ),
+        "commit" to CommandSpec(
+            "Commit history",
+            "Record staged changes as a commit",
+            "usage: kgit commit [-a|--all] [--allow-empty] [-m <message>]... " +
+                "[-F <file>] [--author=<author>]"
+        ),
+        "log" to CommandSpec(
+            "Commit history",
+            "Show commit history",
+            "usage: kgit log [--oneline] [-n <n>|--max-count=<n>] [--first-parent] " +
+                "[--format=<fmt>|--pretty=<fmt>] [--all] [--] " +
+                "[<rev>...|A..B|^A]"
+        ),
+        "diff" to CommandSpec(
+            "Commit history",
+            "Show changes between commits, the index and the working tree",
+            "usage: kgit diff [--cached|--staged] [--stat] [--name-only] " +
+                "[--name-status] [-U<n>] [--no-color] [<commit>] " +
+                "[<commit2>|A..B] [--] [<pathspec>...]"
+        ),
+        "show" to CommandSpec(
+            "Commit history",
+            "Show a commit and its changes",
+            "usage: kgit show [--stat] [--name-only] [--name-status] [-U<n>] " +
+                "[--format=<fmt>] [<rev>] [--] [<pathspec>...]"
+        ),
+        "branch" to CommandSpec(
+            "Branches & merging",
+            "List, create or delete branches",
+            "usage: kgit branch [-a|--all] [-v|--verbose] [-q|--quiet] [-f|--force] " +
+                "[--list [<pattern>]] [<name> [<start-point>]]\n" +
+                "   or: kgit branch (-d|-D) <name>..."
+        ),
+        "checkout" to CommandSpec(
+            "Branches & merging",
+            "Switch branches or restore working-tree files",
+            "usage: kgit checkout [-b <new>] [-B <new>] [-f|--force] [--detach] " +
+                "[-q|--quiet] <branch|commit>\n" +
+                "   or: kgit checkout [-f|--force] [<tree-ish>] -- <pathspec>..."
+        ),
+        "switch" to CommandSpec(
+            "Branches & merging",
+            "Switch branches",
+            "usage: kgit switch [-c|--create <new>] [-C <new>] [-f|--force] " +
+                "[--detach] [-q|--quiet] <branch|commit>"
+        ),
+        "reset" to CommandSpec(
+            "Branches & merging",
+            "Reset HEAD, the index or the working tree",
+            "usage: kgit reset [--soft|--mixed|--hard] [-q|--quiet] [<commit>]"
+        ),
+        "merge" to CommandSpec(
+            "Branches & merging",
+            "Join another branch into the current branch",
+            "usage: kgit merge [-m <message>] [--no-ff] [--ff-only] [--no-commit] " +
+                "<commit>\n   or: kgit merge --abort"
+        ),
+        "tag" to CommandSpec(
+            "Branches & merging",
+            "Create, list or delete tags",
+            "usage: kgit tag [-a|--annotate] [-m <message>] [-F <file>] [-f|--force] " +
+                "<name> [<rev>]\n" +
+                "   or: kgit tag -d <name>...\n" +
+                "   or: kgit tag [-l [<pattern>]]"
+        ),
+        "gc" to CommandSpec(
+            "Maintenance",
+            "Pack reachable objects and remove loose copies",
+            "usage: kgit gc [--aggressive] [--prune=now] [-q|--quiet]"
+        ),
+        "count-objects" to CommandSpec(
+            "Maintenance",
+            "Show object database statistics",
+            "usage: kgit count-objects [-v|--verbose] [-H]"
+        ),
+        "verify-pack" to CommandSpec(
+            "Maintenance",
+            "Verify a pack index and its pack file",
+            "usage: kgit verify-pack [-v|--verbose] [-s|--stat-only] <idx>..."
+        ),
+        "clone" to CommandSpec(
+            "Clone",
+            "Clone a repository from a local path",
+            "usage: kgit clone [--bare] [-q|--quiet] <source> [<directory>]"
+        )
+    )
+
+    private fun commandUsage(command: String): String =
+        if (command == "help") HELP_USAGE else COMMANDS[command]?.usage ?: TOP_LEVEL_USAGE
+
+    private fun usageFailure(command: String, exitCode: Int = 128): Nothing =
+        throw CliFailure(commandUsage(command), exitCode = exitCode, prefix = "")
+
+    private fun unknownOption(command: String, option: String): Nothing =
+        throw CliFailure(
+            "unknown option: $option\n${commandUsage(command)}",
+            exitCode = 129,
+            prefix = "error"
+        )
+
+    private fun unknownGlobalOption(option: String): CliFailure =
+        CliFailure(
+            "unknown option: $option\n$TOP_LEVEL_USAGE",
+            exitCode = 129,
+            prefix = "error"
+        )
+
+    private fun topLevelHelp(): String = buildString {
+        appendLine(TOP_LEVEL_USAGE)
+        appendLine()
+        appendLine("These are common kGit commands in various situations:")
+        var currentGroup: String? = null
+        for ((name, spec) in COMMANDS) {
+            if (spec.group != currentGroup) {
+                currentGroup = spec.group
+                appendLine()
+                appendLine(spec.group)
+            }
+            append("   ")
+            append(name.padEnd(15))
+            appendLine(spec.description)
+        }
+        appendLine()
+        appendLine("Options:")
+        appendLine("  -C <path>          Run as if started in <path>")
+        appendLine("  --git-dir <path>   Use <path> as the Git directory")
+        appendLine("  --version          Show the kGit version")
+        appendLine("  -h, --help         Show this help")
+        appendLine("  help [<command>]   Show help for a command")
+    }
 }
 
 /** Top-level convenience alias for [Cli.execute]. */

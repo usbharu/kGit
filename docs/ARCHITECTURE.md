@@ -1,9 +1,12 @@
 # kGit アーキテクチャ
 
-kGit は jGit と同じ層構造を持つ、Pure Kotlin の Kotlin Multiplatform 製 Git 実装である。
-Git のリポジトリ形式・オブジェクト形式・インデックス形式・パック形式に対する読み書きの互換性を
+kGit は jGit と同じ層構造を参考にした、Pure Kotlin の Kotlin Multiplatform 製 Git
+実装である。実装は Git の形式仕様と観測可能な挙動をもとにした独自実装であり、
+jGit / Eclipse のソースコードはコピーしていない。Git のリポジトリ形式・オブジェクト形式・
+インデックス形式・パック形式に対する読み書きの互換性を
 最優先し、まず JVM で git CLI との相互運用を検証する。コアは共通コードのみで構成し、
 プラットフォーム固有機能は小さな `expect`/`actual` 境界に閉じ込める。
+互換性の検証範囲と既知の差分は [COMPATIBILITY.md](COMPATIBILITY.md) に記録する。
 
 ## モジュール
 
@@ -67,11 +70,10 @@ JVM では `java.nio.file`、共通コードとテストではメモリ実装を
 
 ## 既知の制限
 
-- linked worktree (`git worktree add`) は Stage 1 では明示的に未対応である。`.git` ファイルの
+- linked worktree (`git worktree add`) は未対応である。`.git` ファイルの
   `gitdir:` は追従するが、per-worktree の管理ディレクトリに置かれる `commondir` を読まず、
   `objects` と共通 refs を共通ディレクトリから解決しない。通常の linked worktree は
-  `Repository.isGitDir` の検査で拒否される。`commondir` の分離は後続ステージで行う
-  (Stage 1 のスコープには含めない)。
+  `Repository.isGitDir` の検査で拒否される。
 - `NioFileStore` のシンボリックリンク検査は「検査してから操作する」方式であり、
   検査と実際のファイル操作の間に親ディレクトリを外部への symlink に差し替えられると
   競合 (TOCTOU) が成立する。POSIX の `openat(2)` / `O_NOFOLLOW` 相当を共通 API に
@@ -79,9 +81,9 @@ JVM では `java.nio.file`、共通コードとテストではメモリ実装を
 - index v4 (path の prefix compression) と split index (`link` 拡張) は未対応。
   Git の既定 v2 と v3 のみ読み書きする。また `core.filemode=false` の環境では
   実行ビットを index の既存モードから保持するが、Windows での完全な filemode
-  互換は後続ステージで検証する。
+  互換は未検証である。
 - gitlink (submodule) エントリは index 上で読み書き・表示できるが、`add`/`rm` の
-  作業ツリー操作は submodule の更新を解決しない。Stage 2 の範囲外とする。
+  作業ツリー操作は submodule の更新を解決しない。
 - 非 UTF-8 の作業ツリーパスには既知の制限がある。index と tree 内の path は raw
   bytes のまま保持し、オブジェクトの読み書きでは失われない。`ls-files` は index
   エントリを raw bytes のまま出力し、`-z`・クォート表示・呼び出しディレクトリ

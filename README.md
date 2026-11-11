@@ -1,62 +1,231 @@
 # kGit
 
-Pure Kotlin / Kotlin Multiplatform 製の Git 互換実装。jGit と同じ層構造を持ち、
-Git のオブジェクト・ref・index・pack 形式を直接読み書きする。
+kGit は Pure Kotlin / Kotlin Multiplatform で書かれた Git 互換実装です。JVM / JS /
+Wasm / Native で共通のコアを持ち、Git のオブジェクト・ref・index・pack 形式を
+直接読み書きします。jGit と同じ層構造 (Repository / ObjectDatabase / RefDatabase /
+DirCache / RevWalk / Diff / Pack) を参考にしていますが、実装は Git の形式仕様と
+実際の挙動をもとにした独自実装です。jGit / Eclipse のソースコードはコピーして
+いません。
 
-> 開発中。ロードマップは [docs/ROADMAP.md](docs/ROADMAP.md)、設計は
-> [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) を参照。
+> 開発版 0.1.0。ロードマップは [docs/ROADMAP.md](docs/ROADMAP.md)、設計は
+> [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)、git との互換性の詳細は
+> [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) を参照してください。
 
-## ビルド
+## 主な機能
+
+- **オブジェクトデータベース**: loose object の読み書き、pack v2/v3 の読み込み
+  (ofs-delta / ref-delta、pack 間 delta、深さ・累積展開量の上限)、idx v1/v2 の
+  読み込み、pack / idx v2 の書き出し (非 delta)
+- **refs**: loose ref、`packed-refs`、シンボリック `HEAD`、reflog の追記、
+  ロックファイルによる更新
+- **index**: dircache v2/v3 の読み書き、拡張の保持、stage エントリ、チェックサム検証
+- **作業ツリー**: `status`、`add`、`rm`、`ls-files`、`.gitignore`、実行ビットと
+  symlink の保持
+- **コミット履歴**: `commit`、`commit-tree`、`log`、`rev-parse`、`^` / `~n` /
+  `^{}` / `A..B` / `A...B` などのリビジョン構文、`diff` / `show`
+- **ブランチ操作**: `branch`、`checkout`、`switch`、`reset`、`tag`
+- **マージ**: fast-forward、3-way merge、conflict marker と index stage、
+  `merge --abort`、`--no-commit`
+- **保守**: `gc`、`count-objects`、`verify-pack`
+- **clone**: ローカルファイルシステムのパスからの clone (通常 / bare)
+
+## 対応コマンド
+
+CLI の実行ファイル名は `kgit-cli` です。以下のコマンドはすべて `-h` / `--help` に
+対応しています。
+
+| コマンド | 説明 |
+| --- | --- |
+| `init` | 空のリポジトリを作成する |
+| `hash-object` | オブジェクト ID を計算し、必要ならオブジェクトを保存する |
+| `cat-file` | オブジェクトの型・サイズ・内容を表示する |
+| `rev-parse` | リビジョンを解決し、リポジトリのパス情報を表示する |
+| `update-ref` | ref を作成・更新・削除する |
+| `symbolic-ref` | シンボリック ref を読み書き・削除する |
+| `show-ref` | ref とオブジェクト ID を一覧表示する |
+| `write-tree` | 現在の index から tree オブジェクトを作成する |
+| `commit-tree` | tree から commit オブジェクトを作成する |
+| `add` | ファイル内容を index に追加する |
+| `rm` | 作業ツリーと index からファイルを削除する |
+| `ls-files` | index と作業ツリーのパスを表示する |
+| `status` | 作業ツリーの状態を表示する |
+| `commit` | stage された変更をコミットする |
+| `log` | コミット履歴を表示する |
+| `diff` | コミット・index・作業ツリー間の差分を表示する |
+| `show` | コミットとその差分を表示する |
+| `branch` | ブランチを一覧表示・作成・削除する |
+| `checkout` | ブランチを切り替え、作業ツリーファイルを復元する |
+| `switch` | ブランチを切り替える |
+| `reset` | HEAD・index・作業ツリーをリセットする |
+| `merge` | 別のブランチを現在のブランチにマージする |
+| `tag` | タグを作成・一覧表示・削除する |
+| `gc` | 到達可能なオブジェクトを pack し、loose object を削除する |
+| `count-objects` | オブジェクトデータベースの統計を表示する |
+| `verify-pack` | pack index と pack ファイルを検証する |
+| `clone` | ローカルパスからリポジトリを clone する |
+| `help` | トップレベルまたはコマンドのヘルプを表示する |
+
+## クイックスタート
 
 ```sh
-./gradlew build
 ./gradlew :kgit-cli:installDist
-./kgit-cli/build/install/kgit-cli/bin/kgit-cli --help
-```
+export PATH="$PWD/kgit-cli/build/install/kgit-cli/bin:$PATH"
 
-## 使用例
+mkdir demo && cd demo
+kgit-cli init
+git config user.name "Your Name"       # kGit は標準の user.name / user.email を読む
+git config user.email "you@example.com"
 
-```sh
-kgit-cli init repo
-cd repo
+echo hello > hello.txt
 kgit-cli add .
-kgit-cli commit -m "initial"
-kgit-cli gc --aggressive
-kgit-cli verify-pack -s .git/objects/pack/*.idx
+kgit-cli commit -m "initial commit"
+kgit-cli log --oneline
+
+kgit-cli branch feature
+kgit-cli switch feature
+echo world >> hello.txt
+kgit-cli add .
+kgit-cli commit -m "add world"
+kgit-cli switch main
+kgit-cli merge feature
+kgit-cli gc
+
+cd ..
+kgit-cli clone demo demo-clone
 ```
 
-## サイズ上限の設定
+`kgit-cli help <command>` は `<command> --help` と同じ内容を表示します。
+`git` が使える環境では、kGit が作ったリポジトリをそのまま `git status` /
+`git log` / `git fsck` で確認できます。
 
-pack/loose オブジェクトの読み書き、pack の書き出しには上限がある。既定値は次の通り。
+## ライブラリとして使う
 
-| 設定キー (`[kgit]`) | 既定値 | 内容 |
-| --- | ---: | --- |
-| `maxObjectSizeBytes` | 256 MiB | 読み書きする 1 オブジェクトの最大サイズ |
-| `maxIndexSizeBytes` | 1 GiB | 読み込む `.idx` の最大サイズ |
-| `maxDeltaDepth` | 50 | pack 間を含む delta chain の最大長 |
-| `maxCumulativeDeltaBytes` | 1 GiB | 1 オブジェクト解決あたりの累積展開量 |
-| `maxPackSizeBytes` | 1 GiB | `gc` が書き出す単一 pack の最大サイズ |
-| `maxPackObjects` | 2^31-1 | 単一 pack に含める最大オブジェクト数 |
+コア API は `kgit-core` の commonMain にあり、JVM / JS / Wasm / Native で共通です。
+JVM のファイルシステムを使う `JvmRepository` と CLI だけが JVM 固有です。テストや
+他プラットフォームでは `MemoryFileStore` を `Repository` に渡せます。
+
+```kotlin
+import org.kgit.core.ObjectType
+import org.kgit.core.diff.DiffService
+import org.kgit.core.repo.JvmRepository
+import org.kgit.core.repo.Repository
+import org.kgit.core.revwalk.RevisionParser
+import java.nio.file.Path
+
+fun main() {
+    // 新規作成。既存リポジトリは JvmRepository.open(path) で開く。
+    JvmRepository.init(Path.of("demo"))
+    val repository: Repository = JvmRepository.open(Path.of("demo"))
+
+    val blob = repository.objectDatabase.insert(
+        ObjectType.BLOB,
+        "hello\n".encodeToByteArray()
+    )
+    println("blob: ${blob.name()}")
+
+    // RefDatabase: HEAD や refs/heads/* の解決。
+    println("HEAD: ${repository.refDatabase.resolve("HEAD")?.name()}")
+
+    // DirCacheFile: index v2/v3 の読み書き。
+    println("index entries: ${repository.indexFile.read().entries.size}")
+
+    // RevisionParser / DiffService: リビジョン解決と差分。
+    val head = repository.headCommitId() ?: return
+    val parser = RevisionParser(repository)
+    val commit = parser.resolveCommit("HEAD")
+    val entries = DiffService(repository).commitToParent(commit)
+    println("HEAD $head changes ${entries.size} path(s)")
+}
+```
+
+## プラットフォーム
+
+| ターゲット | コア | CLI | 永続化 | テスト数 (2026-11-12 時点) |
+| --- | --- | --- | --- | ---: |
+| JVM | 対応 | 対応 | `NioFileStore` (`java.nio.file`) | core 633 + CLI 141 |
+| JS (Node.js) | 対応 | なし | `MemoryFileStore` / アプリ側の `FileStore` | 555 |
+| WasmJs (Node.js) | 対応 | なし | `MemoryFileStore` / アプリ側の `FileStore` | 555 |
+| macOS Arm64 | 対応 | なし | `MemoryFileStore` / アプリ側の `FileStore` | 555 |
+| Linux x64 | コンパイル対象 | なし | `MemoryFileStore` / アプリ側の `FileStore` | この環境では未実行 |
+| MinGW x64 | コンパイル対象 | なし | `MemoryFileStore` / アプリ側の `FileStore` | この環境では未実行 |
+
+テスト数は実行環境や追加テストで変わります。CLI は JVM 向けで、Gradle の
+`installDist` が生成する起動スクリプトはホスト OS 用です。
+
+## ビルドとテスト
 
 ```sh
-git config kgit.maxObjectSizeBytes 1073741824
-git config kgit.maxPackSizeBytes 2147483648
+# 全体ビルド
+./gradlew build
+
+# CLI の実行ファイルを生成
+./gradlew :kgit-cli:installDist
+
+# JVM のコアテストと CLI テスト
+./gradlew :kgit-core:jvmTest :kgit-cli:test
+
+# ホストで実行できる全ターゲット (JVM / JS / Wasm / macOS など)
+./gradlew :kgit-core:allTests
 ```
 
-同じ値は `RepositoryLimits` として `Repository` / `JvmRepository` の factory に渡すこともできる。
-上限を超えた場合は無制限にメモリを確保せず、設定キーを含むエラーで停止する。
+## 相互運用の検証
+
+git 2.56.0 を基準に、次のような検証を行っています。
+
+- kGit が初期化・作成したリポジトリを `git fsck --strict` が受理する
+- kGit が書いた pack を `git verify-pack` と `git fsck` が受理する
+- `git status --porcelain` が空になる (add / commit / checkout / merge 後)
+- `git log --oneline` と `kgit-cli log --oneline` が一致する
+- `git diff` と `kgit-cli diff` が代表ケースで一致する
+- `git write-tree` / `git commit-tree` と同一のオブジェクト ID になる
+- kGit の clone 結果を git が壊れていないと判定し、ref と作業ツリーを比較する
+
+`scripts/interop-smoke.sh` は、ビルド済み CLI と git を使って
+init → add → commit → log → diff → gc → clone を一通り検証します。
+
+```sh
+./gradlew :kgit-cli:installDist
+./scripts/interop-smoke.sh
+# CLI の場所を変える場合
+KGIT=/path/to/kgit-cli ./scripts/interop-smoke.sh
+```
+
+## 性能の目安
+
+開発マシンでの概算です。保証値ではありません。
+
+- 10,000 ファイルの `add`: 約 2.9 秒
+- 10,000 ファイルの `status`: 約 0.5 秒
 
 ## 既知の制限
 
-- pack ライタは pack 全体をメモリ上で組み立て、delta を作らない。`gc` は単一 pack が
-  `maxPackSizeBytes` を超えると自動分割せず、明示的なエラーで停止する。巨大な
-  リポジトリでは上限と JVM ヒープを引き上げるか、Git などで repack する必要がある。
-- `gc --prune=now` は到達不能な loose object を削除する。古い pack は削除しないため、
-  到達不能オブジェクトが古い pack に含まれる場合は残る。
-- `clone` はローカルファイルシステムのパスのみを扱う。通常 clone は source `HEAD` の
-  branch だけをローカル branch にし、全 head を `refs/remotes/origin/` に写す。source の
-  `refs/remotes/` と custom ref はコピーしない。bare clone は head と tag のみをコピーする。
-  ネットワーク transport、fetch、push は未対応である。
-- `clone` の失敗時は destination を残さない (既存の空 directory は空のまま残す)。
-- SHA-256 リポジトリ、`multi-pack-index`、alternates、split index、index v4 は未対応。
-  詳細は [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) を参照。
+詳細と回避方法は [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) を参照してください。
+
+- ネットワーク transport、`fetch`、`push` は未対応。`clone` はローカルパスのみ
+- SHA-256 リポジトリは未対応 (SHA-1 前提)
+- index v4、split index (`link` 拡張) は未対応
+- `multi-pack-index`、`objects/info/alternates`、cruft pack は未対応
+- criss-cross 履歴で merge base が複数ある場合は recursive merge base を作らず、
+  明示的に拒否する
+- file/directory conflict (`p` と `p/...`) は互換な index を構成できないため拒否する
+- `gitattributes` の merge driver (`merge=...`) と rename detection は未対応
+- 非 UTF-8 の作業ツリーパスは制限付き。index / tree 内の raw bytes は保持するが、
+  作業ツリー操作では UTF-8 へ往復できない名前を拒否する
+- pack ライタは delta を作らず、pack 全体をメモリ上で組み立てる。サイズ上限は
+  `kgit.*` 設定または `RepositoryLimits` で変更できる
+- コミットメッセージの対話的エディタは起動しない (`-m` / `-F` が必要)
+
+## 実装とライセンス
+
+kGit は Git のオブジェクト形式・ref 形式・index 形式・pack 形式と、git CLI の
+観測可能な挙動をもとに書かれた独自実装です。jGit は層構造の参考にしているだけで、
+ソースコードのコピーはありません。
+
+本リポジトリには LICENSE ファイルがありません。ライセンスは未定 (TBD) です。
+開発版 0.1.0 として公開しています。
+
+## ドキュメント
+
+- [docs/ROADMAP.md](docs/ROADMAP.md): ステージごとの実装範囲と受け入れ条件
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): 設計、データ形式、既知の制限の詳細
+- [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md): git 2.56.0 との互換性と検証項目

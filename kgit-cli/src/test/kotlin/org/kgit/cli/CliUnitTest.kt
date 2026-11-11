@@ -24,17 +24,29 @@ class CliUnitTest {
     }
 
     @Test
-    fun usageErrorsUseExitCode128() {
+    fun usageErrorsUseGitLikeExitCodes() {
         withTempDir { directory ->
-            assertEquals(128, runKg(directory).exitCode)
+            val noArgs = runKg(directory)
+            assertEquals(1, noArgs.exitCode)
+            assertTrue(noArgs.stdoutText().startsWith("usage: kgit"))
+            assertEquals("", noArgs.stderr)
+
             val unknown = runKg(directory, "frobnicate")
-            assertEquals(128, unknown.exitCode)
-            assertTrue(unknown.stderr.startsWith("fatal: "))
+            assertEquals(1, unknown.exitCode)
+            assertEquals(
+                "kgit: 'frobnicate' is not a kgit command.\n",
+                unknown.stderr
+            )
             assertFalse(unknown.stderr.contains("Exception"))
             assertFalse(unknown.stderr.contains("\tat "))
+            assertEquals("", unknown.stdoutText())
 
             assertEquals(128, runKg(directory, "cat-file", "-t").exitCode)
-            assertEquals(128, runKg(directory, "init", "--not-an-option").exitCode)
+
+            val unknownOption = runKg(directory, "init", "--not-an-option")
+            assertEquals(129, unknownOption.exitCode)
+            assertTrue(unknownOption.stderr.startsWith("error: unknown option"))
+            assertTrue(unknownOption.stderr.contains("usage: kgit init"))
         }
     }
 

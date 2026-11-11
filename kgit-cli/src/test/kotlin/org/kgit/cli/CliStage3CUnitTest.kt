@@ -23,8 +23,9 @@ class CliStage3CUnitTest {
             )
 
             val unknown = runKg(repo, "merge", "--octopus", "HEAD")
-            assertEquals(128, unknown.exitCode, unknown.stderr)
+            assertEquals(129, unknown.exitCode, unknown.stderr)
             assertTrue(unknown.stderr.contains("unknown option"), unknown.stderr)
+            assertTrue(unknown.stderr.contains("usage: kgit merge"), unknown.stderr)
         }
     }
 

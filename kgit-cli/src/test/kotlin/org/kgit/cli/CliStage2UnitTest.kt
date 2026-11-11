@@ -131,12 +131,13 @@ class CliStage2UnitTest {
     }
 
     @Test
-    fun lsFilesUnknownOptionsFailWithFatal() {
+    fun lsFilesUnknownOptionsFailWithUsage() {
         withTempDir { directory ->
             assertEquals(0, runKg(directory, "init", "-q").exitCode)
             val result = runKg(directory, "ls-files", "--not-an-option")
-            assertEquals(128, result.exitCode)
-            assertTrue(result.stderr.startsWith("fatal: "))
+            assertEquals(129, result.exitCode)
+            assertTrue(result.stderr.startsWith("error: unknown option"), result.stderr)
+            assertTrue(result.stderr.contains("usage: kgit ls-files"), result.stderr)
         }
     }
 }

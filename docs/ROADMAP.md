@@ -14,7 +14,7 @@
 
 ## Stage 1: オブジェクトデータベースとリポジトリ初期化
 
-状態: 完了 (2026-11-12)。JVM 234 tests + CLI 30 tests + JS/Wasm/macOS 184 tests。
+状態: 完了 (2026-11-12)。JVM 234 tests + CLI 30 tests + JS/Wasm/macOS 184 tests (当時)。
 Codex レビュー 2 回の指摘 (ref ロック、展開爆弾、非 UTF-8 オブジェクト、config 重複節など) を反映済み。
 linked worktree の `commondir` と NIO の TOCTOU は既知の制限として後続へ延期。
 
@@ -36,7 +36,7 @@ linked worktree の `commondir` と NIO の TOCTOU は既知の制限として�
 
 ## Stage 2: index とコミット
 
-状態: 完了 (2026-11-12)。JVM 389+ tests + CLI 74+ tests + JS/Wasm/macOS 329 tests。
+状態: 完了 (2026-11-12)。JVM 389+ tests + CLI 74+ tests + JS/Wasm/macOS 329 tests (当時)。
 `git status --porcelain` / `write-tree` / `commit-tree` の ID / `log --oneline` を git と比較済み。
 Codex レビュー 2 回の指摘 (rm 安全判定、サブディレクトリ pathspec、index 拡張分類、
 skip-worktree、reflog 警告、日付形式、ワイルドカード pathspec など) を反映済み。
@@ -57,7 +57,7 @@ skip-worktree、reflog 警告、日付形式、ワイルドカード pathspec �
 
 ## Stage 3: リビジョン走査・diff・checkout・merge
 
-状態: 完了 (2026-11-12)。JVM 528 tests + CLI 123 tests + JS/Wasm/macOS 465 tests。
+状態: 完了 (2026-11-12)。JVM 528 tests + CLI 123 tests + JS/Wasm/macOS 465 tests (当時)。
 revision suffix/range、unified diff、checkout/reset/branch/tag、ff/3-way merge、
 conflict index stages を git と比較済み。Codex レビューの指摘 (merge abort の編集保持、
 worktree transaction、ORIG_HEAD/merge state、criss-cross の明示拒否、3-dot range、
@@ -112,11 +112,20 @@ kGit が書いた pack を `git verify-pack` / `git fsck` が受理すること�
 
 ## Stage 5: 仕上げ
 
-- CLI のエラーメッセージと終了コードの整備
-- JS / Wasm / Native のコンパイル検証
-- API ドキュメント、README、利用例
-- 全体の Codex レビューと修正
-- パフォーマンスの基礎確認 (10,000 ファイルの add/status)
+状態: 進行中 (2026-11-12)。CLI の help / usage / 終了コード、README、互換性文書、
+相互運用スモークテストを整備した。全体の Codex レビューは未実施。
+
+- [x] CLI のエラーメッセージと終了コードの整備
+  - 全コマンドの `-h` / `--help` を stdout・終了 0 に統一
+  - 不明コマンドを git 互換のメッセージと終了 1 に変更
+  - 不明オプションを終了 129 にし、コマンドの usage を表示
+  - usage 文字列を `Cli.kt` のコマンド表に集約
+- [x] JS / Wasm / Native のコンパイル検証 (2026-11-12 時点で JS / Wasm / macOS の
+  テスト 555 件が成功)
+- [x] API ドキュメント、README、利用例
+  - [README.md](../README.md) を刷新し、[docs/COMPATIBILITY.md](COMPATIBILITY.md) を追加
+- [ ] 全体の Codex レビューと修正
+- [x] パフォーマンスの基礎確認 (10,000 ファイルの add / status の概算を README に記載)
 
 受け入れ条件:
 - `./gradlew build` (ホストで実行可能な範囲) が成功
