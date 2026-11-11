@@ -1,0 +1,108 @@
+package org.kgit.core.repo
+
+import org.kgit.core.worktree.TestFile
+import org.kgit.core.worktree.WorktreeFixture
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertNotNull
+import kotlin.test.assertTrue
+
+class BranchServiceTest {
+    private class Fixture {
+        val base = WorktreeFixture()
+        val treeA = base.tree(listOf(TestFile.text("a.txt", "A\n")))
+        val commitA = base.commit(treeA, message = "A")
+        val treeB = base.tree(listOf(TestFile.text("a.txt", "B\n")))
+        val commitB = base.commit(treeB, listOf(commitA), message = "B")
+        val treeC = base.tree(listOf(TestFile.text("a.txt", "C\n")))
+        val commitC = base.commit(treeC, listOf(commitA), message = "C")
+
+        init {
+            base.setMain(commitB)
+            base.setBranch("side", commitA)
+            base.setBranch("unmerged", commitC)
+        }
+
+        fun service() = BranchService(base.repository)
+    }
+
+    @Test
+    fun listsBranchesSortedWithTheCurrentOneMarked() {
+        val fixture = Fixture()
+        val branches = fixture.service().list()
+
+        assertEquals(
+            listOf("main", "side", "unmerged"),
+            branches.map { it.name }
+        )
+        assertEquals(listOf("main"), branches.filter { it.current }.map { it.name })
+        assertEquals(fixture.commitB, branches.first { it.name == "main" }.objectId)
+        assertTrue(branches.none { it.remote })
+    }
+
+    @Test
+    fun createsBranchesAndRefusesToForceUpdateTheCheckedOutBranch() {
+        val fixture = Fixture()
+        val service = fixture.service()
+
+        val created = service.create("new", startPoint = fixture.commitC.name(), ident = fixture.base.ident)
+        assertEquals(fixture.commitC, created.objectId)
+        assertEquals(null, created.previousId)
+        assertEquals(fixture.commitC, fixture.base.repository.refDatabase.resolve("refs/heads/new"))
+        assertTrue(
+            fixture.base.gitStore.read("logs/refs/heads/new").decodeToString()
+                .contains("branch: Created from ${fixture.commitC.name()}")
+        )
+
+        assertFailsWith<BranchAlreadyExistsException> {
+            service.create("new", ident = fixture.base.ident)
+        }
+        val forced = service.create(
+            "new",
+            startPoint = fixture.commitA.name(),
+            force = true,
+            ident = fixture.base.ident
+        )
+        assertEquals(fixture.commitC, forced.previousId)
+        assertEquals(fixture.commitA, fixture.base.repository.refDatabase.resolve("refs/heads/new"))
+
+        assertFailsWith<BranchInUseException> {
+            service.create("main", startPoint = fixture.commitA.name(), force = true, ident = fixture.base.ident)
+        }
+    }
+
+    @Test
+    fun deletesOnlyMergedBranchesUnlessForced() {
+        val fixture = Fixture()
+        val service = fixture.service()
+
+        // side points at A, an ancestor of main at B.
+        assertEquals(fixture.commitA, service.delete("side").objectId)
+        assertEquals(null, fixture.base.repository.refDatabase.resolve("refs/heads/side"))
+
+        val notMerged = assertFailsWith<BranchNotMergedException> {
+            service.delete("unmerged")
+        }
+        assertEquals("unmerged", notMerged.branchName)
+        assertNotNull(fixture.base.repository.refDatabase.resolve("refs/heads/unmerged"))
+
+        assertEquals(fixture.commitC, service.delete("unmerged", force = true).objectId)
+        assertFailsWith<BranchInUseException> { service.delete("main") }
+        assertFailsWith<BranchNotFoundException> { service.delete("missing") }
+    }
+
+    @Test
+    fun filtersBranchPatterns() {
+        val fixture = Fixture()
+        val service = fixture.service()
+        assertEquals(
+            listOf("side"),
+            service.list(pattern = "s*").map { it.name }
+        )
+        assertEquals(
+            listOf("main"),
+            service.list(pattern = "mai?").map { it.name }
+        )
+    }
+}

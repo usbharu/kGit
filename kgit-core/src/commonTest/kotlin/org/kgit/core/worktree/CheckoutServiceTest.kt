@@ -1,0 +1,191 @@
+package org.kgit.core.worktree
+
+import org.kgit.core.ObjectType
+import org.kgit.core.objects.FileMode
+import org.kgit.core.repo.DirectRef
+import org.kgit.core.repo.SymbolicRef
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
+
+class CheckoutServiceTest {
+    private class Fixture {
+        val base = WorktreeFixture()
+        val treeA = base.tree(
+            listOf(
+                TestFile.text("a.txt", "A\n"),
+                TestFile.text("shared.txt", "shared\n")
+            )
+        )
+        val commitA = base.commit(treeA, message = "A")
+        val treeB = base.tree(
+            listOf(
+                TestFile.text("a.txt", "B\n"),
+                TestFile.text("shared.txt", "shared\n"),
+                TestFile.text("b.txt", "b\n")
+            )
+        )
+        val commitB = base.commit(treeB, listOf(commitA), message = "B")
+        val treeC = base.tree(
+            listOf(
+                TestFile.text("a.txt", "C\n"),
+                TestFile.text("shared.txt", "shared\n"),
+                TestFile.text("c.txt", "c\n"),
+                TestFile.text("run.sh", "#!/bin/sh\n", executable = true),
+                TestFile.symlink("link", "a.txt")
+            )
+        )
+        val commitC = base.commit(treeC, listOf(commitA), message = "C")
+
+        init {
+            base.initialise(commitB, treeB)
+            base.setBranch("side", commitC)
+        }
+
+        fun service() = CheckoutService(base.repository)
+    }
+
+    @Test
+    fun switchesBranchesInBothDirectionsAndWritesHeadReflog() {
+        val fixture = Fixture()
+        val service = fixture.service()
+
+        val toSide = service.checkoutBranch("side", ident = fixture.base.ident)
+        assertEquals("Switched to branch 'side'", toSide.message)
+        assertEquals(fixture.commitC, fixture.base.headId())
+        assertEquals("refs/heads/side", (fixture.base.repository.refDatabase.head() as SymbolicRef).target)
+        assertEquals("C\n", fixture.base.read("a.txt"))
+        assertFalse(fixture.base.exists("b.txt"))
+        assertTrue(fixture.base.workTree.isExecutable("run.sh"))
+        assertEquals("a.txt", fixture.base.workTree.readSymbolicLink("link"))
+        assertEquals(
+            fixture.base.objects.insert(ObjectType.BLOB, "C\n".encodeToByteArray()),
+            fixture.base.indexEntry("a.txt")!!.objectId
+        )
+        assertTrue(
+            fixture.base.gitStore.read("logs/HEAD").decodeToString()
+                .contains("checkout: moving from main to side")
+        )
+
+        val back = service.checkoutBranch("main", ident = fixture.base.ident)
+        assertEquals("Switched to branch 'main'", back.message)
+        assertEquals(fixture.commitB, fixture.base.headId())
+        assertEquals("B\n", fixture.base.read("a.txt"))
+        assertFalse(fixture.base.exists("c.txt"))
+        assertTrue(
+            fixture.base.gitStore.read("logs/HEAD").decodeToString()
+                .contains("checkout: moving from side to main")
+        )
+    }
+
+    @Test
+    fun createsResetsAndDetachesBranchesWithGitLikeMessages() {
+        val fixture = Fixture()
+        val service = fixture.service()
+
+        val created = service.checkoutBranch(
+            "feature",
+            create = true,
+            startPoint = "main",
+            ident = fixture.base.ident
+        )
+        assertEquals("Switched to a new branch 'feature'", created.message)
+        assertEquals(fixture.commitB, fixture.base.repository.refDatabase.resolve("refs/heads/feature"))
+        assertTrue(
+            fixture.base.gitStore.read("logs/refs/heads/feature").decodeToString()
+                .contains("branch: Created from main")
+        )
+
+        val reset = service.checkoutBranch(
+            "feature",
+            create = true,
+            startPoint = "side",
+            resetExisting = true,
+            ident = fixture.base.ident
+        )
+        assertEquals("Switched to and reset branch 'feature'", reset.message)
+        assertEquals(fixture.commitC, fixture.base.repository.refDatabase.resolve("refs/heads/feature"))
+        assertEquals("C\n", fixture.base.read("a.txt"))
+        assertTrue(
+            fixture.base.gitStore.read("logs/refs/heads/feature").decodeToString()
+                .contains("branch: Reset to side")
+        )
+
+        val detached = service.checkoutDetached(fixture.commitA, ident = fixture.base.ident)
+        assertTrue(detached.detached)
+        assertTrue(detached.message!!.startsWith("HEAD is now at "), detached.message)
+        assertEquals(fixture.commitA, fixture.base.headId())
+        assertTrue(
+            fixture.base.repository.refDatabase.head() is DirectRef
+        )
+        assertEquals("A\n", fixture.base.read("a.txt"))
+
+        val already = service.checkoutBranch("feature", ident = fixture.base.ident)
+        assertEquals("Switched to branch 'feature'", already.message)
+        val onFeature = service.checkoutBranch("feature", ident = fixture.base.ident)
+        assertTrue(onFeature.alreadyOnBranch)
+        assertEquals("Already on 'feature'", onFeature.message)
+        assertEquals(fixture.commitC, fixture.base.repository.refDatabase.resolve("refs/heads/feature"))
+    }
+
+    @Test
+    fun refusesToOverwriteLocalChangesAndUntrackedFilesUnlessForced() {
+        val fixture = Fixture()
+        val service = fixture.service()
+
+        fixture.base.workTree.write("a.txt", "local\n".encodeToByteArray())
+        val local = assertFailsWith<WorktreeConflictException> {
+            service.checkoutBranch("side", ident = fixture.base.ident)
+        }
+        assertTrue(local.message!!.contains("local changes"))
+        assertEquals("local\n", fixture.base.read("a.txt"))
+        assertEquals("refs/heads/main", (fixture.base.repository.refDatabase.head() as SymbolicRef).target)
+
+        service.checkoutBranch("side", force = true, ident = fixture.base.ident)
+        assertEquals("C\n", fixture.base.read("a.txt"))
+        service.checkoutBranch("main", force = true, ident = fixture.base.ident)
+
+        fixture.base.workTree.write("c.txt", "untracked\n".encodeToByteArray())
+        val untracked = assertFailsWith<WorktreeConflictException> {
+            service.checkoutBranch("side", ident = fixture.base.ident)
+        }
+        assertTrue(untracked.message!!.contains("untracked"))
+        assertEquals("untracked\n", fixture.base.read("c.txt"))
+
+        service.checkoutBranch("side", force = true, ident = fixture.base.ident)
+        assertEquals("c\n", fixture.base.read("c.txt"))
+    }
+
+    @Test
+    fun restoresPathsFromARevisionAndLeavesUnrelatedFilesAlone() {
+        val fixture = Fixture()
+        val service = fixture.service()
+        fixture.base.workTree.write("shared.txt", "local\n".encodeToByteArray())
+        fixture.base.workTree.write("untracked.txt", "keep\n".encodeToByteArray())
+
+        val count = service.checkoutPaths(listOf("shared.txt"), fixture.commitA)
+        assertEquals(1, count)
+        assertEquals("shared\n", fixture.base.read("shared.txt"))
+        assertEquals("keep\n", fixture.base.read("untracked.txt"))
+        assertEquals(
+            fixture.base.objects.insert(ObjectType.BLOB, "shared\n".encodeToByteArray()),
+            fixture.base.indexEntry("shared.txt")!!.objectId
+        )
+    }
+
+    @Test
+    fun forceCheckoutRestoresModifiedTrackedFilesEvenWhenTheirTreeIsUnchanged() {
+        val fixture = Fixture()
+        fixture.base.workTree.write("shared.txt", "local\n".encodeToByteArray())
+        val service = fixture.service()
+
+        service.checkoutBranch("main", force = true, ident = fixture.base.ident)
+
+        assertEquals("shared\n", fixture.base.read("shared.txt"))
+        assertTrue(
+            fixture.base.indexEntry("shared.txt")!!.mode == FileMode.REGULAR_FILE
+        )
+    }
+}

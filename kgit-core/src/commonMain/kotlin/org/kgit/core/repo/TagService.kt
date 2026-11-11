@@ -1,0 +1,148 @@
+package org.kgit.core.repo
+
+import org.kgit.core.ObjectId
+import org.kgit.core.ObjectType
+import org.kgit.core.objects.PersonIdent
+import org.kgit.core.objects.Tag
+import org.kgit.core.util.WildMatch
+
+/** Thrown when creating a tag whose ref already exists without `-f`. */
+class TagAlreadyExistsException(message: String) : RuntimeException(message)
+
+/** Thrown when deleting a tag that does not exist. */
+class TagNotFoundException(message: String) : RuntimeException(message)
+
+/** One tag ref shown by `tag`/`tag -l`. */
+data class TagInfo(
+    val name: String,
+    val refName: String,
+    val objectId: ObjectId
+)
+
+/** Observable result of creating or force-updating a tag. */
+data class TagWriteResult(
+    val name: String,
+    /** The object the ref now points at (the tag object for annotated tags). */
+    val refObjectId: ObjectId,
+    /** The tagged object id for annotated tags, or the ref target for lightweight tags. */
+    val targetId: ObjectId,
+    val previousId: ObjectId?,
+    val forced: Boolean
+)
+
+/**
+ * Lightweight and annotated tag creation, listing and deletion.
+ *
+ * Annotated tag objects use the same header/order and message cleanup as Git, so
+ * a tag created with fixed identities, dates and message has the same object id
+ * as `git tag -a`. Lightweight tags accept any existing object, matching Git's
+ * behaviour (including tags of blobs and trees).
+ */
+class TagService(private val repository: Repository) {
+    private val refs = repository.refDatabase
+    private val objects = repository.objectDatabase
+
+    /** Lists tags sorted by short name, optionally filtered with a wildcard. */
+    fun list(pattern: String? = null): List<TagInfo> {
+        val result = ArrayList<TagInfo>()
+        for (ref in refs.list("refs/tags/")) {
+            val id = refs.resolve(ref.name) ?: continue
+            val name = ref.name.removePrefix("refs/tags/")
+            if (pattern != null && !WildMatch.matches(pattern, name)) continue
+            result.add(TagInfo(name, ref.name, id))
+        }
+        return result.sortedWith { left, right -> compareNames(left.name, right.name) }
+    }
+
+    /** Creates or force-updates a lightweight tag at [target]. */
+    fun createLightweight(
+        name: String,
+        target: ObjectId,
+        force: Boolean = false
+    ): TagWriteResult {
+        validateName(name)
+        objects.readRaw(target)
+        return createRef(name, target, target, force)
+    }
+
+    /**
+     * Creates or force-updates an annotated tag.
+     *
+     * [messageBytes] is cleaned with Git's default whitespace rules unless
+     * [cleanupMessage] is false; this reproduces `git tag -a -m`/`-F` ids.
+     */
+    fun createAnnotated(
+        name: String,
+        target: ObjectId,
+        messageBytes: ByteArray,
+        tagger: PersonIdent,
+        force: Boolean = false,
+        cleanupMessage: Boolean = true
+    ): TagWriteResult {
+        validateName(name)
+        val targetRaw = objects.readRaw(target)
+        val message = if (cleanupMessage) {
+            CommitMessage.cleanupWhitespace(messageBytes)
+        } else {
+            messageBytes.copyOf()
+        }
+        val tag = Tag(
+            objectId = target,
+            objectType = targetRaw.type,
+            tagName = name,
+            tagger = tagger,
+            messageBytes = message
+        )
+        val tagId = objects.insert(ObjectType.TAG, tag.encode())
+        return createRef(name, tagId, target, force)
+    }
+
+    /** Deletes a tag and returns the object id it pointed at. */
+    fun delete(name: String): ObjectId {
+        val refName = "refs/tags/$name"
+        val id = refs.resolve(refName)
+            ?: throw TagNotFoundException("tag '$name' not found")
+        refs.delete(refName, id)
+        return id
+    }
+
+    private fun createRef(
+        name: String,
+        refObjectId: ObjectId,
+        targetId: ObjectId,
+        force: Boolean
+    ): TagWriteResult {
+        val refName = "refs/tags/$name"
+        val previous = refs.resolve(refName)
+        if (previous != null && !force) {
+            throw TagAlreadyExistsException("tag '$name' already exists")
+        }
+        refs.update(refName, refObjectId, previous ?: ObjectId.ZERO)
+        return TagWriteResult(
+            name = name,
+            refObjectId = refObjectId,
+            targetId = targetId,
+            previousId = previous,
+            forced = previous != null
+        )
+    }
+
+    private fun validateName(name: String) {
+        if (name.isEmpty() || name == "HEAD" || !refs.isValidRefName("refs/tags/$name")) {
+            throw IllegalArgumentException("'$name' is not a valid tag name.")
+        }
+    }
+
+    private fun compareNames(left: String, right: String): Int {
+        val a = left.encodeToByteArray()
+        val b = right.encodeToByteArray()
+        val common = minOf(a.size, b.size)
+        var index = 0
+        while (index < common) {
+            val difference = (a[index].toInt() and 0xFF) - (b[index].toInt() and 0xFF)
+            if (difference != 0) return difference
+            index++
+        }
+        return a.size - b.size
+    }
+}

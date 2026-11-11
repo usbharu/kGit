@@ -15,10 +15,16 @@ import org.kgit.core.fs.NioFileStore
 import org.kgit.core.objects.Commit
 import org.kgit.core.objects.FileMode
 import org.kgit.core.objects.GitObjectCodec
+import org.kgit.core.objects.PersonIdent
 import org.kgit.core.objects.Tag
 import org.kgit.core.objects.Tree
 import org.kgit.core.objects.TreeFlattener
 import org.kgit.core.objects.TreeItem
+import org.kgit.core.repo.BranchAlreadyExistsException
+import org.kgit.core.repo.BranchInUseException
+import org.kgit.core.repo.BranchNotMergedException
+import org.kgit.core.repo.BranchNotFoundException
+import org.kgit.core.repo.BranchService
 import org.kgit.core.repo.CommitBuilder
 import org.kgit.core.repo.CommitMessage
 import org.kgit.core.repo.CommitService
@@ -30,7 +36,12 @@ import org.kgit.core.repo.NothingToCommitException
 import org.kgit.core.repo.Ref
 import org.kgit.core.repo.RefDatabase
 import org.kgit.core.repo.Repository
+import org.kgit.core.repo.ResetMode
+import org.kgit.core.repo.ResetService
 import org.kgit.core.repo.SymbolicRef
+import org.kgit.core.repo.TagAlreadyExistsException
+import org.kgit.core.repo.TagNotFoundException
+import org.kgit.core.repo.TagService
 import org.kgit.core.revwalk.RevisionRange
 import org.kgit.core.revwalk.RevCommit
 import org.kgit.core.revwalk.RevSort
@@ -38,9 +49,12 @@ import org.kgit.core.revwalk.RevWalk
 import org.kgit.core.util.ByteArrayBuilder
 import org.kgit.core.util.GitDate
 import org.kgit.core.util.GitPathQuote
+import org.kgit.core.worktree.CheckoutResult
+import org.kgit.core.worktree.CheckoutService
 import org.kgit.core.worktree.IgnoreRules
 import org.kgit.core.worktree.IndexOperations
 import org.kgit.core.worktree.Pathspec
+import org.kgit.core.worktree.PathspecNotMatchedException
 import org.kgit.core.worktree.RemoveRefusedException
 import org.kgit.core.worktree.Status
 import org.kgit.core.worktree.StatusEntry
@@ -48,6 +62,7 @@ import org.kgit.core.worktree.StatusService
 import org.kgit.core.worktree.TreeBuilder
 import org.kgit.core.worktree.UntrackedFilesMode
 import org.kgit.core.worktree.WorkingTree
+import org.kgit.core.worktree.WorktreeConflictException
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
@@ -202,6 +217,11 @@ object Cli {
             "diff" -> commandDiff(rest, workDir, gitDirOption, out)
             "show" -> commandShow(rest, workDir, gitDirOption, out)
             "status" -> commandStatus(rest, workDir, gitDirOption, out)
+            "checkout" -> commandCheckout(rest, workDir, gitDirOption, out, err, env)
+            "switch" -> commandSwitch(rest, workDir, gitDirOption, out, err, env)
+            "branch" -> commandBranch(rest, workDir, gitDirOption, out, err, env)
+            "reset" -> commandReset(rest, workDir, gitDirOption, out, err, env)
+            "tag" -> commandTag(rest, workDir, gitDirOption, out, err, stdin, env)
             "help" -> {
                 out.text(HELP)
                 0
@@ -1936,6 +1956,778 @@ object Cli {
         return 0
     }
 
+    private fun commandCheckout(
+        args: List<String>,
+        workDir: Path,
+        gitDirOption: Path?,
+        out: Output,
+        err: Output,
+        env: Map<String, String>
+    ): Int {
+        var createBranch: String? = null
+        var resetBranch: String? = null
+        var force = false
+        var detach = false
+        var quiet = false
+        val beforeTerminator = mutableListOf<String>()
+        val afterTerminator = mutableListOf<String>()
+        var after = false
+        var index = 0
+        while (index < args.size) {
+            val argument = args[index]
+            if (after) {
+                afterTerminator.add(argument)
+                index++
+                continue
+            }
+            when {
+                argument == "--" -> after = true
+                argument == "-b" -> {
+                    createBranch = requiredOptionValue(args, index, argument)
+                    index++
+                }
+                argument.startsWith("-b") && argument.length > 2 ->
+                    createBranch = argument.substring(2)
+                argument == "-B" -> {
+                    resetBranch = requiredOptionValue(args, index, argument)
+                    index++
+                }
+                argument.startsWith("-B") && argument.length > 2 ->
+                    resetBranch = argument.substring(2)
+                argument == "-f" || argument == "--force" -> force = true
+                argument == "--detach" -> detach = true
+                argument == "-q" || argument == "--quiet" -> quiet = true
+                argument == "-h" || argument == "--help" -> throw CliFailure(
+                    "usage: kgit checkout [-b <new>] [-B <new>] [-f|--force] " +
+                        "[--detach] [-q] <branch|commit>\n" +
+                        "   or: kgit checkout [-f] [<tree-ish>] -- <pathspec>...",
+                    exitCode = 129,
+                    prefix = "usage"
+                )
+                argument.startsWith("-") -> throw CliFailure("unknown option: $argument")
+                else -> beforeTerminator.add(argument)
+            }
+            index++
+        }
+        if (createBranch != null && resetBranch != null) {
+            throw CliFailure("options '-b' and '-B' cannot be used together")
+        }
+
+        if (after) {
+            if (afterTerminator.isEmpty()) {
+                throw CliFailure("nothing to checkout (a pathspec is required after --)")
+            }
+            if (createBranch != null || resetBranch != null || detach) {
+                throw CliFailure("branch creation and --detach cannot be combined with pathspecs")
+            }
+            if (beforeTerminator.size > 1) {
+                throw CliFailure("too many arguments for a path checkout")
+            }
+            val repository = openRepository(workDir, gitDirOption)
+            val prefix = invocationPrefix(workDir, repository)
+            val pathspecs = resolvePathspecs(afterTerminator, prefix)
+            val source = beforeTerminator.firstOrNull()?.let { spec ->
+                try {
+                    RevisionParser(repository).resolve(spec)
+                } catch (exception: IllegalArgumentException) {
+                    throw CliFailure("invalid reference: $spec (${exception.message})")
+                }
+            }
+            return try {
+                CheckoutService(repository).checkoutPaths(pathspecs, source)
+                0
+            } catch (exception: PathspecNotMatchedException) {
+                err.line(
+                    "error: pathspec '${exception.pathspec}' did not match any " +
+                        "file(s) known to git"
+                )
+                1
+            } catch (exception: WorktreeConflictException) {
+                err.text((exception.message ?: "checkout failed") + "\n")
+                1
+            }
+        }
+
+        if (beforeTerminator.size > 1) {
+            throw CliFailure("too many arguments")
+        }
+        val repository = openRepository(workDir, gitDirOption)
+        if (repository.workTree == null) {
+            throw CliFailure("this operation must be run in a work tree")
+        }
+        val service = CheckoutService(repository)
+        val ident = reflogIdentity(repository, env)
+        val newBranch = createBranch ?: resetBranch
+
+        if (newBranch != null) {
+            if (detach) {
+                throw CliFailure("options -b/-B and --detach cannot be used together")
+            }
+            val result = try {
+                service.checkoutBranch(
+                    branchName = newBranch,
+                    create = true,
+                    force = force,
+                    startPoint = beforeTerminator.firstOrNull(),
+                    resetExisting = resetBranch != null,
+                    ident = ident
+                )
+            } catch (exception: WorktreeConflictException) {
+                err.text((exception.message ?: "checkout failed") + "\n")
+                return 1
+            } catch (exception: IllegalArgumentException) {
+                throw CliFailure(exception.message ?: "invalid checkout argument")
+            }
+            emitCheckoutResult(err, result, quiet)
+            return 0
+        }
+
+        val target = beforeTerminator.firstOrNull()
+            ?: throw CliFailure(
+                "usage: kgit checkout [-b <new>] [-B <new>] [-f|--force] " +
+                    "[--detach] [-q] <branch|commit>",
+                exitCode = 129,
+                prefix = "usage"
+            )
+
+        if (detach) {
+            val commit = resolveBranchOrCommit(repository, target)
+            val result = try {
+                service.checkoutDetached(commit, force, target, ident)
+            } catch (exception: WorktreeConflictException) {
+                err.text((exception.message ?: "checkout failed") + "\n")
+                return 1
+            }
+            emitCheckoutResult(err, result, quiet)
+            return 0
+        }
+
+        val branchRef = "refs/heads/$target"
+        val branchExists = repository.refDatabase.resolve(branchRef) != null
+        val unbornCurrent = repository.headBranchName() == target &&
+            repository.headCommitId() == null
+        val result = if (branchExists || unbornCurrent) {
+            try {
+                service.checkoutBranch(
+                    branchName = target,
+                    create = false,
+                    force = force,
+                    startPoint = null,
+                    resetExisting = false,
+                    ident = ident
+                )
+            } catch (exception: WorktreeConflictException) {
+                err.text((exception.message ?: "checkout failed") + "\n")
+                return 1
+            }
+        } else {
+            val commit = try {
+                RevisionParser(repository).resolveCommit(target)
+            } catch (_: IllegalArgumentException) {
+                err.line("error: pathspec '$target' did not match any file(s) known to git")
+                return 1
+            }
+            try {
+                service.checkoutDetached(commit, force, target, ident)
+            } catch (exception: WorktreeConflictException) {
+                err.text((exception.message ?: "checkout failed") + "\n")
+                return 1
+            }
+        }
+        emitCheckoutResult(err, result, quiet)
+        return 0
+    }
+
+    private fun commandSwitch(
+        args: List<String>,
+        workDir: Path,
+        gitDirOption: Path?,
+        out: Output,
+        err: Output,
+        env: Map<String, String>
+    ): Int {
+        var createBranch: String? = null
+        var resetBranch: String? = null
+        var force = false
+        var detach = false
+        var quiet = false
+        val positional = mutableListOf<String>()
+        var after = false
+        var index = 0
+        while (index < args.size) {
+            val argument = args[index]
+            if (after) {
+                positional.add(argument)
+                index++
+                continue
+            }
+            when {
+                argument == "--" -> after = true
+                argument == "-c" || argument == "--create" -> {
+                    createBranch = requiredOptionValue(args, index, argument)
+                    index++
+                }
+                argument.startsWith("--create=") ->
+                    createBranch = argument.substringAfter('=')
+                argument.startsWith("-c") && argument.length > 2 ->
+                    createBranch = argument.substring(2)
+                argument == "-C" -> {
+                    resetBranch = requiredOptionValue(args, index, argument)
+                    index++
+                }
+                argument.startsWith("-C") && argument.length > 2 ->
+                    resetBranch = argument.substring(2)
+                argument == "-f" || argument == "--force" -> force = true
+                argument == "--detach" -> detach = true
+                argument == "-q" || argument == "--quiet" -> quiet = true
+                argument == "-h" || argument == "--help" -> throw CliFailure(
+                    "usage: kgit switch [-c|--create <new>] [-C <new>] [-f] " +
+                        "[--detach] <branch|commit>",
+                    exitCode = 129,
+                    prefix = "usage"
+                )
+                argument.startsWith("-") -> throw CliFailure("unknown option: $argument")
+                else -> positional.add(argument)
+            }
+            index++
+        }
+        if (createBranch != null && resetBranch != null) {
+            throw CliFailure("options '-c' and '-C' cannot be used together")
+        }
+        if (positional.size > 1) throw CliFailure("too many arguments")
+
+        val repository = openRepository(workDir, gitDirOption)
+        if (repository.workTree == null) {
+            throw CliFailure("this operation must be run in a work tree")
+        }
+        val service = CheckoutService(repository)
+        val ident = reflogIdentity(repository, env)
+        val newBranch = createBranch ?: resetBranch
+        if (newBranch != null) {
+            if (detach) {
+                throw CliFailure("options -c/-C and --detach cannot be used together")
+            }
+            val result = try {
+                service.checkoutBranch(
+                    branchName = newBranch,
+                    create = true,
+                    force = force,
+                    startPoint = positional.firstOrNull(),
+                    resetExisting = resetBranch != null,
+                    ident = ident
+                )
+            } catch (exception: WorktreeConflictException) {
+                err.text((exception.message ?: "switch failed") + "\n")
+                return 1
+            } catch (exception: IllegalArgumentException) {
+                throw CliFailure(exception.message ?: "invalid switch argument")
+            }
+            emitCheckoutResult(err, result, quiet)
+            return 0
+        }
+
+        val target = positional.firstOrNull()
+            ?: throw CliFailure(
+                "usage: kgit switch [-c|--create <new>] [-C <new>] [-f] " +
+                    "[--detach] <branch|commit>",
+                exitCode = 129,
+                prefix = "usage"
+            )
+        val branchId = repository.refDatabase.resolve("refs/heads/$target")
+        val unbornCurrent = repository.headBranchName() == target &&
+            repository.headCommitId() == null
+        val result = when {
+            detach -> {
+                val commit = resolveBranchOrCommit(repository, target)
+                try {
+                    service.checkoutDetached(commit, force, target, ident)
+                } catch (exception: WorktreeConflictException) {
+                    err.text((exception.message ?: "switch failed") + "\n")
+                    return 1
+                }
+            }
+            branchId != null || unbornCurrent -> try {
+                service.checkoutBranch(
+                    branchName = target,
+                    create = false,
+                    force = force,
+                    startPoint = null,
+                    resetExisting = false,
+                    ident = ident
+                )
+            } catch (exception: WorktreeConflictException) {
+                err.text((exception.message ?: "switch failed") + "\n")
+                return 1
+            }
+            else -> {
+                val commit = try {
+                    RevisionParser(repository).resolveCommit(target)
+                } catch (_: IllegalArgumentException) {
+                    throw CliFailure("invalid reference: $target")
+                }
+                throw CliFailure(
+                    "a branch is expected, got commit '${target}' " +
+                        "(use --detach to detach HEAD at ${commit.name()})"
+                )
+            }
+        }
+        emitCheckoutResult(err, result, quiet)
+        return 0
+    }
+
+    private fun emitCheckoutResult(err: Output, result: CheckoutResult, quiet: Boolean) {
+        for (warning in result.warnings) err.line("warning: $warning")
+        if (quiet) return
+        result.message?.let { err.line(it) }
+        for (line in result.carriedOverLocalChanges) err.line(line)
+    }
+
+    private fun resolveBranchOrCommit(repository: Repository, target: String): ObjectId {
+        repository.refDatabase.resolve("refs/heads/$target")?.let { return it }
+        return try {
+            RevisionParser(repository).resolveCommit(target)
+        } catch (_: IllegalArgumentException) {
+            throw CliFailure("invalid reference: $target")
+        }
+    }
+
+    private fun commandBranch(
+        args: List<String>,
+        workDir: Path,
+        gitDirOption: Path?,
+        out: Output,
+        err: Output,
+        env: Map<String, String>
+    ): Int {
+        var all = false
+        var verbose = false
+        var delete = false
+        var forceDelete = false
+        var force = false
+        var list = false
+        var listPattern: String? = null
+        var quiet = false
+        val positional = mutableListOf<String>()
+        var after = false
+        var index = 0
+        while (index < args.size) {
+            val argument = args[index]
+            if (after) {
+                positional.add(argument)
+                index++
+                continue
+            }
+            when {
+                argument == "--" -> after = true
+                argument == "--all" -> all = true
+                argument == "--verbose" -> verbose = true
+                argument == "--delete" -> delete = true
+                argument == "--force" -> force = true
+                argument == "--quiet" -> quiet = true
+                argument == "--list" -> {
+                    list = true
+                    val next = args.getOrNull(index + 1)
+                    if (next != null && !next.startsWith("-")) {
+                        listPattern = next
+                        index++
+                    }
+                }
+                argument.startsWith("--list=") -> {
+                    list = true
+                    listPattern = argument.substringAfter('=')
+                }
+                argument == "-l" -> {
+                    list = true
+                    val next = args.getOrNull(index + 1)
+                    if (next != null && !next.startsWith("-")) {
+                        listPattern = next
+                        index++
+                    }
+                }
+                argument == "-d" -> delete = true
+                argument == "-D" -> {
+                    delete = true
+                    forceDelete = true
+                }
+                argument == "-a" -> all = true
+                argument == "-v" -> verbose = true
+                argument == "-f" -> force = true
+                argument == "-q" -> quiet = true
+                argument == "-h" || argument == "--help" -> throw CliFailure(
+                    "usage: kgit branch [-a] [-v] [--list [<pattern>]] " +
+                        "[<name> [<start-point>]]\n" +
+                        "   or: kgit branch (-d|-D) <name>...",
+                    exitCode = 129,
+                    prefix = "usage"
+                )
+                argument.startsWith("--") -> throw CliFailure("unknown option: $argument")
+                argument.startsWith("-") && argument.length > 1 -> {
+                    for (flag in argument.substring(1)) {
+                        when (flag) {
+                            'a' -> all = true
+                            'v' -> verbose = true
+                            'd' -> delete = true
+                            'D' -> {
+                                delete = true
+                                forceDelete = true
+                            }
+                            'f' -> force = true
+                            'q' -> quiet = true
+                            'l' -> list = true
+                            else -> throw CliFailure("unknown option: -$flag")
+                        }
+                    }
+                }
+                else -> positional.add(argument)
+            }
+            index++
+        }
+
+        val repository = openRepository(workDir, gitDirOption)
+        val service = BranchService(repository)
+        if (delete) {
+            if (list) throw CliFailure("options '-d' and '--list' cannot be used together")
+            if (positional.isEmpty()) {
+                throw CliFailure("branch name required for deletion", exitCode = 129, prefix = "usage")
+            }
+            var failed = false
+            for (name in positional) {
+                try {
+                    val result = service.delete(name, forceDelete)
+                    if (!quiet) {
+                        out.line(
+                            "Deleted branch ${result.name} " +
+                                "(was ${abbreviate(repository, result.objectId, 7)})."
+                        )
+                    }
+                } catch (exception: BranchNotMergedException) {
+                    err.line("error: ${exception.message}")
+                    err.line(
+                        "hint: If you are sure you want to delete it, " +
+                            "run 'git branch -D ${exception.branchName}'"
+                    )
+                    err.line(
+                        "hint: Disable this message with " +
+                            "\"git config set advice.forceDeleteBranch false\""
+                    )
+                    failed = true
+                } catch (exception: BranchInUseException) {
+                    val root = (repository.workTree as? NioFileStore)?.root
+                    val suffix = if (root != null) " at '$root'" else ""
+                    err.line("error: ${exception.message}$suffix")
+                    failed = true
+                } catch (exception: BranchNotFoundException) {
+                    err.line("error: ${exception.message}")
+                    failed = true
+                }
+            }
+            return if (failed) 1 else 0
+        }
+
+        val shouldList = list || positional.isEmpty()
+        if (shouldList) {
+            if (positional.isEmpty() && force && !list) {
+                throw CliFailure(
+                    "branch name required",
+                    exitCode = 129,
+                    prefix = "usage"
+                )
+            }
+            val pattern = listPattern ?: positional.firstOrNull()
+            val branches = service.list(includeRemotes = all, pattern = pattern)
+            val width = branches.maxOfOrNull { it.name.length } ?: 0
+            for (branch in branches) {
+                val mark = if (branch.current) "* " else "  "
+                if (verbose) {
+                    val id = abbreviate(repository, branch.objectId, 7)
+                    val subject = commitSubject(repository, branch.objectId)
+                    out.line("$mark${branch.name.padEnd(width)} $id $subject")
+                } else {
+                    out.line("$mark${branch.name}")
+                }
+            }
+            return 0
+        }
+
+        if (positional.size > 2) throw CliFailure("too many arguments")
+        val name = positional[0]
+        val start = positional.getOrNull(1)
+        val result = service.create(
+            name = name,
+            startPoint = start,
+            force = force,
+            ident = reflogIdentity(repository, env)
+        )
+        for (warning in result.warnings) err.line("warning: $warning")
+        return 0
+    }
+
+    private fun commandReset(
+        args: List<String>,
+        workDir: Path,
+        gitDirOption: Path?,
+        out: Output,
+        err: Output,
+        env: Map<String, String>
+    ): Int {
+        var mode = ResetMode.MIXED
+        var quiet = false
+        val positional = mutableListOf<String>()
+        var after = false
+        for (argument in args) {
+            if (after) {
+                positional.add(argument)
+                continue
+            }
+            when (argument) {
+                "--" -> after = true
+                "--soft" -> mode = ResetMode.SOFT
+                "--mixed" -> mode = ResetMode.MIXED
+                "--hard" -> mode = ResetMode.HARD
+                "-q", "--quiet" -> quiet = true
+                "-h", "--help" -> throw CliFailure(
+                    "usage: kgit reset [--soft|--mixed|--hard] [<commit>]",
+                    exitCode = 129,
+                    prefix = "usage"
+                )
+                else -> {
+                    if (argument.startsWith("-")) throw CliFailure("unknown option: $argument")
+                    positional.add(argument)
+                }
+            }
+        }
+        if (positional.size > 1) throw CliFailure("too many arguments")
+
+        val repository = openRepository(workDir, gitDirOption)
+        val result = try {
+            ResetService(repository).reset(
+                mode = mode,
+                target = positional.firstOrNull() ?: "HEAD",
+                ident = reflogIdentity(repository, env)
+            )
+        } catch (exception: IllegalArgumentException) {
+            throw CliFailure(exception.message ?: "reset failed")
+        }
+        for (warning in result.warnings) err.line("warning: $warning")
+        if (!quiet) {
+            result.message?.let { out.line(it) }
+            if (mode == ResetMode.MIXED && result.unstaged.isNotEmpty()) {
+                out.line("Unstaged changes after reset:")
+                for (line in result.unstaged) out.line(line)
+            }
+        }
+        return 0
+    }
+
+    private fun commandTag(
+        args: List<String>,
+        workDir: Path,
+        gitDirOption: Path?,
+        out: Output,
+        err: Output,
+        stdin: InputStream,
+        env: Map<String, String>
+    ): Int {
+        var list = false
+        var listPattern: String? = null
+        var delete = false
+        var annotate = false
+        var force = false
+        val messageParts = mutableListOf<CommitMessage.Input>()
+        val positional = mutableListOf<String>()
+        var after = false
+        var index = 0
+        while (index < args.size) {
+            val argument = args[index]
+            if (after) {
+                positional.add(argument)
+                index++
+                continue
+            }
+            when {
+                argument == "--" -> after = true
+                argument == "-l" || argument == "--list" -> {
+                    list = true
+                    val next = args.getOrNull(index + 1)
+                    if (next != null && !next.startsWith("-")) {
+                        listPattern = next
+                        index++
+                    }
+                }
+                argument.startsWith("--list=") -> {
+                    list = true
+                    listPattern = argument.substringAfter('=')
+                }
+                argument == "-d" || argument == "--delete" -> delete = true
+                argument == "-a" || argument == "--annotate" -> annotate = true
+                argument == "-f" || argument == "--force" -> force = true
+                argument == "-m" || argument == "--message" -> {
+                    messageParts.add(
+                        CommitMessage.message(requiredOptionValue(args, index, argument))
+                    )
+                    index++
+                }
+                argument.startsWith("--message=") ->
+                    messageParts.add(CommitMessage.message(argument.substringAfter('=')))
+                argument == "-F" || argument == "--file" -> {
+                    val name = requiredOptionValue(args, index, argument)
+                    messageParts.add(
+                        CommitMessage.fileContent(readMessageFile(name, workDir, stdin))
+                    )
+                    index++
+                }
+                argument.startsWith("--file=") -> {
+                    val name = argument.substringAfter('=')
+                    messageParts.add(
+                        CommitMessage.fileContent(readMessageFile(name, workDir, stdin))
+                    )
+                }
+                argument == "-h" || argument == "--help" -> throw CliFailure(
+                    "usage: kgit tag [-a] [-m <message>] [-F <file>] [-f] <name> [<rev>]\n" +
+                        "   or: kgit tag -d <name>...\n" +
+                        "   or: kgit tag [-l [<pattern>]]",
+                    exitCode = 129,
+                    prefix = "usage"
+                )
+                argument.startsWith("--") -> throw CliFailure("unknown option: $argument")
+                argument.startsWith("-") && argument.length > 1 -> {
+                    for (flag in argument.substring(1)) {
+                        when (flag) {
+                            'l' -> list = true
+                            'd' -> delete = true
+                            'a' -> annotate = true
+                            'f' -> force = true
+                            else -> throw CliFailure("unknown option: -$flag")
+                        }
+                    }
+                }
+                else -> positional.add(argument)
+            }
+            index++
+        }
+
+        val repository = openRepository(workDir, gitDirOption)
+        val service = TagService(repository)
+        if (delete) {
+            if (list) throw CliFailure("options '-d' and '-l' cannot be used together")
+            if (positional.isEmpty()) {
+                throw CliFailure("tag name required for deletion", exitCode = 129, prefix = "usage")
+            }
+            var failed = false
+            for (name in positional) {
+                try {
+                    val id = service.delete(name)
+                    out.line(
+                        "Deleted tag '$name' (was ${abbreviate(repository, id, 7)})"
+                    )
+                } catch (exception: TagNotFoundException) {
+                    err.line("error: ${exception.message}")
+                    failed = true
+                }
+            }
+            return if (failed) 1 else 0
+        }
+
+        if (list || positional.isEmpty()) {
+            if (positional.isEmpty() && (annotate || force || messageParts.isNotEmpty()) && !list) {
+                throw CliFailure(
+                    "tag name required",
+                    exitCode = 129,
+                    prefix = "usage"
+                )
+            }
+            val pattern = listPattern ?: positional.firstOrNull()
+            for (tag in service.list(pattern)) out.line(tag.name)
+            return 0
+        }
+        if (positional.size > 2) throw CliFailure("too many arguments")
+        val name = positional[0]
+        val revision = positional.getOrNull(1) ?: "HEAD"
+        val annotated = annotate || messageParts.isNotEmpty()
+        if (annotated && messageParts.isEmpty()) {
+            throw CliFailure(
+                "no tag message was given (use -m or -F; interactive editors are not supported)"
+            )
+        }
+        val target = try {
+            RevisionParser(repository).resolve(revision)
+        } catch (exception: IllegalArgumentException) {
+            throw CliFailure(
+                "Failed to resolve '$revision' as a valid ref. (${exception.message})"
+            )
+        }
+
+        val result = if (annotated) {
+            val tagger = IdentityResolver(
+                repository.config,
+                env,
+                currentEpochSeconds(),
+                currentOffsetMinutes()
+            ).resolveCommitter()
+            try {
+                service.createAnnotated(
+                    name = name,
+                    target = target,
+                    messageBytes = CommitMessage.compose(messageParts),
+                    tagger = tagger,
+                    force = force
+                )
+            } catch (exception: TagAlreadyExistsException) {
+                throw CliFailure(exception.message ?: "tag already exists")
+            }
+        } else {
+            try {
+                service.createLightweight(name, target, force)
+            } catch (exception: TagAlreadyExistsException) {
+                throw CliFailure(exception.message ?: "tag already exists")
+            }
+        }
+        if (result.forced) {
+            val previous = result.previousId
+            if (previous != null) {
+                out.line(
+                    "Updated tag '${result.name}' (was ${abbreviate(repository, previous, 7)})"
+                )
+            }
+        }
+        return 0
+    }
+
+    private fun commitSubject(repository: Repository, id: ObjectId): String {
+        return try {
+            val raw = repository.objectDatabase.readRaw(id)
+            if (raw.type == ObjectType.COMMIT) {
+                CommitMessage.subject(Commit.parse(raw.data).message)
+            } else {
+                ""
+            }
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
+    private fun reflogIdentity(
+        repository: Repository,
+        env: Map<String, String>
+    ): PersonIdent {
+        return try {
+            IdentityResolver(
+                repository.config,
+                env,
+                currentEpochSeconds(),
+                currentOffsetMinutes()
+            ).resolveCommitter()
+        } catch (_: IdentityException) {
+            val name = repository.config.getString("user", null, "name")
+                ?.takeIf { it.isNotBlank() }
+                ?: "kGit"
+            val email = repository.config.getString("user", null, "email")
+                ?.takeIf { it.isNotBlank() }
+                ?: "kgit@localhost"
+            PersonIdent(name, email, currentEpochSeconds(), currentOffsetMinutes())
+        }
+    }
+
     /**
      * One `ls-files` record.
      *
@@ -2541,6 +3333,11 @@ object Cli {
           diff          Show changes between commits, the index and worktree
           show          Show a commit and its changes
           status        Show the working tree status
+          checkout      Switch branches or restore working tree files
+          switch        Switch branches
+          branch        List, create or delete branches
+          reset         Reset current HEAD to a state
+          tag           Create, list or delete tags
 
         Options:
           -C <path>          Run as if started in <path>

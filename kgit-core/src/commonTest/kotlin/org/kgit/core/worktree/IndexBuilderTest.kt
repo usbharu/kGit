@@ -1,0 +1,52 @@
+package org.kgit.core.worktree
+
+import org.kgit.core.ObjectType
+import org.kgit.core.objects.FileMode
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertTrue
+
+class IndexBuilderTest {
+    @Test
+    fun buildsAStageZeroIndexWithTreeModesAndIds() {
+        val fixture = WorktreeFixture()
+        val executable = TestFile.text("bin/run", "#!/bin/sh\n", executable = true)
+        val link = TestFile.symlink("link", "a.txt")
+        val tree = fixture.tree(
+            listOf(
+                TestFile.text("a.txt", "a\n"),
+                executable,
+                link
+            )
+        )
+
+        val index = IndexBuilder.fromTree(fixture.objects, tree)
+
+        assertEquals(
+            listOf("a.txt", "bin/run", "link"),
+            index.entries.map { it.path }
+        )
+        assertTrue(index.entries.all { it.stage == 0 })
+        assertEquals(FileMode.REGULAR_FILE, index.getEntry("a.txt")!!.mode)
+        assertEquals(FileMode.EXECUTABLE_FILE, index.getEntry("bin/run")!!.mode)
+        assertEquals(FileMode.SYMLINK, index.getEntry("link")!!.mode)
+        assertEquals(
+            fixture.objects.insert(ObjectType.BLOB, "a\n".encodeToByteArray()),
+            index.getEntry("a.txt")!!.objectId
+        )
+        for (entry in index.entries) {
+            assertEquals(0L, entry.size)
+            assertEquals(0, entry.mtimeSeconds)
+            assertEquals(0, entry.mtimeNanos)
+            assertEquals(0, entry.ctimeSeconds)
+        }
+    }
+
+    @Test
+    fun anEmptyTreeProducesAnEmptyIndex() {
+        val fixture = WorktreeFixture()
+        val index = IndexBuilder.fromTree(fixture.objects, TreeBuilder.EMPTY_TREE_ID)
+        assertEquals(0, index.size)
+        assertEquals(2, index.version)
+    }
+}

@@ -1,0 +1,643 @@
+package org.kgit.core.worktree
+
+import org.kgit.core.ObjectId
+import org.kgit.core.ObjectType
+import org.kgit.core.errors.NoSuchFileException
+import org.kgit.core.index.DirCache
+import org.kgit.core.index.DirCacheEntry
+import org.kgit.core.objects.Commit
+import org.kgit.core.objects.FileMode
+import org.kgit.core.objects.Tag
+import org.kgit.core.objects.TreeFlattener
+import org.kgit.core.objects.TreeItem
+import org.kgit.core.repo.Repository
+
+/**
+ * Thrown when checkout cannot update the working tree without losing local
+ * work. The message is already formatted like Git's multi-line report.
+ */
+class WorktreeConflictException(message: String) : RuntimeException(message)
+
+/**
+ * Thrown when a pathspec does not select any tracked path for a path checkout.
+ * Git exits with status 1 for this command-level failure, not 128.
+ */
+class PathspecNotMatchedException(
+    val pathspec: String,
+    message: String = "pathspec '$pathspec' did not match any file(s) known to git"
+) : RuntimeException(message)
+
+/** How [WorktreeUpdater.updateToTree] treats local changes and untracked paths. */
+data class WorktreeUpdatePolicy(
+    /** Discard local changes and overwrite colliding untracked paths. */
+    val force: Boolean = false,
+    /** Maximum blob payload written to the working tree. */
+    val maxBlobBytes: Long = WorktreeFiles.DEFAULT_MAX_BLOB_BYTES
+)
+
+/** Observable result of a full tree update. */
+data class WorktreeUpdateResult(
+    /** Number of target paths written to the working tree. */
+    val updated: Int,
+    /** Number of tracked working-tree paths removed. */
+    val removed: Int,
+    /** Non-fatal problems such as a non-empty directory that was left behind. */
+    val warnings: List<String> = emptyList(),
+    /** Status-style `M\tpath` lines for local changes carried across a checkout. */
+    val carriedOverLocalChanges: List<String> = emptyList()
+)
+
+/**
+ * Applies tree snapshots to the index and working tree.
+ *
+ * `updateToTree` implements checkout semantics:
+ *
+ * - paths whose content is identical between the current HEAD tree and the
+ *   target are left completely alone, so staged and unstaged work on them
+ *   survives a branch switch;
+ * - changed paths are updated only when the index still matches HEAD and the
+ *   working-tree file matches the index; otherwise the update is refused
+ *   unless [WorktreeUpdatePolicy.force] is set;
+ * - untracked files are preserved unless the target needs their path, in which
+ *   case checkout refuses (or overwrites them with `force`);
+ * - with `force`, every target path is restored and every tracked path absent
+ *   from the target is removed, matching `checkout -f` and `reset --hard`.
+ *
+ * The index is published through [Repository.indexFile] so the lock protocol is
+ * respected and readers never observe a partially written index.
+ */
+class WorktreeUpdater(private val repository: Repository) {
+    private val workTree = repository.workTree
+        ?: throw IllegalStateException("this operation must be run in a work tree")
+    private val objects = repository.objectDatabase
+    private val workingTree = WorkingTree(
+        workTree,
+        IgnoreRules(
+            repository.gitDir,
+            workTree,
+            repository.config,
+            repository.externalFileReader,
+            repository.homeDirectory
+        )
+    )
+
+    /**
+     * Updates the working tree and index to [targetTree].
+     *
+     * @throws WorktreeConflictException when local changes or untracked files
+     * would be lost and [policy] does not force the update.
+     */
+    fun updateToTree(
+        targetTree: ObjectId,
+        policy: WorktreeUpdatePolicy = WorktreeUpdatePolicy()
+    ): WorktreeUpdateResult {
+        var result: WorktreeUpdateResult? = null
+        // Taking index.lock before touching the working tree means a competing
+        // writer aborts the operation before any file is lost, and the index
+        // snapshot used for planning is the one that will actually be published.
+        repository.indexFile.update { currentIndex ->
+            val (newIndex, updateResult) =
+                buildUpdatedIndex(currentIndex, targetTree, policy)
+            result = updateResult
+            newIndex
+        }
+        return result
+            ?: throw IllegalStateException("index update completed without a result")
+    }
+
+    private fun buildUpdatedIndex(
+        currentIndex: DirCache,
+        targetTree: ObjectId,
+        policy: WorktreeUpdatePolicy
+    ): Pair<DirCache, WorktreeUpdateResult> {
+        val conflicts = currentIndex.entries.filter { it.stage != 0 }
+        if (conflicts.isNotEmpty() && !policy.force) {
+            throw WorktreeConflictException(
+                "error: you need to resolve your current index first\n" +
+                    conflicts.map { it.path }.distinct().joinToString("\n") { "\t$it" }
+            )
+        }
+
+        val current = stageZero(currentIndex)
+        val target = TreeFlattener(objects)
+            .flatten(targetTree)
+            .associateBy { it.path }
+        val baseline = baselineItems(current)
+
+        val affected = LinkedHashSet(affectedPaths(baseline, current, target, policy.force))
+        if (policy.force) {
+            // Unmerged entries are not stage 0, so they are absent from
+            // `current`; a forced reset must still remove their working-tree
+            // files when the target has no such path.
+            affected.addAll(conflicts.map { it.path })
+        }
+        val warnings = ArrayList<String>()
+        val carried = if (policy.force) {
+            emptyList()
+        } else {
+            carriedOver(baseline, current, affected)
+        }
+
+        if (!policy.force) {
+            checkConflicts(baseline, current, target, affected)
+        }
+
+        val writtenEntries = LinkedHashMap<String, DirCacheEntry>()
+        var updated = 0
+        var removed = 0
+
+        // Remove first, deepest paths first, so a file replacing a directory
+        // sees an empty parent and a directory replacing a file sees the file
+        // gone. Empty ancestors are pruned as part of each deletion.
+        val removals = affected.filter { it !in target }.sortedWith(PATH_COMPARATOR.reversed())
+        for (path in removals) {
+            val existed = workTree.exists(path)
+            if (!existed) {
+                WorktreeFiles.deleteEmptyParents(workTree, path)
+                continue
+            }
+            val deleted = WorktreeFiles.deletePath(workTree, path, recursive = false)
+            when {
+                deleted -> if (!workTree.isDirectory(path)) removed++
+                workTree.isDirectory(path) -> warnings.add(
+                    "unable to remove directory '$path' (not empty); leaving it in place"
+                )
+                else -> warnings.add("unable to remove '$path'")
+            }
+        }
+
+        val writes = target.values
+            .filter { policy.force || it.path in affected }
+            .sortedWith { left, right -> PATH_COMPARATOR.compare(left.path, right.path) }
+        for (item in writes) {
+            if (item.mode.isGitlink) {
+                warnings.add("submodule '${item.path}' is not checked out (gitlink entries are index-only)")
+                writtenEntries[item.path] = DirCacheEntry(
+                    pathBytes = item.pathBytes,
+                    objectId = item.id,
+                    mode = item.mode
+                )
+                continue
+            }
+            prepareWritePath(item.path, policy.force)
+            val data = WorktreeFiles.readBlob(objects, item.id, policy.maxBlobBytes)
+            WorktreeFiles.writeFile(workTree, item.path, item.mode, data)
+            val mtime = workTree.lastModified(item.path)
+            val size = workTree.size(item.path)
+            writtenEntries[item.path] = WorktreeFiles.indexEntry(item, mtime, size)
+            updated++
+        }
+
+        val newEntries = LinkedHashMap<String, DirCacheEntry>()
+        for (entry in currentIndex.entries) {
+            if (entry.stage != 0) continue
+            if (entry.path !in affected) newEntries[entry.path] = entry
+        }
+        for ((path, entry) in writtenEntries) newEntries[path] = entry
+        // A force update may include target paths that were skipped (gitlinks);
+        // they must still appear in the index with the tree's id and mode.
+        if (policy.force) {
+            for (item in target.values) {
+                if (item.path !in newEntries) {
+                    newEntries[item.path] = DirCacheEntry(
+                        pathBytes = item.pathBytes,
+                        objectId = item.id,
+                        mode = item.mode
+                    )
+                }
+            }
+        }
+
+        val newIndex = DirCache(
+            newEntries.values.toList(),
+            currentIndex.version,
+            emptyList()
+        )
+
+        return newIndex to WorktreeUpdateResult(
+            updated = updated,
+            removed = removed,
+            warnings = warnings,
+            carriedOverLocalChanges = carried
+        )
+    }
+
+    /**
+     * Convenience overload for callers that only need the force switch.
+     */
+    fun updateToTree(targetTree: ObjectId, force: Boolean): WorktreeUpdateResult =
+        updateToTree(targetTree, WorktreeUpdatePolicy(force = force))
+
+    /**
+     * Restores selected paths from the index ([source] is null) or from a
+     * commit/tree into both the working tree and the index.
+     *
+     * A pathspec that matches a tracked path but has no entry in the source tree
+     * removes that path, which is the behaviour of `checkout <tree> -- path`
+     * when the source no longer contains it. Unrelated paths are never touched.
+     *
+     * @return the number of paths examined and acted on.
+     * @throws PathspecNotMatchedException when a pathspec selects no path at all.
+     */
+    fun restorePaths(pathspecs: List<String>, source: ObjectId? = null): Int {
+        val normalized = pathspecs.map { Pathspec.normalize(it) }.distinct()
+        if (normalized.isEmpty()) {
+            throw IllegalArgumentException("No pathspec was given. Which paths should be restored?")
+        }
+        var restored = 0
+        repository.indexFile.update { currentIndex ->
+            val (newIndex, count) = restorePathsLocked(currentIndex, normalized, source)
+            restored = count
+            newIndex
+        }
+        return restored
+    }
+
+    private fun restorePathsLocked(
+        currentIndex: DirCache,
+        normalized: List<String>,
+        source: ObjectId?
+    ): Pair<DirCache, Int> {
+        val compiled = normalized.map { Pathspec.compile(it) }
+        val current = stageZero(currentIndex)
+        val sourceItems = source?.let {
+            TreeFlattener(objects).flatten(resolveTree(it)).associateBy { item -> item.path }
+        }
+
+        val candidates = LinkedHashSet<String>()
+        candidates.addAll(current.keys)
+        sourceItems?.keys?.let { candidates.addAll(it) }
+        val selected = LinkedHashSet<String>()
+        for (spec in compiled) {
+            val matches = candidates.filter { spec.matches(it) }
+            if (matches.isEmpty()) throw PathspecNotMatchedException(spec.pattern)
+            selected.addAll(matches)
+        }
+
+        val replacement = LinkedHashMap<String, DirCacheEntry>()
+        for (path in selected.sortedWith(PATH_COMPARATOR)) {
+            val target = if (sourceItems == null) {
+                current[path]?.let { TreeItem(it.path, it.mode, it.objectId, it.pathBytes) }
+            } else {
+                sourceItems[path]
+            }
+            if (target == null) {
+                if (workTree.exists(path)) {
+                    val deleted = WorktreeFiles.deletePath(workTree, path)
+                    if (!deleted && workTree.isDirectory(path)) {
+                        throw WorktreeConflictException(
+                            "error: cannot remove '$path': directory is not empty"
+                        )
+                    }
+                }
+                continue
+            }
+            if (target.mode.isGitlink) {
+                replacement[path] = DirCacheEntry(
+                    pathBytes = target.pathBytes,
+                    objectId = target.id,
+                    mode = target.mode
+                )
+                continue
+            }
+            prepareWritePath(path, force = false)
+            val data = WorktreeFiles.readBlob(objects, target.id)
+            WorktreeFiles.writeFile(workTree, path, target.mode, data)
+            replacement[path] = WorktreeFiles.indexEntry(
+                target,
+                workTree.lastModified(path),
+                workTree.size(path)
+            )
+        }
+
+        val newEntries = LinkedHashMap<String, DirCacheEntry>()
+        for (entry in currentIndex.entries) {
+            if (entry.path !in selected) newEntries[entry.path] = entry
+        }
+        for ((path, entry) in replacement) newEntries[path] = entry
+        val newIndex = DirCache(newEntries.values.toList(), currentIndex.version, emptyList())
+        return newIndex to selected.size
+    }
+
+    private fun stageZero(index: DirCache): Map<String, DirCacheEntry> {
+        val result = LinkedHashMap<String, DirCacheEntry>()
+        for (entry in index.entries) {
+            if (entry.stage == 0) result[entry.path] = entry
+        }
+        return result
+    }
+
+    /**
+     * Compares the working-tree object with an index entry by content and mode.
+     *
+     * Unlike [WorkingTree.isUpToDate] this deliberately ignores the cached size
+     * and mtime: an index built by `reset --mixed` has zero stat data, and a
+     * clean file must not look modified merely because that cache is empty.
+     */
+    private fun worktreeMatches(entry: DirCacheEntry): Boolean {
+        val path = entry.path
+        if (!workTree.exists(path)) return false
+        if (entry.mode.isGitlink) return workTree.isDirectory(path)
+        if (workTree.isDirectory(path)) return false
+        val symbolicLink = workTree.isSymbolicLink(path)
+        if (entry.mode.isSymlink != symbolicLink) return false
+        if (!symbolicLink &&
+            entry.mode.isExecutableFile != workTree.isExecutable(path)
+        ) {
+            return false
+        }
+        return workingTree.contentEquals(entry)
+    }
+
+    private fun baselineItems(current: Map<String, DirCacheEntry>): Map<String, SnapshotEntry> {
+        val head = repository.headCommitId()
+            ?: return current.mapValues { SnapshotEntry(it.value.mode, it.value.objectId) }
+        val raw = objects.readRaw(head)
+        if (raw.type != ObjectType.COMMIT) {
+            throw IllegalStateException(
+                "HEAD points at ${head.name()}, which is a ${raw.type.label}, not a commit"
+            )
+        }
+        val tree = Commit.parse(raw.data).tree
+        return TreeFlattener(objects).flatten(tree).associate {
+            it.path to SnapshotEntry(it.mode, it.id)
+        }
+    }
+
+    private fun affectedPaths(
+        baseline: Map<String, SnapshotEntry>,
+        current: Map<String, DirCacheEntry>,
+        target: Map<String, TreeItem>,
+        force: Boolean
+    ): Set<String> {
+        if (force) {
+            val result = LinkedHashSet<String>()
+            result.addAll(baseline.keys)
+            result.addAll(current.keys)
+            result.addAll(target.keys)
+            return result
+        }
+        val result = LinkedHashSet<String>()
+        val paths = LinkedHashSet<String>()
+        paths.addAll(baseline.keys)
+        paths.addAll(target.keys)
+        for (path in paths) {
+            if (!sameSnapshot(baseline[path], target[path])) result.add(path)
+        }
+        return result
+    }
+
+    private fun checkConflicts(
+        baseline: Map<String, SnapshotEntry>,
+        current: Map<String, DirCacheEntry>,
+        target: Map<String, TreeItem>,
+        affected: Set<String>
+    ) {
+        val local = ArrayList<String>()
+        val untrackedFiles = ArrayList<String>()
+        val untrackedDirectories = ArrayList<String>()
+
+        for (path in affected.sortedWith(PATH_COMPARATOR)) {
+            val targetItem = target[path]
+            val entry = current[path]
+            val base = baseline[path]
+
+            if (targetItem == null) {
+                if (entry != null) {
+                    val stagedLoss = !sameSnapshot(base, entry)
+                    val localLoss = workTree.exists(path) && !worktreeMatches(entry)
+                    if (stagedLoss || localLoss) local.add(path)
+                }
+                continue
+            }
+
+            if (entry == null) {
+                if (base != null) {
+                    // The path is tracked in HEAD but staged for deletion.
+                    // Updating it to the target branch would silently discard
+                    // that staged removal, so refuse like Git does.
+                    local.add(path)
+                    continue
+                }
+                val exactCollision = untrackedCollision(path, current)
+                if (exactCollision != null) {
+                    if (workTree.isDirectory(exactCollision)) {
+                        untrackedDirectories.add(exactCollision)
+                    } else {
+                        untrackedFiles.add(exactCollision)
+                    }
+                }
+                blockingAncestor(path, current)?.let { ancestor ->
+                    if (ancestor !in untrackedFiles) untrackedFiles.add(ancestor)
+                }
+                continue
+            }
+
+            val stagedLoss = !sameSnapshot(base, entry) && !sameSnapshot(entry, targetItem)
+            val localLoss = workTree.exists(path) && !worktreeMatches(entry)
+            if (stagedLoss || localLoss) local.add(path)
+        }
+
+        if (local.isNotEmpty()) {
+            throw WorktreeConflictException(
+                buildString {
+                    append("error: Your local changes to the following files would be overwritten by checkout:\n")
+                    for (path in local) append("\t").append(path).append('\n')
+                    append("Please commit your changes or stash them before you switch branches.\n")
+                    append("Aborting")
+                }
+            )
+        }
+        if (untrackedDirectories.isNotEmpty()) {
+            throw WorktreeConflictException(
+                buildString {
+                    append("error: Updating the following directories would lose untracked files in them:\n")
+                    for (path in untrackedDirectories) append("\t").append(path).append('\n')
+                    append("\nAborting")
+                }
+            )
+        }
+        if (untrackedFiles.isNotEmpty()) {
+            throw WorktreeConflictException(
+                buildString {
+                    append("error: The following untracked working tree files would be overwritten by checkout:\n")
+                    for (path in untrackedFiles) append("\t").append(path).append('\n')
+                    append("Please move or remove them before you switch branches.\n")
+                    append("Aborting")
+                }
+            )
+        }
+    }
+
+    private fun carriedOver(
+        baseline: Map<String, SnapshotEntry>,
+        current: Map<String, DirCacheEntry>,
+        affected: Set<String>
+    ): List<String> {
+        val result = ArrayList<String>()
+        for ((path, entry) in current) {
+            if (path in affected) continue
+            val base = baseline[path]
+            val staged = base == null || !sameSnapshot(base, entry)
+            val local = workTree.exists(path) && !worktreeMatches(entry)
+            when {
+                staged && base == null -> result.add("A\t$path")
+                staged || local -> result.add("M\t$path")
+            }
+        }
+        return result
+    }
+
+    /**
+     * Finds an untracked file that occupies [path]. A directory counts only when
+     * it contains at least one file not present in the index; tracked files that
+     * are being removed by the same checkout are not untracked.
+     */
+    private fun untrackedCollision(
+        path: String,
+        current: Map<String, DirCacheEntry>
+    ): String? {
+        if (!workTree.exists(path)) return null
+        if (!workTree.isDirectory(path)) return path
+        val offending = listFilesUnder(path).firstOrNull { it !in current }
+        return if (offending != null) path else null
+    }
+
+    private fun blockingAncestor(
+        path: String,
+        current: Map<String, DirCacheEntry>
+    ): String? {
+        var slash = path.indexOf('/')
+        while (slash >= 0) {
+            val ancestor = path.substring(0, slash)
+            if (workTree.exists(ancestor) &&
+                !workTree.isDirectory(ancestor) &&
+                ancestor !in current
+            ) {
+                return ancestor
+            }
+            slash = path.indexOf('/', slash + 1)
+        }
+        return null
+    }
+
+    /**
+     * Clears a file, symlink, or empty directory that blocks writing [path].
+     * With [force], a non-empty directory and untracked ancestors are removed.
+     */
+    private fun prepareWritePath(path: String, force: Boolean) {
+        var slash = path.indexOf('/')
+        while (slash >= 0) {
+            val ancestor = path.substring(0, slash)
+            if (workTree.exists(ancestor) && !workTree.isDirectory(ancestor)) {
+                if (!force) {
+                    throw WorktreeConflictException(
+                        "error: '$ancestor' is in the way of '$path'\nAborting"
+                    )
+                }
+                WorktreeFiles.deletePath(workTree, ancestor, recursive = true)
+            }
+            slash = path.indexOf('/', slash + 1)
+        }
+
+        if (!workTree.exists(path)) return
+        if (workTree.isDirectory(path)) {
+            if (force) {
+                workTree.deleteRecursively(path)
+            } else if (workTree.list(path).isEmpty()) {
+                workTree.delete(path)
+            } else {
+                throw WorktreeConflictException(
+                    "error: unable to write '$path': directory is not empty\nAborting"
+                )
+            }
+        } else if (workTree.isSymbolicLink(path)) {
+            workTree.delete(path)
+        }
+    }
+
+    private fun listFilesUnder(directory: String): List<String> {
+        val result = ArrayList<String>()
+        fun visit(path: String) {
+            val children = try {
+                workTree.list(path)
+            } catch (_: NoSuchFileException) {
+                return
+            }
+            for (info in children) {
+                val child = "$path/${info.name}"
+                if (info.isDirectory) {
+                    visit(child)
+                } else {
+                    result.add(child)
+                }
+            }
+        }
+        visit(directory)
+        return result
+    }
+
+    private fun resolveTree(source: ObjectId): ObjectId {
+        var current = source
+        var depth = 0
+        while (true) {
+            val raw = objects.readRaw(current)
+            when (raw.type) {
+                ObjectType.TAG -> {
+                    if (depth++ >= 64) throw IllegalArgumentException("tag chain is too deep at $source")
+                    current = Tag.parse(raw.data).objectId
+                }
+                ObjectType.TREE -> return current
+                ObjectType.COMMIT -> return Commit.parse(raw.data).tree
+                else -> throw IllegalArgumentException(
+                    "${source.name()} is a ${raw.type.label}, not a tree or commit"
+                )
+            }
+        }
+    }
+
+    private fun sameSnapshot(left: SnapshotEntry?, right: SnapshotEntry?): Boolean =
+        if (left == null || right == null) {
+            left == null && right == null
+        } else {
+            left.mode == right.mode && left.id == right.id
+        }
+
+    private fun sameSnapshot(left: SnapshotEntry?, right: DirCacheEntry?): Boolean =
+        if (left == null || right == null) {
+            left == null && right == null
+        } else {
+            left.mode == right.mode && left.id == right.objectId
+        }
+
+    private fun sameSnapshot(left: DirCacheEntry?, right: TreeItem?): Boolean =
+        if (left == null || right == null) {
+            left == null && right == null
+        } else {
+            left.mode == right.mode && left.objectId == right.id
+        }
+
+    private fun sameSnapshot(left: SnapshotEntry?, right: TreeItem?): Boolean =
+        if (left == null || right == null) {
+            left == null && right == null
+        } else {
+            left.mode == right.mode && left.id == right.id
+        }
+
+    private data class SnapshotEntry(val mode: FileMode, val id: ObjectId)
+
+    private companion object {
+        val PATH_COMPARATOR = Comparator<String> { left, right ->
+            val a = left.encodeToByteArray()
+            val b = right.encodeToByteArray()
+            val common = minOf(a.size, b.size)
+            var index = 0
+            while (index < common) {
+                val difference = (a[index].toInt() and 0xFF) - (b[index].toInt() and 0xFF)
+                if (difference != 0) return@Comparator difference
+                index++
+            }
+            a.size - b.size
+        }
+    }
+}
