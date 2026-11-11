@@ -96,7 +96,6 @@ class CheckoutService(private val repository: Repository) {
         val warnings = ArrayList<String>()
         var update = WorktreeUpdateResult(0, 0)
         val headUpdater = HeadUpdater(repository)
-        val previousHeadTree = state.headId?.let { commitTree(it) }
 
         // Prepare every ref, reflog and lock before the first worktree write. A
         // pre-existing lock or concurrent HEAD/branch change therefore fails
@@ -142,12 +141,14 @@ class CheckoutService(private val repository: Repository) {
         }
 
         val transaction = headUpdater.beginTransaction(changes, reflogs, state)
+        var worktreeTransaction: WorktreeUpdateTransaction? = null
         try {
             if (targetCommit != null && (!alreadyOn || force)) {
-                update = WorktreeUpdater(repository).updateToTree(
+                worktreeTransaction = WorktreeUpdater(repository).updateToTreeWithRollback(
                     commitTree(targetCommit),
                     WorktreeUpdatePolicy(force = force)
                 )
+                update = worktreeTransaction.result
                 warnings.addAll(update.warnings)
             }
         } catch (failure: Throwable) {
@@ -157,11 +158,13 @@ class CheckoutService(private val repository: Repository) {
 
         try {
             warnings.addAll(transaction.publish())
+            worktreeTransaction?.commit()
         } catch (failure: Throwable) {
             transaction.abort()
+            val rollbackErrors = worktreeTransaction?.rollback().orEmpty()
             throw rollbackCheckout(
                 failure,
-                previousHeadTree,
+                rollbackErrors,
                 "checkout failed after updating the working tree"
             )
         }
@@ -201,7 +204,6 @@ class CheckoutService(private val repository: Repository) {
         val warnings = ArrayList<String>()
         var update = WorktreeUpdateResult(0, 0)
         val headUpdater = HeadUpdater(repository)
-        val previousHeadTree = state.headId?.let { commitTree(it) }
         val expectedOld = when (val ref = state.ref) {
             is DirectRef -> ref.objectId
             null -> ObjectId.ZERO
@@ -228,12 +230,14 @@ class CheckoutService(private val repository: Repository) {
             ),
             expected = state
         )
+        var worktreeTransaction: WorktreeUpdateTransaction? = null
         try {
             if (!alreadyDetachedAtTarget || force) {
-                update = WorktreeUpdater(repository).updateToTree(
+                worktreeTransaction = WorktreeUpdater(repository).updateToTreeWithRollback(
                     commitTree(target),
                     WorktreeUpdatePolicy(force = force)
                 )
+                update = worktreeTransaction.result
                 warnings.addAll(update.warnings)
             }
         } catch (failure: Throwable) {
@@ -242,11 +246,13 @@ class CheckoutService(private val repository: Repository) {
         }
         try {
             warnings.addAll(transaction.publish())
+            worktreeTransaction?.commit()
         } catch (failure: Throwable) {
             transaction.abort()
+            val rollbackErrors = worktreeTransaction?.rollback().orEmpty()
             throw rollbackCheckout(
                 failure,
-                previousHeadTree,
+                rollbackErrors,
                 "detached checkout failed after updating the working tree"
             )
         }
@@ -303,39 +309,26 @@ class CheckoutService(private val repository: Repository) {
     }
 
     /**
-     * Restores the index and working tree to [previousTree] after a ref
-     * publication failure. Returns the failure unchanged when rollback succeeds,
-     * or a combined error that never claims the checkout succeeded.
+     * Returns the original publication failure when the exact worktree/index
+     * rollback succeeded, or a combined error that never claims the checkout
+     * succeeded.
      */
     private fun rollbackCheckout(
         failure: Throwable,
-        previousTree: ObjectId?,
+        rollbackErrors: List<String>,
         context: String
     ): Throwable {
-        val tree = previousTree ?: TreeBuilder.EMPTY_TREE_ID
-        return try {
-            WorktreeUpdater(repository).updateToTree(
-                tree,
-                WorktreeUpdatePolicy(force = true)
-            )
+        if (rollbackErrors.isEmpty()) return failure
+        val combined = WorktreeUpdateException(
+            buildString {
+                append(context)
+                failure.message?.let { append(": ").append(it) }
+                append("; restoring the pre-checkout index and working tree failed: ")
+                append(rollbackErrors.joinToString("; "))
+            },
             failure
-        } catch (rollbackFailure: Throwable) {
-            val combined = WorktreeUpdateException(
-                buildString {
-                    append(context)
-                    failure.message?.let { append(": ").append(it) }
-                    append("; restoring the previous HEAD tree also failed: ")
-                    append(
-                        rollbackFailure.message
-                            ?: rollbackFailure::class.simpleName
-                            ?: "unknown error"
-                    )
-                },
-                failure
-            )
-            combined.addSuppressed(rollbackFailure)
-            combined
-        }
+        )
+        return combined
     }
 
     private fun abbreviate(id: ObjectId): String {

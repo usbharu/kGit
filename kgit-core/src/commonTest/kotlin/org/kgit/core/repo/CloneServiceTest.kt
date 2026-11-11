@@ -243,6 +243,7 @@ class CloneServiceTest {
                 sourceUrl = "/source/repo"
             )
         }
+        assertEquals("occupied\n", targetWork.read("occupied.txt").decodeToString())
 
         val emptySource = Repository.init(MemoryFileStore(), MemoryFileStore())
         val emptyTargetGit = MemoryFileStore()
@@ -327,7 +328,7 @@ class CloneServiceTest {
     }
 
     @Test
-    fun removesEverythingItCreatedWhenAnObjectIsMissing() {
+    fun removesEverythingItCreatedWhenItOwnsTheDestinationAndAnObjectIsMissing() {
         val source = repositoryWithHistory()
         source.fixture.gitStore.delete(ObjectStorageScan.loosePath(source.tag))
         val targetGit = MemoryFileStore()
@@ -339,7 +340,8 @@ class CloneServiceTest {
                 targetGitDir = targetGit,
                 targetWorkTree = targetWork,
                 bare = false,
-                sourceUrl = "/source/repo"
+                sourceUrl = "/source/repo",
+                ownsDestination = true
             )
         }
         assertTrue(targetGit.list("").isEmpty())
@@ -347,7 +349,7 @@ class CloneServiceTest {
     }
 
     @Test
-    fun removesEverythingItCreatedWhenARefUpdateFails() {
+    fun removesEverythingItCreatedWhenItOwnsTheDestinationAndARefUpdateFails() {
         val source = repositoryWithHistory()
         val targetGit = FailingStore(MemoryFileStore()) { path ->
             path.startsWith("refs/") && path.endsWith(".lock")
@@ -360,7 +362,8 @@ class CloneServiceTest {
                 targetGitDir = targetGit,
                 targetWorkTree = targetWork,
                 bare = false,
-                sourceUrl = "/source/repo"
+                sourceUrl = "/source/repo",
+                ownsDestination = true
             )
         }
         assertTrue(targetGit.list("").isEmpty())
@@ -368,7 +371,7 @@ class CloneServiceTest {
     }
 
     @Test
-    fun removesEverythingItCreatedWhenCheckoutCannotWriteTheWorktree() {
+    fun removesEverythingItCreatedWhenItOwnsTheDestinationAndCheckoutFails() {
         val source = repositoryWithHistory()
         val targetGit = MemoryFileStore()
         val targetWork = FailingStore(MemoryFileStore()) { path ->
@@ -381,7 +384,8 @@ class CloneServiceTest {
                 targetGitDir = targetGit,
                 targetWorkTree = targetWork,
                 bare = false,
-                sourceUrl = "/source/repo"
+                sourceUrl = "/source/repo",
+                ownsDestination = true
             )
         }
         assertTrue(targetGit.list("").isEmpty())
@@ -389,7 +393,7 @@ class CloneServiceTest {
     }
 
     @Test
-    fun aConcurrentGitDestinationFileSurvivesACloneFailure() {
+    fun aNonOwnedFailureKeepsAConcurrentGitDestinationFileAndReportsPartialContents() {
         val source = repositoryWithHistory()
         val delegateGit = MemoryFileStore()
         val targetGit = ConcurrentWriteStore(
@@ -400,7 +404,7 @@ class CloneServiceTest {
         )
         val targetWork = MemoryFileStore()
 
-        assertFailsWith<IllegalStateException> {
+        val failure = assertFailsWith<CloneDestinationNotOwnedException> {
             CloneService.clone(
                 source = source.fixture.repository,
                 targetGitDir = targetGit,
@@ -411,13 +415,16 @@ class CloneServiceTest {
         }
 
         assertEquals("keep\n", delegateGit.read("concurrent.txt").decodeToString())
-        assertFalse(delegateGit.exists("HEAD"))
-        assertFalse(delegateGit.exists("config"))
-        assertTrue(targetWork.list("").isEmpty())
+        assertTrue(delegateGit.isFile("config"), "partial clone contents must remain")
+        assertTrue(
+            failure.partialContents.any { it.contains("concurrent.txt") },
+            failure.partialContents.toString()
+        )
+        assertTrue("not owned" in failure.message.orEmpty(), failure.message)
     }
 
     @Test
-    fun aConcurrentWorktreeFileSurvivesACloneFailure() {
+    fun aNonOwnedFailureKeepsAConcurrentWorktreeFileAndReportsPartialContents() {
         val source = repositoryWithHistory()
         val targetGit = MemoryFileStore()
         val delegateWork = MemoryFileStore()
@@ -428,7 +435,7 @@ class CloneServiceTest {
             concurrentData = "keep\n"
         )
 
-        assertFailsWith<RuntimeException> {
+        val failure = assertFailsWith<CloneDestinationNotOwnedException> {
             CloneService.clone(
                 source = source.fixture.repository,
                 targetGitDir = targetGit,
@@ -439,8 +446,12 @@ class CloneServiceTest {
         }
 
         assertEquals("keep\n", delegateWork.read("intruder.txt").decodeToString())
+        assertTrue(targetGit.isFile("config"), "partial clone contents must remain")
         assertFalse(delegateWork.exists("file.txt"))
-        assertTrue(targetGit.list("").isEmpty())
+        assertTrue(
+            failure.partialContents.any { it.contains("intruder.txt") },
+            failure.partialContents.toString()
+        )
     }
 
     private class ConcurrentWriteStore(

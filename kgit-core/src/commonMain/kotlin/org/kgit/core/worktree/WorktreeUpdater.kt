@@ -3,6 +3,7 @@ package org.kgit.core.worktree
 import org.kgit.core.ObjectId
 import org.kgit.core.ObjectType
 import org.kgit.core.errors.NoSuchFileException
+import org.kgit.core.fs.FileStore
 import org.kgit.core.index.DirCache
 import org.kgit.core.index.DirCacheEntry
 import org.kgit.core.objects.Commit
@@ -103,10 +104,42 @@ class WorktreeUpdater(private val repository: Repository) {
         targetTree: ObjectId,
         policy: WorktreeUpdatePolicy = WorktreeUpdatePolicy()
     ): WorktreeUpdateResult {
+        val transaction = updateToTreeWithRollback(targetTree, policy)
+        transaction.commit()
+        return transaction.result
+    }
+
+    /**
+     * Applies [targetTree] like [updateToTree] but keeps the exact pre-update
+     * index bytes and working-tree snapshot until the caller publishes its refs.
+     *
+     * The returned transaction is already applied but not finalized. The caller
+     * must call [WorktreeUpdateTransaction.commit] after ref publication
+     * succeeds, or [WorktreeUpdateTransaction.rollback] when publication fails.
+     * Rollback restores the original index file byte-for-byte (including stat
+     * fields and extensions) and the original working-tree contents, symlink
+     * targets and executable bits for every path the update could have touched.
+     * File timestamps, ownership and permission bits other than the executable
+     * bit are not part of the snapshot.
+     *
+     * If applying the update itself fails, this method rolls back immediately and
+     * throws exactly like [updateToTree]; no transaction is returned.
+     */
+    fun updateToTreeWithRollback(
+        targetTree: ObjectId,
+        policy: WorktreeUpdatePolicy = WorktreeUpdatePolicy()
+    ): WorktreeUpdateTransaction {
         var result: WorktreeUpdateResult? = null
+        var originalIndex: ByteArray? = null
+        var indexCaptured = false
+        var snapshots: Map<String, WorktreeSnapshot> = emptyMap()
+        var mutationRoots: Set<String> = emptySet()
         repository.indexFile.updateTransaction { currentIndex, publish ->
+            originalIndex = repository.indexFile.readRaw()
+            indexCaptured = true
             val plan = prepareUpdate(currentIndex, targetTree, policy)
-            val snapshots = WorktreeTransactions.capture(workTree, plan.mutationRoots)
+            snapshots = WorktreeTransactions.capture(workTree, plan.mutationRoots)
+            mutationRoots = plan.mutationRoots
             try {
                 val newIndex = applyUpdate(plan)
                 publish(newIndex)
@@ -117,24 +150,71 @@ class WorktreeUpdater(private val repository: Repository) {
                     snapshots,
                     plan.mutationRoots
                 )
-                if (failure is WorktreeConflictException && rollbackErrors.isEmpty()) {
+                val indexErrors = restoreIndexIfChanged(originalIndex, indexCaptured)
+                val allErrors = rollbackErrors + indexErrors
+                if (failure is WorktreeConflictException && allErrors.isEmpty()) {
                     throw failure
                 }
                 throw WorktreeUpdateException(
                     buildString {
                         append("unable to complete the worktree update")
                         failure.message?.let { append(": ").append(it) }
-                        if (rollbackErrors.isNotEmpty()) {
+                        if (allErrors.isNotEmpty()) {
                             append("; rollback also failed: ")
-                            append(rollbackErrors.joinToString("; "))
+                            append(allErrors.joinToString("; "))
                         }
                     },
                     failure
                 )
             }
         }
-        return result
+        val completed = result
             ?: throw IllegalStateException("index update completed without a result")
+        check(indexCaptured) { "index snapshot was not captured" }
+        return WorktreeUpdateTransaction(
+            repository = repository,
+            workTree = workTree,
+            result = completed,
+            originalIndex = originalIndex,
+            snapshots = snapshots,
+            mutationRoots = mutationRoots
+        )
+    }
+
+    private fun restoreIndexIfChanged(
+        original: ByteArray?,
+        captured: Boolean
+    ): List<String> {
+        if (!captured) return emptyList()
+        return try {
+            val current = repository.indexFile.readRaw()
+            if (bytesEqual(current, original)) {
+                emptyList()
+            } else {
+                repository.indexFile.restoreRaw(original)
+                emptyList()
+            }
+        } catch (failure: Throwable) {
+            val current = try {
+                repository.indexFile.readRaw()
+            } catch (_: Throwable) {
+                null
+            }
+            if (bytesEqual(current, original)) {
+                emptyList()
+            } else {
+                listOf(
+                    "unable to restore the index: " +
+                        (failure.message ?: failure::class.simpleName ?: "unknown error")
+                )
+            }
+        }
+    }
+
+    private fun bytesEqual(left: ByteArray?, right: ByteArray?): Boolean = when {
+        left == null -> right == null
+        right == null -> false
+        else -> left.contentEquals(right)
     }
 
     private fun prepareUpdate(
@@ -817,5 +897,65 @@ class WorktreeUpdater(private val repository: Repository) {
             }
             a.size - b.size
         }
+    }
+}
+
+/**
+ * A successfully applied [WorktreeUpdater.updateToTreeWithRollback] that still
+ * retains its pre-update snapshots.
+ *
+ * Exactly one of [commit] or [rollback] must be called. The transaction holds no
+ * filesystem lock between those calls, so another process may still change the
+ * repository before a rollback; the rollback restores the captured snapshot
+ * byte-for-byte but does not detect such concurrent changes.
+ */
+class WorktreeUpdateTransaction internal constructor(
+    private val repository: Repository,
+    private val workTree: FileStore,
+    val result: WorktreeUpdateResult,
+    private val originalIndex: ByteArray?,
+    private val snapshots: Map<String, WorktreeSnapshot>,
+    private val mutationRoots: Set<String>
+) {
+    private var finished = false
+
+    /** Accepts the applied update and releases the retained snapshots. */
+    fun commit() {
+        check(!finished) { "worktree update transaction is already finished" }
+        finished = true
+    }
+
+    /**
+     * Restores the exact original index bytes and working-tree contents.
+     *
+     * Both the index and the working tree are attempted even when one of them
+     * fails. Returns human-readable errors; an empty list means the rollback
+     * completed.
+     */
+    fun rollback(): List<String> {
+        check(!finished) { "worktree update transaction is already finished" }
+        finished = true
+        val errors = ArrayList<String>()
+        try {
+            val current = repository.indexFile.readRaw()
+            if (!bytesEqual(current, originalIndex)) {
+                repository.indexFile.restoreRaw(originalIndex)
+            }
+        } catch (failure: Throwable) {
+            errors.add(
+                "unable to restore the index: " +
+                    (failure.message ?: failure::class.simpleName ?: "unknown error")
+            )
+        }
+        errors.addAll(
+            WorktreeTransactions.rollback(workTree, snapshots, mutationRoots)
+        )
+        return errors
+    }
+
+    private fun bytesEqual(left: ByteArray?, right: ByteArray?): Boolean = when {
+        left == null -> right == null
+        right == null -> false
+        else -> left.contentEquals(right)
     }
 }

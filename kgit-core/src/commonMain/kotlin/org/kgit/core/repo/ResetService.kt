@@ -7,7 +7,6 @@ import org.kgit.core.objects.PersonIdent
 import org.kgit.core.revwalk.RevisionParser
 import org.kgit.core.worktree.IndexBuilder
 import org.kgit.core.worktree.StatusService
-import org.kgit.core.worktree.TreeBuilder
 import org.kgit.core.worktree.WorktreeUpdateException
 import org.kgit.core.worktree.WorktreeUpdatePolicy
 import org.kgit.core.worktree.WorktreeUpdater
@@ -114,9 +113,10 @@ class ResetService(private val repository: Repository) {
             throw failure
         }
 
-        var oldIndex: org.kgit.core.index.DirCache? = null
+        var indexBefore: ByteArray? = null
         var indexUpdated = false
-        var worktreeUpdated = false
+        var worktreeTransaction: org.kgit.core.worktree.WorktreeUpdateTransaction? = null
+        var refPublished = false
         try {
             // ORIG_HEAD and merge cleanup are published before any destructive
             // worktree change; abort restores the previous state if reset fails.
@@ -126,7 +126,7 @@ class ResetService(private val repository: Repository) {
             when (mode) {
                 ResetMode.SOFT -> Unit
                 ResetMode.MIXED -> {
-                    oldIndex = repository.indexFile.read()
+                    indexBefore = repository.indexFile.readRaw()
                     val index = IndexBuilder.fromTree(objects, tree)
                     repository.indexFile.update { index }
                     indexUpdated = true
@@ -137,29 +137,34 @@ class ResetService(private val repository: Repository) {
                     }
                 }
                 ResetMode.HARD -> {
-                    val update = WorktreeUpdater(repository).updateToTree(
+                    val update = WorktreeUpdater(repository).updateToTreeWithRollback(
                         tree,
                         WorktreeUpdatePolicy(force = true)
                     )
-                    updated = update.updated
-                    removed = update.removed
-                    warnings.addAll(update.warnings)
-                    worktreeUpdated = true
+                    worktreeTransaction = update
+                    updated = update.result.updated
+                    removed = update.result.removed
+                    warnings.addAll(update.result.warnings)
                 }
             }
 
             warnings.addAll(transaction.publish())
+            refPublished = true
+            worktreeTransaction?.commit()
             warnings.addAll(stateTransaction.commit())
         } catch (failure: Throwable) {
             transaction.abort()
             val stateErrors = stateTransaction.abort()
-            val rollbackFailure = restoreAfterFailedReset(
-                mode,
-                oldIndex,
-                indexUpdated,
-                worktreeUpdated,
-                headState.headId
-            )
+            val rollbackFailure = if (refPublished) {
+                null
+            } else {
+                restoreAfterFailedReset(
+                    mode,
+                    indexBefore,
+                    indexUpdated,
+                    worktreeTransaction
+                )
+            }
             if (rollbackFailure != null) {
                 val combined = WorktreeUpdateException(
                     buildString {
@@ -217,30 +222,24 @@ class ResetService(private val repository: Repository) {
 
     private fun restoreAfterFailedReset(
         mode: ResetMode,
-        oldIndex: org.kgit.core.index.DirCache?,
+        indexBefore: ByteArray?,
         indexUpdated: Boolean,
-        worktreeUpdated: Boolean,
-        previousHead: ObjectId?
+        worktreeTransaction: org.kgit.core.worktree.WorktreeUpdateTransaction?
     ): Throwable? {
         return try {
             when {
-                mode == ResetMode.HARD && worktreeUpdated -> {
-                    val tree = previousHead?.let { previous ->
-                        val raw = objects.readRaw(previous)
-                        if (raw.type != ObjectType.COMMIT) {
-                            throw IllegalStateException(
-                                "${previous.name()} is a ${raw.type.label}, not a commit"
-                            )
-                        }
-                        Commit.parse(raw.data).tree
-                    } ?: TreeBuilder.EMPTY_TREE_ID
-                    WorktreeUpdater(repository).updateToTree(
-                        tree,
-                        WorktreeUpdatePolicy(force = true)
-                    )
+                mode == ResetMode.HARD && worktreeTransaction != null -> {
+                    val errors = worktreeTransaction.rollback()
+                    if (errors.isNotEmpty()) {
+                        return WorktreeUpdateException(
+                            "unable to restore the pre-reset index and working tree: " +
+                                errors.joinToString("; "),
+                            IllegalStateException("worktree rollback failed")
+                        )
+                    }
                 }
-                mode == ResetMode.MIXED && indexUpdated && oldIndex != null ->
-                    repository.indexFile.update { oldIndex }
+                mode == ResetMode.MIXED && indexUpdated ->
+                    repository.indexFile.restoreRaw(indexBefore)
                 else -> Unit
             }
             null

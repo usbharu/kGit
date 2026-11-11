@@ -2954,20 +2954,19 @@ object Cli {
     ): Int {
         var aggressive = false
         var quiet = false
-        var pruneNow = false
         var afterTerminator = false
         for (argument in args) {
             if (afterTerminator) throw CliFailure("too many arguments")
             when {
                 argument == "--" -> afterTerminator = true
                 argument == "--aggressive" -> aggressive = true
-                argument == "--prune=now" -> pruneNow = true
+                argument == "--prune=now" -> throw CliFailure(PRUNE_NOT_SUPPORTED)
                 argument == "--prune" -> throw CliFailure(
-                    "option --prune requires a value (only --prune=now is supported)"
+                    "option --prune is not supported; " + PRUNE_NOT_SUPPORTED
                 )
                 argument.startsWith("--prune=") -> throw CliFailure(
-                    "unsupported prune mode '${argument.substringAfter('=')}' " +
-                        "(only --prune=now is supported)"
+                    "unsupported prune mode '${argument.substringAfter('=')}'; " +
+                        PRUNE_NOT_SUPPORTED
                 )
                 argument == "-q" || argument == "--quiet" -> quiet = true
                 argument == "-h" || argument == "--help" ->
@@ -2978,7 +2977,7 @@ object Cli {
         }
 
         val repository = openRepository(workDir, gitDirOption)
-        val result = GcService(repository).gc(aggressive, pruneNow)
+        val result = GcService(repository).gc(aggressive)
         if (!quiet) {
             if (result.packedObjects == 0) {
                 out.line("Nothing to pack.")
@@ -2988,9 +2987,6 @@ object Cli {
                         "(${result.packSize} bytes)."
                 )
                 out.line("Removed ${result.removedLoose} loose objects.")
-            }
-            if (pruneNow && result.removedUnreachable > 0) {
-                out.line("Removed ${result.removedUnreachable} unreachable loose objects.")
             }
             for (warning in result.warnings) {
                 out.line("warning: $warning")
@@ -3209,7 +3205,8 @@ object Cli {
                 targetGitDir = gitDirStore,
                 targetWorkTree = workTreeStore,
                 bare = bare,
-                sourceUrl = sourcePath.toString().replace('\\', '/')
+                sourceUrl = sourcePath.toString().replace('\\', '/'),
+                ownsDestination = true
             )
             val options = if (destinationExisted) {
                 arrayOf(StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
@@ -3923,6 +3920,11 @@ object Cli {
 
     private const val HELP_USAGE = "usage: kgit help [<command>]"
 
+    private const val PRUNE_NOT_SUPPORTED =
+        "gc --prune=now is not supported: safe concurrent pruning cannot be " +
+            "guaranteed, so the repository was not modified. Run gc without --prune; " +
+            "unreachable loose objects are retained."
+
     // Commands are ordered by help group. Keeping usage text here prevents the
     // parser, help output and error messages from drifting apart.
     private val COMMANDS: Map<String, CommandSpec> = linkedMapOf(
@@ -4068,8 +4070,8 @@ object Cli {
         ),
         "gc" to CommandSpec(
             "Maintenance",
-            "Pack reachable objects and remove loose copies",
-            "usage: kgit gc [--aggressive] [--prune=now] [-q|--quiet]"
+            "Pack reachable objects; unreachable objects are always retained",
+            "usage: kgit gc [--aggressive] [-q|--quiet]"
         ),
         "count-objects" to CommandSpec(
             "Maintenance",

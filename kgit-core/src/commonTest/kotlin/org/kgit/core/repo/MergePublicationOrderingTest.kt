@@ -7,6 +7,7 @@ import org.kgit.core.fs.FileStore
 import org.kgit.core.worktree.TestFile
 import org.kgit.core.worktree.WorktreeFixture
 import kotlin.test.Test
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
@@ -133,9 +134,48 @@ class MergePublicationOrderingTest {
     }
 
     @Test
+    fun aFastForwardPublishFailureRestoresTheExactPreMergeIndexAndWorktree() {
+        val fixture = Fixture()
+        val base = fixture.base
+        val baseTree = base.tree(listOf(TestFile.text("a.txt", "base\n")))
+        val baseCommit = base.commit(baseTree, message = "base")
+        base.initialise(baseCommit, baseTree)
+        val sideTree = base.tree(
+            listOf(
+                TestFile.text("a.txt", "base\n"),
+                TestFile.text("side.txt", "side\n")
+            )
+        )
+        val side = base.commit(sideTree, listOf(baseCommit), "side")
+        base.setBranch("side", side)
+        val beforeIndex = base.gitStore.read("index")
+        val git = HookStore(
+            fixture.base.gitStore,
+            failMove = { from, to ->
+                from == "refs/heads/main.lock" && to == "refs/heads/main"
+            }
+        )
+        val repository = Repository.open(git, fixture.base.workTree)
+
+        assertFailsWith<RefUpdateException> {
+            merge(repository, fixture, side)
+        }
+
+        assertContentEquals(beforeIndex, base.gitStore.read("index"))
+        assertEquals(baseCommit, base.headId())
+        assertEquals("base\n", base.read("a.txt"))
+        assertFalse(base.exists("side.txt"))
+        assertTrue(base.repository.indexFile.read().entries.none { it.stage != 0 })
+        assertFalse(git.isFile("refs/heads/main.lock"))
+        assertFalse(git.isFile("ORIG_HEAD"))
+    }
+
+    @Test
     fun aCompletedMergePublishFailureRestoresThePreMergeTreeIndexAndHead() {
         val fixture = Fixture()
         val (_, ours, side) = diverged(fixture)
+        val beforeIndex = fixture.base.gitStore.read("index")
+        val beforeF = fixture.base.read("f.txt")
         val git = HookStore(
             fixture.base.gitStore,
             failMove = { from, to ->
@@ -150,7 +190,10 @@ class MergePublicationOrderingTest {
         assertTrue(failure.message!!.contains("injected move failure"), failure.message)
 
         assertOursState(fixture, ours)
+        assertEquals(beforeF, fixture.base.read("f.txt"))
+        assertContentEquals(beforeIndex, fixture.base.gitStore.read("index"))
         assertFalse(git.isFile("refs/heads/main.lock"))
+        assertFalse(git.isFile("index.lock"))
     }
 
     @Test

@@ -23,6 +23,7 @@ import org.kgit.core.worktree.WorktreePathValidator
 import org.kgit.core.worktree.WorktreeTransactions
 import org.kgit.core.worktree.WorktreeUpdateException
 import org.kgit.core.worktree.WorktreeUpdatePolicy
+import org.kgit.core.worktree.WorktreeUpdateTransaction
 import org.kgit.core.worktree.WorktreeUpdater
 
 /** Overall outcome of [MergeService.merge]. */
@@ -206,7 +207,6 @@ class MergeService(private val repository: Repository) {
                 previousHead,
                 targetCommitId,
                 targetCommit.tree,
-                headCommit.tree,
                 targetName,
                 committer,
                 headSnapshot
@@ -401,22 +401,24 @@ class MergeService(private val repository: Repository) {
             transaction.abort()
             throw failure
         }
-        var worktreeUpdated = false
+        var worktreeTransaction: WorktreeUpdateTransaction? = null
+        var refPublished = false
         try {
             stateTransaction.writeOrigHead(previousHead)
             stateTransaction.clearMergeFiles()
-            val update = updateWorktree(mergedTree, headSnapshot)
-            worktreeUpdated = true
-            warnings.addAll(update)
+            worktreeTransaction = beginWorktreeUpdate(mergedTree, headSnapshot)
+            warnings.addAll(worktreeTransaction.result.warnings)
             warnings.addAll(transaction.publish())
+            refPublished = true
+            worktreeTransaction.commit()
             warnings.addAll(stateTransaction.commit())
         } catch (failure: Throwable) {
             transaction.abort()
             val stateErrors = stateTransaction.abort()
-            val rollbackFailure = if (worktreeUpdated) {
-                rollbackMergeWorktree(headCommit.tree)
-            } else {
+            val rollbackFailure = if (refPublished) {
                 null
+            } else {
+                rollbackMergeTransaction(worktreeTransaction)
             }
             throw mergeFailure(
                 "merge failed after preparing its result",
@@ -619,7 +621,6 @@ class MergeService(private val repository: Repository) {
         previousHead: ObjectId,
         targetCommitId: ObjectId,
         targetTree: ObjectId,
-        previousTree: ObjectId,
         targetName: String,
         committer: PersonIdent,
         headSnapshot: HeadUpdater.State
@@ -637,21 +638,24 @@ class MergeService(private val repository: Repository) {
             transaction.abort()
             throw failure
         }
-        var worktreeUpdated = false
+        var worktreeTransaction: WorktreeUpdateTransaction? = null
+        var refPublished = false
         try {
             stateTransaction.writeOrigHead(previousHead)
             stateTransaction.clearMergeFiles()
-            warnings.addAll(updateWorktree(targetTree, headSnapshot))
-            worktreeUpdated = true
+            worktreeTransaction = beginWorktreeUpdate(targetTree, headSnapshot)
+            warnings.addAll(worktreeTransaction.result.warnings)
             warnings.addAll(transaction.publish())
+            refPublished = true
+            worktreeTransaction.commit()
             warnings.addAll(stateTransaction.commit())
         } catch (failure: Throwable) {
             transaction.abort()
             val stateErrors = stateTransaction.abort()
-            val rollbackFailure = if (worktreeUpdated) {
-                rollbackMergeWorktree(previousTree)
-            } else {
+            val rollbackFailure = if (refPublished) {
                 null
+            } else {
+                rollbackMergeTransaction(worktreeTransaction)
             }
             throw mergeFailure(
                 "fast-forward merge failed after preparing its result",
@@ -733,6 +737,35 @@ class MergeService(private val repository: Repository) {
         } catch (exception: WorktreeConflictException) {
             throw MergeRefusedException(exception.message ?: "unable to update the working tree")
         }
+    }
+
+    /**
+     * Applies the merge result while retaining the exact pre-merge index and
+     * working-tree snapshots until the caller publishes the branch.
+     */
+    private fun beginWorktreeUpdate(
+        targetTree: ObjectId,
+        headSnapshot: HeadUpdater.State
+    ): WorktreeUpdateTransaction {
+        HeadUpdater(repository).verify(headSnapshot)
+        return try {
+            WorktreeUpdater(repository).updateToTreeWithRollback(targetTree)
+        } catch (exception: WorktreeConflictException) {
+            throw MergeRefusedException(exception.message ?: "unable to update the working tree")
+        }
+    }
+
+    private fun rollbackMergeTransaction(
+        transaction: WorktreeUpdateTransaction?
+    ): Throwable? {
+        if (transaction == null) return null
+        val errors = transaction.rollback()
+        if (errors.isEmpty()) return null
+        return WorktreeUpdateException(
+            "unable to restore the pre-merge index and working tree: " +
+                errors.joinToString("; "),
+            IllegalStateException("worktree rollback failed")
+        )
     }
 
     private fun unmergedIndexFailure(): MergeRefusedException = MergeRefusedException(

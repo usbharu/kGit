@@ -25,6 +25,54 @@ class DirCacheFile(
     fun read(): DirCache = DirCache.read(gitDir, path)
 
     /**
+     * Reads the exact on-disk index bytes, or `null` when the index does not
+     * exist.
+     *
+     * This is intentionally separate from [read]: re-encoding a parsed
+     * [DirCache] can drop or rewrite extensions and stat fields, while a
+     * rollback must restore the original file byte-for-byte.
+     */
+    fun readRaw(): ByteArray? = if (gitDir.exists(path)) gitDir.read(path) else null
+
+    /**
+     * Replaces the index with [bytes] (or removes it when `null`) while holding
+     * `index.lock`.
+     *
+     * The lock is acquired before the current index is replaced and released
+     * exactly once, so readers never observe a partially written index.
+     *
+     * @throws IndexLockException when `index.lock` already exists.
+     */
+    fun restoreRaw(bytes: ByteArray?) {
+        if (!gitDir.createNew(lockPath, ByteArray(0))) {
+            throw IndexLockException(
+                "Unable to create '$lockPath': File exists. " +
+                    "Another kGit or Git process may be using the index."
+            )
+        }
+
+        var lockConsumed = false
+        try {
+            if (bytes == null) {
+                if (gitDir.isFile(path)) gitDir.delete(path)
+            } else {
+                gitDir.write(lockPath, bytes)
+                gitDir.move(lockPath, path)
+            }
+            lockConsumed = true
+        } finally {
+            if (!lockConsumed) {
+                try {
+                    if (gitDir.exists(lockPath)) gitDir.delete(lockPath)
+                } catch (_: Exception) {
+                    // Preserve the original failure; a stale empty lock is less
+                    // harmful than masking the real error.
+                }
+            }
+        }
+    }
+
+    /**
      * Runs [block] under `index.lock` and publishes the returned index when it
      * differs structurally from the one that was read.
      *

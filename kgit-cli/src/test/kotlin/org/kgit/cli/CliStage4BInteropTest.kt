@@ -95,13 +95,14 @@ class CliStage4BInteropTest {
             assertEquals(0, gitRun(repo, "fsck", "--strict", "--no-dangling").exitCode)
             assertTrue(gitOk(repo, "cat-file", "-p", stagedId).contains("staged"))
 
-            // Repeated gc is safe and leaves the staged index untouched. The
-            // first run without --prune=now retains the unreachable loose
-            // object; the second one removes it.
-            kgOk(repo, "gc", "--prune=now")
+            // Repeated gc is safe and leaves the staged index untouched.
+            // Unreachable objects are never pruned by kGit, even when the caller
+            // asks for --prune=now; the request fails before touching anything.
+            val rejectedPrune = kg(repo, "gc", "--prune=now")
+            assertEquals(128, rejectedPrune.exitCode)
+            assertTrue("not supported" in rejectedPrune.stderr, rejectedPrune.stderr)
             assertEquals(stagedList, gitOk(repo, "ls-files", "-s"))
-            assertFalse(Files.exists(unreachablePath))
-            assertEquals(0, gitRun(repo, "gc", "--prune=now").exitCode)
+            assertTrue(Files.isRegularFile(unreachablePath))
             assertEquals(0, gitRun(repo, "fsck", "--strict", "--no-dangling").exitCode)
         }
     }
@@ -161,7 +162,7 @@ class CliStage4BInteropTest {
 
             val bad = kg(repo, "gc", "--prune=never")
             assertEquals(128, bad.exitCode)
-            assertTrue("only --prune=now" in bad.stderr, bad.stderr)
+            assertTrue("not supported" in bad.stderr, bad.stderr)
         }
     }
 
@@ -518,6 +519,66 @@ class CliStage4BInteropTest {
             val missing = kg(root, "clone", root.resolve("missing").toString())
             assertEquals(128, missing.exitCode)
             assertTrue("does not exist" in missing.stderr, missing.stderr)
+        }
+    }
+
+    @Test
+    fun cloneFailurePreservesAFileCreatedInTheDestinationAfterTheEmptyCheck() {
+        requireGit()
+        withTempDir { root ->
+            val source = root.resolve("source")
+            initGitRepository(source)
+            commitFile(source, contents = "one\n")
+            val head = gitOk(source, "rev-parse", "HEAD").trim()
+            Files.delete(
+                source.resolve(".git/objects/${head.substring(0, 2)}/${head.substring(2)}")
+            )
+
+            val destination = root.resolve("destination")
+            Files.createDirectories(destination)
+            var injected = false
+            val captured = java.io.ByteArrayOutputStream()
+            val stderr = object : java.io.OutputStream() {
+                private fun injectConcurrentFile() {
+                    if (injected) return
+                    injected = true
+                    // The CLI has already validated that the destination was
+                    // empty and is now building in a private sibling directory.
+                    Files.writeString(destination.resolve("concurrent.txt"), "keep\n")
+                }
+
+                override fun write(value: Int) {
+                    injectConcurrentFile()
+                    captured.write(value)
+                }
+
+                override fun write(buffer: ByteArray, offset: Int, length: Int) {
+                    injectConcurrentFile()
+                    captured.write(buffer, offset, length)
+                }
+            }
+
+            val exitCode = Cli.execute(
+                args = listOf("clone", "source", "destination"),
+                cwd = root,
+                stdout = java.io.ByteArrayOutputStream(),
+                stderr = stderr,
+                stdin = java.io.ByteArrayInputStream(ByteArray(0)),
+                env = fixedEnv
+            )
+
+            assertEquals(128, exitCode)
+            assertTrue(injected)
+            assertTrue("fatal" in captured.toString(Charsets.UTF_8.name()))
+            assertEquals("keep\n", Files.readString(destination.resolve("concurrent.txt")))
+            val entries = Files.list(destination).use { stream ->
+                stream.map { it.fileName.toString() }.sorted().toList()
+            }
+            assertEquals(listOf("concurrent.txt"), entries)
+            val leftovers = Files.list(root).use { stream ->
+                stream.filter { it.fileName.toString().contains("kgit-clone-") }.toList()
+            }
+            assertTrue(leftovers.isEmpty(), leftovers.toString())
         }
     }
 

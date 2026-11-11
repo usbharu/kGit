@@ -341,16 +341,16 @@ class RefDatabase(private val gitDir: FileStore) {
                 transaction.prepare()
             }
 
-            val cleanupLocks = ArrayList<String>()
-            for (entry in entries) {
-                if (entry.change is RefChange.Expect) cleanupLocks.add(entry.lockPath)
-            }
-            if (checkHead && changes.none { it.name == "HEAD" }) {
-                cleanupLocks.add("HEAD.lock")
-            }
+            val cleanupLocks = LinkedHashSet(acquiredLocks)
             return RefTransaction(entries, cleanupLocks, reflogs)
         } catch (failure: Throwable) {
-            for ((_, transaction) in reflogs.asReversed()) transaction.abort()
+            for ((_, transaction) in reflogs.asReversed()) {
+                try {
+                    transaction.abort()
+                } catch (cleanupFailure: Throwable) {
+                    failure.addSuppressed(cleanupFailure)
+                }
+            }
             for (lock in acquiredLocks.asReversed()) removeOwnLock(lock)
             throw failure
         }
@@ -652,7 +652,13 @@ class RefDatabase(private val gitDir: FileStore) {
      */
     inner class RefTransaction internal constructor(
         private val entries: List<LockedChange>,
-        private val cleanupLocks: List<String>,
+        /**
+         * Locks this transaction actually created and has not consumed yet.
+         * Every path is removed from this set before its file is deleted, so a
+         * replacement lock created by another writer between two cleanup steps
+         * is never removed by this transaction.
+         */
+        private val ownedLocks: MutableSet<String>,
         private val reflogs: List<Pair<String, ReflogWriter.ReflogTransaction>>
     ) {
         private var finished = false
@@ -674,6 +680,9 @@ class RefDatabase(private val gitDir: FileStore) {
             try {
                 for (entry in movable) {
                     gitDir.move(entry.lockPath, entry.change.name)
+                    // A successful move consumed our lock. Do not delete this
+                    // path again, even if another writer recreates it.
+                    ownedLocks.remove(entry.lockPath)
                     published.add(entry)
                 }
             } catch (failure: Throwable) {
@@ -681,6 +690,7 @@ class RefDatabase(private val gitDir: FileStore) {
                 // absent lock as published so it is included in recovery.
                 for (entry in movable) {
                     if (entry !in published && !gitDir.isFile(entry.lockPath)) {
+                        ownedLocks.remove(entry.lockPath)
                         published.add(entry)
                     }
                 }
@@ -688,16 +698,10 @@ class RefDatabase(private val gitDir: FileStore) {
                 for (entry in published.asReversed()) {
                     recoveryErrors.addAll(revertPublished(entry))
                 }
-                for (entry in entries) {
-                    if (entry !in published) {
-                        try {
-                            if (gitDir.isFile(entry.lockPath)) gitDir.delete(entry.lockPath)
-                        } catch (_: Throwable) {
-                            // Preserve the publication failure.
-                        }
-                    }
-                }
-                releaseCleanupLocks()
+                // Release every lock this transaction still owns exactly once.
+                // This includes Expect locks, the HEAD guard and movable entries
+                // that were never published.
+                releaseOwnedLocks()
                 abortReflogs()
                 finished = true
                 throw RefUpdateException(
@@ -728,7 +732,7 @@ class RefDatabase(private val gitDir: FileStore) {
             }
             // Keep the HEAD lock through reflog publication so a ref reader
             // cannot observe a moved HEAD paired with an old reflog.
-            releaseCleanupLocks()
+            releaseOwnedLocks()
             finished = true
             return warnings
         }
@@ -737,14 +741,7 @@ class RefDatabase(private val gitDir: FileStore) {
         fun abort() {
             if (finished) return
             finished = true
-            for (entry in entries) {
-                try {
-                    if (gitDir.isFile(entry.lockPath)) gitDir.delete(entry.lockPath)
-                } catch (_: Throwable) {
-                    // Best effort; the caller's failure is more important.
-                }
-            }
-            releaseCleanupLocks()
+            releaseOwnedLocks()
             abortReflogs()
         }
 
@@ -777,8 +774,18 @@ class RefDatabase(private val gitDir: FileStore) {
             }
         }
 
-        private fun releaseCleanupLocks() {
-            for (lock in cleanupLocks) removeOwnLock(lock)
+        private fun releaseOwnedLocks() {
+            // Iterate over a snapshot and remove before deleting. If a delete
+            // fails and a writer replaces the path later, no second attempt is
+            // made by this transaction.
+            for (lock in ownedLocks.toList()) {
+                releaseOwnedLock(lock)
+            }
+        }
+
+        private fun releaseOwnedLock(lock: String) {
+            if (!ownedLocks.remove(lock)) return
+            removeOwnLock(lock)
         }
 
         private fun abortReflogs() {

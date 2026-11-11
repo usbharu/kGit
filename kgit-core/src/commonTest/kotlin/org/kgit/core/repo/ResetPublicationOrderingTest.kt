@@ -6,6 +6,7 @@ import org.kgit.core.fs.FileStore
 import org.kgit.core.worktree.TestFile
 import org.kgit.core.worktree.WorktreeFixture
 import kotlin.test.Test
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
@@ -149,6 +150,8 @@ class ResetPublicationOrderingTest {
     fun aMixedResetPublishFailureRestoresTheOldIndexWithoutTouchingTheWorktree() {
         val fixture = Fixture()
         val before = fixture.base.repository.indexFile.read()
+        val beforeBytes = fixture.base.gitStore.read("index")
+        val beforeA = fixture.base.read("a.txt")
         val git = HookStore(
             fixture.base.gitStore,
             failMove = { from, to ->
@@ -167,8 +170,9 @@ class ResetPublicationOrderingTest {
         }
 
         assertEquals(before, fixture.base.repository.indexFile.read())
+        assertContentEquals(beforeBytes, fixture.base.gitStore.read("index"))
         fixture.assertBState()
-        assertEquals("B\n", fixture.base.read("a.txt"))
+        assertEquals(beforeA, fixture.base.read("a.txt"))
         assertFalse(git.isFile("ORIG_HEAD"))
     }
 

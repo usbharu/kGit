@@ -4,7 +4,6 @@ import org.kgit.core.ObjectId
 import org.kgit.core.ObjectType
 import org.kgit.core.errors.CorruptObjectException
 import org.kgit.core.fs.FileStore
-import org.kgit.core.fs.OwnedPathsFileStore
 import org.kgit.core.objects.Commit
 import org.kgit.core.objects.PersonIdent
 import org.kgit.core.worktree.WorktreeUpdatePolicy
@@ -35,6 +34,19 @@ data class CloneResult(
 )
 
 /**
+ * Thrown when a non-owned clone destination fails after partial writes.
+ *
+ * The destination is deliberately left in place so this service never deletes
+ * files it cannot prove it owns. [partialContents] lists the top-level entries
+ * observed when the failure was reported.
+ */
+class CloneDestinationNotOwnedException(
+    message: String,
+    cause: Throwable,
+    val partialContents: List<String>
+) : RuntimeException(message, cause)
+
+/**
  * Clones a repository from a local source using kGit's object/ref APIs.
  *
  * Only committed history is copied: the source's heads and tags plus `HEAD` are
@@ -56,8 +68,12 @@ data class CloneResult(
  * worktree, index, tracking refs, or reflogs. In both modes the target `HEAD`
  * follows the source `HEAD`, detaching when no matching branch exists.
  *
- * The target must be empty. If any step fails, every file and directory created
- * under the target Git directory and working tree is removed again.
+ * The destination must be empty. Cleanup follows an explicit ownership contract:
+ * with [ownsDestination] `false` (the default), a failure leaves partial contents
+ * untouched and throws [CloneDestinationNotOwnedException]; with `true`, the
+ * caller promises exclusive ownership of both stores, and every path under them
+ * is removed on failure. The CLI always builds in a private sibling directory and
+ * passes `true`; other callers must not use `true` for a shared destination.
  */
 class CloneService(
     private val source: Repository,
@@ -65,7 +81,8 @@ class CloneService(
     private val targetWorkTree: FileStore?,
     private val bare: Boolean,
     private val sourceUrl: String,
-    private val ident: PersonIdent = PersonIdent("kGit", "kgit@localhost", 0, 0)
+    private val ident: PersonIdent = PersonIdent("kGit", "kgit@localhost", 0, 0),
+    val ownsDestination: Boolean = false
 ) {
     init {
         require(sourceUrl.isNotEmpty()) { "source URL must not be empty" }
@@ -81,11 +98,6 @@ class CloneService(
     fun clone(): CloneResult {
         ensureTargetEmpty()
 
-        // Track exactly what this clone creates. Cleanup after a failure never
-        // recurses over the destination as a whole, so a concurrent file is
-        // preserved instead of being deleted with the clone's own files.
-        val ownedGit = OwnedPathsFileStore(targetGitDir)
-        val ownedWork = targetWorkTree?.let { OwnedPathsFileStore(it) }
         try {
             val sourceHead = source.refDatabase.head()
             val sourceHeadId = source.refDatabase.resolve("HEAD")
@@ -113,8 +125,8 @@ class CloneService(
                 ?: DEFAULT_BRANCH
 
             val target = Repository.init(
-                gitDir = ownedGit,
-                workTree = ownedWork,
+                gitDir = targetGitDir,
+                workTree = targetWorkTree,
                 initialBranch = initialBranch
             )
 
@@ -181,8 +193,7 @@ class CloneService(
             configureRemotes(target, finalHeadBranch)
             writeInitialReflogs(target, headCommit, finalHeadBranch)
 
-            // Return a repository backed by the caller's stores, not the
-            // ownership-tracking decorator used during construction.
+            // Return a repository backed by the caller's stores.
             val finalRepository = Repository.open(
                 targetGitDir,
                 targetWorkTree,
@@ -198,9 +209,26 @@ class CloneService(
                 bare = bare
             )
         } catch (failure: Throwable) {
-            val cleanupFailures = ArrayList<String>()
-            cleanupFailures.addAll(ownedGit.cleanupOwned())
-            ownedWork?.let { cleanupFailures.addAll(it.cleanupOwned()) }
+            if (!ownsDestination) {
+                val entries = partialContents()
+                throw CloneDestinationNotOwnedException(
+                    buildString {
+                        append("clone failed and the destination is not owned by ")
+                        append("this CloneService, so it was left partially written")
+                        failure.message?.let { append(": ").append(it) }
+                        if (entries.isEmpty()) {
+                            append("; no top-level destination entries remain")
+                        } else {
+                            append("; destination contains: ")
+                            append(entries.joinToString(", "))
+                        }
+                    },
+                    failure,
+                    entries
+                )
+            }
+
+            val cleanupFailures = cleanupOwnedDestination()
             if (cleanupFailures.isNotEmpty()) {
                 throw IllegalStateException(
                     buildString {
@@ -214,6 +242,53 @@ class CloneService(
             }
             throw failure
         }
+    }
+
+    /**
+     * Removes every path under the stores this service exclusively owns.
+     *
+     * The caller must have created and exclusively owned the destination; this
+     * intentionally must not be used to clean up an arbitrary existing directory.
+     */
+    private fun cleanupOwnedDestination(): List<String> {
+        val failures = ArrayList<String>()
+        try {
+            targetGitDir.deleteRecursively("")
+        } catch (failure: Throwable) {
+            failures.add(
+                "Git directory: " +
+                    (failure.message ?: failure::class.simpleName ?: "unknown error")
+            )
+        }
+        val workTree = targetWorkTree
+        if (workTree != null) {
+            try {
+                workTree.deleteRecursively("")
+            } catch (failure: Throwable) {
+                failures.add(
+                    "working tree: " +
+                        (failure.message ?: failure::class.simpleName ?: "unknown error")
+                )
+            }
+        }
+        return failures
+    }
+
+    private fun partialContents(): List<String> {
+        val entries = ArrayList<String>()
+        try {
+            for (entry in targetGitDir.list("")) entries.add("Git/${entry.name}")
+        } catch (_: Throwable) {
+            // Report whatever can be observed; the original failure matters more.
+        }
+        try {
+            targetWorkTree?.let { workTree ->
+                for (entry in workTree.list("")) entries.add("worktree/${entry.name}")
+            }
+        } catch (_: Throwable) {
+            // Same as above.
+        }
+        return entries
     }
 
     private data class SourceRefs(
@@ -366,14 +441,16 @@ class CloneService(
             targetWorkTree: FileStore?,
             bare: Boolean,
             sourceUrl: String,
-            ident: PersonIdent = PersonIdent("kGit", "kgit@localhost", 0, 0)
+            ident: PersonIdent = PersonIdent("kGit", "kgit@localhost", 0, 0),
+            ownsDestination: Boolean = false
         ): CloneResult = CloneService(
             source = source,
             targetGitDir = targetGitDir,
             targetWorkTree = targetWorkTree,
             bare = bare,
             sourceUrl = sourceUrl,
-            ident = ident
+            ident = ident,
+            ownsDestination = ownsDestination
         ).clone()
     }
 }

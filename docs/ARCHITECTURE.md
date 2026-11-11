@@ -111,13 +111,16 @@ JVM では `java.nio.file`、共通コードとテストではメモリ実装を
   常に `Unmerged path:` を列挙する。
 - checkout/reset/merge の worktree と index は、index.lock の取得、事前の blob
   読み込み・衝突検査、スナップショット、index の最後の publish により失敗時に
-  ロールバックする。ただし ref (HEAD/branch) の更新は worktree/index の publish
-  後に別のロックで行うため、その間の電源断や競合に対する完全なトランザクション
-  ではない。HEAD の symbolic ref と object id は操作開始時にスナップショットし、
-  作業ツリー変更直前と ref 更新直前 (expected-old 付き) に検証するが、検証と
-  ref 更新の間には依然として TOCTOU の窓が残る。merge の
-  `MERGE_HEAD`/`MERGE_MSG` も conflict index の publish 後に書くため、その間の
-  失敗では conflict index だけが残る可能性がある
+  ロールバックする。ref 公開に失敗した場合は、操作前の index ファイルを byte 単位で、
+  作業ツリーを内容・symlink target・実行ビット単位で復元する。staged / unstaged の
+  変更、強制 checkout / hard reset で上書き・削除される path、untracked file も
+  スナップショットに含まれる。タイムスタンプ、所有者、実行ビット以外の permission
+  は復元対象ではない。ref (HEAD/branch) の更新は worktree/index の publish 後に
+  別のロックで行うため、その間の電源断に対する完全なトランザクションではない。
+  HEAD の symbolic ref と object id は操作開始時にスナップショットし、作業ツリー変更
+  直前と ref 更新直前 (expected-old 付き) に検証するが、検証と ref 更新の間には
+  依然として TOCTOU の窓が残る。merge の `MERGE_HEAD`/`MERGE_MSG` も conflict index
+  の publish 後に書くため、その間の失敗では conflict index だけが残る可能性がある
   (`MERGE_HEAD` が conflict index より先に存在することはない)。
 - `merge --abort` は hard reset ではなく `reset --merge` 相当で、merge に関与した
   path のみ ORIG_HEAD から復元する。関与 path の作業ツリー編集は Git と同様に
@@ -145,9 +148,10 @@ JVM では `java.nio.file`、共通コードとテストではメモリ実装を
 - `gc` は refs、`HEAD`、index、reflog の old/new 両方の id を到達可能性の根とする。gitlink
   (submodule) の commit はサブモジュール側のオブジェクトなので追跡しない。reflog は
   読み取り専用で、書き換えない。到達可能な loose object だけを、新しい pack の検証後に
-  削除する。`--prune=now` を指定した場合だけ、実行開始時に観測した到達不能な loose object を
-  削除する。到達不能オブジェクトが古い pack に含まれる場合、その pack は削除しないため
-  オブジェクトは残る。
+  削除する。到達不能な loose object は削除せず、古い pack も削除しない。したがって
+  到達不能オブジェクトが古い pack に含まれる場合も loose の場合も残る。`--prune=now`
+  は、ref 作成と prune の削除を排他する共通ロックがなく、再検証後に作られた ref が
+  削除対象の object を指し得るため、リポジトリを変更せず exit 128 で拒否する。
 - `count-objects` の loose `size` は論理ファイルサイズの合計を KiB に切り捨てた値である。
   Git はファイルシステムの割り当てブロック (st_blocks) を数えるため、小さなファイルが多い
   リポジトリでは値が小さくなる。`count` / `in-pack` / `packs` / `size-pack` /
@@ -163,11 +167,15 @@ JVM では `java.nio.file`、共通コードとテストではメモリ実装を
   branch のうち名前順で最初のものに接続し、該当 branch がなければ detached のままにする。
   bare clone は source head をローカル head、tag を tag としてコピーし、worktree、index、
   tracking ref、reflog を作らない。`remote.origin.url` は両方で設定する。
-- clone は destination が空であることを要求する。コアは作成したパスだけを所有権として
-  記録し、失敗時にもそのパスだけを削除するため、並行して作られたファイルは消さない。
-  CLI は新規・既存の空 destination のどちらも sibling の一時 directory に構築し、成功時に
-  atomic rename で公開する。既存の空 directory は rename で置換され、チェック後に別プロセスが
-  ファイルを追加した場合は rename が失敗してそのファイルを残す。
+- clone は destination が空であることを要求する。コアの `CloneService` は
+  `ownsDestination = false` が既定で、失敗時に destination を削除せず、部分的な内容を
+  `CloneDestinationNotOwnedException` で報告する。`ownsDestination = true` は、
+  呼び出し元が destination を排他的に所有している場合にだけ使用でき、失敗時は
+  Git directory と working tree の下をすべて削除する。CLI は新規・既存の空
+  destination のどちらも sibling の一時 directory に構築し、その一時 directory を
+  排他的に所有して成功時に atomic rename で公開する。既存の空 directory は rename で
+  置換され、チェック後に別プロセスがファイルを追加した場合は rename が失敗して
+  そのファイルを残す。CLI の失敗時 cleanup は一時 directory だけを対象とする。
 - pack の変更検出は `objects/pack` のファイル名・サイズ・mtime のスナップショットに
   基づく。同じサイズと mtime のまま pack を差し替えた場合は、リポジトリを開き直す
   まで古い index / pack を使い続ける可能性がある。registry の refresh はロックで直列化し、

@@ -34,14 +34,23 @@ DirCache / RevWalk / Diff / Pack) を参考にしていますが、実装は Git
 
 checkout / reset / merge は、HEAD または branch の ref ロックと reflog ロックを
 作業ツリー更新より先に取得し、期待する旧値を検証します。ロック競合や並行変更は
-index / 作業ツリーを変更する前に失敗します。ref の公開に失敗した場合は、作業ツリーと
-index を操作前の HEAD tree へ強制復元し、復元にも失敗した場合は成功を報告しません。
+index / 作業ツリーを変更する前に失敗します。ref の公開に失敗した場合は、操作前の
+index ファイルを byte 単位で、作業ツリーを内容・symlink の target・実行ビット単位で
+復元します。復元対象には、操作前の staged 変更、unstaged 変更、強制 checkout / hard
+reset で上書き・削除されるファイルや untracked ファイルが含まれます。復元にも失敗した
+場合は、元のエラーと復元エラーを合わせて報告し、成功を報告しません。
 conflict / `--no-commit` merge は `ORIG_HEAD` などの merge state を conflict の
 作業ツリー公開より先に確定します。
 
-`gc --prune=now` は操作中の merge state も到達可能性の根に含め、削除直前に refs /
-HEAD / index / reflogs / state をロックして再検証します。並行変更を検出した場合は
-削除を skip して警告します。
+`gc` は到達可能なオブジェクトを pack し、pack 済みになった loose object だけを
+削除します。到達不能な loose object は削除しません。`gc --prune=now` は安全な
+並行 prune を保証できないため、リポジトリを変更せずに exit 128 で拒否します。
+
+CLI の `clone` は常に宛先の兄弟ディレクトリに一時ディレクトリを作り、その中だけで
+clone を組み立てます。失敗時に削除するのはこの一時ディレクトリだけです。コアの
+`CloneService` は既定で宛先を所有せず、失敗時に部分的な内容を残して報告します。
+`ownsDestination = true` は、呼び出し元が宛先を排他的に所有している場合にだけ使用
+できます。
 
 プロセス強制終了時など、複数ファイルの公開境界をまたぐ crash window は残ります。
 詳細と既知の制限は [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) を参照してください。
@@ -76,7 +85,7 @@ CLI の実行ファイル名は `kgit-cli` です。以下のコマンドはす�
 | `reset` | HEAD・index・作業ツリーをリセットする |
 | `merge` | 別のブランチを現在のブランチにマージする |
 | `tag` | タグを作成・一覧表示・削除する |
-| `gc` | 到達可能なオブジェクトを pack し、loose object を削除する |
+| `gc` | 到達可能なオブジェクトを pack し、pack 済みの loose object を削除する |
 | `count-objects` | オブジェクトデータベースの統計を表示する |
 | `verify-pack` | pack index と pack ファイルを検証する |
 | `clone` | ローカルパスからリポジトリを clone する |
@@ -219,6 +228,9 @@ KGIT=/path/to/kgit-cli ./scripts/interop-smoke.sh
 詳細と回避方法は [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) を参照してください。
 
 - ネットワーク transport、`fetch`、`push` は未対応。`clone` はローカルパスのみ
+- `gc --prune=now` は未対応。到達不能オブジェクトの削除は行わない
+- `CloneService` の既定 (`ownsDestination = false`) は失敗時に宛先を削除しない。
+  部分的な内容が残るため、呼び出し元が後始末する必要がある
 - SHA-256 リポジトリは未対応 (SHA-1 前提)
 - index v4、split index (`link` 拡張) は未対応
 - `multi-pack-index`、`objects/info/alternates`、cruft pack は未対応

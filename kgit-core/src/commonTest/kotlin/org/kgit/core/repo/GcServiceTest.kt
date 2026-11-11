@@ -132,7 +132,7 @@ class GcServiceTest {
     }
 
     @Test
-    fun pruneNowRemovesUnreachableLooseObjectsButKeepsOldPacks() {
+    fun pruneNowIsRejectedBeforeAnyRepositoryChange() {
         val fixture = WorktreeFixture()
         val tree = fixture.tree(listOf(TestFile.text("a.txt", "a\n")))
         val commit = fixture.commit(tree)
@@ -150,16 +150,20 @@ class GcServiceTest {
             listOf(unreachablePacked)
         )
         fixture.gitStore.delete(ObjectStorageScan.loosePath(unreachablePacked))
+        val packsBefore = fixture.gitStore.list("objects/pack").map { it.name }.sorted()
+        val before = CountObjects(fixture.repository).count()
 
-        val retained = GcService(fixture.repository).gc()
+        val failure = assertFailsWith<GcPruneNotSupportedException> {
+            GcService(fixture.repository).gc(pruneNow = true)
+        }
+
+        assertTrue("not supported" in failure.message.orEmpty(), failure.message)
+        assertTrue("not modified" in failure.message.orEmpty(), failure.message)
         assertTrue(fixture.gitStore.isFile(ObjectStorageScan.loosePath(unreachableLoose)))
-        assertEquals(0, retained.removedUnreachable)
-
-        val pruned = GcService(fixture.repository).gc(pruneNow = true)
-        assertEquals(1, pruned.removedUnreachable)
-        assertFalse(fixture.gitStore.isFile(ObjectStorageScan.loosePath(unreachableLoose)))
         assertTrue(fixture.gitStore.isFile(oldPack.packPath))
         assertTrue(fixture.gitStore.isFile(oldPack.indexPath))
+        assertEquals(packsBefore, fixture.gitStore.list("objects/pack").map { it.name }.sorted())
+        assertEquals(before, CountObjects(fixture.repository).count())
         assertEquals(unreachablePacked, fixture.objects.readRaw(unreachablePacked).id)
         assertEquals(commit, fixture.objects.readRaw(commit).id)
     }
@@ -231,7 +235,7 @@ class GcServiceTest {
     }
 
     @Test
-    fun pruneNowRemovesUnreachableObjectsEvenWhenNothingIsReachable() {
+    fun pruneNowIsRejectedEvenWhenNothingIsReachable() {
         val fixture = WorktreeFixture()
         val unreachable = fixture.objects.insert(
             ObjectType.BLOB,
@@ -239,13 +243,12 @@ class GcServiceTest {
         )
         assertTrue(fixture.gitStore.isFile(ObjectStorageScan.loosePath(unreachable)))
 
-        val result = GcService(fixture.repository).gc(pruneNow = true)
+        assertFailsWith<GcPruneNotSupportedException> {
+            GcService(fixture.repository).gc(pruneNow = true)
+        }
 
-        assertEquals(0, result.reachableObjects)
-        assertEquals(0, result.packedObjects)
-        assertEquals(1, result.removedUnreachable)
-        assertEquals(0, result.looseAfter)
-        assertFalse(fixture.gitStore.isFile(ObjectStorageScan.loosePath(unreachable)))
+        assertTrue(fixture.gitStore.isFile(ObjectStorageScan.loosePath(unreachable)))
+        assertEquals(unreachable, fixture.objects.readRaw(unreachable).id)
     }
 
     @Test
@@ -264,7 +267,7 @@ class GcServiceTest {
     }
 
     @Test
-    fun pruneNowRetainsObjectsReachableOnlyFromOperationStateFiles() {
+    fun gcRetainsObjectsReachableOnlyFromOperationStateFiles() {
         for (path in Reachability.OPERATION_STATE_FILES) {
             val fixture = WorktreeFixture()
             val mainTree = fixture.tree(listOf(TestFile.text("main.txt", "main\n")))
@@ -277,21 +280,20 @@ class GcServiceTest {
             val rescue = fixture.commit(rescueTree, message = "rescue")
             fixture.gitStore.write(path, "${rescue.name()}\n".encodeToByteArray())
 
-            val result = GcService(fixture.repository).gc(pruneNow = true)
+            val result = GcService(fixture.repository).gc()
 
-            assertFalse(result.pruneSkipped, "$path: ${result.warnings}")
-            assertEquals(0, result.removedUnreachable, path)
-            assertTrue(fixture.objects.has(rescue), "$path: rescue commit was pruned")
+            assertTrue(result.reachableObjects > 0, path)
+            assertTrue(fixture.objects.has(rescue), "$path: rescue commit was lost")
             assertEquals(rescue, fixture.objects.readRaw(rescue).id)
             val rescueBlob = org.kgit.core.objects.Tree.parse(
                 fixture.objects.readRaw(rescueTree).data
             ).entries.single().id
-            assertTrue(fixture.objects.has(rescueBlob), "$path: rescue blob was pruned")
+            assertTrue(fixture.objects.has(rescueBlob), "$path: rescue blob was lost")
         }
     }
 
     @Test
-    fun aRefChangedDuringGcSkipsPruningInsteadOfDeletingNewlyReachableObjects() {
+    fun aRefChangedDuringGcDoesNotCauseNewlyReachableObjectsToBeDeleted() {
         val fixture = WorktreeFixture()
         val mainTree = fixture.tree(listOf(TestFile.text("main.txt", "main\n")))
         val main = fixture.commit(mainTree, message = "main")
@@ -320,46 +322,14 @@ class GcServiceTest {
         )
         val repository = Repository.open(git, fixture.workTree)
 
-        val result = GcService(repository).gc(pruneNow = true)
+        val result = GcService(repository).gc()
 
         assertTrue(changed)
-        assertTrue(result.pruneSkipped)
-        assertEquals(0, result.removedUnreachable)
-        assertTrue(
-            result.warnings.any { it.contains("changed during gc") },
-            result.warnings.toString()
-        )
+        assertTrue(result.packedObjects > 0)
         assertTrue(fixture.objects.has(rescue))
         assertEquals(rescue, fixture.objects.readRaw(rescue).id)
         assertTrue(fixture.gitStore.isFile(ObjectStorageScan.loosePath(rescueTree)))
         assertTrue(fixture.gitStore.isFile(ObjectStorageScan.loosePath(rescue)))
-    }
-
-    @Test
-    fun pruneNowRefusesToRunWhenARepositoryLockIsHeld() {
-        val fixture = WorktreeFixture()
-        val tree = fixture.tree(listOf(TestFile.text("main.txt", "main\n")))
-        val main = fixture.commit(tree, message = "main")
-        fixture.initialise(main, tree)
-        val unreachable = fixture.objects.insert(
-            ObjectType.BLOB,
-            "orphan\n".encodeToByteArray()
-        )
-        assertTrue(fixture.gitStore.createNew("index.lock", ByteArray(0)))
-
-        try {
-            val result = GcService(fixture.repository).gc(pruneNow = true)
-
-            assertTrue(result.pruneSkipped)
-            assertEquals(0, result.removedUnreachable)
-            assertTrue(
-                result.warnings.any { it.contains("locks are held") },
-                result.warnings.toString()
-            )
-            assertTrue(fixture.gitStore.isFile(ObjectStorageScan.loosePath(unreachable)))
-        } finally {
-            fixture.gitStore.delete("index.lock")
-        }
     }
 
     private class HookStore(
