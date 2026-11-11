@@ -18,15 +18,20 @@ import org.kgit.core.storage.RawObject
  * when a file's size or modification time changes, so a pack created after the
  * repository was opened is picked up on the next read.
  *
- * Ref-delta bases may live in a loose object or in another pack. Resolutions
- * carry an active-id set across packs so a malformed cross-pack delta cycle is
- * reported instead of recursing forever.
+ * Ref-delta bases may live in a loose object or in another pack. One
+ * [PackResolveContext] is created per top-level read and carried through every
+ * participating pack, so the delta depth limit, cumulative inflation budget,
+ * and active-id cycle detection all apply across pack boundaries.
+ *
+ * Refreshes are serialized: a thread that is still loading pack indexes cannot
+ * publish an older directory snapshot after a newer refresh has completed.
  */
 class PackRegistry(
     private val gitDir: FileStore,
     private val maxObjectSizeBytes: Int = DEFAULT_MAX_OBJECT_SIZE_BYTES,
     private val maxIndexSizeBytes: Long = PackFile.DEFAULT_MAX_INDEX_SIZE_BYTES,
-    private val maxDeltaDepth: Int = 50
+    private val maxDeltaDepth: Int = PackFile.DEFAULT_MAX_DELTA_DEPTH,
+    private val maxCumulativeDeltaBytes: Long = PackFile.DEFAULT_MAX_CUMULATIVE_DELTA_BYTES
 ) {
     private val stateLock = Any()
     private var snapshot: List<PackStamp> = emptyList()
@@ -42,6 +47,9 @@ class PackRegistry(
         require(maxDeltaDepth >= 0) {
             "maxDeltaDepth must not be negative: $maxDeltaDepth"
         }
+        require(maxCumulativeDeltaBytes >= 0) {
+            "maxCumulativeDeltaBytes must not be negative: $maxCumulativeDeltaBytes"
+        }
     }
 
     /** Returns true when any loaded pack index contains [id]. */
@@ -56,12 +64,14 @@ class PackRegistry(
      *
      * @throws NoSuchObjectException when neither a pack nor [looseResolver] can
      * provide the object.
-     * @throws CorruptPackException for malformed packs, checksum failures or
-     * unresolvable delta bases.
+     * @throws CorruptPackException for malformed packs, checksum failures,
+     * unresolvable delta bases, cycles, an exceeded depth limit, or an exceeded
+     * cumulative inflation budget.
      */
     fun readRaw(id: ObjectId, looseResolver: (ObjectId) -> RawObject?): RawObject {
         refreshIfNeeded()
-        return resolve(id, looseResolver, mutableSetOf())
+        val context = PackResolveContext(maxDeltaDepth, maxCumulativeDeltaBytes)
+        return resolve(id, looseResolver, context)
     }
 
     /**
@@ -98,62 +108,74 @@ class PackRegistry(
     private fun resolve(
         id: ObjectId,
         looseResolver: (ObjectId) -> RawObject?,
-        activeIds: MutableSet<ObjectId>
+        context: PackResolveContext
     ): RawObject {
-        if (!activeIds.add(id)) {
-            throw CorruptPackException(
-                "cross-pack delta cycle detected while resolving ${id.name()}"
-            )
-        }
-        try {
-            for (pack in currentPacks()) {
-                if (!pack.has(id)) continue
-                return pack.readRaw(id) { baseId ->
-                    resolveBase(baseId, looseResolver, activeIds)
-                }
+        for (pack in currentPacks()) {
+            if (!pack.has(id)) continue
+            return pack.readRaw(id, context) { baseId ->
+                resolveBase(baseId, looseResolver, context)
             }
-            return looseResolver(id) ?: throw NoSuchObjectException(id)
-        } finally {
-            activeIds.remove(id)
         }
+        return looseResolver(id) ?: throw NoSuchObjectException(id)
     }
 
     private fun resolveBase(
         id: ObjectId,
         looseResolver: (ObjectId) -> RawObject?,
-        activeIds: MutableSet<ObjectId>
+        context: PackResolveContext
     ): RawObject? = try {
-        resolve(id, looseResolver, activeIds)
+        resolve(id, looseResolver, context)
     } catch (_: NoSuchObjectException) {
         null
     }
 
     private fun refreshIfNeeded() {
-        val stamps = readStamps()
-        if (withFileStoreLock(stateLock) { stamps == snapshot }) return
+        val observed = readStamps()
+        if (withFileStoreLock(stateLock) { observed == snapshot }) return
 
-        val loaded = ArrayList<PackFile>(stamps.size)
-        var complete = true
-        for (stamp in stamps) {
-            try {
-                loaded.add(
-                    PackFile.open(
-                        store = gitDir,
-                        indexPath = stamp.indexPath,
-                        maxObjectSizeBytes = maxObjectSizeBytes,
-                        maxIndexSizeBytes = maxIndexSizeBytes,
-                        maxDeltaDepth = maxDeltaDepth
-                    )
-                )
-            } catch (exception: NoSuchFileException) {
-                // A concurrent repack removed the pair between listing and
-                // opening. Leave it out and force a re-list on the next call.
-                complete = false
-            }
-        }
+        // Hold the state lock for the complete scan-and-load cycle. Two
+        // concurrent refreshes can therefore never publish snapshots out of
+        // order. The directory is re-listed while holding the lock so a pack
+        // added by another thread between the first listing and the lock is not
+        // missed. A short retry loop handles a pack that changes while loading.
         withFileStoreLock(stateLock) {
-            snapshot = if (complete) stamps else emptyList()
-            packs = loaded
+            var attempt = 0
+            while (attempt < REFRESH_ATTEMPTS) {
+                val stamps = readStamps()
+                if (stamps == snapshot) return@withFileStoreLock
+                val loaded = ArrayList<PackFile>(stamps.size)
+                var complete = true
+                for (stamp in stamps) {
+                    try {
+                        loaded.add(
+                            PackFile.open(
+                                store = gitDir,
+                                indexPath = stamp.indexPath,
+                                maxObjectSizeBytes = maxObjectSizeBytes,
+                                maxIndexSizeBytes = maxIndexSizeBytes,
+                                maxDeltaDepth = maxDeltaDepth,
+                                maxCumulativeDeltaBytes = maxCumulativeDeltaBytes
+                            )
+                        )
+                    } catch (exception: NoSuchFileException) {
+                        // A concurrent repack removed the pair between listing
+                        // and opening. Retry the listing instead of publishing a
+                        // snapshot that points at missing files.
+                        complete = false
+                        break
+                    }
+                }
+                if (complete) {
+                    snapshot = stamps
+                    packs = loaded
+                    return@withFileStoreLock
+                }
+                attempt++
+            }
+            // The directory kept changing. Publish an empty snapshot so the next
+            // operation rescans instead of using an unverifiable one.
+            snapshot = emptyList()
+            packs = emptyList()
         }
     }
 
@@ -207,6 +229,7 @@ class PackRegistry(
 
     companion object {
         private const val PACK_DIRECTORY = "objects/pack"
+        private const val REFRESH_ATTEMPTS = 3
         private const val DEFAULT_MAX_OBJECT_SIZE_BYTES = 256 * 1024 * 1024
     }
 }

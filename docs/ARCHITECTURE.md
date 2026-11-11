@@ -47,7 +47,10 @@ JVM では `java.nio.file`、共通コードとテストではメモリ実装を
   壊れた index を黙って並べ替えない。
 - pack: `PACK` v2/v3 の読み込み (ofs-delta / ref-delta 解決、CRC32・pack/idx チェックサム検証)、
   idx v1/v2 の読み込みを実装する。ルーズオブジェクトを優先し、`objects/pack/pack-*.idx` と
-  同名の `.pack` を遅延検出して透過的に読む。pack v2 の書き出し (非 delta) と idx v2 の
+  同名の `.pack` を遅延検出して透過的に読む。pack 間の ref-delta は 1 つの解決コンテキストを
+  共有し、delta 深さ (既定 50)、累積展開量 (既定 1 GiB)、循環を pack 境界を越えて検査する。
+  非空 pack は最初の index offset が 12 であること、空 pack は header 12 byte + trailer 20 byte
+  の 32 byte ちょうどであることを検証する。pack v2 の書き出し (非 delta) と idx v2 の
   書き出し、reachability に基づく `gc`、`count-objects`、`verify-pack`、ローカルパスからの
   `clone` も実装する。CRC32 は Pure Kotlin。pack ライタは delta を作らないため Git の
   aggressive pack より大きくなるが、形式としては完全に有効である。idx v2 は CRC32 と
@@ -127,15 +130,22 @@ JVM では `java.nio.file`、共通コードとテストではメモリ実装を
   エントリ CRC 検証は行わない。v1 の 32-bit offset 制限もそのまま適用される。
   idx v2 の書き出しは CRC32 と large-offset テーブルに対応する。pack の読み込み時には
   pack 全体の SHA-1 を 64 KiB ずつ検証し、先頭 12 byte のヘッダ、idx の fanout /
-  ソート順 / offset / large-offset 参照 / チェックサムを厳密に検査する。
-- pack ライタは非 delta のみを生成する。したがって `git gc --aggressive` が作る pack より
-  大きくなり、`gc` を繰り返しても古い pack は削除しない (到達可能オブジェクトが複数の
-  pack に重複して存在し得る)。これは到達不能オブジェクトを誤って削除しないための保守的な
-  設計であり、`git fsck` / `git verify-pack` / その後の `git gc` はすべて受け入れる。
-- `gc` は refs、`HEAD`、index、reflog の new id を到達可能性の根とする。gitlink
+  ソート順 / offset / large-offset 参照 / チェックサムを厳密に検査する。加えて非空 pack は
+  最小 offset が 12、空 pack はファイルサイズが 32 byte であることを要求する。checksum が
+  正しくても、先頭に未索引データがある pack や余分なデータを持つ空 pack は拒否する。
+- pack ライタは非 delta のみを生成し、pack 全体をメモリ上に組み立てる。したがって
+  `git gc --aggressive` が作る pack より大きくなり、`gc` を繰り返しても古い pack は削除しない
+  (到達可能オブジェクトが複数の pack に重複して存在し得る)。これは到達不能オブジェクトを
+  誤って削除しないための保守的な設計であり、`git fsck` / `git verify-pack` / その後の
+  `git gc` はすべて受け入れる。単一 pack が `kgit.maxPackSizeBytes` (既定 1 GiB) を超える場合、
+  `gc` は自動分割せず、上限値と設定キーを含む明示的なエラーで停止する。非常に大きな
+  リポジトリでは上限とヒープを引き上げるか、外部ツールで repack する必要がある。
+- `gc` は refs、`HEAD`、index、reflog の old/new 両方の id を到達可能性の根とする。gitlink
   (submodule) の commit はサブモジュール側のオブジェクトなので追跡しない。reflog は
   読み取り専用で、書き換えない。到達可能な loose object だけを、新しい pack の検証後に
-  削除する。到達不能な loose object と古い pack は残す。
+  削除する。`--prune=now` を指定した場合だけ、実行開始時に観測した到達不能な loose object を
+  削除する。到達不能オブジェクトが古い pack に含まれる場合、その pack は削除しないため
+  オブジェクトは残る。
 - `count-objects` の loose `size` は論理ファイルサイズの合計を KiB に切り捨てた値である。
   Git はファイルシステムの割り当てブロック (st_blocks) を数えるため、小さなファイルが多い
   リポジトリでは値が小さくなる。`count` / `in-pack` / `packs` / `size-pack` /
@@ -143,19 +153,34 @@ JVM では `java.nio.file`、共通コードとテストではメモリ実装を
 - `verify-pack` の `size` 列は解決後のオブジェクトサイズを表示する。Git は delta entry の
   場合に delta データ自体のサイズを表示するため、この列だけは Git と一致しないことがある。
   `compressed-size` / `offset` / delta の `depth` と base id は pack の実データと一致する。
+  CLI は複数の `.idx` 引数を受け付け、各 pack の出力を順に書き、1 つでも失敗すれば非ゼロを返す。
 - `clone` はローカルファイルシステムのパスのみを扱い、ネットワーク transport、fetch、
-  push は実装しない。非 bare の clone は `refs/remotes/origin/*`、`remote.origin.fetch`、
-  `branch.<head>.remote` / `merge`、作業ツリーと index を作る。bare clone は Git と同様に
-  `remote.origin.url` のみを設定し、reflog を作らない。
+  push は実装しない。通常 clone は source `HEAD` の branch だけをローカル branch にし、
+  source の全 head を `refs/remotes/origin/` に写し、tag をコピーする。source の
+  `refs/remotes/` やその他の custom ref はコピーしない。detached HEAD は同じ commit を指す
+  branch のうち名前順で最初のものに接続し、該当 branch がなければ detached のままにする。
+  bare clone は source head をローカル head、tag を tag としてコピーし、worktree、index、
+  tracking ref、reflog を作らない。`remote.origin.url` は両方で設定する。
+- clone は destination が空であることを要求し、失敗時には作成した Git directory と
+  worktree の内容を削除する。CLI は新規 destination を sibling の一時 directory に構築し、
+  成功時に atomic rename で公開する。既存の空 directory へ clone する場合は同じ場所に書き、
+  失敗時に内容だけを削除して directory 自体は残す。
 - pack の変更検出は `objects/pack` のファイル名・サイズ・mtime のスナップショットに
   基づく。同じサイズと mtime のまま pack を差し替えた場合は、リポジトリを開き直す
-  まで古い index / pack を使い続ける可能性がある。
+  まで古い index / pack を使い続ける可能性がある。registry の refresh はロックで直列化し、
+  並行 refresh が古い snapshot を後から公開しないようにする。
 - SHA-256 リポジトリ (`extensions.objectFormat = sha256`) は未対応である。オブジェクト
   ID、pack の trailer、idx の checksum はすべて SHA-1 を前提とする。SHA-256 の pack を
   読もうとした場合は object id 長やチェックサムの不一致として明示的に失敗する。
-- pack / idx の読み込みには既定で 1 GiB の idx サイズ上限と、`maxObjectSizeBytes`
-  (既定 256 MiB) のオブジェクトサイズ上限を適用する。上限を超える entry は
-  `CorruptPackException` として拒否し、無制限の allocation は行わない。
+- 既定の上限は、オブジェクト 256 MiB (`kgit.maxObjectSizeBytes`)、idx 1 GiB
+  (`kgit.maxIndexSizeBytes`)、delta 深さ 50 (`kgit.maxDeltaDepth`)、1 オブジェクト解決あたりの
+  累積展開量 1 GiB (`kgit.maxCumulativeDeltaBytes`)、書き出す単一 pack 1 GiB
+  (`kgit.maxPackSizeBytes`)、1 pack のオブジェクト数 2^31-1 (`kgit.maxPackObjects`)。
+  これらは repository config の `[kgit]` セクション、または `RepositoryLimits` を
+  `Repository` / `JvmRepository` の factory に渡して変更できる。上限を超える entry は
+  `CorruptPackException` などの明示的なエラーとして拒否し、無制限の allocation は行わない。
+- `FileStore.readRange` は実装必須であり、各実装は要求された範囲だけを読み出す。
+  ファイル全体を読んで切り出す既定実装は持たない。
 
 - `core.excludesFile` はリポジトリ設定の値を読み、作業ツリーからの相対パス、
   絶対パス、`~/...` / `~` に対応する。ホームディレクトリは `Repository.homeDirectory`

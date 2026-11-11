@@ -78,26 +78,37 @@ unmerged diff など) を反映済み。
 
 ## Stage 4: packfile とリポジトリ最適化
 
-状態: 完了 (2026-11-12)。JVM 617 tests + CLI 131 tests + JS/Wasm/macOS 540 tests。
-pack idx v1/v2 read、非 delta pack/idx v2 write、ofs/ref delta 解決、gc、count-objects、
-verify-pack、ローカル clone を実装。kGit が書いた pack を `git verify-pack` / `git fsck` が受理する。
-
-
-状態: 完了 (2026-11-12)。JVM 617 tests + CLI 131 tests + JS/Wasm/macOS 540 tests。
-pack / idx v2 の書き出し、非 delta pack、reachability、gc、count-objects、verify-pack、
-ローカルパスからの clone を git CLI 相互運用で検証済み。
+状態: 完了 (2026-11-12)。pack idx v1/v2 read、非 delta pack/idx v2 write、
+ofs/ref delta 解決、gc、count-objects、verify-pack、ローカル clone を実装した。
+kGit が書いた pack を `git verify-pack` / `git fsck` が受理することを相互運用テストで確認している。
 
 実装:
-- pack v2 リーダ (non-delta, ofs-delta, ref-delta)
-- idx v2 リーダ/ライタ、CRC32
+- pack v2 リーダ (non-delta, ofs-delta, ref-delta)。pack 間の ref-delta は共通の解決コンテキストで
+  delta 深さ (既定 50) と累積展開量 (既定 1 GiB) を制限し、循環も検出する。
+- idx v1/v2 リーダ、idx v2 ライタ、CRC32
+- 非空 pack の先頭 offset が 12 であること、空 pack が 32 byte であることの厳密な検査
 - pack ライタ (非 delta)、`gc`, `count-objects`, `verify-pack` 相当
 - ルーズオブジェクトと pack の透過的な読み込み
-- ローカルパスからの `clone`
+- ローカルパスからの `clone` (通常 clone は HEAD の branch のみローカル branch にし、
+  全 head を `refs/remotes/origin/` に写し、tag をコピーする。bare clone は head を
+  ローカル head としてコピーする)
 
 受け入れ条件:
-- `git gc` 後のリポジトリを kGit が全オブジェクト読める
-- kGit が書いた pack を `git verify-pack` と `git fsck` が受理する
-- kGit clone したリポジトリを git が壊れていないと判定する
+- `git gc` 後のリポジトリの全オブジェクトを、設定されたサイズ上限の範囲内で kGit が読める。
+  既定値はオブジェクト 256 MiB、pack 読込の累積展開量 1 GiB、idx 1 GiB。上限は
+  `kgit.*` 設定または `RepositoryLimits` で引き上げられる。
+- kGit が書いた pack (既定の pack サイズ上限 1 GiB 以内) を `git verify-pack` と
+  `git fsck` が受理する。
+- kGit clone したリポジトリを git が壊れていないと判定する。clone の ref 配置は
+  通常 clone / bare clone ともに git clone と比較する。
+- clone が途中で失敗した場合、新規 destination は残らず、既存の空 destination は空のままである。
+
+既知の制限:
+- pack ライタは pack 全体をメモリ上で組み立て、delta を作らない。既定 1 GiB を超える
+  単一 pack が必要なリポジトリは、`kgit.maxPackSizeBytes` とヒープを引き上げるか、
+  Git など外部ツールで repack する必要がある。`gc` は自動分割せず、明示的なエラーで停止する。
+- 既定のサイズ上限を超えるオブジェクトを含むリポジトリは、clone を含む全読み取り経路で
+  失敗する。必要なら上限を引き上げる。
 
 ## Stage 5: 仕上げ
 

@@ -19,10 +19,30 @@ import org.kgit.core.storage.ObjectDatabase
 class Repository private constructor(
     val gitDir: FileStore,
     val workTree: FileStore?,
-    val isBare: Boolean
+    val isBare: Boolean,
+    /** Limits applied to this repository's object database and pack writer. */
+    val limits: RepositoryLimits
 ) {
     /** The loose and packed object database. */
-    val objectDatabase: ObjectDatabase = ObjectDatabase(gitDir)
+    val objectDatabase: ObjectDatabase = ObjectDatabase(
+        gitDir = gitDir,
+        maxObjectSizeBytes = limits.maxObjectSizeBytes,
+        maxIndexSizeBytes = limits.maxIndexSizeBytes,
+        maxDeltaDepth = limits.maxDeltaDepth,
+        maxCumulativeDeltaBytes = limits.maxCumulativeDeltaBytes
+    )
+
+    /** Creates a pack writer that uses this repository's configured limits. */
+    fun createPackWriter(
+        maxObjectCount: Int = limits.maxPackObjects,
+        maxPackSizeBytes: Long = limits.maxPackSizeBytes
+    ): org.kgit.core.pack.PackWriter = org.kgit.core.pack.PackWriter(
+        objectDatabase = objectDatabase,
+        gitDir = gitDir,
+        maxObjectCount = maxObjectCount,
+        maxPackSizeBytes = maxPackSizeBytes,
+        maxObjectSizeBytes = limits.maxObjectSizeBytes
+    )
 
     /** The ref database. */
     val refDatabase: RefDatabase = RefDatabase(gitDir)
@@ -114,7 +134,8 @@ class Repository private constructor(
             gitDir: FileStore,
             workTree: FileStore?,
             initialBranch: String = "main",
-            reinitialize: Boolean = false
+            reinitialize: Boolean = false,
+            limits: RepositoryLimits? = null
         ): Repository {
             val bare = workTree == null
             if (!RefDatabase(gitDir).isValidRefName("refs/heads/$initialBranch")) {
@@ -130,18 +151,24 @@ class Repository private constructor(
             }
 
             ensureLayout(gitDir)
-            return open(gitDir, workTree)
+            return open(gitDir, workTree, limits)
         }
 
         /**
          * Opens an existing repository.
          *
+         * @param limits explicit limits, or `null` to read `kgit.*` overrides
+         * from the repository configuration.
          * @throws RepositoryNotFoundException when [gitDir] does not contain a
          * Git directory.
          * @throws IllegalStateException when the repository format version is
          * not supported.
          */
-        fun open(gitDir: FileStore, workTree: FileStore? = null): Repository {
+        fun open(
+            gitDir: FileStore,
+            workTree: FileStore? = null,
+            limits: RepositoryLimits? = null
+        ): Repository {
             if (!isGitDir(gitDir)) {
                 throw RepositoryNotFoundException("not a git repository: missing HEAD, objects or refs")
             }
@@ -152,7 +179,12 @@ class Repository private constructor(
                     "unsupported repository format version: $version (only 0 is supported)"
                 )
             }
-            return Repository(gitDir, workTree, workTree == null)
+            return Repository(
+                gitDir,
+                workTree,
+                workTree == null,
+                limits ?: RepositoryLimits.fromConfig(config)
+            )
         }
 
         /** Returns true when [store] looks like a Git directory. */

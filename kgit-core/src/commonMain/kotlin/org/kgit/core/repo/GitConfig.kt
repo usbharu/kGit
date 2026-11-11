@@ -74,6 +74,20 @@ class GitConfig {
     }
 
     /**
+     * Returns a long integer value.
+     *
+     * @throws IllegalArgumentException when a value is present but not an integer.
+     */
+    fun getLong(section: String, subsection: String? = null, key: String): Long? {
+        val raw = getString(section, subsection, key) ?: return null
+        return raw.trim().toLongOrNull()
+            ?: throw IllegalArgumentException(
+                "invalid integer value '$raw' for $section" +
+                    (subsection?.let { ".$it" } ?: "") + ".$key"
+            )
+    }
+
+    /**
      * Sets `section.subsection.key` to [value].
      *
      * The last matching section is selected (creating one when absent) and its

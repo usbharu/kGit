@@ -117,6 +117,41 @@ class RepositoryTest {
     }
 
     @Test
+    fun limitsCanComeFromConfigurationOrAnExplicitOverride() {
+        val gitDir = MemoryFileStore()
+        val workTree = MemoryFileStore()
+        val repository = Repository.init(gitDir, workTree)
+        repository.config.setString("kgit", null, "maxObjectSizeBytes", "1024")
+        repository.config.setString("kgit", null, "maxIndexSizeBytes", "2048")
+        repository.config.setString("kgit", null, "maxDeltaDepth", "7")
+        repository.config.setString("kgit", null, "maxCumulativeDeltaBytes", "4096")
+        repository.config.setString("kgit", null, "maxPackSizeBytes", "8192")
+        repository.config.setString("kgit", null, "maxPackObjects", "11")
+        repository.saveConfig()
+
+        val reopened = Repository.open(gitDir, workTree)
+        assertEquals(1024, reopened.limits.maxObjectSizeBytes)
+        assertEquals(2048L, reopened.limits.maxIndexSizeBytes)
+        assertEquals(7, reopened.limits.maxDeltaDepth)
+        assertEquals(4096L, reopened.limits.maxCumulativeDeltaBytes)
+        assertEquals(8192L, reopened.limits.maxPackSizeBytes)
+        assertEquals(11, reopened.limits.maxPackObjects)
+        assertEquals(1024, reopened.objectDatabase.maxObjectSizeBytes)
+        assertEquals(2048L, reopened.objectDatabase.maxIndexSizeBytes)
+        assertEquals(7, reopened.objectDatabase.maxDeltaDepth)
+        assertEquals(4096L, reopened.objectDatabase.maxCumulativeDeltaBytes)
+
+        val explicit = Repository.open(
+            gitDir,
+            workTree,
+            RepositoryLimits(maxObjectSizeBytes = 2048, maxPackSizeBytes = 4096)
+        )
+        assertEquals(2048, explicit.limits.maxObjectSizeBytes)
+        assertEquals(4096L, explicit.limits.maxPackSizeBytes)
+        assertEquals(2048, explicit.objectDatabase.maxObjectSizeBytes)
+    }
+
+    @Test
     fun configCanBeMutatedAndSaved() {
         val gitDir = MemoryFileStore()
         val repository = Repository.init(gitDir, MemoryFileStore())

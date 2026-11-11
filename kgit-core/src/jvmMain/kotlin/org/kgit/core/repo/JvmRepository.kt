@@ -20,7 +20,8 @@ object JvmRepository {
         workTreeDir: Path,
         bare: Boolean = false,
         initialBranch: String = "main",
-        reinitialize: Boolean = false
+        reinitialize: Boolean = false,
+        limits: RepositoryLimits? = null
     ): Repository {
         val workTree = workTreeDir.toAbsolutePath().normalize()
         if (bare) {
@@ -29,7 +30,8 @@ object JvmRepository {
                     NioFileStore(workTree),
                     null,
                     initialBranch,
-                    reinitialize
+                    reinitialize,
+                    limits
                 )
             )
         }
@@ -45,7 +47,8 @@ object JvmRepository {
                 NioFileStore(gitDirPath),
                 NioFileStore(workTree),
                 initialBranch,
-                reinitialize
+                reinitialize,
+                limits
             )
         )
     }
@@ -54,17 +57,17 @@ object JvmRepository {
      * Opens a repository whose working tree is [workTreeDir]. The directory must
      * directly contain a `.git` directory or file, or be a bare Git directory.
      */
-    fun open(workTreeDir: Path): Repository {
+    fun open(workTreeDir: Path, limits: RepositoryLimits? = null): Repository {
         val workTree = workTreeDir.toAbsolutePath().normalize()
         val dotGit = workTree.resolve(".git")
         when {
             Files.isDirectory(dotGit) -> {
-                return openWithGitDir(dotGit, workTree)
+                return openWithGitDir(dotGit, workTree, limits)
             }
             Files.isRegularFile(dotGit) -> {
-                return openWithGitDir(readGitDirFile(workTree), workTree)
+                return openWithGitDir(readGitDirFile(workTree), workTree, limits)
             }
-            isGitDir(workTree) -> return openGitDir(workTree)
+            isGitDir(workTree) -> return openGitDir(workTree, limits)
             else -> throw RepositoryNotFoundException(workTree.toString())
         }
     }
@@ -73,13 +76,13 @@ object JvmRepository {
      * Opens the Git directory at [gitDirPath]. For non-bare repositories whose
      * directory is named `.git`, the parent is used as the working tree.
      */
-    fun openGitDir(gitDirPath: Path): Repository {
+    fun openGitDir(gitDirPath: Path, limits: RepositoryLimits? = null): Repository {
         val gitDir = gitDirPath.toAbsolutePath().normalize()
         if (!isGitDir(gitDir)) throw RepositoryNotFoundException(gitDir.toString())
 
         val config = GitConfig.load(NioFileStore(gitDir), "config", missingOk = true)
         val bare = config.getBoolean("core", null, "bare") ?: true
-        if (bare) return openWithGitDir(gitDir, null)
+        if (bare) return openWithGitDir(gitDir, null, limits)
 
         val workTree = if (gitDir.fileName?.toString() == ".git") {
             gitDir.parent
@@ -88,7 +91,7 @@ object JvmRepository {
             // working tree; use the parent as the conventional fallback.
             gitDir.parent
         }
-        return openWithGitDir(gitDir, workTree)
+        return openWithGitDir(gitDir, workTree, limits)
     }
 
     /**
@@ -98,7 +101,7 @@ object JvmRepository {
      * @throws RepositoryNotFoundException when the filesystem root is reached
      * without finding a repository.
      */
-    fun discover(start: Path): Repository {
+    fun discover(start: Path, limits: RepositoryLimits? = null): Repository {
         if (!Files.exists(start)) throw RepositoryNotFoundException(start.toString())
         var candidate: Path? = if (Files.isDirectory(start)) {
             start.toAbsolutePath().normalize()
@@ -110,17 +113,17 @@ object JvmRepository {
             val directory = candidate
             val dotGit = directory.resolve(".git")
             if (Files.isDirectory(dotGit)) {
-                if (isGitDir(dotGit)) return openWithGitDir(dotGit, directory)
+                if (isGitDir(dotGit)) return openWithGitDir(dotGit, directory, limits)
             } else if (Files.isRegularFile(dotGit)) {
                 val gitDir = readGitDirFile(directory)
-                if (isGitDir(gitDir)) return openWithGitDir(gitDir, directory)
+                if (isGitDir(gitDir)) return openWithGitDir(gitDir, directory, limits)
             }
 
             if (Files.isDirectory(directory) && isGitDir(directory)) {
                 return if (directory.fileName?.toString() == ".git" && directory.parent != null) {
-                    openWithGitDir(directory, directory.parent)
+                    openWithGitDir(directory, directory.parent, limits)
                 } else {
-                    openWithGitDir(directory, null)
+                    openWithGitDir(directory, null, limits)
                 }
             }
             candidate = directory.parent
@@ -128,11 +131,15 @@ object JvmRepository {
         throw RepositoryNotFoundException(start.toAbsolutePath().normalize().toString())
     }
 
-    private fun openWithGitDir(gitDir: Path, workTree: Path?): Repository {
+    private fun openWithGitDir(
+        gitDir: Path,
+        workTree: Path?,
+        limits: RepositoryLimits? = null
+    ): Repository {
         val gitStore = NioFileStore(gitDir)
         if (!Repository.isGitDir(gitStore)) throw RepositoryNotFoundException(gitDir.toString())
         val workStore = workTree?.let { NioFileStore(it) }
-        return withHostFileReader(Repository.open(gitStore, workStore))
+        return withHostFileReader(Repository.open(gitStore, workStore, limits))
     }
 
     /**

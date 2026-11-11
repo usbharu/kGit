@@ -82,8 +82,11 @@ import org.kgit.core.worktree.WorktreeConflictException
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
+import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.StandardCopyOption
+import java.util.Comparator
 
 /** Version reported by `kgit --version`. */
 const val KGIT_VERSION: String = "0.1.0"
@@ -2997,13 +3000,14 @@ object Cli {
     ): Int {
         var aggressive = false
         var quiet = false
+        var pruneNow = false
         var afterTerminator = false
         for (argument in args) {
             if (afterTerminator) throw CliFailure("too many arguments")
             when {
                 argument == "--" -> afterTerminator = true
                 argument == "--aggressive" -> aggressive = true
-                argument == "--prune=now" -> Unit
+                argument == "--prune=now" -> pruneNow = true
                 argument == "--prune" -> throw CliFailure(
                     "option --prune requires a value (only --prune=now is supported)"
                 )
@@ -3021,7 +3025,7 @@ object Cli {
         }
 
         val repository = openRepository(workDir, gitDirOption)
-        val result = GcService(repository).gc(aggressive)
+        val result = GcService(repository).gc(aggressive, pruneNow)
         if (!quiet) {
             if (result.packedObjects == 0) {
                 out.line("Nothing to pack.")
@@ -3031,6 +3035,9 @@ object Cli {
                         "(${result.packSize} bytes)."
                 )
                 out.line("Removed ${result.removedLoose} loose objects.")
+            }
+            if (pruneNow && result.removedUnreachable > 0) {
+                out.line("Removed ${result.removedUnreachable} unreachable loose objects.")
             }
         }
         return 0
@@ -3081,12 +3088,11 @@ object Cli {
     ): Int {
         var verbose = false
         var summaryOnly = false
-        var indexArgument: String? = null
+        val indexArguments = mutableListOf<String>()
         var afterTerminator = false
         for (argument in args) {
             if (afterTerminator) {
-                if (indexArgument != null) throw CliFailure("too many arguments")
-                indexArgument = argument
+                indexArguments.add(argument)
                 continue
             }
             when {
@@ -3094,7 +3100,7 @@ object Cli {
                 argument == "-v" || argument == "--verbose" -> verbose = true
                 argument == "-s" || argument == "--stat-only" -> summaryOnly = true
                 argument == "-h" || argument == "--help" -> throw CliFailure(
-                    "usage: kgit verify-pack [-v] [-s] <idx>"
+                    "usage: kgit verify-pack [-v] [-s] <idx>..."
                 )
                 argument.startsWith("-") && argument.length > 1 -> {
                     for (flag in argument.substring(1)) {
@@ -3105,53 +3111,62 @@ object Cli {
                         }
                     }
                 }
-                else -> {
-                    if (indexArgument != null) throw CliFailure("too many arguments")
-                    indexArgument = argument
+                else -> indexArguments.add(argument)
+            }
+        }
+        if (indexArguments.isEmpty()) {
+            throw CliFailure("usage: kgit verify-pack [-v] [-s] <idx>...")
+        }
+
+        var failed = false
+        for (requested in indexArguments) {
+            var path = resolvePath(workDir, requested)
+            if (path.fileName?.toString()?.endsWith(".pack") == true) {
+                val name = path.fileName.toString()
+                path = path.resolveSibling(name.removeSuffix(".pack") + ".idx")
+            }
+            if (!Files.isRegularFile(path)) {
+                err.line("error: '$requested' is not a pack index file")
+                failed = true
+                continue
+            }
+            val parent = path.parent ?: workDir
+            val store = try {
+                NioFileStore(parent)
+            } catch (exception: IOException) {
+                err.line("error: cannot open '$parent': ${exception.message}")
+                failed = true
+                continue
+            }
+            val fileName = path.fileName?.toString()
+            if (fileName == null) {
+                err.line("error: invalid pack index path: $requested")
+                failed = true
+                continue
+            }
+            try {
+                val result = VerifyPackService(store).verify(fileName)
+                when {
+                    summaryOnly -> out.text(
+                        VerifyPackService.render(result, verbose = false, summaryOnly = true)
+                    )
+                    verbose -> out.text(
+                        VerifyPackService.render(result, verbose = true, summaryOnly = false)
+                    )
+                    else -> Unit
                 }
+            } catch (exception: CorruptPackException) {
+                err.line("error: ${exception.message}")
+                failed = true
+            } catch (exception: UnsupportedPackException) {
+                err.line("error: ${exception.message}")
+                failed = true
+            } catch (exception: NoSuchFileException) {
+                err.line("error: ${exception.message}")
+                failed = true
             }
         }
-        val requested = indexArgument
-            ?: throw CliFailure("usage: kgit verify-pack [-v] [-s] <idx>")
-        var path = resolvePath(workDir, requested)
-        if (path.fileName?.toString()?.endsWith(".pack") == true) {
-            val name = path.fileName.toString()
-            path = path.resolveSibling(name.removeSuffix(".pack") + ".idx")
-        }
-        if (!Files.isRegularFile(path)) {
-            err.line("error: '$requested' is not a pack index file")
-            return 1
-        }
-        val parent = path.parent ?: workDir
-        val store = try {
-            NioFileStore(parent)
-        } catch (exception: IOException) {
-            throw CliFailure("cannot open '${parent}': ${exception.message}")
-        }
-        val fileName = path.fileName?.toString()
-            ?: throw CliFailure("invalid pack index path: $requested")
-        return try {
-            val result = VerifyPackService(store).verify(fileName)
-            when {
-                summaryOnly -> out.text(
-                    VerifyPackService.render(result, verbose = false, summaryOnly = true)
-                )
-                verbose -> out.text(
-                    VerifyPackService.render(result, verbose = true, summaryOnly = false)
-                )
-                else -> Unit
-            }
-            0
-        } catch (exception: CorruptPackException) {
-            err.line("error: ${exception.message}")
-            1
-        } catch (exception: UnsupportedPackException) {
-            err.line("error: ${exception.message}")
-            1
-        } catch (exception: NoSuchFileException) {
-            err.line("error: ${exception.message}")
-            1
-        }
+        return if (failed) 1 else 0
     }
 
     private fun commandClone(
@@ -3201,7 +3216,8 @@ object Cli {
 
         val directory = positional.getOrNull(1) ?: defaultCloneDirectory(sourcePath)
         val target = resolvePath(workDir, directory)
-        if (Files.exists(target)) {
+        val destinationExisted = Files.exists(target)
+        if (destinationExisted) {
             if (!Files.isDirectory(target)) {
                 throw CliFailure(
                     "destination path '$directory' already exists and is not a directory"
@@ -3215,18 +3231,74 @@ object Cli {
             }
         }
 
+        val parent = target.parent ?: workDir
+        Files.createDirectories(parent)
         if (!quiet) err.line("Cloning into '$directory'...")
-        val workTreeStore = if (bare) null else NioFileStore(target)
-        val gitDirStore = if (bare) NioFileStore(target) else NioFileStore(target.resolve(".git"))
-        val result = CloneService.clone(
-            source = source,
-            targetGitDir = gitDirStore,
-            targetWorkTree = workTreeStore,
-            bare = bare,
-            sourceUrl = sourcePath.toString().replace('\\', '/')
-        )
-        attachHostFileReader(result.repository)
-        return 0
+
+        // Build a new destination beside the requested path and publish it with
+        // one rename. An existing empty directory is populated in place so its
+        // identity (permissions, mount point) is preserved; its contents are
+        // cleared on failure.
+        val staging = if (destinationExisted) {
+            target
+        } else {
+            Files.createTempDirectory(
+                parent,
+                ".${target.fileName ?: "repository"}.kgit-clone-"
+            )
+        }
+        var published = destinationExisted
+        try {
+            val workTreeStore = if (bare) null else NioFileStore(staging)
+            val gitDirStore = if (bare) {
+                NioFileStore(staging)
+            } else {
+                NioFileStore(staging.resolve(".git"))
+            }
+            val result = CloneService.clone(
+                source = source,
+                targetGitDir = gitDirStore,
+                targetWorkTree = workTreeStore,
+                bare = bare,
+                sourceUrl = sourcePath.toString().replace('\\', '/')
+            )
+            if (!destinationExisted) {
+                try {
+                    Files.move(staging, target, StandardCopyOption.ATOMIC_MOVE)
+                } catch (_: AtomicMoveNotSupportedException) {
+                    Files.move(staging, target)
+                }
+                published = true
+            }
+            val finalRepository = if (published && !destinationExisted) {
+                JvmRepository.open(target)
+            } else {
+                result.repository
+            }
+            attachHostFileReader(finalRepository)
+            return 0
+        } catch (failure: Throwable) {
+            if (destinationExisted) {
+                clearDirectory(target)
+            } else {
+                deleteRecursively(if (published) target else staging)
+            }
+            throw failure
+        }
+    }
+
+    private fun clearDirectory(directory: Path) {
+        if (!Files.isDirectory(directory)) return
+        Files.list(directory).use { stream ->
+            stream.forEach { child -> deleteRecursively(child) }
+        }
+    }
+
+    private fun deleteRecursively(path: Path) {
+        if (!Files.exists(path)) return
+        Files.walk(path).use { stream ->
+            stream.sorted(Comparator.reverseOrder()).forEach { Files.deleteIfExists(it) }
+        }
     }
 
     private fun defaultCloneDirectory(source: Path): String {

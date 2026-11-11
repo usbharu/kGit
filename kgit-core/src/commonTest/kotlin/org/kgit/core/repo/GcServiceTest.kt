@@ -2,11 +2,17 @@ package org.kgit.core.repo
 
 import org.kgit.core.ObjectId
 import org.kgit.core.ObjectType
+import org.kgit.core.objects.PersonIdent
 import org.kgit.core.objects.Tag
+import org.kgit.core.pack.PackWriter
+import org.kgit.core.repo.CommitBuilder
+import org.kgit.core.repo.Repository
+import org.kgit.core.repo.RepositoryLimits
 import org.kgit.core.worktree.TestFile
 import org.kgit.core.worktree.WorktreeFixture
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
@@ -122,6 +128,123 @@ class GcServiceTest {
         assertTrue(fixture.repository.objectDatabase.has(blob))
         assertEquals(blob, fixture.repository.indexFile.read().entries.single().objectId)
         assertEquals(null, fixture.repository.headCommitId())
+    }
+
+    @Test
+    fun pruneNowRemovesUnreachableLooseObjectsButKeepsOldPacks() {
+        val fixture = WorktreeFixture()
+        val tree = fixture.tree(listOf(TestFile.text("a.txt", "a\n")))
+        val commit = fixture.commit(tree)
+        fixture.setMain(commit)
+
+        val unreachableLoose = fixture.objects.insert(
+            ObjectType.BLOB,
+            "unreachable loose\n".encodeToByteArray()
+        )
+        val unreachablePacked = fixture.objects.insert(
+            ObjectType.BLOB,
+            "unreachable packed\n".encodeToByteArray()
+        )
+        val oldPack = PackWriter(fixture.objects, fixture.gitStore).write(
+            listOf(unreachablePacked)
+        )
+        fixture.gitStore.delete(ObjectStorageScan.loosePath(unreachablePacked))
+
+        val retained = GcService(fixture.repository).gc()
+        assertTrue(fixture.gitStore.isFile(ObjectStorageScan.loosePath(unreachableLoose)))
+        assertEquals(0, retained.removedUnreachable)
+
+        val pruned = GcService(fixture.repository).gc(pruneNow = true)
+        assertEquals(1, pruned.removedUnreachable)
+        assertFalse(fixture.gitStore.isFile(ObjectStorageScan.loosePath(unreachableLoose)))
+        assertTrue(fixture.gitStore.isFile(oldPack.packPath))
+        assertTrue(fixture.gitStore.isFile(oldPack.indexPath))
+        assertEquals(unreachablePacked, fixture.objects.readRaw(unreachablePacked).id)
+        assertEquals(commit, fixture.objects.readRaw(commit).id)
+    }
+
+    @Test
+    fun retainsAnObjectReachableOnlyFromAReflogOldId() {
+        val fixture = WorktreeFixture()
+        val oldTree = fixture.tree(listOf(TestFile.text("old.txt", "old\n")))
+        val oldCommit = fixture.commit(oldTree, message = "old")
+        val newTree = fixture.tree(listOf(TestFile.text("new.txt", "new\n")))
+        val newCommit = fixture.commit(newTree, message = "new")
+        fixture.setMain(newCommit)
+        fixture.repository.writeReflog(
+            "refs/heads/main",
+            oldCommit,
+            newCommit,
+            fixture.ident,
+            "reset: moving to new"
+        )
+
+        val reachable = Reachability(fixture.repository).collectAll()
+        assertTrue(oldCommit in reachable)
+        val result = GcService(fixture.repository).gc()
+        assertTrue(result.packedObjects > 0)
+        assertEquals(oldCommit, fixture.objects.readRaw(oldCommit).id)
+        assertTrue(fixture.objects.has(oldCommit))
+    }
+
+    @Test
+    fun failsWithAnActionableErrorWhenTheConfiguredPackLimitIsTooSmall() {
+        val gitStore = org.kgit.core.fs.MemoryFileStore()
+        val workTree = org.kgit.core.fs.MemoryFileStore()
+        val repository = Repository.init(
+            gitStore,
+            workTree,
+            limits = RepositoryLimits(maxPackSizeBytes = 200)
+        )
+        val objects = repository.objectDatabase
+        val blob = objects.insert(ObjectType.BLOB, ByteArray(2_000) { (it % 251).toByte() })
+        val tree = objects.insert(
+            org.kgit.core.objects.Tree(
+                listOf(
+                    org.kgit.core.objects.TreeEntry(
+                        org.kgit.core.objects.FileMode.REGULAR_FILE,
+                        "large.bin".encodeToByteArray(),
+                        blob
+                    )
+                )
+            )
+        )
+        val ident = PersonIdent("Alice", "alice@example.com", 1_700_000_000, 540)
+        val commit = CommitBuilder(objects).createCommit(
+            tree = tree,
+            parents = emptyList(),
+            author = ident,
+            committer = ident,
+            messageBytes = "large\n".encodeToByteArray()
+        )
+        repository.refDatabase.update("refs/heads/main", commit, ObjectId.ZERO)
+
+        val failure = assertFailsWith<IllegalStateException> {
+            GcService(repository).gc()
+        }
+        assertTrue("kgit.maxPackSizeBytes" in (failure.message ?: ""), failure.message)
+        assertFalse(
+            gitStore.isDirectory("objects/pack") &&
+                gitStore.list("objects/pack").any { it.name.endsWith(".pack") }
+        )
+    }
+
+    @Test
+    fun pruneNowRemovesUnreachableObjectsEvenWhenNothingIsReachable() {
+        val fixture = WorktreeFixture()
+        val unreachable = fixture.objects.insert(
+            ObjectType.BLOB,
+            "orphan\n".encodeToByteArray()
+        )
+        assertTrue(fixture.gitStore.isFile(ObjectStorageScan.loosePath(unreachable)))
+
+        val result = GcService(fixture.repository).gc(pruneNow = true)
+
+        assertEquals(0, result.reachableObjects)
+        assertEquals(0, result.packedObjects)
+        assertEquals(1, result.removedUnreachable)
+        assertEquals(0, result.looseAfter)
+        assertFalse(fixture.gitStore.isFile(ObjectStorageScan.loosePath(unreachable)))
     }
 
     @Test

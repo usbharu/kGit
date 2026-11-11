@@ -95,11 +95,34 @@ class CliStage4BInteropTest {
             assertEquals(0, gitRun(repo, "fsck", "--strict", "--no-dangling").exitCode)
             assertTrue(gitOk(repo, "cat-file", "-p", stagedId).contains("staged"))
 
-            // Repeated gc is safe and leaves the staged index untouched.
+            // Repeated gc is safe and leaves the staged index untouched. The
+            // first run without --prune=now retains the unreachable loose
+            // object; the second one removes it.
             kgOk(repo, "gc", "--prune=now")
             assertEquals(stagedList, gitOk(repo, "ls-files", "-s"))
-            assertTrue(Files.isRegularFile(unreachablePath))
+            assertFalse(Files.exists(unreachablePath))
             assertEquals(0, gitRun(repo, "gc", "--prune=now").exitCode)
+            assertEquals(0, gitRun(repo, "fsck", "--strict", "--no-dangling").exitCode)
+        }
+    }
+
+    @Test
+    fun gcHonorsTheConfiguredPackLimitAndFailsWithAnActionableError() {
+        requireGit()
+        withTempDir { root ->
+            val repo = root.resolve("repo")
+            initGitRepository(repo)
+            val bytes = ByteArray(8_000)
+            java.util.Random(42).nextBytes(bytes)
+            Files.write(repo.resolve("large.bin"), bytes)
+            gitOk(repo, "add", "-A")
+            gitOk(repo, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "large")
+            gitOk(repo, "config", "kgit.maxPackSizeBytes", "512")
+
+            val failure = kg(repo, "gc")
+            assertEquals(128, failure.exitCode)
+            assertTrue("kgit.maxPackSizeBytes" in failure.stderr, failure.stderr)
+            assertTrue(packIndexes(repo).isEmpty())
             assertEquals(0, gitRun(repo, "fsck", "--strict", "--no-dangling").exitCode)
         }
     }
@@ -192,6 +215,36 @@ class CliStage4BInteropTest {
     }
 
     @Test
+    fun verifyPackProcessesEveryIndexArgumentAndFailsIfAnyFails() {
+        requireGit()
+        withTempDir { root ->
+            fun packedRepository(name: String): Path {
+                val repo = root.resolve(name)
+                initGitRepository(repo)
+                Files.writeString(repo.resolve("file.txt"), "$name\n")
+                gitOk(repo, "add", "-A")
+                gitOk(repo, "-c", "commit.gpgsign=false", "commit", "-q", "-m", name)
+                gitOk(repo, "gc", "--aggressive", "--prune=now")
+                return packIndexes(repo).single()
+            }
+
+            val first = packedRepository("first")
+            val second = packedRepository("second")
+
+            val summary = kgOk(root, "verify-pack", "-s", first.toString(), second.toString())
+            val summaries = summary.stdoutText().lineSequence()
+                .count { it.startsWith("non delta: ") }
+            assertEquals(2, summaries, summary.stdoutText())
+
+            val missing = root.resolve("missing.idx")
+            val partial = kg(root, "verify-pack", "-s", first.toString(), missing.toString())
+            assertEquals(1, partial.exitCode)
+            assertTrue(partial.stdoutText().contains("non delta: "))
+            assertTrue("error:" in partial.stderr, partial.stderr)
+        }
+    }
+
+    @Test
     fun cloneCopiesHistoryRefsTagsAndProducingACleanGitRepository() {
         requireGit()
         withTempDir { root ->
@@ -262,6 +315,107 @@ class CliStage4BInteropTest {
             assertEquals("after clone\n", gitOk(clone, "log", "-1", "--format=%s"))
             assertEquals("", gitOk(clone, "status", "--porcelain"))
             assertEquals(0, gitRun(clone, "fsck", "--strict", "--no-dangling").exitCode)
+        }
+    }
+
+    @Test
+    fun cloneRefLayoutMatchesRealGitForBranchesTagsRemotesAndDetachedHead() {
+        requireGit()
+        withTempDir { root ->
+            val source = root.resolve("source")
+            initGitRepository(source)
+            commitFile(source, contents = "main\n")
+            gitOk(source, "checkout", "-q", "-b", "side")
+            commitFile(source, fileName = "side.txt", contents = "side\n", message = "side")
+            val sideId = gitOk(source, "rev-parse", "HEAD").trim()
+            gitOk(source, "checkout", "-q", "main")
+            val mainId = gitOk(source, "rev-parse", "HEAD").trim()
+            gitOk(source, "tag", "-a", "v1", "-m", "release")
+            gitOk(source, "tag", "light")
+            gitOk(source, "update-ref", "refs/remotes/origin/ghost", sideId)
+            gitOk(source, "update-ref", "refs/custom/thing", mainId)
+            gitOk(source, "checkout", "-q", "--detach", sideId)
+
+            val gitClone = root.resolve("git-clone")
+            val kgClone = root.resolve("kg-clone")
+            gitOk(root, "clone", "-q", "source", "git-clone")
+            kgOk(root, "clone", "-q", "source", "kg-clone")
+
+            val refFormat = "--format=%(refname) %(objectname)"
+            assertEquals(
+                gitOk(gitClone, "for-each-ref", refFormat),
+                gitOk(kgClone, "for-each-ref", refFormat)
+            )
+            assertEquals(
+                gitOk(gitClone, "branch", "-a"),
+                gitOk(kgClone, "branch", "-a")
+            )
+            assertEquals(
+                Files.readString(gitClone.resolve(".git/HEAD")),
+                Files.readString(kgClone.resolve(".git/HEAD"))
+            )
+            assertEquals(
+                gitOk(gitClone, "tag", "--list", "--format=%(refname:short) %(objectname)"),
+                gitOk(kgClone, "tag", "--list", "--format=%(refname:short) %(objectname)")
+            )
+            assertEquals(0, gitRun(kgClone, "fsck", "--strict", "--no-dangling").exitCode)
+            assertEquals("", gitOk(kgClone, "status", "--porcelain"))
+            assertNotEquals(
+                0,
+                gitRun(kgClone, "rev-parse", "--verify", "refs/remotes/origin/ghost").exitCode
+            )
+            assertNotEquals(
+                0,
+                gitRun(kgClone, "rev-parse", "--verify", "refs/custom/thing").exitCode
+            )
+
+            val gitBare = root.resolve("git-bare.git")
+            val kgBare = root.resolve("kg-bare.git")
+            gitOk(root, "clone", "-q", "--bare", "source", "git-bare.git")
+            kgOk(root, "clone", "-q", "--bare", "source", "kg-bare.git")
+            assertEquals(
+                gitOk(gitBare, "for-each-ref", refFormat),
+                gitOk(kgBare, "for-each-ref", refFormat)
+            )
+            assertEquals(
+                Files.readString(gitBare.resolve("HEAD")),
+                Files.readString(kgBare.resolve("HEAD"))
+            )
+            assertFalse(Files.exists(kgBare.resolve("index")))
+            assertEquals(0, gitRun(kgBare, "fsck", "--strict", "--no-dangling").exitCode)
+        }
+    }
+
+    @Test
+    fun cloneFailureLeavesANewDestinationAbsentAndAnEmptyDestinationEmpty() {
+        requireGit()
+        withTempDir { root ->
+            val source = root.resolve("source")
+            initGitRepository(source)
+            commitFile(source, contents = "one\n")
+            // Remove the HEAD commit object so reachability fails after the
+            // target has been initialized.
+            val head = gitOk(source, "rev-parse", "HEAD").trim()
+            Files.delete(
+                source.resolve(".git/objects/${head.substring(0, 2)}/${head.substring(2)}")
+            )
+
+            val target = root.resolve("new-destination")
+            val failure = kg(root, "clone", "source", "new-destination")
+            assertEquals(128, failure.exitCode)
+            assertFalse(Files.exists(target))
+            val leftovers = Files.list(root).use { stream ->
+                stream.filter { it.fileName.toString().contains("kgit-clone-") }.toList()
+            }
+            assertTrue(leftovers.isEmpty(), leftovers.toString())
+
+            val emptyDestination = root.resolve("existing-empty")
+            Files.createDirectories(emptyDestination)
+            val intoEmpty = kg(root, "clone", "source", "existing-empty")
+            assertEquals(128, intoEmpty.exitCode)
+            assertTrue(Files.isDirectory(emptyDestination))
+            val entries = Files.list(emptyDestination).use { it.toList() }
+            assertTrue(entries.isEmpty(), entries.toString())
         }
     }
 

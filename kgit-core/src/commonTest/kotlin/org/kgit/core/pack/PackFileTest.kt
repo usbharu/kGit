@@ -203,6 +203,47 @@ class PackFileTest {
     }
 
     @Test
+    fun rejectsIndexedDataBeforeTheFirstObjectAndEmptyPacksWithExtraData() {
+        val fixture = PackBuilder().apply {
+            addBase(ObjectType.BLOB, "payload\n".encodeToByteArray())
+        }.build()
+        val junk = ByteArray(7) { 0x5A }
+        val header = fixture.pack.copyOfRange(0, 12)
+        val entries = fixture.pack.copyOfRange(12, fixture.pack.size - 20)
+        val body = header + junk + entries
+        val checksum = Sha1.digest(body)
+        val adjustedEntries = fixture.entries.map { it.copy(offset = it.offset + junk.size) }
+        val pack = body + checksum
+        val index = PackTestData.buildIndexV2(adjustedEntries, checksum)
+
+        val store = MemoryFileStore()
+        store.write("objects/pack/pack-junk.pack", pack)
+        store.write("objects/pack/pack-junk.idx", index)
+        val failure = assertFailsWith<CorruptPackException> {
+            PackFile.open(store, "objects/pack/pack-junk.idx", maxSize)
+        }
+        assertTrue("first object offset" in (failure.message ?: ""), failure.message)
+
+        // An empty pack must be exactly header plus trailer; checksum-valid
+        // padding between them is still rejected.
+        val emptyBody = "PACK".encodeToByteArray() +
+            byteArrayOf(0, 0, 0, 2) +
+            byteArrayOf(0, 0, 0, 0) +
+            junk
+        val emptyChecksum = Sha1.digest(emptyBody)
+        val emptyStore = MemoryFileStore()
+        emptyStore.write("objects/pack/pack-empty.pack", emptyBody + emptyChecksum)
+        emptyStore.write(
+            "objects/pack/pack-empty.idx",
+            PackTestData.buildIndexV2(emptyList(), emptyChecksum)
+        )
+        val emptyFailure = assertFailsWith<CorruptPackException> {
+            PackFile.open(emptyStore, "objects/pack/pack-empty.idx", maxSize)
+        }
+        assertTrue("empty pack" in (emptyFailure.message ?: ""), emptyFailure.message)
+    }
+
+    @Test
     fun enforcesTheObjectSizeLimitForPackedObjects() {
         val payload = ByteArray(100) { it.toByte() }
         val fixture = PackBuilder().apply {

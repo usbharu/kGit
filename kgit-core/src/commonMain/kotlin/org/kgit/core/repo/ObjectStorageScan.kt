@@ -44,7 +44,10 @@ internal object ObjectStorageScan {
     private const val PACK_DIRECTORY = "objects/pack"
     private const val HEX = "0123456789abcdefABCDEF"
 
-    fun scan(store: FileStore): ObjectStorageSnapshot {
+    fun scan(
+        store: FileStore,
+        maxIndexSizeBytes: Long = PackFile.DEFAULT_MAX_INDEX_SIZE_BYTES
+    ): ObjectStorageSnapshot {
         val loose = ArrayList<LooseObjectFile>()
         val garbage = ArrayList<GarbageObjectFile>()
 
@@ -66,7 +69,7 @@ internal object ObjectStorageScan {
             }
         }
 
-        val packs = scanPacks(store, garbage).sortedBy { it.indexPath }
+        val packs = scanPacks(store, garbage, maxIndexSizeBytes).sortedBy { it.indexPath }
         loose.sortWith(compareBy<LooseObjectFile> { it.id.name() }.thenBy { it.path })
         garbage.sortBy { it.path }
         return ObjectStorageSnapshot(loose, packs, garbage)
@@ -80,7 +83,8 @@ internal object ObjectStorageScan {
 
     private fun scanPacks(
         store: FileStore,
-        garbage: MutableList<GarbageObjectFile>
+        garbage: MutableList<GarbageObjectFile>,
+        maxIndexSizeBytes: Long
     ): List<PackFilePair> {
         if (!store.isDirectory(PACK_DIRECTORY)) return emptyList()
         val entries = store.list(PACK_DIRECTORY)
@@ -107,7 +111,7 @@ internal object ObjectStorageScan {
             if (parsed.extension != "idx") continue
             val indexPath = "$PACK_DIRECTORY/$name"
             val index = PackIndex.parse(
-                store.readLimited(indexPath, PackFile.DEFAULT_MAX_INDEX_SIZE_BYTES)
+                store.readLimited(indexPath, maxIndexSizeBytes)
             )
             pairs.add(
                 PackFilePair(

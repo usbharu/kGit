@@ -2,6 +2,7 @@ package org.kgit.core.pack
 
 import org.kgit.core.ObjectId
 import org.kgit.core.ObjectType
+import org.kgit.core.errors.CorruptPackException
 import org.kgit.core.errors.NoSuchObjectException
 import org.kgit.core.fs.MemoryFileStore
 import org.kgit.core.storage.RawObject
@@ -130,6 +131,87 @@ class PackRegistryTest {
         store.mkdirs("objects/pack")
         assertEquals(0, registry.packCount())
         assertTrue(registry.packPaths().isEmpty())
+    }
+
+    @Test
+    fun detectsCrossPackDeltaCycles() {
+        val store = MemoryFileStore()
+        val payloadA = "object a\n".encodeToByteArray()
+        val payloadB = "object b\n".encodeToByteArray()
+        val idA = PackTestData.objectId(ObjectType.BLOB, payloadA)
+        val idB = PackTestData.objectId(ObjectType.BLOB, payloadB)
+        PackBuilder().apply {
+            addRefDeltaById(idB, ObjectType.BLOB, payloadB.size, payloadA)
+        }.build().writeTo(store, "pack-a")
+        PackBuilder().apply {
+            addRefDeltaById(idA, ObjectType.BLOB, payloadA.size, payloadB)
+        }.build().writeTo(store, "pack-b")
+
+        val registry = PackRegistry(store)
+        val failure = assertFailsWith<CorruptPackException> {
+            registry.readRaw(idA) { null }
+        }
+        assertTrue("cycle" in (failure.message ?: ""), failure.message)
+    }
+
+    @Test
+    fun enforcesTheDeltaDepthLimitAcrossPacks() {
+        val store = MemoryFileStore()
+        val deepest = writeDeltaChain(store, links = 52)
+
+        val registry = PackRegistry(store)
+        val failure = assertFailsWith<CorruptPackException> {
+            registry.readRaw(deepest) { null }
+        }
+        assertTrue("depth limit" in (failure.message ?: ""), failure.message)
+    }
+
+    @Test
+    fun enforcesTheCumulativeInflationBudgetAcrossPacks() {
+        val store = MemoryFileStore()
+        val deepest = writeDeltaChain(store, links = 4, baseSize = 64)
+        val registry = PackRegistry(
+            store,
+            maxDeltaDepth = 50,
+            maxCumulativeDeltaBytes = 100
+        )
+        val failure = assertFailsWith<CorruptPackException> {
+            registry.readRaw(deepest) { null }
+        }
+        assertTrue("cumulative limit" in (failure.message ?: ""), failure.message)
+    }
+
+    @Test
+    fun enforcesTheConfiguredIndexSizeLimit() {
+        val store = MemoryFileStore()
+        packWithBlob("index limit\n".encodeToByteArray()).writeTo(store)
+        val registry = PackRegistry(store, maxIndexSizeBytes = 64)
+        val failure = assertFailsWith<CorruptPackException> {
+            registry.packCount()
+        }
+        assertTrue("cannot read pack index" in (failure.message ?: ""), failure.message)
+    }
+
+    private fun writeDeltaChain(
+        store: MemoryFileStore,
+        links: Int,
+        baseSize: Int = 8
+    ): ObjectId {
+        var payload = ByteArray(baseSize) { 'a'.code.toByte() }
+        var id = PackTestData.objectId(ObjectType.BLOB, payload)
+        PackBuilder().apply { addBase(ObjectType.BLOB, payload) }
+            .build()
+            .writeTo(store, "pack-${0.toString().padStart(3, '0')}")
+        for (link in 1..links) {
+            val next = payload + byteArrayOf(('a'.code + (link % 26)).toByte())
+            val nextId = PackTestData.objectId(ObjectType.BLOB, next)
+            PackBuilder().apply {
+                addRefDeltaById(id, ObjectType.BLOB, payload.size, next)
+            }.build().writeTo(store, "pack-${link.toString().padStart(3, '0')}")
+            payload = next
+            id = nextId
+        }
+        return id
     }
 
     private fun packWithBlob(payload: ByteArray): PackFixture =

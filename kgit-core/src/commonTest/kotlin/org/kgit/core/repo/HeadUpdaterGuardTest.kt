@@ -28,6 +28,8 @@ class HeadUpdaterGuardTest {
         }
         override fun readLimited(path: String, maxBytes: Long) =
             delegate.readLimited(path, maxBytes)
+        override fun readRange(path: String, offset: Long, length: Int) =
+            delegate.readRange(path, offset, length)
         override fun write(path: String, data: ByteArray, executable: Boolean) =
             delegate.write(path, data, executable)
         override fun createNew(path: String, data: ByteArray, executable: Boolean): Boolean =

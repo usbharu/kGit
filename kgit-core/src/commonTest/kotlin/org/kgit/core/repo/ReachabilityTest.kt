@@ -90,6 +90,28 @@ class ReachabilityTest {
     }
 
     @Test
+    fun treatsBothOldAndNewReflogIdsAsRoots() {
+        val fixture = WorktreeFixture()
+        val oldTree = fixture.tree(listOf(TestFile.text("old.txt", "old\n")))
+        val oldCommit = fixture.commit(oldTree, message = "old")
+        val newTree = fixture.tree(listOf(TestFile.text("new.txt", "new\n")))
+        val newCommit = fixture.commit(newTree, message = "new")
+        fixture.setMain(newCommit)
+        fixture.repository.writeReflog(
+            "refs/heads/main",
+            oldCommit,
+            newCommit,
+            fixture.ident,
+            "reset: moving to new"
+        )
+
+        val reachable = Reachability(fixture.repository).collectAll()
+        assertTrue(oldCommit in reachable)
+        assertTrue(newCommit in reachable)
+        assertEquals(oldCommit, fixture.objects.readRaw(oldCommit).id)
+    }
+
+    @Test
     fun followsParentCommitsAndAnnotatedTagTargets() {
         val fixture = WorktreeFixture()
         val tree = fixture.tree(listOf(TestFile.text("a.txt", "a\n")))

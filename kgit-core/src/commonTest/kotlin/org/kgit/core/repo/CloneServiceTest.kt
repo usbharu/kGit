@@ -2,6 +2,8 @@ package org.kgit.core.repo
 
 import org.kgit.core.ObjectId
 import org.kgit.core.ObjectType
+import org.kgit.core.errors.NoSuchObjectException
+import org.kgit.core.fs.FileStore
 import org.kgit.core.fs.MemoryFileStore
 import org.kgit.core.objects.Commit
 import org.kgit.core.objects.Tag
@@ -49,7 +51,7 @@ class CloneServiceTest {
         assertEquals(source.second, result.headCommitId)
         assertEquals("refs/heads/main", (target.refDatabase.head() as SymbolicRef).target)
         assertEquals(source.second, target.refDatabase.resolve("refs/heads/main"))
-        assertEquals(source.first, target.refDatabase.resolve("refs/heads/side"))
+        assertNull(target.refDatabase.resolve("refs/heads/side"))
         assertEquals(source.tag, target.refDatabase.resolve("refs/tags/v1"))
         assertEquals(source.second, target.refDatabase.resolve("refs/remotes/origin/main"))
         assertEquals(source.first, target.refDatabase.resolve("refs/remotes/origin/side"))
@@ -154,6 +156,11 @@ class CloneServiceTest {
         assertEquals(source.first, result.headCommitId)
         assertEquals("first\n", targetWork.read("file.txt").decodeToString())
         assertEquals(source.first, result.repository.refDatabase.resolve("refs/heads/side"))
+        assertNull(result.repository.refDatabase.resolve("refs/heads/main"))
+        assertEquals(
+            source.second,
+            result.repository.refDatabase.resolve("refs/remotes/origin/main")
+        )
     }
 
     @Test
@@ -265,6 +272,136 @@ class CloneServiceTest {
                 bare = false,
                 sourceUrl = "https://example.com/repo.git"
             )
+        }
+    }
+
+    @Test
+    fun mapsSourceHeadsToOriginAndDoesNotCopyRemoteOrCustomRefs() {
+        val source = repositoryWithHistory()
+        val remoteTree = source.fixture.tree(
+            listOf(TestFile.text("remote-only.txt", "remote only\n"))
+        )
+        val remoteOnly = source.fixture.commit(remoteTree, message = "remote only")
+        val remoteBlob = Tree.parse(source.fixture.objects.readRaw(remoteTree).data)
+            .entries.single().id
+        source.fixture.repository.refDatabase.update(
+            "refs/remotes/origin/ghost",
+            remoteOnly,
+            ObjectId.ZERO
+        )
+        source.fixture.repository.refDatabase.update(
+            "refs/custom/thing",
+            remoteOnly,
+            ObjectId.ZERO
+        )
+
+        val targetGit = MemoryFileStore()
+        val targetWork = MemoryFileStore()
+        val result = CloneService.clone(
+            source = source.fixture.repository,
+            targetGitDir = targetGit,
+            targetWorkTree = targetWork,
+            bare = false,
+            sourceUrl = "/source/repo"
+        )
+
+        assertEquals(
+            listOf("refs/heads/main"),
+            result.repository.refDatabase.list("refs/heads/").map { it.name }
+        )
+        assertEquals(
+            listOf(
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/main",
+                "refs/remotes/origin/side"
+            ),
+            result.repository.refDatabase.list("refs/remotes/").map { it.name }
+        )
+        assertEquals(
+            listOf("refs/tags/v1"),
+            result.repository.refDatabase.list("refs/tags/").map { it.name }
+        )
+        assertNull(result.repository.refDatabase.resolve("refs/custom/thing"))
+        assertFalse(result.repository.objectDatabase.has(remoteOnly))
+        assertFalse(result.repository.objectDatabase.has(remoteBlob))
+    }
+
+    @Test
+    fun removesEverythingItCreatedWhenAnObjectIsMissing() {
+        val source = repositoryWithHistory()
+        source.fixture.gitStore.delete(ObjectStorageScan.loosePath(source.tag))
+        val targetGit = MemoryFileStore()
+        val targetWork = MemoryFileStore()
+
+        assertFailsWith<NoSuchObjectException> {
+            CloneService.clone(
+                source = source.fixture.repository,
+                targetGitDir = targetGit,
+                targetWorkTree = targetWork,
+                bare = false,
+                sourceUrl = "/source/repo"
+            )
+        }
+        assertTrue(targetGit.list("").isEmpty())
+        assertTrue(targetWork.list("").isEmpty())
+    }
+
+    @Test
+    fun removesEverythingItCreatedWhenARefUpdateFails() {
+        val source = repositoryWithHistory()
+        val targetGit = FailingStore(MemoryFileStore()) { path ->
+            path.startsWith("refs/") && path.endsWith(".lock")
+        }
+        val targetWork = MemoryFileStore()
+
+        assertFailsWith<IllegalStateException> {
+            CloneService.clone(
+                source = source.fixture.repository,
+                targetGitDir = targetGit,
+                targetWorkTree = targetWork,
+                bare = false,
+                sourceUrl = "/source/repo"
+            )
+        }
+        assertTrue(targetGit.list("").isEmpty())
+        assertTrue(targetWork.list("").isEmpty())
+    }
+
+    @Test
+    fun removesEverythingItCreatedWhenCheckoutCannotWriteTheWorktree() {
+        val source = repositoryWithHistory()
+        val targetGit = MemoryFileStore()
+        val targetWork = FailingStore(MemoryFileStore()) { path ->
+            path == "file.txt" || path.endsWith("/file.txt")
+        }
+
+        assertFailsWith<RuntimeException> {
+            CloneService.clone(
+                source = source.fixture.repository,
+                targetGitDir = targetGit,
+                targetWorkTree = targetWork,
+                bare = false,
+                sourceUrl = "/source/repo"
+            )
+        }
+        assertTrue(targetGit.list("").isEmpty())
+        assertTrue(targetWork.list("").isEmpty())
+    }
+
+    private class FailingStore(
+        private val delegate: FileStore,
+        private val shouldFail: (String) -> Boolean
+    ) : FileStore by delegate {
+        override fun write(path: String, data: ByteArray, executable: Boolean) {
+            if (shouldFail(path)) throw IllegalStateException("injected write failure: $path")
+            delegate.write(path, data, executable)
+        }
+
+        override fun createNew(path: String, data: ByteArray, executable: Boolean): Boolean {
+            if (shouldFail(path)) {
+                throw IllegalStateException("injected create failure: $path")
+            }
+            return delegate.createNew(path, data, executable)
         }
     }
 

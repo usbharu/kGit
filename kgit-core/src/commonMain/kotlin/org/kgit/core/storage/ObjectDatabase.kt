@@ -9,6 +9,7 @@ import org.kgit.core.errors.NoSuchObjectException
 import org.kgit.core.fs.FileStore
 import org.kgit.core.objects.GitObject
 import org.kgit.core.objects.GitObjectCodec
+import org.kgit.core.pack.PackFile
 import org.kgit.core.pack.PackRegistry
 import org.kgit.core.util.Sha1
 import org.kgit.core.util.Zlib
@@ -27,16 +28,37 @@ import org.kgit.core.util.Zlib
 class ObjectDatabase(
     private val gitDir: FileStore,
     /** Largest object payload this database is willing to decompress. */
-    val maxObjectSizeBytes: Int = DEFAULT_MAX_OBJECT_SIZE_BYTES
+    val maxObjectSizeBytes: Int = DEFAULT_MAX_OBJECT_SIZE_BYTES,
+    /** Largest pack index file this database is willing to read. */
+    val maxIndexSizeBytes: Long = PackFile.DEFAULT_MAX_INDEX_SIZE_BYTES,
+    /** Maximum delta links, including bases in another pack. */
+    val maxDeltaDepth: Int = PackFile.DEFAULT_MAX_DELTA_DEPTH,
+    /** Cumulative inflated-byte budget for one cross-pack object resolution. */
+    val maxCumulativeDeltaBytes: Long = PackFile.DEFAULT_MAX_CUMULATIVE_DELTA_BYTES
 ) : ObjectReader, ObjectInserter {
     init {
         require(maxObjectSizeBytes > 0) {
             "maxObjectSizeBytes must be positive, was $maxObjectSizeBytes"
         }
+        require(maxIndexSizeBytes >= 0) {
+            "maxIndexSizeBytes must not be negative: $maxIndexSizeBytes"
+        }
+        require(maxDeltaDepth >= 0) {
+            "maxDeltaDepth must not be negative: $maxDeltaDepth"
+        }
+        require(maxCumulativeDeltaBytes >= 0) {
+            "maxCumulativeDeltaBytes must not be negative: $maxCumulativeDeltaBytes"
+        }
     }
 
     /** Reader for `.pack`/`.idx` pairs under `<gitDir>/objects/pack`. */
-    val packRegistry: PackRegistry = PackRegistry(gitDir, maxObjectSizeBytes)
+    val packRegistry: PackRegistry = PackRegistry(
+        gitDir = gitDir,
+        maxObjectSizeBytes = maxObjectSizeBytes,
+        maxIndexSizeBytes = maxIndexSizeBytes,
+        maxDeltaDepth = maxDeltaDepth,
+        maxCumulativeDeltaBytes = maxCumulativeDeltaBytes
+    )
 
     // A valid zlib stream for an object of at most maxObjectSizeBytes compresses
     // to slightly more than the payload only for incompressible data. The slack

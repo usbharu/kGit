@@ -68,7 +68,8 @@ class PackFile private constructor(
     val packSize: Long,
     private val maxObjectSizeBytes: Int,
     private val maxEntryBytes: Long,
-    private val maxDeltaDepth: Int
+    private val maxDeltaDepth: Int,
+    private val maxCumulativeDeltaBytes: Long
 ) {
     /** Number of objects; always equal to the pack header count. */
     val objectCount: Int get() = index.objectCount
@@ -102,6 +103,25 @@ class PackFile private constructor(
         sortedOffsets = offsets
         sortedOffsets.sort()
         offsetToIndex = mapping
+
+        // A pack has no unindexed data before the first object. Git starts the
+        // first entry immediately after the 12-byte header, and an empty pack is
+        // exactly its header plus SHA-1 trailer. Refuse otherwise even when the
+        // trailer checksum is internally consistent.
+        if (index.objectCount == 0) {
+            val expected = PACK_HEADER_BYTES + TRAILER_BYTES
+            if (packSize != expected.toLong()) {
+                throw CorruptPackException(
+                    "empty pack $packPath must be exactly $expected bytes " +
+                        "(header plus trailer), but is $packSize bytes"
+                )
+            }
+        } else if (sortedOffsets[0] != PACK_HEADER_BYTES.toLong()) {
+            throw CorruptPackException(
+                "$indexPath first object offset is ${sortedOffsets[0]}; expected " +
+                    "$PACK_HEADER_BYTES immediately after the pack header"
+            )
+        }
     }
 
     /** Returns true when [id] is present in this pack's index. */
@@ -119,6 +139,23 @@ class PackFile private constructor(
     fun readRaw(
         id: ObjectId,
         externalBaseResolver: ((ObjectId) -> RawObject?)? = null
+    ): RawObject = readRaw(
+        id = id,
+        context = newResolveContext(),
+        externalBaseResolver = externalBaseResolver
+    )
+
+    /**
+     * Reads [id] using the shared [context].
+     *
+     * The context carries the delta depth, cumulative inflation budget and
+     * active-id set across packs. Callers that resolve cross-pack bases must pass
+     * the same context to every participating [PackFile].
+     */
+    fun readRaw(
+        id: ObjectId,
+        context: PackResolveContext,
+        externalBaseResolver: ((ObjectId) -> RawObject?)? = null
     ): RawObject {
         val index = index.find(id)
         if (index < 0) throw NoSuchObjectException(id)
@@ -126,14 +163,24 @@ class PackFile private constructor(
             offset = this.index.offsetAt(index),
             expectedId = id,
             externalBaseResolver = externalBaseResolver,
-            depth = 0,
-            activeOffsets = mutableSetOf()
+            context = context
         )
     }
 
     /** Reads the object stored at [offset]. */
     fun readRawAtOffset(
         offset: Long,
+        externalBaseResolver: ((ObjectId) -> RawObject?)? = null
+    ): RawObject = readRawAtOffset(
+        offset = offset,
+        context = newResolveContext(),
+        externalBaseResolver = externalBaseResolver
+    )
+
+    /** Reads the object stored at [offset] using the shared [context]. */
+    fun readRawAtOffset(
+        offset: Long,
+        context: PackResolveContext,
         externalBaseResolver: ((ObjectId) -> RawObject?)? = null
     ): RawObject {
         val index = offsetToIndex[offset]
@@ -144,8 +191,7 @@ class PackFile private constructor(
             offset = offset,
             expectedId = this.index.objectIdAt(index),
             externalBaseResolver = externalBaseResolver,
-            depth = 0,
-            activeOffsets = mutableSetOf()
+            context = context
         )
     }
 
@@ -174,28 +220,23 @@ class PackFile private constructor(
      * the entry/base chain is invalid.
      */
     fun entryInfoAtOffset(offset: Long): PackEntryInfo =
-        resolveInfoAt(offset, depth = 0, activeOffsets = mutableSetOf()).info
+        resolveInfoAt(
+            offset = offset,
+            context = newResolveContext()
+        ).info
 
     private fun resolveInfoAt(
         offset: Long,
-        depth: Int,
-        activeOffsets: MutableSet<Long>
+        context: PackResolveContext
     ): InfoResolution {
-        if (depth > maxDeltaDepth) {
-            throw CorruptPackException(
-                "pack delta chain at offset $offset exceeds the depth limit of $maxDeltaDepth"
+        val indexPosition = offsetToIndex[offset]
+            ?: throw CorruptPackException(
+                "$packPath offset $offset is not an object boundary in $indexPath"
             )
-        }
-        if (!activeOffsets.add(offset)) {
-            throw CorruptPackException("pack delta cycle detected at offset $offset")
-        }
+        val id = this.index.objectIdAt(indexPosition)
+        context.enter(id)
         try {
-            val indexPosition = offsetToIndex[offset]
-                ?: throw CorruptPackException(
-                    "$packPath offset $offset is not an object boundary in $indexPath"
-                )
-            val id = this.index.objectIdAt(indexPosition)
-            val entry = readEntry(offset, id)
+            val entry = readEntry(offset, id, context)
             val span = nextOffset(offset) - offset
             return when (entry.typeCode) {
                 TYPE_COMMIT, TYPE_TREE, TYPE_BLOB, TYPE_TAG -> {
@@ -219,8 +260,10 @@ class PackFile private constructor(
                         ?: throw CorruptPackException(
                             "$packPath ofs-delta ${id.name()} has no base offset"
                         )
-                    val base = resolveInfoAt(baseOffset, depth + 1, activeOffsets)
-                    deltaInfo(entry, id, base, span)
+                    val base = descendDelta(context) {
+                        resolveInfoAt(baseOffset, context)
+                    }
+                    deltaInfo(entry, id, base, span, context)
                 }
                 TYPE_REF_DELTA -> {
                     val baseId = entry.baseId
@@ -234,19 +277,17 @@ class PackFile private constructor(
                                 "in the same pack"
                         )
                     }
-                    val base = resolveInfoAt(
-                        this.index.offsetAt(baseIndex),
-                        depth + 1,
-                        activeOffsets
-                    )
-                    deltaInfo(entry, id, base, span)
+                    val base = descendDelta(context) {
+                        resolveInfoAt(this.index.offsetAt(baseIndex), context)
+                    }
+                    deltaInfo(entry, id, base, span, context)
                 }
                 else -> throw CorruptPackException(
                     "$packPath offset $offset has unsupported object type ${entry.typeCode}"
                 )
             }
         } finally {
-            activeOffsets.remove(offset)
+            context.exit(id)
         }
     }
 
@@ -254,12 +295,14 @@ class PackFile private constructor(
         entry: ParsedEntry,
         expectedId: ObjectId,
         base: InfoResolution,
-        entrySpan: Long
+        entrySpan: Long,
+        context: PackResolveContext
     ): InfoResolution {
         val resolved = applyDelta(
             entry,
             CachedObject(base.info.id, base.info.type, base.payload),
-            expectedId
+            expectedId,
+            context
         )
         return InfoResolution(
             PackEntryInfo(
@@ -279,15 +322,13 @@ class PackFile private constructor(
         offset: Long,
         expectedId: ObjectId,
         externalBaseResolver: ((ObjectId) -> RawObject?)?,
-        depth: Int,
-        activeOffsets: MutableSet<Long>
+        context: PackResolveContext
     ): RawObject {
         return resolveInternal(
             offset = offset,
             expectedId = expectedId,
             externalBaseResolver = externalBaseResolver,
-            depth = depth,
-            activeOffsets = activeOffsets
+            context = context
         ).value.toRawObject()
     }
 
@@ -295,32 +336,20 @@ class PackFile private constructor(
         offset: Long,
         expectedId: ObjectId,
         externalBaseResolver: ((ObjectId) -> RawObject?)?,
-        depth: Int,
-        activeOffsets: MutableSet<Long>
+        context: PackResolveContext
     ): Resolution {
-        if (depth > maxDeltaDepth) {
-            throw CorruptPackException(
-                "pack delta chain for ${expectedId.name()} exceeds the depth limit " +
-                    "of $maxDeltaDepth"
-            )
-        }
-        cache.get(offset)?.let { cached ->
-            if (cached.id != expectedId) {
-                throw CorruptPackException(
-                    "$packPath offset $offset is cached as ${cached.id.name()}, " +
-                        "but the index expects ${expectedId.name()}"
-                )
-            }
-            return Resolution(cached, cacheable = true)
-        }
-        if (!activeOffsets.add(offset)) {
-            throw CorruptPackException(
-                "pack delta cycle detected at offset $offset while resolving " +
-                    expectedId.name()
-            )
-        }
+        context.enter(expectedId)
         try {
-            val entry = readEntry(offset, expectedId)
+            cache.get(offset)?.let { cached ->
+                if (cached.id != expectedId) {
+                    throw CorruptPackException(
+                        "$packPath offset $offset is cached as ${cached.id.name()}, " +
+                            "but the index expects ${expectedId.name()}"
+                    )
+                }
+                return Resolution(cached, cacheable = true)
+            }
+            val entry = readEntry(offset, expectedId, context)
             val resolution = when (entry.typeCode) {
                 TYPE_COMMIT, TYPE_TREE, TYPE_BLOB, TYPE_TAG -> {
                     val type = ObjectType.fromCode(entry.typeCode)
@@ -328,15 +357,16 @@ class PackFile private constructor(
                     Resolution(CachedObject(expectedId, type, entry.payload), cacheable = true)
                 }
                 TYPE_OFS_DELTA -> {
-                    val base = resolveInternal(
-                        offset = entry.baseOffset!!,
-                        expectedId = entry.baseId!!,
-                        externalBaseResolver = externalBaseResolver,
-                        depth = depth + 1,
-                        activeOffsets = activeOffsets
-                    )
+                    val base = descendDelta(context) {
+                        resolveInternal(
+                            offset = entry.baseOffset!!,
+                            expectedId = entry.baseId!!,
+                            externalBaseResolver = externalBaseResolver,
+                            context = context
+                        )
+                    }
                     Resolution(
-                        applyDelta(entry, base.value, expectedId),
+                        applyDelta(entry, base.value, expectedId, context),
                         cacheable = base.cacheable
                     )
                 }
@@ -345,11 +375,10 @@ class PackFile private constructor(
                     val base = resolveRefBase(
                         baseId = baseId,
                         externalBaseResolver = externalBaseResolver,
-                        depth = depth,
-                        activeOffsets = activeOffsets
+                        context = context
                     )
                     Resolution(
-                        applyDelta(entry, base.value, expectedId),
+                        applyDelta(entry, base.value, expectedId, context),
                         cacheable = base.cacheable
                     )
                 }
@@ -360,28 +389,30 @@ class PackFile private constructor(
             if (resolution.cacheable) cache.put(offset, resolution.value)
             return resolution
         } finally {
-            activeOffsets.remove(offset)
+            context.exit(expectedId)
         }
     }
 
     private fun resolveRefBase(
         baseId: ObjectId,
         externalBaseResolver: ((ObjectId) -> RawObject?)?,
-        depth: Int,
-        activeOffsets: MutableSet<Long>
+        context: PackResolveContext
     ): Resolution {
         val localIndex = index.find(baseId)
         if (localIndex >= 0) {
-            return resolveInternal(
-                offset = index.offsetAt(localIndex),
-                expectedId = baseId,
-                externalBaseResolver = externalBaseResolver,
-                depth = depth + 1,
-                activeOffsets = activeOffsets
-            )
+            return descendDelta(context) {
+                resolveInternal(
+                    offset = index.offsetAt(localIndex),
+                    expectedId = baseId,
+                    externalBaseResolver = externalBaseResolver,
+                    context = context
+                )
+            }
         }
         val external = try {
-            externalBaseResolver?.invoke(baseId)
+            descendDelta(context) {
+                externalBaseResolver?.invoke(baseId)
+            }
         } catch (_: NoSuchObjectException) {
             null
         }
@@ -408,7 +439,8 @@ class PackFile private constructor(
     private fun applyDelta(
         entry: ParsedEntry,
         base: CachedObject,
-        expectedId: ObjectId
+        expectedId: ObjectId,
+        context: PackResolveContext
     ): CachedObject {
         val payload = try {
             Delta.apply(base.data, entry.payload, maxObjectSizeBytes)
@@ -419,6 +451,7 @@ class PackFile private constructor(
                 exception
             )
         }
+        context.accountInflated(payload.size.toLong())
         verifyObjectHash(expectedId, base.type, payload, entry.offset)
         return CachedObject(expectedId, base.type, payload)
     }
@@ -439,7 +472,11 @@ class PackFile private constructor(
         }
     }
 
-    private fun readEntry(offset: Long, expectedId: ObjectId): ParsedEntry {
+    private fun readEntry(
+        offset: Long,
+        expectedId: ObjectId,
+        context: PackResolveContext
+    ): ParsedEntry {
         val indexPosition = offsetToIndex[offset]
             ?: throw CorruptPackException(
                 "$packPath offset $offset is not an object boundary in $indexPath"
@@ -479,7 +516,9 @@ class PackFile private constructor(
                 )
             }
         }
-        return parseEntry(offset, expectedId, bytes)
+        return parseEntry(offset, expectedId, bytes).also { entry ->
+            context.accountInflated(entry.payload.size.toLong())
+        }
     }
 
     private fun parseEntry(offset: Long, expectedId: ObjectId, bytes: ByteArray): ParsedEntry {
@@ -660,6 +699,21 @@ class PackFile private constructor(
         return if (low >= sortedOffsets.size) packEnd else sortedOffsets[low]
     }
 
+    private fun newResolveContext(): PackResolveContext =
+        PackResolveContext(maxDeltaDepth, maxCumulativeDeltaBytes)
+
+    private inline fun <T> descendDelta(
+        context: PackResolveContext,
+        block: () -> T
+    ): T {
+        context.descendDelta()
+        try {
+            return block()
+        } finally {
+            context.ascendDelta()
+        }
+    }
+
     private class ParsedEntry(
         val offset: Long,
         val typeCode: Int,
@@ -729,8 +783,13 @@ class PackFile private constructor(
         private const val TYPE_REF_DELTA = 7
         private const val CACHE_MAX_ENTRIES = 64
         private const val CACHE_MAX_BYTES = 32L * 1024 * 1024
-        private const val DEFAULT_MAX_DELTA_DEPTH = 50
         private const val CHECKSUM_CHUNK_BYTES = 64 * 1024
+
+        /** Default upper bound for delta-chain depth, including cross-pack bases. */
+        const val DEFAULT_MAX_DELTA_DEPTH: Int = 50
+
+        /** Default cumulative inflation budget for one object resolution (1 GiB). */
+        const val DEFAULT_MAX_CUMULATIVE_DELTA_BYTES: Long = 1L shl 30
 
         /** Default upper bound for reading an `.idx` file (1 GiB). */
         const val DEFAULT_MAX_INDEX_SIZE_BYTES: Long = 1L shl 30
@@ -749,7 +808,8 @@ class PackFile private constructor(
             indexPath: String,
             maxObjectSizeBytes: Int = DEFAULT_MAX_OBJECT_SIZE_BYTES,
             maxIndexSizeBytes: Long = DEFAULT_MAX_INDEX_SIZE_BYTES,
-            maxDeltaDepth: Int = DEFAULT_MAX_DELTA_DEPTH
+            maxDeltaDepth: Int = DEFAULT_MAX_DELTA_DEPTH,
+            maxCumulativeDeltaBytes: Long = DEFAULT_MAX_CUMULATIVE_DELTA_BYTES
         ): PackFile {
             require(maxObjectSizeBytes > 0) {
                 "maxObjectSizeBytes must be positive, was $maxObjectSizeBytes"
@@ -759,6 +819,9 @@ class PackFile private constructor(
             }
             require(maxDeltaDepth >= 0) {
                 "maxDeltaDepth must not be negative: $maxDeltaDepth"
+            }
+            require(maxCumulativeDeltaBytes >= 0) {
+                "maxCumulativeDeltaBytes must not be negative: $maxCumulativeDeltaBytes"
             }
             require(indexPath.endsWith(".idx")) { "pack index path must end with .idx: $indexPath" }
             val packPath = indexPath.removeSuffix(".idx") + ".pack"
@@ -827,7 +890,8 @@ class PackFile private constructor(
                 packSize = packSize,
                 maxObjectSizeBytes = maxObjectSizeBytes,
                 maxEntryBytes = maxEntryBytes,
-                maxDeltaDepth = maxDeltaDepth
+                maxDeltaDepth = maxDeltaDepth,
+                maxCumulativeDeltaBytes = maxCumulativeDeltaBytes
             )
         }
 

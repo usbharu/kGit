@@ -98,8 +98,9 @@ class Reachability(
 
     /**
      * Collects the roots Git's own `gc` considers reachable: all refs, `HEAD`,
-     * stage entries in the index, and new ids in reflogs. Reflog roots keep
-     * objects recoverable through `git reflog` even after a branch moved.
+     * stage entries in the index, and both old and new ids in reflogs. Reflog
+     * roots keep objects recoverable through `git reflog` even after a branch
+     * moved.
      */
     fun collectAll(): Set<ObjectId> {
         val roots = LinkedHashSet<ObjectId>()
@@ -167,8 +168,13 @@ class Reachability(
             for (line in text.lineSequence()) {
                 val fields = line.trim().split(' ')
                 if (fields.size < 2) continue
-                val newId = ObjectId.fromHexOrNull(fields[1]) ?: continue
-                if (newId != ObjectId.ZERO) roots.add(newId)
+                // A reflog line is "<old> <new> ...". Both ids are roots: the
+                // old id may be the only remaining reference to a commit that
+                // was reset or force-updated away.
+                for (position in 0..1) {
+                    val id = ObjectId.fromHexOrNull(fields[position]) ?: continue
+                    if (id != ObjectId.ZERO) roots.add(id)
+                }
             }
         }
     }

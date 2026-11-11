@@ -45,6 +45,8 @@ class WorktreeUpdaterFailureTest {
             }
             return delegate.readLimited(path, maxBytes)
         }
+        override fun readRange(path: String, offset: Long, length: Int): ByteArray =
+            delegate.readRange(path, offset, length)
         override fun write(path: String, data: ByteArray, executable: Boolean) {
             if (failWrite?.invoke(path) == true) {
                 throw IllegalStateException("injected write failure: $path")

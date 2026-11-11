@@ -90,6 +90,10 @@ interface FileStore {
      * Reads exactly [length] bytes starting at [offset] without requiring the
      * caller to load the rest of the file.
      *
+     * Implementations must seek/read only the requested range; the default
+     * "read the whole file and slice" behavior was removed because pack
+     * checksum reading repeats this call over large files.
+     *
      * `offset == size(path)` with `length == 0` is a valid empty read at the end
      * of the file. Any range that is not fully inside the file is rejected.
      *
@@ -97,16 +101,7 @@ interface FileStore {
      * @throws IllegalArgumentException if [offset] or [length] is negative, the
      * range overflows, or the range extends past the end of the file.
      */
-    fun readRange(path: String, offset: Long, length: Int): ByteArray {
-        require(offset >= 0) { "offset must not be negative: $offset" }
-        require(length >= 0) { "length must not be negative: $length" }
-        require(offset <= Long.MAX_VALUE - length.toLong()) {
-            "range overflows: offset=$offset, length=$length"
-        }
-        val data = read(path)
-        FileStorePaths.requireRange(path, offset, length, data.size.toLong())
-        return data.copyOfRange(offset.toInt(), (offset + length).toInt())
-    }
+    fun readRange(path: String, offset: Long, length: Int): ByteArray
 
     /**
      * Reads at most [maxBytes] bytes from [path].
