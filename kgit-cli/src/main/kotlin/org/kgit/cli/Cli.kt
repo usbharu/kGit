@@ -32,7 +32,16 @@ import org.kgit.core.repo.DirectRef
 import org.kgit.core.repo.GitConfig
 import org.kgit.core.repo.IdentityResolver
 import org.kgit.core.repo.JvmRepository
+import org.kgit.core.repo.MergeConflict
+import org.kgit.core.repo.MergeConflictType
+import org.kgit.core.repo.MergeService
+import org.kgit.core.repo.MergeState
+import org.kgit.core.repo.MergeStatus
+import org.kgit.core.repo.MergeNotFastForwardException
+import org.kgit.core.repo.MergePathConflictException
+import org.kgit.core.repo.MergeRefusedException
 import org.kgit.core.repo.NothingToCommitException
+import org.kgit.core.repo.UnrelatedHistoriesException
 import org.kgit.core.repo.Ref
 import org.kgit.core.repo.RefDatabase
 import org.kgit.core.repo.Repository
@@ -221,6 +230,7 @@ object Cli {
             "switch" -> commandSwitch(rest, workDir, gitDirOption, out, err, env)
             "branch" -> commandBranch(rest, workDir, gitDirOption, out, err, env)
             "reset" -> commandReset(rest, workDir, gitDirOption, out, err, env)
+            "merge" -> commandMerge(rest, workDir, gitDirOption, out, err, env)
             "tag" -> commandTag(rest, workDir, gitDirOption, out, err, stdin, env)
             "help" -> {
                 out.text(HELP)
@@ -1291,14 +1301,37 @@ object Cli {
         if (pathspecs.isNotEmpty()) {
             throw CliFailure("partial commits with a pathspec are not supported yet")
         }
-        if (messageParts.isEmpty()) {
-            throw CliFailure(
-                "no commit message was given (use -m or -F; interactive editors are not supported)"
-            )
-        }
 
         val repository = openRepository(workDir, gitDirOption)
         repository.workTree ?: throw CliFailure("this operation must be run in a work tree")
+        val mergeState = MergeState(repository.gitDir)
+        val mergeInProgress = mergeState.isMergeInProgress()
+        if (messageParts.isEmpty()) {
+            val mergeMessage = if (mergeInProgress) mergeState.mergeMessage() else null
+            if (mergeMessage != null) {
+                // Git reuses MERGE_MSG when no -m/-F was supplied. Keeping the
+                // file content as one input preserves its paragraphs verbatim.
+                messageParts.add(CommitMessage.fileContent(mergeMessage))
+            } else {
+                throw CliFailure(
+                    "no commit message was given (use -m or -F; interactive editors " +
+                        "are not supported)"
+                )
+            }
+        }
+
+        val unmerged = repository.indexFile.read().entries
+            .filter { it.stage != 0 }
+            .map { it.path }
+            .distinct()
+        if (unmerged.isNotEmpty()) {
+            err.line("error: Committing is not possible because you have unmerged files.")
+            err.line("hint: Fix them up in the work tree, and then use 'git add/rm <file>'")
+            err.line("hint: as appropriate to mark resolution and make a commit.")
+            err.line("fatal: Exiting because of an unresolved conflict.")
+            return 128
+        }
+
         if (all) {
             IndexOperations(repository).add(pathspecs = emptyList(), updateOnly = true)
         }
@@ -1314,17 +1347,17 @@ object Cli {
         val currentIndex = repository.indexFile.read()
         val candidateTree = TreeBuilder(repository.objectDatabase).writeTree(currentIndex)
         val baseTree = headTreeId(repository) ?: TreeBuilder.EMPTY_TREE_ID
-        if ((candidateTree != baseTree || allowEmpty) && message.isEmpty()) {
+        if ((candidateTree != baseTree || allowEmpty || mergeInProgress) && message.isEmpty()) {
             // Match git: an empty cleaned message is an error when a commit
             // would be created, but "nothing to commit" wins over it otherwise.
             err.line("Aborting commit due to empty commit message.")
             return 1
         }
         val root = repository.headCommitId() == null
-        val reflogMessage = if (root) {
-            "commit (initial): $subject"
-        } else {
-            "commit: $subject"
+        val reflogMessage = when {
+            mergeInProgress -> "commit (merge): $subject"
+            root -> "commit (initial): $subject"
+            else -> "commit: $subject"
         }
 
         val result = try {
@@ -2519,6 +2552,211 @@ object Cli {
         return 0
     }
 
+    private fun commandMerge(
+        args: List<String>,
+        workDir: Path,
+        gitDirOption: Path?,
+        out: Output,
+        err: Output,
+        env: Map<String, String>
+    ): Int {
+        var noFf = false
+        var ffOnly = false
+        var abort = false
+        var noCommit = false
+        var targetSpec: String? = null
+        val messageParts = mutableListOf<CommitMessage.Input>()
+        var afterTerminator = false
+        var index = 0
+        while (index < args.size) {
+            val argument = args[index]
+            if (afterTerminator) {
+                if (targetSpec != null) throw CliFailure("octopus merges are not supported")
+                targetSpec = argument
+                index++
+                continue
+            }
+            when {
+                argument == "--" -> afterTerminator = true
+                argument == "--no-ff" -> noFf = true
+                argument == "--ff-only" -> ffOnly = true
+                argument == "--abort" -> abort = true
+                argument == "--no-commit" -> noCommit = true
+                argument == "-m" || argument == "--message" -> {
+                    messageParts.add(
+                        CommitMessage.message(requiredOptionValue(args, index, argument))
+                    )
+                    index++
+                }
+                argument.startsWith("--message=") ->
+                    messageParts.add(CommitMessage.message(argument.substringAfter('=')))
+                argument == "-h" || argument == "--help" -> throw CliFailure(
+                    "usage: kgit merge [-m <message>] [--no-ff] [--ff-only] " +
+                        "[--no-commit] <commit>\n" +
+                        "   or: kgit merge --abort",
+                    exitCode = 129,
+                    prefix = "usage"
+                )
+                argument.startsWith("-") -> throw CliFailure("unknown option: $argument")
+                else -> {
+                    if (targetSpec != null) throw CliFailure("octopus merges are not supported")
+                    targetSpec = argument
+                }
+            }
+            index++
+        }
+
+        if (noFf && ffOnly) {
+            throw CliFailure("options '--no-ff' and '--ff-only' cannot be used together")
+        }
+        if (abort) {
+            if (targetSpec != null || noFf || ffOnly || noCommit || messageParts.isNotEmpty()) {
+                throw CliFailure("--abort cannot be combined with other merge arguments")
+            }
+            val repository = openRepository(workDir, gitDirOption)
+            val result = MergeService(repository).abort(reflogIdentity(repository, env))
+            for (warning in result.warnings) err.line("warning: $warning")
+            return 0
+        }
+
+        val spec = targetSpec
+            ?: throw CliFailure(
+                "usage: kgit merge [-m <message>] [--no-ff] [--ff-only] " +
+                    "[--no-commit] <commit>",
+                exitCode = 129,
+                prefix = "usage"
+            )
+        val repository = openRepository(workDir, gitDirOption)
+        repository.workTree ?: throw CliFailure("this operation must be run in a work tree")
+        val parser = RevisionParser(repository)
+        val target = try {
+            if (parser.isRange(spec)) {
+                parser.peelToCommit(parser.resolveRange(spec).toInclusive, spec)
+            } else {
+                parser.resolveCommit(spec)
+            }
+        } catch (_: IllegalArgumentException) {
+            throw CliFailure("'$spec' - not something we can merge")
+        }
+
+        val defaultMessage = "${mergeDescription(repository, spec)}\n"
+        val message = if (messageParts.isEmpty()) {
+            defaultMessage
+        } else {
+            CommitMessage.cleanupWhitespace(CommitMessage.compose(messageParts))
+                .decodeToString()
+        }
+        val identities = IdentityResolver(
+            repository.config,
+            env,
+            currentEpochSeconds(),
+            currentOffsetMinutes()
+        ).resolveIdentities()
+
+        val result = try {
+            MergeService(repository).merge(
+                target = target,
+                author = identities.author,
+                committer = identities.committer,
+                message = message,
+                noFf = noFf,
+                ffOnly = ffOnly,
+                targetArg = spec,
+                targetLabel = spec,
+                commit = !noCommit
+            )
+        } catch (exception: MergeRefusedException) {
+            err.text((exception.message ?: "merge refused") + "\n")
+            return 128
+        }
+
+        for (warning in result.warnings) out.line("warning: $warning")
+        val quotePaths = repository.config.getBoolean("core", null, "quotepath") ?: true
+        when (result.status) {
+            MergeStatus.UP_TO_DATE -> out.line("Already up to date.")
+            MergeStatus.FAST_FORWARD -> out.line("Fast-forward")
+            MergeStatus.MERGED -> {
+                for (path in result.autoMerging) {
+                    out.line("Auto-merging ${displayMergePath(path, quotePaths)}")
+                }
+                if (result.committed) {
+                    out.line("Merge made by the 'ort' strategy.")
+                } else {
+                    out.line(
+                        "Automatic merge went well; stopped before committing as requested"
+                    )
+                }
+            }
+            MergeStatus.CONFLICT -> {
+                val conflictByPath = result.conflicts.associateBy { it.path }
+                val autoMerging = result.autoMerging.toHashSet()
+                val paths = (result.autoMerging + result.conflicts.map { it.path })
+                    .distinct()
+                    .sorted()
+                for (path in paths) {
+                    val conflict = conflictByPath[path]
+                    if (path in autoMerging) {
+                        out.line("Auto-merging ${displayMergePath(path, quotePaths)}")
+                    }
+                    if (conflict != null) {
+                        out.line(mergeConflictLine(conflict, spec, quotePaths))
+                    }
+                }
+                out.line(
+                    "Automatic merge failed; fix conflicts and then commit the result."
+                )
+                return 1
+            }
+        }
+        return 0
+    }
+
+    private fun mergeDescription(repository: Repository, spec: String): String {
+        val parser = RevisionParser(repository)
+        val refName = parser.resolveRefName(spec)
+        if (refName != null) {
+            if (refName.startsWith("refs/heads/")) {
+                val name = if (spec.startsWith("refs/heads/")) {
+                    spec
+                } else {
+                    refName.removePrefix("refs/heads/")
+                }
+                return "Merge branch '$name'"
+            }
+            if (refName.startsWith("refs/tags/")) {
+                val name = if (spec.startsWith("refs/tags/")) {
+                    spec
+                } else {
+                    refName.removePrefix("refs/tags/")
+                }
+                return "Merge tag '$name'"
+            }
+        }
+        return "Merge commit '$spec'"
+    }
+
+    private fun mergeConflictLine(
+        conflict: MergeConflict,
+        targetSpec: String,
+        quotePaths: Boolean
+    ): String {
+        val path = displayMergePath(conflict.path, quotePaths)
+        return when (conflict.type) {
+            MergeConflictType.ADD_ADD ->
+                "CONFLICT (add/add): Merge conflict in $path"
+            MergeConflictType.MODIFY_DELETE ->
+                "CONFLICT (modify/delete): $path deleted in $targetSpec and modified " +
+                    "in HEAD.  Version HEAD of $path left in tree."
+            MergeConflictType.DELETE_MODIFY ->
+                "CONFLICT (modify/delete): $path deleted in HEAD and modified in " +
+                    "$targetSpec.  Version $targetSpec of $path left in tree."
+            else -> "CONFLICT (content): Merge conflict in $path"
+        }
+    }
+
+    private fun displayMergePath(path: String, quotePaths: Boolean): String =
+        GitPathQuote.quote(path.encodeToByteArray(), quotePaths).decodeToString()
+
     private fun commandTag(
         args: List<String>,
         workDir: Path,
@@ -3108,6 +3346,17 @@ object Cli {
         val unstaged = status.changed.filter { !it.isUnmerged && it.workTreeStatus != ' ' }
         var printedSection = false
 
+        val mergeInProgress = repository.gitDir.isFile("MERGE_HEAD")
+        val mergePending = mergeInProgress && unmerged.isEmpty()
+        if (unmerged.isNotEmpty()) {
+            out.line("You have unmerged paths.")
+            out.line("  (fix conflicts and run \"git commit\")")
+            out.line("  (use \"git merge --abort\" to abort the merge)")
+        } else if (mergePending) {
+            out.line("All conflicts fixed but you are still merging.")
+            out.line("  (use \"git commit\" to conclude merge)")
+        }
+
         fun section(
             title: String,
             entries: List<StatusEntry>,
@@ -3128,7 +3377,22 @@ object Cli {
         section("Changes not staged for commit:", unstaged) {
             unstagedLabel(it.workTreeStatus)
         }
-        section("Unmerged paths:", unmerged) { "both modified:" }
+        if (unmerged.isNotEmpty()) {
+            out.line()
+            out.line("Unmerged paths:")
+            val hint = if (unmerged.any { 'D' in it.code }) {
+                "  (use \"git add/rm <file>...\" as appropriate to mark resolution)"
+            } else {
+                "  (use \"git add <file>...\" to mark resolution)"
+            }
+            out.line(hint)
+            for (entry in unmerged) {
+                out.text("\t${unmergedLabel(entry).padEnd(17)}")
+                out.bytes(quotePathBytes(entry.pathBytes, quotePaths))
+                out.line()
+            }
+            printedSection = true
+        }
         if (status.untracked.isNotEmpty()) {
             out.line()
             out.line("Untracked files:")
@@ -3141,13 +3405,17 @@ object Cli {
         }
 
         if (!printedSection) {
-            out.line()
-            if (branch.hasCommits) {
-                out.line("nothing to commit, working tree clean")
-            } else {
-                out.line("nothing to commit (create/copy files and use \"git add\" to track)")
+            if (!mergePending) {
+                out.line()
+                if (branch.hasCommits) {
+                    out.line("nothing to commit, working tree clean")
+                } else {
+                    out.line(
+                        "nothing to commit (create/copy files and use \"git add\" to track)"
+                    )
+                }
             }
-        } else if (staged.isEmpty() && branch.hasCommits) {
+        } else if (!mergePending && staged.isEmpty() && branch.hasCommits) {
             out.line()
             out.line("no changes added to commit (use \"git add\" and/or \"git commit -a\")")
         }
@@ -3167,6 +3435,17 @@ object Cli {
         'D' -> "deleted:    "
         'T' -> "typechange: "
         else -> "unmerged:   "
+    }
+
+    private fun unmergedLabel(entry: StatusEntry): String = when (entry.code) {
+        "UU" -> "both modified:"
+        "AA" -> "both added:"
+        "UD" -> "deleted by them:"
+        "DU" -> "deleted by us:"
+        "AU" -> "added by us:"
+        "UA" -> "added by them:"
+        "DD" -> "both deleted:"
+        else -> "unmerged:"
     }
 
     private fun dereference(database: RefDatabase, name: String): String {
@@ -3337,6 +3616,7 @@ object Cli {
           switch        Switch branches
           branch        List, create or delete branches
           reset         Reset current HEAD to a state
+          merge         Join another branch into the current branch
           tag           Create, list or delete tags
 
         Options:

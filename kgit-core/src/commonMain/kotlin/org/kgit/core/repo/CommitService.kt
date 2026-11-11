@@ -72,10 +72,16 @@ class CommitService(private val repository: Repository) {
     /**
      * Creates a commit from the current index and advances `HEAD`.
      *
+     * When `MERGE_HEAD` exists, its ids are appended after `HEAD` as additional
+     * parents, an empty tree relative to the first parent is permitted (a merge
+     * whose resolution kept ours is still a merge), and the merge state files
+     * are removed after the ref update succeeds.
+     *
      * @param allowEmpty permit a commit whose tree equals its first parent's
      * tree (or the empty tree for a root commit).
-     * @param reflogMessage human-readable reflog action; a generic
-     * `commit: <subject>` is used when omitted.
+     * @param reflogMessage human-readable reflog action; when omitted,
+     * `commit (merge): <subject>` is used during a merge and `commit: <subject>`
+     * otherwise.
      */
     fun commit(
         author: PersonIdent,
@@ -90,22 +96,32 @@ class CommitService(private val repository: Repository) {
             is SymbolicRef -> repository.refDatabase.resolve(previousHeadRef.target)
             null -> null
         }
-        val parents = listOfNotNull(previousHead)
+        val mergeState = MergeState(repository.gitDir)
+        val mergeHeads = mergeState.mergeHeads().filter { it != previousHead }
+        val parents = listOfNotNull(previousHead) + mergeHeads
         val created = create(
             repository.indexFile.read(),
             parents,
             author,
             committer,
             messageBytes,
-            allowEmpty
+            allowEmpty || mergeHeads.isNotEmpty()
         )
+        val defaultReflog = if (mergeHeads.isNotEmpty()) {
+            "commit (merge): ${CommitMessage.subject(messageBytes)}"
+        } else {
+            "commit: ${CommitMessage.subject(messageBytes)}"
+        }
         val warnings = updateHead(
             previousHead,
             previousHeadRef,
             created.commitId,
             committer,
-            reflogMessage ?: "commit: ${CommitMessage.subject(messageBytes)}"
+            reflogMessage ?: defaultReflog
         )
+        if (mergeHeads.isNotEmpty()) {
+            mergeState.clearMergeFiles()
+        }
         return CommitResult(
             id = created.commitId,
             tree = created.treeId,
