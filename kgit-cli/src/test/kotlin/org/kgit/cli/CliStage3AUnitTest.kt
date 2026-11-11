@@ -81,7 +81,7 @@ class CliStage3AUnitTest {
     }
 
     @Test
-    fun diffRejectsSymmetricRangesClearly() {
+    fun diffAcceptsSymmetricRanges() {
         withTempDir { repo ->
             assertEquals(0, runKg(repo, "init", "-q").exitCode)
             Files.writeString(repo.resolve("a.txt"), "a\n")
@@ -100,8 +100,8 @@ class CliStage3AUnitTest {
             )
 
             val result = runKg(repo, "diff", "HEAD...HEAD")
-            assertEquals(128, result.exitCode)
-            assertTrue(result.stderr.contains("symmetric"), result.stderr)
+            assertEquals(0, result.exitCode, result.stderr)
+            assertEquals("", result.stdoutText())
         }
     }
 }

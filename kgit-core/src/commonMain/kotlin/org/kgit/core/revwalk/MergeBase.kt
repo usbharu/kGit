@@ -29,6 +29,32 @@ object MergeBase {
      * An empty result means the histories are unrelated.
      */
     fun findBest(repository: Repository, a: ObjectId, b: ObjectId): List<ObjectId> {
+        val best = findBestInTraversalOrder(repository, a, b)
+        if (best.size < 2) return best
+        val graph = CommitGraph(repository)
+        return best.sortedWith(
+            Comparator { left, right ->
+                val leftTime = graph.commit(left).committer.whenSeconds
+                val rightTime = graph.commit(right).committer.whenSeconds
+                if (leftTime != rightTime) {
+                    rightTime.compareTo(leftTime)
+                } else {
+                    left.name().compareTo(right.name())
+                }
+            }
+        )
+    }
+
+    /**
+     * Returns the best common ancestors in the order they are discovered from
+     * [a]. This is the ordering `git merge-base --all A B` and
+     * `git rev-parse A...B` expose for criss-cross histories.
+     */
+    fun findBestInTraversalOrder(
+        repository: Repository,
+        a: ObjectId,
+        b: ObjectId
+    ): List<ObjectId> {
         val graph = CommitGraph(repository)
         val first = graph.ancestors(a).toHashSet()
         val second = graph.ancestors(b).toHashSet()
@@ -44,19 +70,7 @@ object MergeBase {
             if (candidate in removed) continue
             graph.markCommonAncestors(candidate, common, removed, expanded)
         }
-
-        val best = common.filter { it !in removed }
-        return best.sortedWith(
-            Comparator { left, right ->
-                val leftTime = graph.commit(left).committer.whenSeconds
-                val rightTime = graph.commit(right).committer.whenSeconds
-                if (leftTime != rightTime) {
-                    rightTime.compareTo(leftTime)
-                } else {
-                    left.name().compareTo(right.name())
-                }
-            }
-        )
+        return common.filter { it !in removed }
     }
 
     /** Returns true when [maybeAncestor] is reachable from [descendant] by parents. */

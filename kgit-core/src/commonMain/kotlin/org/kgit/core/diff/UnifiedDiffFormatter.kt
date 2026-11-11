@@ -129,7 +129,26 @@ class UnifiedDiffFormatter(
 
     private fun formatUnified(entries: List<DiffEntry>): ByteArray {
         val builder = ByteArrayBuilder()
-        for (entry in entries) {
+        // Git prints combined diffs first, then plain `Unmerged path:` lines for
+        // shapes it cannot represent as a combined diff.
+        val ordered = if (entries.any { it.unmerged }) {
+            entries.filter { it.unmerged && it.combined } +
+                entries.filter { it.unmerged && !it.combined } +
+                entries.filter { !it.unmerged }
+        } else {
+            entries
+        }
+        for (entry in ordered) {
+            if (entry.unmerged) {
+                if (entry.combined) {
+                    emitCombined(builder, entry)
+                } else {
+                    builder.writeAscii("* Unmerged path ")
+                    builder.write(GitPathQuote.quote(entry.pathBytes, options.quotePaths))
+                    builder.writeByte('\n'.code)
+                }
+                continue
+            }
             if (entry.status == DiffStatus.TYPE_CHANGED) {
                 emitSingle(
                     builder,
@@ -168,6 +187,127 @@ class UnifiedDiffFormatter(
             }
         }
         return builder.toByteArray()
+    }
+
+    /**
+     * Emits Git's two-parent combined diff for a conflicted worktree file.
+     *
+     * Only the common conflict-marker shape is handled: every line of both
+     * index stages appears in the worktree, so no parent-only deletion lines
+     * need to be interleaved. Other shapes fall back to `Unmerged path: ...`
+     * in [formatUnified].
+     */
+    private fun emitCombined(builder: ByteArrayBuilder, entry: DiffEntry) {
+        val stage2Data = entry.stage2Data
+        val stage3Data = entry.stage3Data
+        val worktreeData = entry.newData
+        val stage2Id = entry.stage2Id
+        val stage3Id = entry.stage3Id
+        if (stage2Data == null || stage3Data == null || worktreeData == null ||
+            stage2Id == null || stage3Id == null
+        ) {
+            builder.writeAscii("* Unmerged path ")
+            builder.write(GitPathQuote.quote(entry.pathBytes, options.quotePaths))
+            builder.writeByte('\n'.code)
+            return
+        }
+
+        val ours = RawLine.split(stage2Data)
+        val theirs = RawLine.split(stage3Data)
+        val result = RawLine.split(worktreeData)
+        val oursMap = matchParent(ours, result)
+        val theirsMap = matchParent(theirs, result)
+        if (oursMap == null || theirsMap == null) {
+            builder.writeAscii("* Unmerged path ")
+            builder.write(GitPathQuote.quote(entry.pathBytes, options.quotePaths))
+            builder.writeByte('\n'.code)
+            return
+        }
+
+        builder.writeAscii("diff --cc ")
+        builder.write(quotedPath(entry))
+        builder.writeByte('\n'.code)
+        builder.writeAscii("index ")
+        builder.writeAscii(abbreviate(stage2Id))
+        builder.writeByte(','.code)
+        builder.writeAscii(abbreviate(stage3Id))
+        builder.writeAscii("..0000000\n")
+        builder.writeAscii("--- ")
+        builder.write(quotedWithPrefix("a/", entry.pathBytes))
+        builder.writeByte('\n'.code)
+        builder.writeAscii("+++ ")
+        builder.write(quotedWithPrefix("b/", entry.pathBytes))
+        builder.writeByte('\n'.code)
+
+        val changed = result.indices.filter { oursMap[it] < 0 || theirsMap[it] < 0 }
+        if (changed.isEmpty()) return
+        var change = 0
+        while (change < changed.size) {
+            val first = changed[change]
+            var start = maxOf(0, first - options.contextLines)
+            var end = minOf(result.size, first + 1 + options.contextLines)
+            change++
+            while (change < changed.size) {
+                val next = changed[change]
+                val nextStart = maxOf(0, next - options.contextLines)
+                if (nextStart > end) break
+                end = maxOf(end, minOf(result.size, next + 1 + options.contextLines))
+                change++
+            }
+
+            val oursRange = parentRange(oursMap, start, end)
+            val theirsRange = parentRange(theirsMap, start, end)
+            builder.writeAscii("@@@ -")
+            builder.writeAscii(combinedRange(oursRange.first, oursRange.second))
+            builder.writeAscii(" -")
+            builder.writeAscii(combinedRange(theirsRange.first, theirsRange.second))
+            builder.writeAscii(" +")
+            builder.writeAscii(combinedRange(start + 1, end - start))
+            builder.writeAscii(" @@@\n")
+
+            for (index in start until end) {
+                // Git's columns are (ours/stage 2, theirs/stage 3). A space
+                // marks a line present in that parent; '+' an insertion.
+                builder.writeByte(if (oursMap[index] >= 0) ' '.code else '+'.code)
+                builder.writeByte(if (theirsMap[index] >= 0) ' '.code else '+'.code)
+                val line = result[index]
+                builder.write(line.content)
+                builder.writeByte('\n'.code)
+                if (!line.hasNewline) {
+                    builder.writeAscii("\\ No newline at end of file\n")
+                }
+            }
+        }
+    }
+
+    private fun matchParent(parent: List<RawLine>, result: List<RawLine>): IntArray? {
+        val mapping = IntArray(result.size) { -1 }
+        var parentIndex = 0
+        for (index in result.indices) {
+            if (parentIndex < parent.size && parent[parentIndex] == result[index]) {
+                mapping[index] = parentIndex
+                parentIndex++
+            }
+        }
+        return if (parentIndex == parent.size) mapping else null
+    }
+
+    private fun parentRange(mapping: IntArray, start: Int, end: Int): Pair<Int, Int> {
+        var count = 0
+        var first = -1
+        for (index in start until end) {
+            if (mapping[index] >= 0) {
+                if (first < 0) first = mapping[index]
+                count++
+            }
+        }
+        return if (count == 0) {
+            var before = 0
+            for (index in 0 until start) if (mapping[index] >= 0) before++
+            before to 0
+        } else {
+            (first + 1) to count
+        }
     }
 
     private fun emitSingle(
@@ -387,6 +527,8 @@ class UnifiedDiffFormatter(
 
     private fun formatRange(start: Int, count: Int): String =
         if (count == 1) start.toString() else "$start,$count"
+
+    private fun combinedRange(start: Int, count: Int): String = "$start,$count"
 
     private fun quotedPath(entry: DiffEntry): ByteArray =
         GitPathQuote.quote(entry.pathBytes, options.quotePaths)

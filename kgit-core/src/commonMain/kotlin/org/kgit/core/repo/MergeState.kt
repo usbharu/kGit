@@ -55,8 +55,10 @@ class MergeState(private val gitDir: FileStore) {
      * responsibility so it can be written before worktree changes begin.
      */
     fun writeMergeFiles(mergeHead: ObjectId, message: ByteArray) {
-        gitDir.write(MERGE_HEAD, (mergeHead.name() + "\n").encodeToByteArray())
+        // Write MERGE_MSG first: MERGE_HEAD is the marker that a merge is in
+        // progress, so it is published last after the conflict index exists.
         gitDir.write(MERGE_MSG, ensureTrailingNewline(message))
+        gitDir.write(MERGE_HEAD, (mergeHead.name() + "\n").encodeToByteArray())
     }
 
     /** Removes `MERGE_HEAD`, `MERGE_MSG` and the optional `MERGE_MODE`. */

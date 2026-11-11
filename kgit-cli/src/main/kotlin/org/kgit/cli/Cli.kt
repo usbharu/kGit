@@ -51,6 +51,7 @@ import org.kgit.core.repo.SymbolicRef
 import org.kgit.core.repo.TagAlreadyExistsException
 import org.kgit.core.repo.TagNotFoundException
 import org.kgit.core.repo.TagService
+import org.kgit.core.revwalk.MergeBase
 import org.kgit.core.revwalk.RevisionRange
 import org.kgit.core.revwalk.RevCommit
 import org.kgit.core.revwalk.RevSort
@@ -581,21 +582,42 @@ object Cli {
                 } catch (exception: IllegalArgumentException) {
                     throw CliFailure("unknown revision: $spec (${exception.message})")
                 }
-                if (range.symmetric) {
-                    throw CliFailure(
-                        "symmetric revision range is not supported until merge-base " +
-                            "support (Stage 3C): $spec"
-                    )
+                val left = range.fromExclusive
+                val right = range.toInclusive
+                val bases = if (range.symmetric) {
+                    try {
+                        val leftCommit = parser.peelToCommit(left!!, spec)
+                        val rightCommit = parser.peelToCommit(right, spec)
+                        MergeBase.findBestInTraversalOrder(
+                            repository,
+                            leftCommit,
+                            rightCommit
+                        )
+                    } catch (exception: IllegalArgumentException) {
+                        throw CliFailure("unknown revision: $spec (${exception.message})")
+                    }
+                } else {
+                    emptyList()
                 }
                 if (shortLength != null) {
-                    out.line(abbreviate(repository, range.toInclusive, shortLength))
-                    range.fromExclusive?.let {
-                        out.line("^${abbreviate(repository, it, shortLength)}")
+                    out.line(abbreviate(repository, right, shortLength))
+                    if (range.symmetric) {
+                        left?.let { out.line(abbreviate(repository, it, shortLength)) }
+                        for (base in bases) {
+                            out.line("^${abbreviate(repository, base, shortLength)}")
+                        }
+                    } else {
+                        left?.let { out.line("^${abbreviate(repository, it, shortLength)}") }
                     }
                     if (revisions.size == 1) throw CliFailure("Needed a single revision")
                 } else {
-                    out.line(range.toInclusive.name())
-                    range.fromExclusive?.let { out.line("^${it.name()}") }
+                    out.line(right.name())
+                    if (range.symmetric) {
+                        left?.let { out.line(it.name()) }
+                        for (base in bases) out.line("^${base.name()}")
+                    } else {
+                        left?.let { out.line("^${it.name()}") }
+                    }
                 }
                 if (verify) throw CliFailure("Needed a single revision")
                 continue
@@ -1473,13 +1495,23 @@ object Cli {
                         throw CliFailure("unknown revision: $spec (${exception.message})")
                     }
                     if (range.symmetric) {
-                        throw CliFailure(
-                            "symmetric revision range is not supported until merge-base " +
-                                "support (Stage 3C): $spec"
+                        val left = resolveCommitRevision(
+                            parser,
+                            range.fromExclusive!!,
+                            spec
                         )
+                        val right = resolveCommitRevision(parser, range.toInclusive, spec)
+                        starts.add(left)
+                        starts.add(right)
+                        exclusions.addAll(
+                            MergeBase.findBest(repository, left, right)
+                        )
+                    } else {
+                        range.fromExclusive?.let {
+                            exclusions.add(resolveCommitRevision(parser, it, spec))
+                        }
+                        starts.add(resolveCommitRevision(parser, range.toInclusive, spec))
                     }
-                    range.fromExclusive?.let { exclusions.add(it) }
-                    starts.add(resolveCommitRevision(parser, range.toInclusive, spec))
                 }
                 spec.startsWith("^") -> {
                     val id = try {
@@ -1662,11 +1694,29 @@ object Cli {
                 val spec = revisionSpecs.single()
                 if (parser.isRange(spec)) {
                     val range = resolveDiffRange(parser, spec)
-                    service.commitToCommit(
-                        resolveCommitRevision(parser, range.fromExclusive!!, spec),
-                        resolveCommitRevision(parser, range.toInclusive, spec),
-                        pathspecs
-                    )
+                    if (range.symmetric) {
+                        val left = resolveCommitRevision(
+                            parser,
+                            range.fromExclusive!!,
+                            spec
+                        )
+                        val right = resolveCommitRevision(parser, range.toInclusive, spec)
+                        val bases = MergeBase.findBestInTraversalOrder(
+                            repository,
+                            left,
+                            right
+                        )
+                        if (bases.isEmpty()) {
+                            throw CliFailure("'$spec': no merge base")
+                        }
+                        service.commitToCommit(bases.first(), right, pathspecs)
+                    } else {
+                        service.commitToCommit(
+                            resolveCommitRevision(parser, range.fromExclusive!!, spec),
+                            resolveCommitRevision(parser, range.toInclusive, spec),
+                            pathspecs
+                        )
+                    }
                 } else {
                     service.commitToWorktree(
                         resolveCommitRevision(parser, spec, spec),
@@ -1827,12 +1877,6 @@ object Cli {
             parser.resolveRange(spec)
         } catch (exception: IllegalArgumentException) {
             throw CliFailure("unknown revision: $spec (${exception.message})")
-        }
-        if (range.symmetric) {
-            throw CliFailure(
-                "symmetric revision range is not supported until merge-base support " +
-                    "(Stage 3C): $spec"
-            )
         }
         if (range.fromExclusive == null) {
             throw CliFailure("revision range is missing its left endpoint: $spec")
@@ -2427,6 +2471,7 @@ object Cli {
             for (name in positional) {
                 try {
                     val result = service.delete(name, forceDelete)
+                    for (warning in result.warnings) err.line("warning: $warning")
                     if (!quiet) {
                         out.line(
                             "Deleted branch ${result.name} " +
@@ -2631,10 +2676,13 @@ object Cli {
         val parser = RevisionParser(repository)
         val target = try {
             if (parser.isRange(spec)) {
-                parser.peelToCommit(parser.resolveRange(spec).toInclusive, spec)
-            } else {
-                parser.resolveCommit(spec)
+                // A range is not a revision that can be merged. Reject it
+                // before MergeService reads or writes any state.
+                throw CliFailure("'$spec' - not something we can merge")
             }
+            parser.resolveCommit(spec)
+        } catch (exception: CliFailure) {
+            throw exception
         } catch (_: IllegalArgumentException) {
             throw CliFailure("'$spec' - not something we can merge")
         }

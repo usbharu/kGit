@@ -1,5 +1,6 @@
 package org.kgit.core.repo
 
+import org.kgit.core.ObjectId
 import org.kgit.core.ObjectType
 import org.kgit.core.index.DirCache
 import org.kgit.core.index.DirCacheEntry
@@ -228,5 +229,118 @@ class ResetServiceTest {
         assertTrue(fixture.base.workTree.isDirectory("a.txt"))
         assertEquals("keep\n", fixture.base.read("a.txt/keep.txt"))
         assertEquals(null, fixture.base.indexEntry("a.txt"))
+    }
+
+    private fun installConflictedMerge(fixture: Fixture) {
+        fixture.base.gitStore.write(
+            "MERGE_HEAD",
+            "${fixture.commitA.name()}\n".encodeToByteArray()
+        )
+        fixture.base.gitStore.write(
+            "MERGE_MSG",
+            "Merge branch 'stale'\n".encodeToByteArray()
+        )
+        fixture.base.gitStore.write(
+            "ORIG_HEAD",
+            "${fixture.commitB.name()}\n".encodeToByteArray()
+        )
+        val base = fixture.aBlob("base\n")
+        val ours = fixture.aBlob("ours\n")
+        val theirs = fixture.aBlob("theirs\n")
+        fixture.base.repository.indexFile.update {
+            DirCache(
+                listOf(
+                    DirCacheEntry("a.txt", base, FileMode.REGULAR_FILE, stage = 1),
+                    DirCacheEntry("a.txt", ours, FileMode.REGULAR_FILE, stage = 2),
+                    DirCacheEntry("a.txt", theirs, FileMode.REGULAR_FILE, stage = 3)
+                )
+            )
+        }
+    }
+
+    @Test
+    fun softResetWritesOrigHeadButRefusesToLeaveAnUnresolvedMerge() {
+        val fixture = Fixture()
+        installConflictedMerge(fixture)
+
+        assertFailsWith<IllegalStateException> {
+            fixture.service().reset(ResetMode.SOFT, fixture.commitA, "HEAD~1", fixture.base.ident)
+        }
+        assertEquals(fixture.commitB, fixture.base.headId())
+        assertTrue(fixture.base.gitStore.isFile("MERGE_HEAD"))
+        assertTrue(fixture.base.repository.indexFile.read().entries.any { it.stage != 0 })
+
+        fixture.base.gitStore.delete("MERGE_HEAD")
+        fixture.base.gitStore.delete("MERGE_MSG")
+        fixture.base.setIndex(fixture.treeB)
+        val result = fixture.service().reset(
+            ResetMode.SOFT,
+            fixture.commitA,
+            "HEAD~1",
+            fixture.base.ident
+        )
+        assertEquals(fixture.commitB, result.previousHead)
+        assertEquals(
+            fixture.commitB,
+            ObjectId.fromString(fixture.base.gitStore.read("ORIG_HEAD").decodeToString().trim())
+        )
+        assertFalse(fixture.base.gitStore.isFile("MERGE_MSG"))
+    }
+
+    @Test
+    fun mixedAndHardResetsClearMergeParentsAndRecordOrigHead() {
+        for (mode in listOf(ResetMode.MIXED, ResetMode.HARD)) {
+            val fixture = Fixture()
+            installConflictedMerge(fixture)
+
+            val result = fixture.service().reset(
+                mode,
+                fixture.commitB,
+                "main",
+                fixture.base.ident
+            )
+
+            assertEquals(fixture.commitB, result.previousHead)
+            assertEquals(
+                fixture.commitB,
+                ObjectId.fromString(
+                    fixture.base.gitStore.read("ORIG_HEAD").decodeToString().trim()
+                )
+            )
+            assertFalse(fixture.base.gitStore.isFile("MERGE_HEAD"))
+            assertFalse(fixture.base.gitStore.isFile("MERGE_MSG"))
+            assertFalse(fixture.base.gitStore.isFile("MERGE_MODE"))
+            assertTrue(fixture.base.repository.indexFile.read().entries.none { it.stage != 0 })
+
+            fixture.base.workTree.write("after-reset.txt", "after\n".encodeToByteArray())
+            IndexOperations(fixture.base.repository).add(listOf("after-reset.txt"))
+            val commit = CommitService(fixture.base.repository).commit(
+                author = fixture.base.ident,
+                committer = fixture.base.ident,
+                messageBytes = "after reset\n".encodeToByteArray()
+            )
+            assertEquals(listOf(fixture.commitB), commit.parents)
+        }
+    }
+
+    @Test
+    fun detachedHardResetAlsoWritesOrigHeadAndClearsMergeFiles() {
+        val fixture = Fixture()
+        fixture.base.setDetached(fixture.commitB)
+        installConflictedMerge(fixture)
+
+        fixture.service().reset(
+            ResetMode.HARD,
+            fixture.commitA,
+            "HEAD~1",
+            fixture.base.ident
+        )
+
+        assertEquals(fixture.commitB, fixture.base.repository.refDatabase.resolve("refs/heads/main"))
+        assertEquals(
+            fixture.commitB,
+            ObjectId.fromString(fixture.base.gitStore.read("ORIG_HEAD").decodeToString().trim())
+        )
+        assertFalse(fixture.base.gitStore.isFile("MERGE_HEAD"))
     }
 }

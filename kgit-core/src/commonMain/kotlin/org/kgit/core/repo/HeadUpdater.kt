@@ -3,6 +3,9 @@ package org.kgit.core.repo
 import org.kgit.core.ObjectId
 import org.kgit.core.objects.PersonIdent
 
+/** Thrown when `HEAD` or its branch changed while an operation was prepared. */
+class ConcurrentHeadChangeException(message: String) : RuntimeException(message)
+
 /**
  * Moves the current `HEAD` (an attached branch or a detached commit) and keeps
  * the branch/`HEAD` reflogs in step.
@@ -39,18 +42,53 @@ class HeadUpdater(private val repository: Repository) {
     }
 
     /**
+     * Verifies that the current `HEAD` still matches the snapshot captured at
+     * the start of an operation. This is checked immediately before the first
+     * worktree mutation and again by [moveCurrent]/[linkCurrent] before refs
+     * are published.
+     */
+    fun verify(expected: State) {
+        val current = state()
+        if (!sameRef(expected.ref, current.ref) || expected.headId != current.headId) {
+            throw ConcurrentHeadChangeException(
+                "HEAD changed while preparing the operation " +
+                    "(was ${describe(expected)}, now ${describe(current)}); aborting " +
+                    "without applying the prepared change"
+            )
+        }
+    }
+
+    /**
+     * Verifies only the symbolic ref identity, not the object id. Checkout uses
+     * this after deliberately moving the branch it is about to attach `HEAD` to.
+     */
+    fun verifyRef(expected: State) {
+        val current = state()
+        if (!sameRef(expected.ref, current.ref)) {
+            throw ConcurrentHeadChangeException(
+                "HEAD changed while the operation was running " +
+                    "(was ${describe(expected)}, now ${describe(current)}); aborting"
+            )
+        }
+    }
+
+    /**
      * Moves the current branch (or detached `HEAD`) to [newId], appending
      * [message] to the branch and `HEAD` reflogs.
      *
+     * @param expected when non-null, the branch and object id must still match
+     * this snapshot; both the reflog expected-old and the ref update use it.
      * @return non-fatal reflog publication warnings.
      */
     fun moveCurrent(
         newId: ObjectId,
         ident: PersonIdent,
-        message: String
+        message: String,
+        expected: State? = null
     ): List<String> {
         val state = state()
-        val expectedOld = state.headId ?: ObjectId.ZERO
+        if (expected != null) verifyAgainst(expected, state)
+        val expectedOld = expected?.headId ?: state.headId ?: ObjectId.ZERO
         val reflog = ReflogWriter(repository.gitDir)
         val warnings = ArrayList<String>()
 
@@ -79,12 +117,12 @@ class HeadUpdater(private val repository: Repository) {
                 publish(headLog, "HEAD", warnings)
             }
             is DirectRef, null -> {
-                val expected = if (ref is DirectRef) ref.objectId else ObjectId.ZERO
+                val expectedRef = if (ref is DirectRef) ref.objectId else ObjectId.ZERO
                 val headLog = reflog.open("HEAD")
                 try {
                     headLog.append(expectedOld, newId, ident, message)
                     headLog.prepare()
-                    repository.refDatabase.writeDirect("HEAD", newId, expected)
+                    repository.refDatabase.writeDirect("HEAD", newId, expectedRef)
                 } catch (exception: Throwable) {
                     headLog.abort()
                     throw exception
@@ -93,6 +131,43 @@ class HeadUpdater(private val repository: Repository) {
             }
         }
         return warnings
+    }
+
+    /**
+     * Points `HEAD` at [target] (normally a branch ref) after verifying that
+     * the symbolic ref did not change since [expected] was captured.
+     */
+    fun linkCurrent(
+        target: String,
+        expected: State? = null,
+        checkHeadId: Boolean = true
+    ) {
+        if (expected != null) {
+            if (checkHeadId) verify(expected) else verifyRef(expected)
+        }
+        repository.refDatabase.link("HEAD", target)
+    }
+
+    private fun verifyAgainst(expected: State, current: State) {
+        if (!sameRef(expected.ref, current.ref) || expected.headId != current.headId) {
+            throw ConcurrentHeadChangeException(
+                "HEAD changed while the operation was running " +
+                    "(was ${describe(expected)}, now ${describe(current)}); " +
+                    "refusing to move a different branch"
+            )
+        }
+    }
+
+    private fun sameRef(left: Ref?, right: Ref?): Boolean = when {
+        left is SymbolicRef && right is SymbolicRef -> left.target == right.target
+        left is DirectRef && right is DirectRef -> left.objectId == right.objectId
+        else -> left == null && right == null
+    }
+
+    private fun describe(state: State): String = when (val ref = state.ref) {
+        is SymbolicRef -> "${ref.target}@${state.headId?.name() ?: "unborn"}"
+        is DirectRef -> "HEAD@${ref.objectId.name()}"
+        null -> "unborn HEAD"
     }
 
     private fun publish(

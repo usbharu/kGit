@@ -48,6 +48,12 @@ data class WorktreeUpdateResult(
 )
 
 /**
+ * Thrown when the worktree or index publication fails after a plan has started
+ * to mutate the working tree, and a best-effort rollback could not fully undo it.
+ */
+class WorktreeUpdateException(message: String, cause: Throwable) : RuntimeException(message, cause)
+
+/**
  * Applies tree snapshots to the index and working tree.
  *
  * `updateToTree` implements checkout semantics:
@@ -84,6 +90,12 @@ class WorktreeUpdater(private val repository: Repository) {
     /**
      * Updates the working tree and index to [targetTree].
      *
+     * All target blobs, path encodings and collision rules are checked before
+     * the first file is changed. Existing files are snapshotted, the index lock
+     * is held for the whole operation, and the index is published only after
+     * every worktree write has succeeded. A failure during application or index
+     * publication rolls the working tree back to its previous contents.
+     *
      * @throws WorktreeConflictException when local changes or untracked files
      * would be lost and [policy] does not force the update.
      */
@@ -92,24 +104,44 @@ class WorktreeUpdater(private val repository: Repository) {
         policy: WorktreeUpdatePolicy = WorktreeUpdatePolicy()
     ): WorktreeUpdateResult {
         var result: WorktreeUpdateResult? = null
-        // Taking index.lock before touching the working tree means a competing
-        // writer aborts the operation before any file is lost, and the index
-        // snapshot used for planning is the one that will actually be published.
-        repository.indexFile.update { currentIndex ->
-            val (newIndex, updateResult) =
-                buildUpdatedIndex(currentIndex, targetTree, policy)
-            result = updateResult
-            newIndex
+        repository.indexFile.updateTransaction { currentIndex, publish ->
+            val plan = prepareUpdate(currentIndex, targetTree, policy)
+            val snapshots = WorktreeTransactions.capture(workTree, plan.mutationRoots)
+            try {
+                val newIndex = applyUpdate(plan)
+                publish(newIndex)
+                result = plan.result
+            } catch (failure: Throwable) {
+                val rollbackErrors = WorktreeTransactions.rollback(
+                    workTree,
+                    snapshots,
+                    plan.mutationRoots
+                )
+                if (failure is WorktreeConflictException && rollbackErrors.isEmpty()) {
+                    throw failure
+                }
+                throw WorktreeUpdateException(
+                    buildString {
+                        append("unable to complete the worktree update")
+                        failure.message?.let { append(": ").append(it) }
+                        if (rollbackErrors.isNotEmpty()) {
+                            append("; rollback also failed: ")
+                            append(rollbackErrors.joinToString("; "))
+                        }
+                    },
+                    failure
+                )
+            }
         }
         return result
             ?: throw IllegalStateException("index update completed without a result")
     }
 
-    private fun buildUpdatedIndex(
+    private fun prepareUpdate(
         currentIndex: DirCache,
         targetTree: ObjectId,
         policy: WorktreeUpdatePolicy
-    ): Pair<DirCache, WorktreeUpdateResult> {
+    ): UpdatePlan {
         val conflicts = currentIndex.entries.filter { it.stage != 0 }
         if (conflicts.isNotEmpty() && !policy.force) {
             throw WorktreeConflictException(
@@ -119,9 +151,12 @@ class WorktreeUpdater(private val repository: Repository) {
         }
 
         val current = stageZero(currentIndex)
-        val target = TreeFlattener(objects)
-            .flatten(targetTree)
-            .associateBy { it.path }
+        val targetItems = TreeFlattener(objects).flatten(targetTree)
+        WorktreePathValidator.validate(
+            targetItems.map { it.pathBytes } + current.values.map { it.pathBytes },
+            "checkout target"
+        )
+        val target = targetItems.associateBy { it.path }
         val baseline = baselineItems(current)
 
         val affected = LinkedHashSet(affectedPaths(baseline, current, target, policy.force))
@@ -142,15 +177,61 @@ class WorktreeUpdater(private val repository: Repository) {
             checkConflicts(baseline, current, target, affected)
         }
 
-        val writtenEntries = LinkedHashMap<String, DirCacheEntry>()
+        val removals = affected
+            .filter { it !in target }
+            .sortedWith(PATH_COMPARATOR.reversed())
+        val writeItems = target.values
+            .filter { policy.force || it.path in affected }
+            .sortedWith { left, right -> PATH_COMPARATOR.compare(left.path, right.path) }
+
+        // Read every target blob before deleting or overwriting anything, so a
+        // missing/corrupt/oversized object cannot leave a half-applied checkout.
+        val writes = writeItems.map { item ->
+            PlannedWrite(
+                item = item,
+                data = if (item.mode.isGitlink) {
+                    null
+                } else {
+                    WorktreeFiles.readBlob(objects, item.id, policy.maxBlobBytes)
+                }
+            )
+        }
+
+        val mutationRoots = LinkedHashSet<String>()
+        mutationRoots.addAll(removals)
+        for (write in writes) {
+            mutationRoots.add(write.item.path)
+            var slash = write.item.path.indexOf('/')
+            while (slash >= 0) {
+                val ancestor = write.item.path.substring(0, slash)
+                if (workTree.exists(ancestor) && !workTree.isDirectory(ancestor)) {
+                    mutationRoots.add(ancestor)
+                }
+                slash = write.item.path.indexOf('/', slash + 1)
+            }
+        }
+
+        return UpdatePlan(
+            currentIndex = currentIndex,
+            policy = policy,
+            target = target,
+            affected = affected,
+            removals = removals,
+            writes = writes,
+            warnings = warnings,
+            carriedOverLocalChanges = carried,
+            mutationRoots = mutationRoots
+        )
+    }
+
+    private fun applyUpdate(plan: UpdatePlan): DirCache {
         var updated = 0
         var removed = 0
 
         // Remove first, deepest paths first, so a file replacing a directory
         // sees an empty parent and a directory replacing a file sees the file
         // gone. Empty ancestors are pruned as part of each deletion.
-        val removals = affected.filter { it !in target }.sortedWith(PATH_COMPARATOR.reversed())
-        for (path in removals) {
+        for (path in plan.removals) {
             val existed = workTree.exists(path)
             if (!existed) {
                 WorktreeFiles.deleteEmptyParents(workTree, path)
@@ -159,19 +240,20 @@ class WorktreeUpdater(private val repository: Repository) {
             val deleted = WorktreeFiles.deletePath(workTree, path, recursive = false)
             when {
                 deleted -> if (!workTree.isDirectory(path)) removed++
-                workTree.isDirectory(path) -> warnings.add(
+                workTree.isDirectory(path) -> plan.warnings.add(
                     "unable to remove directory '$path' (not empty); leaving it in place"
                 )
-                else -> warnings.add("unable to remove '$path'")
+                else -> plan.warnings.add("unable to remove '$path'")
             }
         }
 
-        val writes = target.values
-            .filter { policy.force || it.path in affected }
-            .sortedWith { left, right -> PATH_COMPARATOR.compare(left.path, right.path) }
-        for (item in writes) {
+        val writtenEntries = LinkedHashMap<String, DirCacheEntry>()
+        for (write in plan.writes) {
+            val item = write.item
             if (item.mode.isGitlink) {
-                warnings.add("submodule '${item.path}' is not checked out (gitlink entries are index-only)")
+                plan.warnings.add(
+                    "submodule '${item.path}' is not checked out (gitlink entries are index-only)"
+                )
                 writtenEntries[item.path] = DirCacheEntry(
                     pathBytes = item.pathBytes,
                     objectId = item.id,
@@ -179,8 +261,9 @@ class WorktreeUpdater(private val repository: Repository) {
                 )
                 continue
             }
-            prepareWritePath(item.path, policy.force)
-            val data = WorktreeFiles.readBlob(objects, item.id, policy.maxBlobBytes)
+            prepareWritePath(item.path, plan.policy.force)
+            val data = write.data
+                ?: throw IllegalStateException("missing preloaded blob for ${item.path}")
             WorktreeFiles.writeFile(workTree, item.path, item.mode, data)
             val mtime = workTree.lastModified(item.path)
             val size = workTree.size(item.path)
@@ -189,15 +272,15 @@ class WorktreeUpdater(private val repository: Repository) {
         }
 
         val newEntries = LinkedHashMap<String, DirCacheEntry>()
-        for (entry in currentIndex.entries) {
+        for (entry in plan.currentIndex.entries) {
             if (entry.stage != 0) continue
-            if (entry.path !in affected) newEntries[entry.path] = entry
+            if (entry.path !in plan.affected) newEntries[entry.path] = entry
         }
         for ((path, entry) in writtenEntries) newEntries[path] = entry
         // A force update may include target paths that were skipped (gitlinks);
         // they must still appear in the index with the tree's id and mode.
-        if (policy.force) {
-            for (item in target.values) {
+        if (plan.policy.force) {
+            for (item in plan.target.values) {
                 if (item.path !in newEntries) {
                     newEntries[item.path] = DirCacheEntry(
                         pathBytes = item.pathBytes,
@@ -208,17 +291,16 @@ class WorktreeUpdater(private val repository: Repository) {
             }
         }
 
-        val newIndex = DirCache(
-            newEntries.values.toList(),
-            currentIndex.version,
-            emptyList()
-        )
-
-        return newIndex to WorktreeUpdateResult(
+        plan.result = WorktreeUpdateResult(
             updated = updated,
             removed = removed,
-            warnings = warnings,
-            carriedOverLocalChanges = carried
+            warnings = plan.warnings,
+            carriedOverLocalChanges = plan.carriedOverLocalChanges
+        )
+        return DirCache(
+            newEntries.values.toList(),
+            plan.currentIndex.version,
+            emptyList()
         )
     }
 
@@ -245,23 +327,49 @@ class WorktreeUpdater(private val repository: Repository) {
             throw IllegalArgumentException("No pathspec was given. Which paths should be restored?")
         }
         var restored = 0
-        repository.indexFile.update { currentIndex ->
-            val (newIndex, count) = restorePathsLocked(currentIndex, normalized, source)
-            restored = count
-            newIndex
+        repository.indexFile.updateTransaction { currentIndex, publish ->
+            val plan = prepareRestore(currentIndex, normalized, source)
+            val snapshots = WorktreeTransactions.capture(workTree, plan.mutationRoots)
+            try {
+                val newIndex = applyRestore(currentIndex, plan)
+                publish(newIndex)
+                restored = plan.count
+            } catch (failure: Throwable) {
+                val rollbackErrors = WorktreeTransactions.rollback(
+                    workTree,
+                    snapshots,
+                    plan.mutationRoots
+                )
+                if (failure is WorktreeConflictException && rollbackErrors.isEmpty()) {
+                    throw failure
+                }
+                throw WorktreeUpdateException(
+                    buildString {
+                        append("unable to restore paths")
+                        failure.message?.let { append(": ").append(it) }
+                        if (rollbackErrors.isNotEmpty()) {
+                            append("; rollback also failed: ")
+                            append(rollbackErrors.joinToString("; "))
+                        }
+                    },
+                    failure
+                )
+            }
         }
         return restored
     }
 
-    private fun restorePathsLocked(
+    private fun prepareRestore(
         currentIndex: DirCache,
         normalized: List<String>,
         source: ObjectId?
-    ): Pair<DirCache, Int> {
+    ): RestorePlan {
         val compiled = normalized.map { Pathspec.compile(it) }
         val current = stageZero(currentIndex)
         val sourceItems = source?.let {
-            TreeFlattener(objects).flatten(resolveTree(it)).associateBy { item -> item.path }
+            val items = TreeFlattener(objects).flatten(resolveTree(it))
+            WorktreePathValidator.validate(items.map { item -> item.pathBytes }, "checkout source")
+            items.associateBy { item -> item.path }
         }
 
         val candidates = LinkedHashSet<String>()
@@ -273,50 +381,93 @@ class WorktreeUpdater(private val repository: Repository) {
             if (matches.isEmpty()) throw PathspecNotMatchedException(spec.pattern)
             selected.addAll(matches)
         }
+        WorktreePathValidator.validate(
+            selected.map { it.encodeToByteArray() } +
+                currentIndex.entries.filter { it.path in selected }.map { it.pathBytes },
+            "path checkout"
+        )
 
-        val replacement = LinkedHashMap<String, DirCacheEntry>()
+        val actions = LinkedHashMap<String, RestoreAction>()
         for (path in selected.sortedWith(PATH_COMPARATOR)) {
             val target = if (sourceItems == null) {
                 current[path]?.let { TreeItem(it.path, it.mode, it.objectId, it.pathBytes) }
             } else {
                 sourceItems[path]
             }
-            if (target == null) {
-                if (workTree.exists(path)) {
-                    val deleted = WorktreeFiles.deletePath(workTree, path)
-                    if (!deleted && workTree.isDirectory(path)) {
-                        throw WorktreeConflictException(
-                            "error: cannot remove '$path': directory is not empty"
-                        )
+            actions[path] = if (target == null) {
+                RestoreAction.Delete
+            } else {
+                RestoreAction.Write(
+                    target,
+                    if (target.mode.isGitlink) {
+                        null
+                    } else {
+                        WorktreeFiles.readBlob(objects, target.id)
+                    }
+                )
+            }
+        }
+
+        val mutationRoots = LinkedHashSet<String>()
+        for ((path, action) in actions) {
+            mutationRoots.add(path)
+            if (action is RestoreAction.Write) {
+                var slash = path.indexOf('/')
+                while (slash >= 0) {
+                    val ancestor = path.substring(0, slash)
+                    if (workTree.exists(ancestor) && !workTree.isDirectory(ancestor)) {
+                        mutationRoots.add(ancestor)
+                    }
+                    slash = path.indexOf('/', slash + 1)
+                }
+            }
+        }
+        return RestorePlan(actions, mutationRoots, selected.size)
+    }
+
+    private fun applyRestore(currentIndex: DirCache, plan: RestorePlan): DirCache {
+        val replacement = LinkedHashMap<String, DirCacheEntry>()
+        for (path in plan.actions.keys.sortedWith(PATH_COMPARATOR)) {
+            when (val action = plan.actions.getValue(path)) {
+                is RestoreAction.Delete -> {
+                    if (workTree.exists(path)) {
+                        val deleted = WorktreeFiles.deletePath(workTree, path)
+                        if (!deleted && workTree.isDirectory(path)) {
+                            throw WorktreeConflictException(
+                                "error: cannot remove '$path': directory is not empty"
+                            )
+                        }
                     }
                 }
-                continue
+                is RestoreAction.Write -> {
+                    val target = action.item
+                    if (target.mode.isGitlink) {
+                        replacement[path] = DirCacheEntry(
+                            pathBytes = target.pathBytes,
+                            objectId = target.id,
+                            mode = target.mode
+                        )
+                        continue
+                    }
+                    prepareWritePath(path, force = false)
+                    val data = action.data
+                        ?: throw IllegalStateException("missing preloaded blob for $path")
+                    WorktreeFiles.writeFile(workTree, path, target.mode, data)
+                    replacement[path] = WorktreeFiles.indexEntry(
+                        target,
+                        workTree.lastModified(path),
+                        workTree.size(path)
+                    )
+                }
             }
-            if (target.mode.isGitlink) {
-                replacement[path] = DirCacheEntry(
-                    pathBytes = target.pathBytes,
-                    objectId = target.id,
-                    mode = target.mode
-                )
-                continue
-            }
-            prepareWritePath(path, force = false)
-            val data = WorktreeFiles.readBlob(objects, target.id)
-            WorktreeFiles.writeFile(workTree, path, target.mode, data)
-            replacement[path] = WorktreeFiles.indexEntry(
-                target,
-                workTree.lastModified(path),
-                workTree.size(path)
-            )
         }
 
         val newEntries = LinkedHashMap<String, DirCacheEntry>()
         for (entry in currentIndex.entries) {
-            if (entry.path !in selected) newEntries[entry.path] = entry
+            if (entry.path !in plan.actions) newEntries[entry.path] = entry
         }
         for ((path, entry) in replacement) newEntries[path] = entry
-        val newIndex = DirCache(newEntries.values.toList(), currentIndex.version, emptyList())
-        return newIndex to selected.size
+        return DirCache(newEntries.values.toList(), currentIndex.version, emptyList())
     }
 
     private fun stageZero(index: DirCache): Map<String, DirCacheEntry> {
@@ -625,6 +776,33 @@ class WorktreeUpdater(private val repository: Repository) {
         }
 
     private data class SnapshotEntry(val mode: FileMode, val id: ObjectId)
+
+    private class PlannedWrite(val item: TreeItem, val data: ByteArray?)
+
+    private class UpdatePlan(
+        val currentIndex: DirCache,
+        val policy: WorktreeUpdatePolicy,
+        val target: Map<String, TreeItem>,
+        val affected: Set<String>,
+        val removals: List<String>,
+        val writes: List<PlannedWrite>,
+        val warnings: MutableList<String>,
+        val carriedOverLocalChanges: List<String>,
+        val mutationRoots: Set<String>
+    ) {
+        lateinit var result: WorktreeUpdateResult
+    }
+
+    private sealed interface RestoreAction {
+        data object Delete : RestoreAction
+        class Write(val item: TreeItem, val data: ByteArray?) : RestoreAction
+    }
+
+    private class RestorePlan(
+        val actions: Map<String, RestoreAction>,
+        val mutationRoots: Set<String>,
+        val count: Int
+    )
 
     private companion object {
         val PATH_COMPARATOR = Comparator<String> { left, right ->

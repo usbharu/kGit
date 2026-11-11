@@ -82,7 +82,8 @@ class ResetService(private val repository: Repository) {
         }
         val tree = Commit.parse(raw.data).tree
         val updater = HeadUpdater(repository)
-        val state = updater.state()
+        val headState = updater.state()
+        val mergeState = MergeState(repository.gitDir)
         val warnings = ArrayList<String>()
         var updated = 0
         var removed = 0
@@ -96,10 +97,13 @@ class ResetService(private val repository: Repository) {
         }
 
         when (mode) {
-            ResetMode.SOFT -> Unit
+            ResetMode.SOFT -> {
+                updater.verify(headState)
+            }
             ResetMode.MIXED -> {
                 // Publish the new index before moving the branch: an index lock
                 // failure must leave HEAD and its reflog untouched.
+                updater.verify(headState)
                 val index = IndexBuilder.fromTree(objects, tree)
                 repository.indexFile.update { index }
                 if (repository.workTree != null) {
@@ -108,10 +112,16 @@ class ResetService(private val repository: Repository) {
                     }
                 }
                 warnings.addAll(
-                    updater.moveCurrent(commit, ident, "reset: moving to $targetArg")
+                    updater.moveCurrent(
+                        commit,
+                        ident,
+                        "reset: moving to $targetArg",
+                        expected = headState
+                    )
                 )
             }
             ResetMode.HARD -> {
+                updater.verify(headState)
                 val update = WorktreeUpdater(repository).updateToTree(
                     tree,
                     WorktreeUpdatePolicy(force = true)
@@ -120,14 +130,32 @@ class ResetService(private val repository: Repository) {
                 removed = update.removed
                 warnings.addAll(update.warnings)
                 warnings.addAll(
-                    updater.moveCurrent(commit, ident, "reset: moving to $targetArg")
+                    updater.moveCurrent(
+                        commit,
+                        ident,
+                        "reset: moving to $targetArg",
+                        expected = headState
+                    )
                 )
             }
         }
 
         if (mode == ResetMode.SOFT) {
-            warnings.addAll(updater.moveCurrent(commit, ident, "reset: moving to $targetArg"))
+            warnings.addAll(
+                updater.moveCurrent(
+                    commit,
+                    ident,
+                    "reset: moving to $targetArg",
+                    expected = headState
+                )
+            )
         }
+
+        // A successful reset always records the previous HEAD and concludes any
+        // in-progress merge, so a later commit cannot inherit stale MERGE_HEAD
+        // parents. Detached HEAD resets do the same.
+        headState.headId?.let { mergeState.writeOrigHead(it) }
+        mergeState.clearMergeFiles()
 
         val message = if (mode == ResetMode.HARD) {
             val parsed = Commit.parse(raw.data)
@@ -139,7 +167,7 @@ class ResetService(private val repository: Repository) {
         return ResetResult(
             mode = mode,
             target = commit,
-            previousHead = state.headId,
+            previousHead = headState.headId,
             unstaged = unstaged,
             updated = updated,
             removed = removed,

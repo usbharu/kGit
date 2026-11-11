@@ -16,7 +16,8 @@ enum class DiffStatus(val letter: Char) {
     ADDED('A'),
     MODIFIED('M'),
     DELETED('D'),
-    TYPE_CHANGED('T')
+    TYPE_CHANGED('T'),
+    UNMERGED('U')
 }
 
 /**
@@ -37,7 +38,19 @@ class DiffEntry(
     val newId: ObjectId?,
     val oldData: ByteArray?,
     val newData: ByteArray?,
-    val binary: Boolean
+    val binary: Boolean,
+    /** True for a conflicted index path that has no stage-0 entry. */
+    val unmerged: Boolean = false,
+    /** Stage 2 (ours) blob when [unmerged]; used for combined diff output. */
+    val stage2Id: ObjectId? = null,
+    /** Stage 3 (theirs) blob when [unmerged]. */
+    val stage3Id: ObjectId? = null,
+    val stage2Mode: FileMode? = null,
+    val stage3Mode: FileMode? = null,
+    val stage2Data: ByteArray? = null,
+    val stage3Data: ByteArray? = null,
+    /** True when the worktree contains both sides and a combined diff is possible. */
+    val combined: Boolean = false
 ) {
     val path: String get() = pathBytes.decodeToString()
 
@@ -106,8 +119,13 @@ class DiffService(private val repository: Repository) {
         val index = repository.indexFile.read()
         val indexItems = LinkedHashMap<PathKey, org.kgit.core.index.DirCacheEntry>()
         val ignoredPaths = HashSet<PathKey>()
+        val conflictStages = LinkedHashMap<PathKey, MutableList<org.kgit.core.index.DirCacheEntry>>()
         for (entry in index.entries) {
-            if (entry.stage != 0 || entry.intentToAdd) {
+            if (entry.stage != 0) {
+                conflictStages.getOrPut(PathKey(entry.pathBytes)) { ArrayList() }.add(entry)
+                continue
+            }
+            if (entry.intentToAdd) {
                 ignoredPaths.add(PathKey(entry.pathBytes))
                 continue
             }
@@ -116,7 +134,7 @@ class DiffService(private val repository: Repository) {
 
         val result = ArrayList<DiffEntry>()
         for (key in unionKeys(oldItems, indexItems)) {
-            if (key in ignoredPaths) continue
+            if (key in ignoredPaths || key in conflictStages) continue
             val old = oldItems[key]
             val new = indexItems[key]
             if (old != null && new != null && old.mode == new.mode && old.id == new.objectId) {
@@ -140,6 +158,11 @@ class DiffService(private val repository: Repository) {
                 newData
             )
         }
+        for ((key, entries) in conflictStages) {
+            val display = entries.first().path
+            if (!matches(display, pathspecs)) continue
+            result.add(unmergedEntry(key.bytes, display, entries, combined = false))
+        }
         return sortEntries(result)
     }
 
@@ -149,9 +172,13 @@ class DiffService(private val repository: Repository) {
         val fileModeTrusted = repository.config.getBoolean("core", null, "filemode") ?: true
         val result = ArrayList<DiffEntry>()
         var headItems: Map<PathKey, TreeItem>? = null
+        val conflictStages = LinkedHashMap<PathKey, MutableList<org.kgit.core.index.DirCacheEntry>>()
 
         for (entry in index.entries) {
-            if (entry.stage != 0) continue
+            if (entry.stage != 0) {
+                conflictStages.getOrPut(PathKey(entry.pathBytes)) { ArrayList() }.add(entry)
+                continue
+            }
             if (entry.skipWorktree) continue
             if (!matches(entry.path, pathspecs)) continue
 
@@ -208,6 +235,18 @@ class DiffService(private val repository: Repository) {
                 current.mode,
                 currentId,
                 current.data
+            )
+        }
+        for ((key, entries) in conflictStages) {
+            val display = entries.first().path
+            if (!matches(display, pathspecs)) continue
+            result.add(
+                unmergedWorktreeEntry(
+                    key.bytes,
+                    display,
+                    entries,
+                    fileModeTrusted
+                )
             )
         }
         return sortEntries(result)
@@ -280,6 +319,87 @@ class DiffService(private val repository: Repository) {
         newCommit: ObjectId,
         pathspecs: List<Pathspec> = emptyList()
     ): List<DiffEntry> = treeToTree(commitTree(oldCommit), commitTree(newCommit), pathspecs)
+
+    private fun unmergedEntry(
+        pathBytes: ByteArray,
+        path: String,
+        entries: List<org.kgit.core.index.DirCacheEntry>,
+        combined: Boolean
+    ): DiffEntry {
+        val stage2 = entries.firstOrNull { it.stage == 2 }
+        val stage3 = entries.firstOrNull { it.stage == 3 }
+        return DiffEntry(
+            pathBytes = pathBytes.copyOf(),
+            status = DiffStatus.UNMERGED,
+            oldMode = stage2?.mode ?: stage3?.mode,
+            newMode = null,
+            oldId = stage2?.objectId,
+            newId = null,
+            oldData = null,
+            newData = null,
+            binary = false,
+            unmerged = true,
+            stage2Id = stage2?.objectId,
+            stage3Id = stage3?.objectId,
+            stage2Mode = stage2?.mode,
+            stage3Mode = stage3?.mode,
+            combined = combined
+        )
+    }
+
+    private fun unmergedWorktreeEntry(
+        pathBytes: ByteArray,
+        path: String,
+        entries: List<org.kgit.core.index.DirCacheEntry>,
+        fileModeTrusted: Boolean
+    ): DiffEntry {
+        val fallback = unmergedEntry(pathBytes, path, entries, combined = false)
+        val stage2 = entries.firstOrNull { it.stage == 2 } ?: return fallback
+        val stage3 = entries.firstOrNull { it.stage == 3 } ?: return fallback
+        if (stage2.mode.isGitlink || stage3.mode.isGitlink) return fallback
+        val worktree = readWorktree(path, stage2.mode, fileModeTrusted) ?: return fallback
+        if (containsNul(worktree.data) || !hasConflictMarker(worktree.data)) return fallback
+        val stage2Data = readBlob(stage2.objectId)
+        val stage3Data = readBlob(stage3.objectId)
+        if (containsNul(stage2Data) || containsNul(stage3Data)) return fallback
+        return DiffEntry(
+            pathBytes = pathBytes.copyOf(),
+            status = DiffStatus.UNMERGED,
+            oldMode = stage2.mode,
+            newMode = worktree.mode,
+            oldId = stage2.objectId,
+            newId = null,
+            oldData = stage2Data,
+            newData = worktree.data,
+            binary = false,
+            unmerged = true,
+            stage2Id = stage2.objectId,
+            stage3Id = stage3.objectId,
+            stage2Mode = stage2.mode,
+            stage3Mode = stage3.mode,
+            stage2Data = stage2Data,
+            stage3Data = stage3Data,
+            combined = true
+        )
+    }
+
+    private fun hasConflictMarker(data: ByteArray): Boolean {
+        for (line in RawLine.split(data)) {
+            val content = line.content
+            if (content.size >= 8 &&
+                content[0] == '<'.code.toByte() &&
+                content[1] == '<'.code.toByte() &&
+                content[2] == '<'.code.toByte() &&
+                content[3] == '<'.code.toByte() &&
+                content[4] == '<'.code.toByte() &&
+                content[5] == '<'.code.toByte() &&
+                content[6] == '<'.code.toByte()
+            ) {
+                return true
+            }
+        }
+        return false
+    }
 
     private fun addEntry(
         target: MutableList<DiffEntry>,

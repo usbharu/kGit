@@ -595,7 +595,7 @@ class CliStage3CInteropTest {
             assertFalse(Files.exists(repo.resolve(".git/MERGE_HEAD")))
             assertFalse(Files.exists(repo.resolve(".git/MERGE_MSG")))
             assertEquals(
-                "reset: moving to ORIG_HEAD",
+                "reset: moving to HEAD",
                 gitOk(repo, 1700001100, "reflog", "-1", "--format=%gs").trim()
             )
         }

@@ -5,6 +5,7 @@ import org.kgit.core.ObjectType
 import org.kgit.core.objects.Commit
 import org.kgit.core.objects.PersonIdent
 import org.kgit.core.repo.BranchAlreadyExistsException
+import org.kgit.core.repo.HeadUpdater
 import org.kgit.core.repo.ReflogWriter
 import org.kgit.core.repo.Repository
 import org.kgit.core.revwalk.RevisionParser
@@ -90,7 +91,11 @@ class CheckoutService(private val repository: Repository) {
         val alreadyOn = !create && state.branchName == branchName
         val warnings = ArrayList<String>()
         var update = WorktreeUpdateResult(0, 0)
+        val headUpdater = HeadUpdater(repository)
         if (targetCommit != null && (!alreadyOn || force)) {
+            // Verify before the first worktree mutation: a concurrent HEAD move
+            // must fail without touching files prepared for the old branch.
+            headUpdater.verify(state)
             update = WorktreeUpdater(repository).updateToTree(
                 commitTree(targetCommit),
                 WorktreeUpdatePolicy(force = force)
@@ -122,7 +127,7 @@ class CheckoutService(private val repository: Repository) {
             }
         }
 
-        refs.link("HEAD", branchRef)
+        headUpdater.linkCurrent(branchRef, state, checkHeadId = false)
         if (targetCommit != null) {
             appendReflog(
                 "HEAD",
@@ -168,13 +173,16 @@ class CheckoutService(private val repository: Repository) {
             state.headId == target
         val warnings = ArrayList<String>()
         var update = WorktreeUpdateResult(0, 0)
+        val headUpdater = HeadUpdater(repository)
         if (!alreadyDetachedAtTarget || force) {
+            headUpdater.verify(state)
             update = WorktreeUpdater(repository).updateToTree(
                 commitTree(target),
                 WorktreeUpdatePolicy(force = force)
             )
             warnings.addAll(update.warnings)
         }
+        headUpdater.verify(state)
         val expectedOld = when (val ref = state.ref) {
             is org.kgit.core.repo.DirectRef -> ref.objectId
             null -> ObjectId.ZERO
@@ -222,10 +230,10 @@ class CheckoutService(private val repository: Repository) {
         return Commit.parse(raw.data).tree
     }
 
-    private fun repoState(): org.kgit.core.repo.HeadUpdater.State =
-        org.kgit.core.repo.HeadUpdater(repository).state()
+    private fun repoState(): HeadUpdater.State =
+        HeadUpdater(repository).state()
 
-    private fun oldDisplay(state: org.kgit.core.repo.HeadUpdater.State): String =
+    private fun oldDisplay(state: HeadUpdater.State): String =
         state.branchName ?: state.headId?.name() ?: "HEAD"
 
     private fun appendReflog(

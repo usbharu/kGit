@@ -93,6 +93,42 @@ class BranchServiceTest {
     }
 
     @Test
+    fun deletesUsingTheConfiguredBranchUpstreamWhenPresent() {
+        val fixture = Fixture()
+        val service = fixture.service()
+        val mergedIntoUpstream = fixture.base.commit(
+            fixture.treeC,
+            listOf(fixture.commitA, fixture.commitC),
+            "merge feat into up"
+        )
+        fixture.base.setBranch("up", mergedIntoUpstream)
+        fixture.base.setBranch("feat", fixture.commitC)
+        fixture.base.repository.config.setString("branch", "feat", "remote", ".")
+        fixture.base.repository.config.setString(
+            "branch", "feat", "merge", "refs/heads/up"
+        )
+
+        val deleted = service.delete("feat")
+        assertEquals(fixture.commitC, deleted.objectId)
+        assertTrue(deleted.warnings.single().contains("merged to"), deleted.warnings.toString())
+        assertEquals(null, fixture.base.repository.refDatabase.resolve("refs/heads/feat"))
+
+        // feat2 is reachable from HEAD but not from its configured upstream.
+        fixture.base.setMain(mergedIntoUpstream)
+        fixture.base.setBranch("feat2", fixture.commitC)
+        fixture.base.setBranch("up", fixture.commitA)
+        fixture.base.repository.config.setString("branch", "feat2", "remote", ".")
+        fixture.base.repository.config.setString(
+            "branch", "feat2", "merge", "refs/heads/up"
+        )
+        val refused = assertFailsWith<BranchNotMergedException> {
+            service.delete("feat2")
+        }
+        assertEquals("feat2", refused.branchName)
+        assertNotNull(fixture.base.repository.refDatabase.resolve("refs/heads/feat2"))
+    }
+
+    @Test
     fun filtersBranchPatterns() {
         val fixture = Fixture()
         val service = fixture.service()

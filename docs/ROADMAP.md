@@ -57,6 +57,12 @@ skip-worktree、reflog 警告、日付形式、ワイルドカード pathspec �
 
 ## Stage 3: リビジョン走査・diff・checkout・merge
 
+状態: 完了 (2026-11-12)。JVM 528 tests + CLI 123 tests + JS/Wasm/macOS 465 tests。
+revision suffix/range、unified diff、checkout/reset/branch/tag、ff/3-way merge、
+conflict index stages を git と比較済み。Codex レビューの指摘 (merge abort の編集保持、
+worktree transaction、ORIG_HEAD/merge state、criss-cross の明示拒否、3-dot range、
+unmerged diff など) を反映済み。
+
 実装:
 - `RevWalk` (topo/date 順、first-parent)、`rev-parse` の `<rev>^`, `~n`, `A..B` 対応
 - Myers diff、unified diff 出力、tree diff

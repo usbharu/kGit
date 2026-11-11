@@ -31,6 +31,31 @@ class DirCacheFile(
      * @throws IndexLockException when `index.lock` already exists.
      */
     fun update(block: (DirCache) -> DirCache): DirCache {
+        var result: DirCache? = null
+        updateTransaction { current, publish ->
+            val updated = block(current)
+            publish(updated)
+            result = updated
+        }
+        return result
+            ?: throw IllegalStateException("index update completed without a result")
+    }
+
+    /**
+     * Runs [block] while holding `index.lock` and lets the block choose when to
+     * publish the new index. The lock is acquired before [block] starts, so a
+     * competing writer is rejected before a caller can touch the working tree.
+     * [publish] must be called at most once; calling it writes the encoded index
+     * to the lock file and atomically replaces the real index.
+     *
+     * If the block or the publisher throws, the lock file is removed (unless it
+     * was already consumed) and the real index is left untouched. Worktree
+     * rollback is the caller's responsibility; this class only guarantees index
+     * atomicity.
+     *
+     * @throws IndexLockException when `index.lock` already exists.
+     */
+    fun <T> updateTransaction(block: (DirCache, (DirCache) -> Unit) -> T): T {
         if (!gitDir.createNew(lockPath, ByteArray(0))) {
             throw IndexLockException(
                 "Unable to create '$lockPath': File exists. " +
@@ -38,19 +63,28 @@ class DirCacheFile(
             )
         }
 
-        var published = false
+        var lockConsumed = false
+        var publishCalled = false
         try {
             val current = read()
-            val updated = block(current)
-            if (updated == current) return current
-
-            val encoded = updated.encode()
-            gitDir.write(lockPath, encoded)
-            gitDir.move(lockPath, path)
-            published = true
-            return updated
+            val publish: (DirCache) -> Unit = { updated ->
+                check(!publishCalled) { "the index publisher may only be called once" }
+                publishCalled = true
+                if (updated == current) {
+                    // Nothing changed: remove the empty lock without replacing
+                    // the index file.
+                    if (gitDir.exists(lockPath)) gitDir.delete(lockPath)
+                    lockConsumed = true
+                } else {
+                    val encoded = updated.encode()
+                    gitDir.write(lockPath, encoded)
+                    gitDir.move(lockPath, path)
+                    lockConsumed = true
+                }
+            }
+            return block(current, publish)
         } finally {
-            if (!published) {
+            if (!lockConsumed) {
                 try {
                     if (gitDir.exists(lockPath)) gitDir.delete(lockPath)
                 } catch (_: Exception) {

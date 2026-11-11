@@ -80,8 +80,40 @@ JVM では `java.nio.file`、共通コードとテストではメモリ実装を
   からの相対化もバイト単位で行う。しかし作業ツリー操作は `FileStore` の String
   パスを経由するため、UTF-8 として同じ文字列にデコードされる異なるバイト列の
   ファイル名 (invalid UTF-8) を `status` や `status --porcelain -z`、untracked の
-  `ls-files` で忠実に区別・再現できない。バイト列単位の filesystem API を導入する
-  までは、そのような名前の完全なサポートは主張しない。
+  `ls-files` で忠実に区別・再現できない。checkout/reset/merge は、作業ツリーを
+  変更する前に全対象 path が UTF-8 へ往復変換できることと、デコード後の文字列が
+  衝突しないことを検証し、満たさない場合は worktree/index/ref を変更せずに
+  fatal error とする。バイト列単位の filesystem API を導入するまでは、そのような
+  名前の完全なサポートは主張しない。
+- criss-cross 履歴で best merge base が複数ある場合、recursive merge base の
+  合成は未実装であり、worktree/index/ref/state を変更する前に
+  `recursive merge bases are not supported` で明示的に拒否する。単一 base の
+  three-way merge のみをサポートする。
+- file/directory conflict (`p` と `p/...` が同時に結果に現れるケース) は互換な
+  conflict index を構成できないため、worktree/index を変更する前に拒否する。
+- 型が分岐した conflict (regular file / symlink / gitlink の組み合わせ) は ours を
+  作業ツリーと index に残す。gitattributes による merge driver
+  (`merge=...`, `driver`) と rename detection は未対応である。
+- unmerged path の diff は、2 parent の combined diff のうち conflict marker を
+  含む content conflict と add/add の代表形のみを Git 互換に出力する。それ以外
+  (delete/modify、binary、marker を失った worktree など) は Git と同じ
+  `Unmerged path: <path>` 行にフォールバックする。`diff --cached` は Git と同様に
+  常に `Unmerged path:` を列挙する。
+- checkout/reset/merge の worktree と index は、index.lock の取得、事前の blob
+  読み込み・衝突検査、スナップショット、index の最後の publish により失敗時に
+  ロールバックする。ただし ref (HEAD/branch) の更新は worktree/index の publish
+  後に別のロックで行うため、その間の電源断や競合に対する完全なトランザクション
+  ではない。HEAD の symbolic ref と object id は操作開始時にスナップショットし、
+  作業ツリー変更直前と ref 更新直前 (expected-old 付き) に検証するが、検証と
+  ref 更新の間には依然として TOCTOU の窓が残る。merge の
+  `MERGE_HEAD`/`MERGE_MSG` も conflict index の publish 後に書くため、その間の
+  失敗では conflict index だけが残る可能性がある
+  (`MERGE_HEAD` が conflict index より先に存在することはない)。
+- `merge --abort` は hard reset ではなく `reset --merge` 相当で、merge に関与した
+  path のみ ORIG_HEAD から復元する。関与 path の作業ツリー編集は Git と同様に
+  破棄し、非関与 path の unstaged 編集は保持する。関与 path が untracked file を
+  含む directory に置き換えられている場合は、Git と同様に abort を拒否する。
+
 - `core.excludesFile` はリポジトリ設定の値を読み、作業ツリーからの相対パス、
   絶対パス、`~/...` / `~` に対応する。ホームディレクトリは `Repository.homeDirectory`
   を境界としてプラットフォーム側 (JVM は `user.home`) が設定し、テストでは

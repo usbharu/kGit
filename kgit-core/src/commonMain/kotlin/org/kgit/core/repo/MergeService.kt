@@ -13,11 +13,15 @@ import org.kgit.core.objects.TreeFlattener
 import org.kgit.core.objects.TreeItem
 import org.kgit.core.revwalk.MergeBase
 import org.kgit.core.revwalk.RevisionParser
+import org.kgit.core.worktree.IndexBuilder
 import org.kgit.core.worktree.StatusService
 import org.kgit.core.worktree.TreeBuilder
 import org.kgit.core.worktree.UntrackedFilesMode
 import org.kgit.core.worktree.WorktreeConflictException
 import org.kgit.core.worktree.WorktreeFiles
+import org.kgit.core.worktree.WorktreePathValidator
+import org.kgit.core.worktree.WorktreeTransactions
+import org.kgit.core.worktree.WorktreeUpdateException
 import org.kgit.core.worktree.WorktreeUpdater
 
 /** Overall outcome of [MergeService.merge]. */
@@ -120,10 +124,9 @@ class MergePathConflictException(message: String) : RuntimeException(message)
  * only after the new tree/index are ready. On conflicts it leaves `HEAD` alone
  * and publishes stage 1/2/3 entries plus `MERGE_HEAD`/`MERGE_MSG`.
  *
- * Criss-cross histories can have several best merge bases. This implementation
- * deterministically uses the first (newest committer time, then object id) for
- * the tree merge; recursive base merging is intentionally left for a later
- * stage.
+ * Criss-cross histories can have several best merge bases. Recursive virtual
+ * base merging is not implemented in this stage, so such merges are rejected
+ * explicitly before any worktree/index/ref state is changed.
  */
 class MergeService(private val repository: Repository) {
     private val objects = repository.objectDatabase
@@ -159,7 +162,9 @@ class MergeService(private val repository: Repository) {
         val label = targetLabel ?: targetName
         val targetCommitId = parser.peelToCommit(target, targetName)
         val targetCommit = readCommit(targetCommitId)
-        val previousHead = repository.headCommitId()
+        val headUpdater = HeadUpdater(repository)
+        val headSnapshot = headUpdater.state()
+        val previousHead = headSnapshot.headId
             ?: throw IllegalStateException("cannot merge: HEAD does not point to a commit")
         if (state.isMergeInProgress()) {
             throw IllegalStateException(
@@ -201,13 +206,21 @@ class MergeService(private val repository: Repository) {
                 targetCommitId,
                 targetCommit.tree,
                 targetName,
-                committer
+                committer,
+                headSnapshot
             )
         }
         if (ffOnly) throw MergeNotFastForwardException()
 
         val bases = MergeBase.findBest(repository, previousHead, targetCommitId)
         if (bases.isEmpty()) throw UnrelatedHistoriesException()
+        if (bases.size > 1) {
+            throw MergeRefusedException(
+                "fatal: recursive merge bases are not supported " +
+                    "(found ${bases.size} best common ancestors: " +
+                    bases.joinToString(", ") { it.name() } + ")"
+            )
+        }
         val baseTree = readCommit(bases.first()).tree
         val baseItems = flatten(baseTree)
         val ourItems = flatten(headCommit.tree)
@@ -246,10 +259,38 @@ class MergeService(private val repository: Repository) {
         }
         if (conflicts.isNotEmpty()) {
             preflightWrites(outcomes, ourItems)
-            state.writeOrigHead(previousHead)
             val messageBytes = normalizeMergeMessage(message, targetCommitId)
+            headUpdater.verify(headSnapshot)
+            // The conflict index and worktree are published under index.lock.
+            // MERGE_HEAD is written only afterwards, so a lock conflict cannot
+            // leave a merge recorded without its conflict state.
+            repository.indexFile.updateTransaction { currentIndex, publish ->
+                val plan = prepareConflictPlan(outcomes, ourItems)
+                val snapshots = WorktreeTransactions.capture(workTree, plan.mutationRoots)
+                try {
+                    val newIndex = applyConflictPlan(plan, currentIndex)
+                    publish(newIndex)
+                } catch (failure: Throwable) {
+                    val rollbackErrors = WorktreeTransactions.rollback(
+                        workTree,
+                        snapshots,
+                        plan.mutationRoots
+                    )
+                    throw WorktreeUpdateException(
+                        buildString {
+                            append("unable to write the conflict state")
+                            failure.message?.let { append(": ").append(it) }
+                            if (rollbackErrors.isNotEmpty()) {
+                                append("; rollback also failed: ")
+                                append(rollbackErrors.joinToString("; "))
+                            }
+                        },
+                        failure
+                    )
+                }
+            }
+            state.writeOrigHead(previousHead)
             state.writeMergeFiles(targetCommitId, messageBytes)
-            applyConflictOutcomes(outcomes, ourItems)
             return MergeResult(
                 status = MergeStatus.CONFLICT,
                 target = targetCommitId,
@@ -278,10 +319,11 @@ class MergeService(private val repository: Repository) {
         val messageBytes = normalizeMergeMessage(message, targetCommitId)
         val parents = listOf(previousHead, targetCommitId)
 
-        state.writeOrigHead(previousHead)
         if (!commit) {
-            val update = updateWorktree(mergedTree)
+            val update = updateWorktree(mergedTree, headSnapshot)
             warnings.addAll(update)
+            // State is published only after the worktree and index are durable.
+            state.writeOrigHead(previousHead)
             state.writeMergeFiles(targetCommitId, messageBytes)
             return MergeResult(
                 status = MergeStatus.MERGED,
@@ -308,15 +350,20 @@ class MergeService(private val repository: Repository) {
             committer = committer,
             messageBytes = messageBytes
         )
-        val update = updateWorktree(mergedTree)
+        val update = updateWorktree(mergedTree, headSnapshot)
         warnings.addAll(update)
         warnings.addAll(
-            HeadUpdater(repository).moveCurrent(
+            headUpdater.moveCurrent(
                 mergeCommit,
                 committer,
-                "merge $targetName: Merge made by the 'ort' strategy."
+                "merge $targetName: Merge made by the 'ort' strategy.",
+                expected = headSnapshot
             )
         )
+        // The ref move above is the non-transactional boundary: the worktree and
+        // index are already at the merge result. ORIG_HEAD is recorded after the
+        // successful move, matching Git's observable state.
+        state.writeOrigHead(previousHead)
         state.clearMergeFiles()
         return MergeResult(
             status = MergeStatus.MERGED,
@@ -334,9 +381,13 @@ class MergeService(private val repository: Repository) {
     }
 
     /**
-     * Aborts the merge recorded by `MERGE_HEAD`, restoring `ORIG_HEAD` and
-     * removing the merge state. The reflog entry is `reset: moving to
-     * ORIG_HEAD`, as required for a recognisable abort.
+     * Aborts the merge recorded by `MERGE_HEAD` without doing a hard reset.
+     *
+     * Paths involved in the merge (unmerged entries, staged entries that differ
+     * from `ORIG_HEAD`, and paths changed by `MERGE_HEAD`) are restored from
+     * `ORIG_HEAD`; unrelated unstaged working-tree edits survive. This matches
+     * `git merge --abort`, which behaves like `reset --merge` and therefore
+     * discards staged changes but keeps unstaged edits on untouched paths.
      */
     fun abort(ident: PersonIdent = DEFAULT_IDENT): MergeAbortResult {
         if (!state.isMergeInProgress()) {
@@ -344,17 +395,144 @@ class MergeService(private val repository: Repository) {
         }
         val orig = state.origHead()
             ?: throw IllegalStateException("ORIG_HEAD is missing; cannot abort the merge")
-        val reset = ResetService(repository).reset(
-            mode = ResetMode.HARD,
-            target = orig,
-            targetArg = "ORIG_HEAD",
-            ident = ident
+        val headUpdater = HeadUpdater(repository)
+        val headSnapshot = headUpdater.state()
+        val currentHead = headSnapshot.headId
+            ?: throw IllegalStateException("cannot abort: HEAD does not point to a commit")
+        if (currentHead != orig) {
+            throw IllegalStateException(
+                "Cannot abort the merge: HEAD moved to ${currentHead.name()} since the " +
+                    "merge started (ORIG_HEAD is ${orig.name()})."
+            )
+        }
+
+        val origCommit = readCommit(orig)
+        val origItems = flatten(origCommit.tree)
+        val mergeHeadItems = state.mergeHeads().map { flatten(readCommit(it).tree) }
+        val currentIndex = repository.indexFile.read()
+
+        val involved = LinkedHashSet<PathKey>()
+        for (entry in currentIndex.entries) {
+            if (entry.stage != 0) involved.add(PathKey(entry.pathBytes))
+        }
+        val stageZero = LinkedHashMap<PathKey, DirCacheEntry>()
+        for (entry in currentIndex.entries) {
+            if (entry.stage == 0) stageZero[PathKey(entry.pathBytes)] = entry
+        }
+        for (key in unionKeys(stageZero, origItems)) {
+            val entry = stageZero[key]
+            if (entry == null || !same(entry, origItems[key])) involved.add(key)
+        }
+        for (items in mergeHeadItems) {
+            for (key in unionKeys(items, origItems)) {
+                if (!same(items[key], origItems[key])) involved.add(key)
+            }
+        }
+        WorktreePathValidator.validate(involved.map { it.bytes }, "merge abort")
+
+        val ordered = involved.sortedWith(PATH_ORDER)
+        val writes = LinkedHashMap<PathKey, TreeItem>()
+        val writeData = HashMap<PathKey, ByteArray>()
+        for (key in ordered) {
+            val item = origItems[key] ?: continue
+            if (!item.mode.isGitlink) writeData[key] = readBlob(item.id)
+            writes[key] = item
+        }
+
+        // A directory occupying an involved path is only safe to replace when
+        // it has no untracked content. Git refuses the same way.
+        for (key in ordered) {
+            if (!workTree.isDirectory(key.path)) continue
+            if (workTree.list(key.path).isNotEmpty()) {
+                throw IllegalStateException(
+                    "error: Updating '${key.path}' would lose untracked files in it\n" +
+                        "fatal: Could not reset index file to revision 'HEAD'."
+                )
+            }
+        }
+
+        val mutationRoots = LinkedHashSet<String>()
+        for (key in ordered) {
+            mutationRoots.add(key.path)
+            var slash = key.path.indexOf('/')
+            while (slash >= 0) {
+                val ancestor = key.path.substring(0, slash)
+                if (workTree.exists(ancestor) && !workTree.isDirectory(ancestor)) {
+                    mutationRoots.add(ancestor)
+                }
+                slash = key.path.indexOf('/', slash + 1)
+            }
+        }
+
+        headUpdater.verify(headSnapshot)
+        val newIndex = IndexBuilder.fromTree(objects, origCommit.tree)
+        repository.indexFile.updateTransaction { _, publish ->
+            val snapshots = WorktreeTransactions.capture(workTree, mutationRoots)
+            try {
+                // Delete deepest paths first, then restore every involved path
+                // from ORIG_HEAD. Unrelated worktree files are never touched.
+                for (key in ordered.reversed()) {
+                    if (key in writes) continue
+                    if (workTree.exists(key.path)) {
+                        if (!WorktreeFiles.deletePath(workTree, key.path) &&
+                            workTree.isDirectory(key.path)
+                        ) {
+                            throw IllegalStateException(
+                                "error: cannot remove '${key.path}': directory is not empty"
+                            )
+                        }
+                    }
+                }
+                for (key in ordered) {
+                    val item = writes[key] ?: continue
+                    if (item.mode.isGitlink) continue
+                    if (workTree.isDirectory(item.path)) {
+                        if (workTree.list(item.path).isNotEmpty()) {
+                            throw IllegalStateException(
+                                "error: Updating '${item.path}' would lose untracked files in it"
+                            )
+                        }
+                        workTree.delete(item.path)
+                    }
+                    WorktreeFiles.writeFile(
+                        workTree,
+                        item.path,
+                        item.mode,
+                        writeData.getValue(key)
+                    )
+                }
+                publish(newIndex)
+            } catch (failure: Throwable) {
+                val rollbackErrors = WorktreeTransactions.rollback(
+                    workTree,
+                    snapshots,
+                    mutationRoots
+                )
+                throw WorktreeUpdateException(
+                    buildString {
+                        append("unable to abort the merge")
+                        failure.message?.let { append(": ").append(it) }
+                        if (rollbackErrors.isNotEmpty()) {
+                            append("; rollback also failed: ")
+                            append(rollbackErrors.joinToString("; "))
+                        }
+                    },
+                    failure
+                )
+            }
+        }
+
+        val warnings = headUpdater.moveCurrent(
+            orig,
+            ident,
+            "reset: moving to HEAD",
+            expected = headSnapshot
         )
         state.clearMergeFiles()
         return MergeAbortResult(
             restoredHead = orig,
-            previousHead = reset.previousHead,
-            warnings = reset.warnings
+            previousHead = currentHead,
+            warnings = warnings
         )
     }
 
@@ -363,18 +541,20 @@ class MergeService(private val repository: Repository) {
         targetCommitId: ObjectId,
         targetTree: ObjectId,
         targetName: String,
-        committer: PersonIdent
+        committer: PersonIdent,
+        headSnapshot: HeadUpdater.State
     ): MergeResult {
         val warnings = ArrayList<String>()
-        state.writeOrigHead(previousHead)
-        warnings.addAll(updateWorktree(targetTree))
+        warnings.addAll(updateWorktree(targetTree, headSnapshot))
         warnings.addAll(
             HeadUpdater(repository).moveCurrent(
                 targetCommitId,
                 committer,
-                "merge $targetName: Fast-forward"
+                "merge $targetName: Fast-forward",
+                expected = headSnapshot
             )
         )
+        state.writeOrigHead(previousHead)
         state.clearMergeFiles()
         return MergeResult(
             status = MergeStatus.FAST_FORWARD,
@@ -389,7 +569,14 @@ class MergeService(private val repository: Repository) {
         )
     }
 
-    private fun updateWorktree(targetTree: ObjectId): List<String> {
+    private fun updateWorktree(
+        targetTree: ObjectId,
+        headSnapshot: HeadUpdater.State
+    ): List<String> {
+        // Verify again immediately before the first file is touched. A HEAD
+        // move between operation planning and this point must not publish a
+        // tree prepared for the old branch.
+        HeadUpdater(repository).verify(headSnapshot)
         return try {
             WorktreeUpdater(repository).updateToTree(targetTree).warnings
         } catch (exception: WorktreeConflictException) {
@@ -799,108 +986,136 @@ class MergeService(private val repository: Repository) {
     }
 
     /**
-     * Writes the working tree and conflict index under `index.lock`. Index
-     * entries for paths outside the merge result are preserved byte-for-byte,
-     * including their stat data.
+     * Computes the conflict worktree/index mutation and pre-reads every blob
+     * that will be written. Nothing is mutated here.
      */
-    private fun applyConflictOutcomes(
+    private fun prepareConflictPlan(
         outcomes: Map<PathKey, Outcome>,
         ourItems: Map<PathKey, TreeItem>
-    ) {
-        repository.indexFile.update { currentIndex ->
-            val affected = HashSet<PathKey>()
-            for ((key, outcome) in outcomes) {
-                when (outcome) {
-                    is Outcome.Clean -> {
-                        if (!same(outcome.item, ourItems[key])) affected.add(key)
-                    }
-                    is Outcome.Delete -> {
-                        if (ourItems[key] != null) affected.add(key)
-                    }
-                    is Outcome.Conflict -> affected.add(key)
+    ): ConflictPlan {
+        val affected = HashSet<PathKey>()
+        for ((key, outcome) in outcomes) {
+            when (outcome) {
+                is Outcome.Clean -> {
+                    if (!same(outcome.item, ourItems[key])) affected.add(key)
                 }
-            }
-
-            val deletions = outcomes.entries
-                .filter { (key, outcome) ->
-                    key in affected && outcome is Outcome.Delete
+                is Outcome.Delete -> {
+                    if (ourItems[key] != null) affected.add(key)
                 }
-                .map { it.key }
-                .sortedWith(PATH_ORDER.reversed())
-            for (key in deletions) {
-                WorktreeFiles.deletePath(workTree, key.path)
+                is Outcome.Conflict -> affected.add(key)
             }
-
-            val stageZero = LinkedHashMap<PathKey, DirCacheEntry>()
-            val conflictEntries = ArrayList<DirCacheEntry>()
-            val orderedOutcomes = outcomes.entries.sortedWith(
-                compareBy(PATH_ORDER) { it.key }
-            )
-            for ((key, outcome) in orderedOutcomes) {
-                if (key !in affected) continue
-                when (outcome) {
-                    is Outcome.Clean -> {
-                        val item = outcome.item
-                        if (item.mode.isGitlink) {
-                            stageZero[key] = DirCacheEntry(
-                                pathBytes = item.pathBytes,
-                                objectId = item.id,
-                                mode = item.mode
-                            )
-                            continue
-                        }
-                        val data = readBlob(item.id)
-                        prepareWritePath(item.path)
-                        WorktreeFiles.writeFile(workTree, item.path, item.mode, data)
-                        stageZero[key] = WorktreeFiles.indexEntry(
-                            item,
-                            workTree.lastModified(item.path),
-                            workTree.size(item.path)
-                        )
-                    }
-                    is Outcome.Delete -> Unit
-                    is Outcome.Conflict -> {
-                        when (val action = outcome.action) {
-                            is WorktreeAction.Markers -> {
-                                prepareWritePath(key.path)
-                                WorktreeFiles.writeFile(
-                                    workTree,
-                                    key.path,
-                                    action.mode,
-                                    action.data
-                                )
-                            }
-                            is WorktreeAction.Write -> {
-                                if (!action.item.mode.isGitlink) {
-                                    val data = readBlob(action.item.id)
-                                    prepareWritePath(key.path)
-                                    WorktreeFiles.writeFile(
-                                        workTree,
-                                        key.path,
-                                        action.item.mode,
-                                        data
-                                    )
-                                }
-                            }
-                            is WorktreeAction.Keep -> Unit
-                        }
-                        addStage(conflictEntries, outcome.base, 1)
-                        addStage(conflictEntries, outcome.ours, 2)
-                        addStage(conflictEntries, outcome.theirs, 3)
-                    }
-                }
-            }
-
-            val entries = ArrayList<DirCacheEntry>()
-            for (entry in currentIndex.entries) {
-                if (entry.stage == 0 && PathKey(entry.pathBytes) !in affected) {
-                    entries.add(entry)
-                }
-            }
-            entries.addAll(stageZero.values)
-            entries.addAll(conflictEntries)
-            DirCache(entries, currentIndex.version)
         }
+        WorktreePathValidator.validate(affected.map { it.bytes }, "merge result")
+
+        val deletions = outcomes.entries
+            .filter { (key, outcome) -> key in affected && outcome is Outcome.Delete }
+            .map { it.key }
+            .sortedWith(PATH_ORDER.reversed())
+
+        val works = LinkedHashMap<PathKey, ConflictWork>()
+        val stageZeroItems = LinkedHashMap<PathKey, TreeItem>()
+        val conflictEntries = ArrayList<DirCacheEntry>()
+        val orderedOutcomes = outcomes.entries.sortedWith(compareBy(PATH_ORDER) { it.key })
+        for ((key, outcome) in orderedOutcomes) {
+            if (key !in affected) continue
+            when (outcome) {
+                is Outcome.Clean -> {
+                    val item = outcome.item
+                    if (item.mode.isGitlink) {
+                        stageZeroItems[key] = item
+                    } else {
+                        works[key] = ConflictWork(item.path, item.mode, readBlob(item.id))
+                        stageZeroItems[key] = item
+                    }
+                }
+                is Outcome.Delete -> Unit
+                is Outcome.Conflict -> {
+                    when (val action = outcome.action) {
+                        is WorktreeAction.Markers ->
+                            works[key] = ConflictWork(key.path, action.mode, action.data)
+                        is WorktreeAction.Write -> if (!action.item.mode.isGitlink) {
+                            works[key] = ConflictWork(
+                                action.item.path,
+                                action.item.mode,
+                                readBlob(action.item.id)
+                            )
+                        }
+                        is WorktreeAction.Keep -> Unit
+                    }
+                    addStage(conflictEntries, outcome.base, 1)
+                    addStage(conflictEntries, outcome.ours, 2)
+                    addStage(conflictEntries, outcome.theirs, 3)
+                }
+            }
+        }
+
+        val mutationRoots = LinkedHashSet<String>()
+        mutationRoots.addAll(deletions.map { it.path })
+        for (work in works.values) {
+            mutationRoots.add(work.path)
+            var slash = work.path.indexOf('/')
+            while (slash >= 0) {
+                val ancestor = work.path.substring(0, slash)
+                if (workTree.exists(ancestor) && !workTree.isDirectory(ancestor)) {
+                    mutationRoots.add(ancestor)
+                }
+                slash = work.path.indexOf('/', slash + 1)
+            }
+        }
+
+        return ConflictPlan(
+            affected = affected,
+            deletions = deletions,
+            works = works,
+            stageZeroItems = stageZeroItems,
+            conflictEntries = conflictEntries,
+            mutationRoots = mutationRoots
+        )
+    }
+
+    /**
+     * Applies a preflighted conflict plan and returns the new index. The caller
+     * publishes this index only after every worktree write has succeeded.
+     */
+    private fun applyConflictPlan(plan: ConflictPlan, currentIndex: DirCache): DirCache {
+        for (key in plan.deletions) {
+            WorktreeFiles.deletePath(workTree, key.path)
+        }
+
+        val stageZero = LinkedHashMap<PathKey, DirCacheEntry>()
+        val orderedWorks = plan.works.entries.sortedWith(compareBy(PATH_ORDER) { it.key })
+        for ((key, work) in orderedWorks) {
+            prepareWritePath(work.path)
+            WorktreeFiles.writeFile(workTree, work.path, work.mode, work.data)
+            val item = plan.stageZeroItems[key]
+            if (item != null && !item.mode.isGitlink) {
+                stageZero[key] = WorktreeFiles.indexEntry(
+                    item,
+                    workTree.lastModified(work.path),
+                    workTree.size(work.path)
+                )
+            }
+        }
+        for ((key, item) in plan.stageZeroItems) {
+            if (item.mode.isGitlink) {
+                stageZero[key] = DirCacheEntry(
+                    pathBytes = item.pathBytes,
+                    objectId = item.id,
+                    mode = item.mode
+                )
+            }
+        }
+
+        val entries = ArrayList<DirCacheEntry>()
+        for (entry in currentIndex.entries) {
+            if (entry.stage == 0 && PathKey(entry.pathBytes) !in plan.affected) {
+                entries.add(entry)
+            }
+        }
+        // Keep the index in path/stage order after adding conflict stages.
+        entries.addAll(stageZero.values)
+        entries.addAll(plan.conflictEntries)
+        return DirCache(entries, currentIndex.version)
     }
 
     private fun addStage(entries: MutableList<DirCacheEntry>, item: TreeItem?, stage: Int) {
@@ -922,10 +1137,22 @@ class MergeService(private val repository: Repository) {
     )
 
     private fun flatten(tree: ObjectId): Map<PathKey, TreeItem> {
+        val items = TreeFlattener(objects).flatten(tree)
+        WorktreePathValidator.validate(items.map { it.pathBytes }, "merge input tree")
         val result = LinkedHashMap<PathKey, TreeItem>()
-        for (item in TreeFlattener(objects).flatten(tree)) {
+        for (item in items) {
             result[PathKey(item.pathBytes)] = item
         }
+        return result
+    }
+
+    private fun unionKeys(
+        left: Map<PathKey, *>,
+        right: Map<PathKey, *>
+    ): Set<PathKey> {
+        val result = LinkedHashSet<PathKey>()
+        result.addAll(left.keys)
+        result.addAll(right.keys)
         return result
     }
 
@@ -972,11 +1199,29 @@ class MergeService(private val repository: Repository) {
             left.mode == right.mode && left.id == right.id
         }
 
+    private fun same(left: DirCacheEntry, right: TreeItem?): Boolean =
+        right != null && left.mode == right.mode && left.objectId == right.id
+
     private fun kind(mode: FileMode): Int = when {
         mode.isSymlink -> KIND_SYMLINK
         mode.isGitlink -> KIND_GITLINK
         else -> KIND_REGULAR
     }
+
+    private class ConflictWork(
+        val path: String,
+        val mode: FileMode,
+        val data: ByteArray
+    )
+
+    private class ConflictPlan(
+        val affected: Set<PathKey>,
+        val deletions: List<PathKey>,
+        val works: Map<PathKey, ConflictWork>,
+        val stageZeroItems: Map<PathKey, TreeItem>,
+        val conflictEntries: List<DirCacheEntry>,
+        val mutationRoots: Set<String>
+    )
 
     private sealed class Outcome {
         class Clean(val item: TreeItem) : Outcome()

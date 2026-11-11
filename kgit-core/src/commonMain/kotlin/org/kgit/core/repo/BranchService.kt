@@ -45,7 +45,11 @@ data class BranchWriteResult(
 )
 
 /** Observable result of deleting a branch. */
-data class BranchDeleteResult(val name: String, val objectId: ObjectId)
+data class BranchDeleteResult(
+    val name: String,
+    val objectId: ObjectId,
+    val warnings: List<String> = emptyList()
+)
 
 /**
  * Local and remote-tracking branch listing and ref maintenance.
@@ -151,8 +155,9 @@ class BranchService(private val repository: Repository) {
     }
 
     /**
-     * Deletes a branch after checking that it is reachable from HEAD unless
-     * [force] is true. The checked-out branch is refused even with force.
+     * Deletes a branch after checking that it is reachable from its configured
+     * upstream when `branch.<name>.remote`/`branch.<name>.merge` exist, or from
+     * `HEAD` otherwise. The checked-out branch is refused even with force.
      */
     fun delete(name: String, force: Boolean = false): BranchDeleteResult {
         if (repository.headBranchName() == name) {
@@ -164,10 +169,31 @@ class BranchService(private val repository: Repository) {
         val refName = "refs/heads/$name"
         val target = refs.resolve(refName)
             ?: throw BranchNotFoundException("branch '$name' not found")
+        val warnings = ArrayList<String>()
         if (!force) {
+            val tip = peelCommit(target, name)
             val head = repository.headCommitId()
-            val merged = head != null && isAncestor(peelCommit(target, name), head)
-            if (!merged) throw BranchNotMergedException(name)
+            val remote = repository.config.getString("branch", name, "remote")
+            val merge = repository.config.getString("branch", name, "merge")
+            if (remote != null && merge != null) {
+                val upstreamRef = when {
+                    remote == "." -> merge
+                    else -> "refs/remotes/$remote/" +
+                        merge.removePrefix("refs/heads/")
+                }
+                val upstream = refs.resolve(upstreamRef)
+                val mergedToUpstream = upstream != null && isAncestor(tip, upstream)
+                if (!mergedToUpstream) throw BranchNotMergedException(name)
+                if (head == null || !isAncestor(tip, head)) {
+                    warnings.add(
+                        "deleting branch '$name' that has been merged to\n" +
+                            "         '$upstreamRef', but not yet merged to HEAD"
+                    )
+                }
+            } else {
+                val merged = head != null && isAncestor(tip, head)
+                if (!merged) throw BranchNotMergedException(name)
+            }
         }
         refs.delete(refName, target)
         try {
@@ -177,7 +203,7 @@ class BranchService(private val repository: Repository) {
         } catch (_: Exception) {
             // A stale reflog is harmless; the branch itself is gone.
         }
-        return BranchDeleteResult(name, target)
+        return BranchDeleteResult(name, target, warnings)
     }
 
     /** Returns true when [ancestor] is reachable from [descendant]. */
