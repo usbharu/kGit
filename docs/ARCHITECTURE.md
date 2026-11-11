@@ -1,0 +1,61 @@
+# kGit アーキテクチャ
+
+kGit は jGit と同じ層構造を持つ、Pure Kotlin の Kotlin Multiplatform 製 Git 実装である。
+Git のリポジトリ形式・オブジェクト形式・インデックス形式・パック形式に対する読み書きの互換性を
+最優先し、まず JVM で git CLI との相互運用を検証する。コアは共通コードのみで構成し、
+プラットフォーム固有機能は小さな `expect`/`actual` 境界に閉じ込める。
+
+## モジュール
+
+| モジュール | 内容 |
+| --- | --- |
+| `kgit-core` | 共通実装。オブジェクトモデル、ストレージ、refs、index、revwalk、diff、merge、pack |
+| `kgit-cli` | JVM 製コマンドライン。`kgit <command>` として動作する |
+
+`kgit-core` は JVM / JS(IR) / WasmJs / macOS Arm64 / Linux x64 / MinGW x64 の
+6 ターゲットを宣言する。ファイルシステムに依存するリポジトリ操作は `FileStore` 抽象を介し、
+JVM では `java.nio.file`、共通コードとテストではメモリ実装を使う。
+
+## パッケージ構成 (jGit との対応)
+
+| kGit | jGit | 役割 |
+| --- | --- | --- |
+| `org.kgit.core.ObjectId` | `ObjectId` | SHA-1 オブジェクト ID |
+| `org.kgit.core.objects.*` | `RevBlob`, `RevTree`, `RevCommit`, `RevTag` | オブジェクトのエンコード/デコード |
+| `org.kgit.core.storage.ObjectDatabase` | `ObjectDatabase`, `FileObjectDatabase` | ルーズオブジェクト / パックの読み書き |
+| `org.kgit.core.repo.Repository` | `Repository` | リポジトリのエントリポイント |
+| `org.kgit.core.repo.RefDatabase` | `RefDatabase` | refs の解決・更新 |
+| `org.kgit.core.index.DirCache` | `DirCache` | index (dircache) v2 |
+| `org.kgit.core.revwalk.RevWalk` | `RevWalk` | リビジョン履歴の走査 |
+| `org.kgit.core.diff.DiffAlgorithm` | `DiffAlgorithm` | Myers diff |
+| `org.kgit.core.pack.*` | `PackFile`, `PackIndex`, `PackWriter` | pack / idx 形式 |
+| `org.kgit.core.worktree.WorkTree` | `FileTreeIterator`, `WorkingTreeIterator` | 作業ツリー操作 |
+
+## データ形式
+
+- オブジェクト: `<type> <size>\0<payload>` を SHA-1 でアドレスし、zlib で圧縮して
+  `.git/objects/ab/cdef...` に格納する。zlib 実装は commonMain の Pure Kotlin。
+- refs: loose ref (`refs/heads/main` 等) と `packed-refs` を読み、更新は loose ref に書く。
+  `HEAD` は `ref: refs/heads/main` のシンボリック ref をサポートする。
+- index: dircache v2。エントリは path 昇順、stat 情報、stage、mode、blob ID を持ち、
+  末尾に SHA-1 チェックサムを付ける。未知の拡張は保持する。
+- pack: `PACK` v2/v3 の読み込み (ofs-delta / ref-delta 解決)、idx v2 の読み書き、
+  pack 書き出し (delta なし) を実装する。CRC32 は Pure Kotlin。
+- 文字コード: path は UTF-8 バイト列として扱い、core.quotepath 相当の表示は CLI 層で行う。
+
+## 整合性の原則
+
+- Git が書いたものを kGit が読み、kGit が書いたものを Git が読めることをテストで確認する。
+- ハッシュとチェックサムは必ず検証する。不正なオブジェクトは黙って受け入れない。
+- オブジェクト ID はバイト列 (20 bytes) を正とし、16 進文字列は境界でのみ扱う。
+- tree エントリの並びは Git のツリーソート規則 (ディレクトリ名は `/` 付きで比較) に従う。
+- タイムゾーンは `+0900` 形式のオフセットとして保持し、エポック秒と分離する。
+
+## テスト方針
+
+- 共通テスト: 既知の SHA-1 / zlib ベクタ、オブジェクトのラウンドトリップ、tree ソート、
+  index バイナリのゴールデンデータ、diff、revwalk。
+- JVM 相互運用テスト: 一時ディレクトリで git CLI を実行し、双方向の読み書きを確認する。
+  git が無い環境ではスキップする。
+- プラットフォーム検証: `compileKotlinJs`, `compileKotlinWasmJs`, `compileKotlinMacosArm64` 等。
+- テストは実装の内部構造ではなく、外部から観測できる振る舞いを検証する。

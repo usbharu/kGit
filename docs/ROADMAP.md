@@ -1,0 +1,89 @@
+# kGit ロードマップ
+
+各ステージは「受け入れ条件」を満たし、Codex CLI レビューとテスト通過の後にコミットする。
+実装とテストはサブエージェントに委託し、オーケストレーターが設計・統合・検証を担う。
+
+## Stage 0: プロジェクト基盤
+
+- [x] Gradle マルチモジュール (kgit-core / kgit-cli)
+- [x] KMP ターゲット宣言: JVM, JS, WasmJs, macosArm64, linuxX64, mingwX64
+- [x] アーキテクチャ文書とロードマップ
+- [x] git リポジトリ初期化
+
+受け入れ条件: `./gradlew projects` が成功する。
+
+## Stage 1: オブジェクトデータベースとリポジトリ初期化
+
+実装:
+- Pure Kotlin の SHA-1、zlib (inflate / deflate)、CRC32
+- `ObjectId`, `ObjectType`, `Blob`, `Tree`/`TreeEntry`, `Commit`, `Tag`, `PersonIdent`
+- オブジェクトのエンコード/デコードと厳密なバリデーション
+- ルーズオブジェクトの読み書き (`ObjectDatabase`, `LooseObjectDatabase`)
+- `Repository.init`, リポジトリ探索、`HEAD`, loose refs, `packed-refs`, 最小 config
+- CLI: `init`, `hash-object`, `cat-file`, `rev-parse`, `symbolic-ref`, `show-ref`
+- 共通テスト + git CLI 相互運用テスト
+
+受け入れ条件:
+- `kgit init` したリポジトリで `git fsck --strict` がエラーなし
+- kGit が書いた blob/tree/commit を `git cat-file` が正しく表示する
+- git が書いたオブジェクトを kGit が読める
+- SHA-1 / zlib の既知ベクタテストが通る
+- `./gradlew :kgit-core:jvmTest` が通る
+
+## Stage 2: index とコミット
+
+実装:
+- dircache v2 の読み書き、拡張保持、チェックサム検証
+- `FileStore` 抽象と JVM 実装、作業ツリーの走査
+- `add`, `rm`, `ls-files`, `status` (short / porcelain)
+- tree 構築 (`write-tree`), `commit-tree`, `commit`, `log`
+- `.gitignore` の基本パターン (status/add 用)
+- 共通テスト + git 相互運用テスト
+
+受け入れ条件:
+- kGit で add/commit した結果を `git status` が clean と判定する
+- git で add/commit したリポジトリを kGit の status/log が正しく表示する
+- index の SHA-1 チェックサムとエントリ順序が git と一致する
+- 空ディレクトリを無視し、実行ビットと symlink を保持する
+
+## Stage 3: リビジョン走査・diff・checkout・merge
+
+実装:
+- `RevWalk` (topo/date 順、first-parent)、`rev-parse` の `<rev>^`, `~n`, `A..B` 対応
+- Myers diff、unified diff 出力、tree diff
+- `diff`, `show`, `branch`, `checkout`, `switch`, `reset`
+- 3-way merge (fast-forward 含む)、conflict marker、`merge`
+- `tag` (lightweight / annotated)
+
+受け入れ条件:
+- git が作った履歴を kGit が同じ順序で log 表示する
+- kGit の diff が `git diff` と一致する (テスト対象の代表ケース)
+- kGit で checkout した作業ツリーを git が clean と判定する
+- fast-forward / 3-way merge の結果を git が受理し、`git fsck` が通る
+
+## Stage 4: packfile とリポジトリ最適化
+
+実装:
+- pack v2 リーダ (non-delta, ofs-delta, ref-delta)
+- idx v2 リーダ/ライタ、CRC32
+- pack ライタ (非 delta)、`gc`, `count-objects`, `verify-pack` 相当
+- ルーズオブジェクトと pack の透過的な読み込み
+- ローカルパスからの `clone`
+
+受け入れ条件:
+- `git gc` 後のリポジトリを kGit が全オブジェクト読める
+- kGit が書いた pack を `git verify-pack` と `git fsck` が受理する
+- kGit clone したリポジトリを git が壊れていないと判定する
+
+## Stage 5: 仕上げ
+
+- CLI のエラーメッセージと終了コードの整備
+- JS / Wasm / Native のコンパイル検証
+- API ドキュメント、README、利用例
+- 全体の Codex レビューと修正
+- パフォーマンスの基礎確認 (10,000 ファイルの add/status)
+
+受け入れ条件:
+- `./gradlew build` (ホストで実行可能な範囲) が成功
+- README の手順通りに動く
+- 既知の制限が明記されている
