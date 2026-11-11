@@ -1,10 +1,28 @@
 package org.kgit.core.pack
 
 import org.kgit.core.ObjectId
+import org.kgit.core.ObjectType
 import org.kgit.core.errors.CorruptPackException
 import org.kgit.core.errors.UnsupportedPackException
 import org.kgit.core.util.Hex
 import org.kgit.core.util.Sha1
+
+/**
+ * Common view of an object entry supplied to [PackIndexWriter].
+ *
+ * [PackIndexEntry] (produced by the reader) and [PackIndexWriteEntry] both
+ * implement this, so callers can feed parsed entries back into the writer
+ * without a separate conversion step.
+ */
+interface PackIndexEntryLike {
+    val id: ObjectId
+    val offset: Long
+    val crc32: Int
+    /** Optional object type metadata; not stored in the index. */
+    val type: ObjectType? get() = null
+    /** Optional uncompressed size metadata; not stored in the index. */
+    val size: Long? get() = null
+}
 
 /**
  * One entry of a pack index, keyed by object id.
@@ -13,12 +31,18 @@ import org.kgit.core.util.Sha1
  * @property offset byte offset of the object inside the matching `.pack` file.
  * @property crc32 CRC-32 of the complete packed representation of the object
  * (header, base reference and compressed payload).
+ * @property type optional object type metadata when this object was produced by
+ * a writer or caller; reading an index leaves it `null`.
+ * @property size optional uncompressed size metadata; reading an index leaves it
+ * `null`.
  */
 data class PackIndexEntry(
-    val id: ObjectId,
-    val offset: Long,
-    val crc32: Int
-)
+    override val id: ObjectId,
+    override val offset: Long,
+    override val crc32: Int,
+    override val type: ObjectType? = null,
+    override val size: Long? = null
+) : PackIndexEntryLike
 
 /**
  * An immutable, validated Git pack index (`.idx`).

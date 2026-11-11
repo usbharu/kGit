@@ -78,6 +78,15 @@ unmerged diff など) を反映済み。
 
 ## Stage 4: packfile とリポジトリ最適化
 
+状態: 完了 (2026-11-12)。JVM 617 tests + CLI 131 tests + JS/Wasm/macOS 540 tests。
+pack idx v1/v2 read、非 delta pack/idx v2 write、ofs/ref delta 解決、gc、count-objects、
+verify-pack、ローカル clone を実装。kGit が書いた pack を `git verify-pack` / `git fsck` が受理する。
+
+
+状態: 完了 (2026-11-12)。JVM 617 tests + CLI 131 tests + JS/Wasm/macOS 540 tests。
+pack / idx v2 の書き出し、非 delta pack、reachability、gc、count-objects、verify-pack、
+ローカルパスからの clone を git CLI 相互運用で検証済み。
+
 実装:
 - pack v2 リーダ (non-delta, ofs-delta, ref-delta)
 - idx v2 リーダ/ライタ、CRC32

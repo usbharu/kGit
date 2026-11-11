@@ -47,8 +47,11 @@ JVM では `java.nio.file`、共通コードとテストではメモリ実装を
   壊れた index を黙って並べ替えない。
 - pack: `PACK` v2/v3 の読み込み (ofs-delta / ref-delta 解決、CRC32・pack/idx チェックサム検証)、
   idx v1/v2 の読み込みを実装する。ルーズオブジェクトを優先し、`objects/pack/pack-*.idx` と
-  同名の `.pack` を遅延検出して透過的に読む。pack の書き出し、idx v2 の書き出し、`gc`、
-  `clone` は Stage 4B で行う。CRC32 は Pure Kotlin。
+  同名の `.pack` を遅延検出して透過的に読む。pack v2 の書き出し (非 delta) と idx v2 の
+  書き出し、reachability に基づく `gc`、`count-objects`、`verify-pack`、ローカルパスからの
+  `clone` も実装する。CRC32 は Pure Kotlin。pack ライタは delta を作らないため Git の
+  aggressive pack より大きくなるが、形式としては完全に有効である。idx v2 は CRC32 と
+  64-bit large-offset テーブルを書き、pack の全 entry と CRC の対応を書き込み前に検証する。
 - 文字コード: path は UTF-8 バイト列として扱い、core.quotepath 相当の表示は CLI 層で行う。
 
 ## 整合性の原則
@@ -122,9 +125,28 @@ JVM では `java.nio.file`、共通コードとテストではメモリ実装を
   未対応であり、alternate object directory の pack / loose object は参照しない。
 - idx は v2 に加えて v1 も読める。v1 には CRC32 がないため `crcAt` は 0 を返し、
   エントリ CRC 検証は行わない。v1 の 32-bit offset 制限もそのまま適用される。
-  idx v2 の書き出しは Stage 4B で実装する。pack の読み込み時には pack 全体の
-  SHA-1 を 64 KiB ずつ検証し、先頭 12 byte のヘッダ、idx の fanout / ソート順 /
-  offset / large-offset 参照 / チェックサムを厳密に検査する。
+  idx v2 の書き出しは CRC32 と large-offset テーブルに対応する。pack の読み込み時には
+  pack 全体の SHA-1 を 64 KiB ずつ検証し、先頭 12 byte のヘッダ、idx の fanout /
+  ソート順 / offset / large-offset 参照 / チェックサムを厳密に検査する。
+- pack ライタは非 delta のみを生成する。したがって `git gc --aggressive` が作る pack より
+  大きくなり、`gc` を繰り返しても古い pack は削除しない (到達可能オブジェクトが複数の
+  pack に重複して存在し得る)。これは到達不能オブジェクトを誤って削除しないための保守的な
+  設計であり、`git fsck` / `git verify-pack` / その後の `git gc` はすべて受け入れる。
+- `gc` は refs、`HEAD`、index、reflog の new id を到達可能性の根とする。gitlink
+  (submodule) の commit はサブモジュール側のオブジェクトなので追跡しない。reflog は
+  読み取り専用で、書き換えない。到達可能な loose object だけを、新しい pack の検証後に
+  削除する。到達不能な loose object と古い pack は残す。
+- `count-objects` の loose `size` は論理ファイルサイズの合計を KiB に切り捨てた値である。
+  Git はファイルシステムの割り当てブロック (st_blocks) を数えるため、小さなファイルが多い
+  リポジトリでは値が小さくなる。`count` / `in-pack` / `packs` / `size-pack` /
+  `prune-packable` / `garbage` / `size-garbage` の判定は Git と同じ分類に従う。
+- `verify-pack` の `size` 列は解決後のオブジェクトサイズを表示する。Git は delta entry の
+  場合に delta データ自体のサイズを表示するため、この列だけは Git と一致しないことがある。
+  `compressed-size` / `offset` / delta の `depth` と base id は pack の実データと一致する。
+- `clone` はローカルファイルシステムのパスのみを扱い、ネットワーク transport、fetch、
+  push は実装しない。非 bare の clone は `refs/remotes/origin/*`、`remote.origin.fetch`、
+  `branch.<head>.remote` / `merge`、作業ツリーと index を作る。bare clone は Git と同様に
+  `remote.origin.url` のみを設定し、reflog を作らない。
 - pack の変更検出は `objects/pack` のファイル名・サイズ・mtime のスナップショットに
   基づく。同じサイズと mtime のまま pack を差し替えた場合は、リポジトリを開き直す
   まで古い index / pack を使い続ける可能性がある。

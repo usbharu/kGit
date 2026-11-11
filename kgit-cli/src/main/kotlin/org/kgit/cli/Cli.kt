@@ -6,11 +6,13 @@ import org.kgit.core.diff.DiffService
 import org.kgit.core.diff.UnifiedDiffFormatter
 import org.kgit.core.diff.UnifiedDiffOptions
 import org.kgit.core.errors.AmbiguousObjectException
+import org.kgit.core.errors.CorruptPackException
 import org.kgit.core.errors.IdentityException
 import org.kgit.core.errors.NoSuchFileException
 import org.kgit.core.errors.NoSuchObjectException
 import org.kgit.core.errors.RefUpdateException
 import org.kgit.core.errors.RepositoryNotFoundException
+import org.kgit.core.errors.UnsupportedPackException
 import org.kgit.core.fs.NioFileStore
 import org.kgit.core.objects.Commit
 import org.kgit.core.objects.FileMode
@@ -20,6 +22,7 @@ import org.kgit.core.objects.Tag
 import org.kgit.core.objects.Tree
 import org.kgit.core.objects.TreeFlattener
 import org.kgit.core.objects.TreeItem
+import org.kgit.core.pack.VerifyPackService
 import org.kgit.core.repo.BranchAlreadyExistsException
 import org.kgit.core.repo.BranchInUseException
 import org.kgit.core.repo.BranchNotMergedException
@@ -28,7 +31,10 @@ import org.kgit.core.repo.BranchService
 import org.kgit.core.repo.CommitBuilder
 import org.kgit.core.repo.CommitMessage
 import org.kgit.core.repo.CommitService
+import org.kgit.core.repo.CloneService
+import org.kgit.core.repo.CountObjects
 import org.kgit.core.repo.DirectRef
+import org.kgit.core.repo.GcService
 import org.kgit.core.repo.GitConfig
 import org.kgit.core.repo.IdentityResolver
 import org.kgit.core.repo.JvmRepository
@@ -233,6 +239,10 @@ object Cli {
             "reset" -> commandReset(rest, workDir, gitDirOption, out, err, env)
             "merge" -> commandMerge(rest, workDir, gitDirOption, out, err, env)
             "tag" -> commandTag(rest, workDir, gitDirOption, out, err, stdin, env)
+            "gc" -> commandGc(rest, workDir, gitDirOption, out)
+            "count-objects" -> commandCountObjects(rest, workDir, gitDirOption, out)
+            "verify-pack" -> commandVerifyPack(rest, workDir, out, err)
+            "clone" -> commandClone(rest, workDir, out, err)
             "help" -> {
                 out.text(HELP)
                 0
@@ -2979,6 +2989,251 @@ object Cli {
         return 0
     }
 
+    private fun commandGc(
+        args: List<String>,
+        workDir: Path,
+        gitDirOption: Path?,
+        out: Output
+    ): Int {
+        var aggressive = false
+        var quiet = false
+        var afterTerminator = false
+        for (argument in args) {
+            if (afterTerminator) throw CliFailure("too many arguments")
+            when {
+                argument == "--" -> afterTerminator = true
+                argument == "--aggressive" -> aggressive = true
+                argument == "--prune=now" -> Unit
+                argument == "--prune" -> throw CliFailure(
+                    "option --prune requires a value (only --prune=now is supported)"
+                )
+                argument.startsWith("--prune=") -> throw CliFailure(
+                    "unsupported prune mode '${argument.substringAfter('=')}' " +
+                        "(only --prune=now is supported)"
+                )
+                argument == "-q" || argument == "--quiet" -> quiet = true
+                argument == "-h" || argument == "--help" -> throw CliFailure(
+                    "usage: kgit gc [--aggressive] [--prune=now] [-q]"
+                )
+                argument.startsWith("-") -> throw CliFailure("unknown option: $argument")
+                else -> throw CliFailure("too many arguments")
+            }
+        }
+
+        val repository = openRepository(workDir, gitDirOption)
+        val result = GcService(repository).gc(aggressive)
+        if (!quiet) {
+            if (result.packedObjects == 0) {
+                out.line("Nothing to pack.")
+            } else {
+                out.line(
+                    "Packed ${result.packedObjects} objects into ${result.packPath} " +
+                        "(${result.packSize} bytes)."
+                )
+                out.line("Removed ${result.removedLoose} loose objects.")
+            }
+        }
+        return 0
+    }
+
+    private fun commandCountObjects(
+        args: List<String>,
+        workDir: Path,
+        gitDirOption: Path?,
+        out: Output
+    ): Int {
+        var verbose = false
+        var human = false
+        for (argument in args) {
+            when {
+                argument == "-v" || argument == "--verbose" -> verbose = true
+                argument == "-H" -> human = true
+                argument == "-h" || argument == "--help" -> throw CliFailure(
+                    "usage: kgit count-objects [-v|--verbose] [-H]"
+                )
+                argument.startsWith("-") && argument.length > 1 -> {
+                    for (flag in argument.substring(1)) {
+                        when (flag) {
+                            'v' -> verbose = true
+                            'H' -> human = true
+                            'h' -> throw CliFailure(
+                                "usage: kgit count-objects [-v|--verbose] [-H]"
+                            )
+                            else -> throw CliFailure("unknown option: -$flag")
+                        }
+                    }
+                }
+                else -> throw CliFailure("too many arguments")
+            }
+        }
+
+        val repository = openRepository(workDir, gitDirOption)
+        val stats = CountObjects(repository).count()
+        out.text(CountObjects.format(stats, verbose = verbose, human = human))
+        return 0
+    }
+
+    private fun commandVerifyPack(
+        args: List<String>,
+        workDir: Path,
+        out: Output,
+        err: Output
+    ): Int {
+        var verbose = false
+        var summaryOnly = false
+        var indexArgument: String? = null
+        var afterTerminator = false
+        for (argument in args) {
+            if (afterTerminator) {
+                if (indexArgument != null) throw CliFailure("too many arguments")
+                indexArgument = argument
+                continue
+            }
+            when {
+                argument == "--" -> afterTerminator = true
+                argument == "-v" || argument == "--verbose" -> verbose = true
+                argument == "-s" || argument == "--stat-only" -> summaryOnly = true
+                argument == "-h" || argument == "--help" -> throw CliFailure(
+                    "usage: kgit verify-pack [-v] [-s] <idx>"
+                )
+                argument.startsWith("-") && argument.length > 1 -> {
+                    for (flag in argument.substring(1)) {
+                        when (flag) {
+                            'v' -> verbose = true
+                            's' -> summaryOnly = true
+                            else -> throw CliFailure("unknown option: -$flag")
+                        }
+                    }
+                }
+                else -> {
+                    if (indexArgument != null) throw CliFailure("too many arguments")
+                    indexArgument = argument
+                }
+            }
+        }
+        val requested = indexArgument
+            ?: throw CliFailure("usage: kgit verify-pack [-v] [-s] <idx>")
+        var path = resolvePath(workDir, requested)
+        if (path.fileName?.toString()?.endsWith(".pack") == true) {
+            val name = path.fileName.toString()
+            path = path.resolveSibling(name.removeSuffix(".pack") + ".idx")
+        }
+        if (!Files.isRegularFile(path)) {
+            err.line("error: '$requested' is not a pack index file")
+            return 1
+        }
+        val parent = path.parent ?: workDir
+        val store = try {
+            NioFileStore(parent)
+        } catch (exception: IOException) {
+            throw CliFailure("cannot open '${parent}': ${exception.message}")
+        }
+        val fileName = path.fileName?.toString()
+            ?: throw CliFailure("invalid pack index path: $requested")
+        return try {
+            val result = VerifyPackService(store).verify(fileName)
+            when {
+                summaryOnly -> out.text(
+                    VerifyPackService.render(result, verbose = false, summaryOnly = true)
+                )
+                verbose -> out.text(
+                    VerifyPackService.render(result, verbose = true, summaryOnly = false)
+                )
+                else -> Unit
+            }
+            0
+        } catch (exception: CorruptPackException) {
+            err.line("error: ${exception.message}")
+            1
+        } catch (exception: UnsupportedPackException) {
+            err.line("error: ${exception.message}")
+            1
+        } catch (exception: NoSuchFileException) {
+            err.line("error: ${exception.message}")
+            1
+        }
+    }
+
+    private fun commandClone(
+        args: List<String>,
+        workDir: Path,
+        out: Output,
+        err: Output
+    ): Int {
+        var bare = false
+        var quiet = false
+        var afterTerminator = false
+        val positional = mutableListOf<String>()
+        for (argument in args) {
+            if (afterTerminator) {
+                positional.add(argument)
+                continue
+            }
+            when {
+                argument == "--" -> afterTerminator = true
+                argument == "--bare" -> bare = true
+                argument == "-q" || argument == "--quiet" -> quiet = true
+                argument == "-h" || argument == "--help" -> throw CliFailure(
+                    "usage: kgit clone [--bare] [-q] <source> [<directory>]"
+                )
+                argument.startsWith("-") -> throw CliFailure("unknown option: $argument")
+                else -> positional.add(argument)
+            }
+        }
+        if (positional.isEmpty() || positional.size > 2) {
+            throw CliFailure("usage: kgit clone [--bare] [-q] <source> [<directory>]")
+        }
+
+        val sourceArgument = positional[0]
+        if (sourceArgument.contains("://") || sourceArgument.startsWith("git@")) {
+            throw CliFailure(
+                "unsupported clone URL '$sourceArgument': local filesystem paths only"
+            )
+        }
+        val sourcePath = resolvePath(workDir, sourceArgument)
+        if (!Files.exists(sourcePath)) {
+            throw CliFailure("repository '$sourceArgument' does not exist")
+        }
+        if (!Files.isDirectory(sourcePath)) {
+            throw CliFailure("repository '$sourceArgument' is not a directory")
+        }
+        val source = JvmRepository.open(sourcePath)
+
+        val directory = positional.getOrNull(1) ?: defaultCloneDirectory(sourcePath)
+        val target = resolvePath(workDir, directory)
+        if (Files.exists(target)) {
+            if (!Files.isDirectory(target)) {
+                throw CliFailure(
+                    "destination path '$directory' already exists and is not a directory"
+                )
+            }
+            val nonEmpty = Files.list(target).use { stream -> stream.findAny().isPresent }
+            if (nonEmpty) {
+                throw CliFailure(
+                    "destination path '$directory' already exists and is not an empty directory"
+                )
+            }
+        }
+
+        if (!quiet) err.line("Cloning into '$directory'...")
+        val workTreeStore = if (bare) null else NioFileStore(target)
+        val gitDirStore = if (bare) NioFileStore(target) else NioFileStore(target.resolve(".git"))
+        val result = CloneService.clone(
+            source = source,
+            targetGitDir = gitDirStore,
+            targetWorkTree = workTreeStore,
+            bare = bare,
+            sourceUrl = sourcePath.toString().replace('\\', '/')
+        )
+        attachHostFileReader(result.repository)
+        return 0
+    }
+
+    private fun defaultCloneDirectory(source: Path): String {
+        val name = source.fileName?.toString()?.removeSuffix(".git").orEmpty()
+        return name.ifEmpty { "repository" }
+    }
+
     private fun commitSubject(repository: Repository, id: ObjectId): String {
         return try {
             val raw = repository.objectDatabase.readRaw(id)
@@ -3666,6 +3921,10 @@ object Cli {
           reset         Reset current HEAD to a state
           merge         Join another branch into the current branch
           tag           Create, list or delete tags
+          gc            Pack reachable objects and remove packed loose copies
+          count-objects Show object database statistics
+          verify-pack   Verify a pack index and its pack file
+          clone         Clone a repository from a local path
 
         Options:
           -C <path>          Run as if started in <path>

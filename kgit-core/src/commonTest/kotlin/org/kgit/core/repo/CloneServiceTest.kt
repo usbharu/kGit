@@ -1,0 +1,309 @@
+package org.kgit.core.repo
+
+import org.kgit.core.ObjectId
+import org.kgit.core.ObjectType
+import org.kgit.core.fs.MemoryFileStore
+import org.kgit.core.objects.Commit
+import org.kgit.core.objects.Tag
+import org.kgit.core.objects.Tree
+import org.kgit.core.objects.TreeFlattener
+import org.kgit.core.worktree.TestFile
+import org.kgit.core.worktree.WorktreeFixture
+import kotlin.test.Test
+import kotlin.test.assertContentEquals
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+
+class CloneServiceTest {
+    @Test
+    fun clonesBranchesTagsRefsConfigWorktreeAndIndex() {
+        val source = repositoryWithHistory()
+        val stagedOnly = stageOnlyBlob(source.fixture)
+        val reflogOnly = source.fixture.objects.insert(
+            ObjectType.BLOB,
+            "only in reflog\n".encodeToByteArray()
+        )
+        source.fixture.repository.writeReflog(
+            "HEAD",
+            ObjectId.ZERO,
+            reflogOnly,
+            source.fixture.ident,
+            "recoverable"
+        )
+
+        val targetGit = MemoryFileStore()
+        val targetWork = MemoryFileStore()
+        val result = CloneService.clone(
+            source = source.fixture.repository,
+            targetGitDir = targetGit,
+            targetWorkTree = targetWork,
+            bare = false,
+            sourceUrl = "/source/repo"
+        )
+        val target = result.repository
+
+        assertEquals("main", result.headBranch)
+        assertEquals(source.second, result.headCommitId)
+        assertEquals("refs/heads/main", (target.refDatabase.head() as SymbolicRef).target)
+        assertEquals(source.second, target.refDatabase.resolve("refs/heads/main"))
+        assertEquals(source.first, target.refDatabase.resolve("refs/heads/side"))
+        assertEquals(source.tag, target.refDatabase.resolve("refs/tags/v1"))
+        assertEquals(source.second, target.refDatabase.resolve("refs/remotes/origin/main"))
+        assertEquals(source.first, target.refDatabase.resolve("refs/remotes/origin/side"))
+        assertEquals(
+            "refs/remotes/origin/main",
+            (target.refDatabase.get("refs/remotes/origin/HEAD") as SymbolicRef).target
+        )
+
+        val config = GitConfig.load(targetGit, "config")
+        assertEquals("/source/repo", config.getString("remote", "origin", "url"))
+        assertEquals(
+            "+refs/heads/*:refs/remotes/origin/*",
+            config.getString("remote", "origin", "fetch")
+        )
+        assertEquals("origin", config.getString("branch", "main", "remote"))
+        assertEquals("refs/heads/main", config.getString("branch", "main", "merge"))
+        assertEquals("false", config.getString("core", null, "bare"))
+
+        // Every ref root is present, but index-only and reflog-only objects are
+        // not part of a clone.
+        for (id in listOf(source.first, source.second, source.tag)) {
+            assertTrue(target.objectDatabase.has(id), "missing ${id.name()}")
+        }
+        assertFalse(target.objectDatabase.has(stagedOnly))
+        assertFalse(target.objectDatabase.has(reflogOnly))
+        assertContentEquals(
+            source.fixture.objects.readRaw(source.second).data,
+            target.objectDatabase.readRaw(source.second).data
+        )
+
+        // Working tree and index match the source HEAD tree.
+        val headCommit = Commit.parse(target.objectDatabase.readRaw(source.second).data)
+        val items = TreeFlattener(target.objectDatabase).flatten(headCommit.tree)
+        val index = target.indexFile.read()
+        assertEquals(items.size, index.entries.size)
+        for (item in items) {
+            assertEquals(item.id, index.getEntry(item.path)?.objectId)
+            if (item.mode.isBlob) {
+                assertContentEquals(
+                    target.objectDatabase.readRaw(item.id).data,
+                    targetWork.read(item.path)
+                )
+            }
+        }
+        assertTrue(targetGit.isFile("logs/HEAD"))
+        assertTrue(targetGit.read("logs/HEAD").decodeToString().contains("clone: from /source/repo"))
+        assertTrue(targetGit.isFile("logs/refs/heads/main"))
+        assertTrue(result.checkoutUpdated > 0)
+    }
+
+    @Test
+    fun clonesBareRepositoriesWithoutAWorktreeOrIndex() {
+        val source = repositoryWithHistory()
+        val targetGit = MemoryFileStore()
+        val result = CloneService.clone(
+            source = source.fixture.repository,
+            targetGitDir = targetGit,
+            targetWorkTree = null,
+            bare = true,
+            sourceUrl = "/source/repo"
+        )
+        val target = result.repository
+
+        assertTrue(target.isBare)
+        assertNull(target.workTree)
+        assertEquals("main", result.headBranch)
+        assertEquals(source.second, target.refDatabase.resolve("refs/heads/main"))
+        assertEquals(source.first, target.refDatabase.resolve("refs/heads/side"))
+        assertEquals(source.tag, target.refDatabase.resolve("refs/tags/v1"))
+        assertNull(target.refDatabase.resolve("refs/remotes/origin/main"))
+        assertFalse(targetGit.isFile("index"))
+        assertFalse(targetGit.isFile("logs/HEAD"))
+        val config = GitConfig.load(targetGit, "config")
+        assertEquals("/source/repo", config.getString("remote", "origin", "url"))
+        assertNull(config.getString("remote", "origin", "fetch"))
+        assertNull(config.getString("branch", "main", "remote"))
+        assertEquals("true", config.getString("core", null, "bare"))
+    }
+
+    @Test
+    fun clonesFromAPackedOnlySourceAndAttachesADetachedHeadToAMatchingBranch() {
+        val source = repositoryWithHistory()
+        GcService(source.fixture.repository).gc()
+        assertTrue(
+            ObjectStorageScan.scan(source.fixture.gitStore).loose.isEmpty(),
+            "source should contain only packs"
+        )
+        source.fixture.repository.refDatabase.setHeadDetached(source.first)
+
+        val targetGit = MemoryFileStore()
+        val targetWork = MemoryFileStore()
+        val result = CloneService.clone(
+            source = source.fixture.repository,
+            targetGitDir = targetGit,
+            targetWorkTree = targetWork,
+            bare = false,
+            sourceUrl = "/source/repo"
+        )
+
+        assertEquals("side", result.headBranch)
+        assertEquals("refs/heads/side", (result.repository.refDatabase.head() as SymbolicRef).target)
+        assertEquals(source.first, result.headCommitId)
+        assertEquals("first\n", targetWork.read("file.txt").decodeToString())
+        assertEquals(source.first, result.repository.refDatabase.resolve("refs/heads/side"))
+    }
+
+    @Test
+    fun clonesABareSourceRepositoryWithoutAWorkTree() {
+        val source = repositoryWithHistory()
+        val bareGit = MemoryFileStore()
+        val bare = Repository.init(bareGit, null)
+        for (id in Reachability(source.fixture.repository).collectAll()) {
+            val raw = source.fixture.objects.readRaw(id)
+            bare.objectDatabase.insert(raw.type, raw.data)
+        }
+        for (ref in source.fixture.repository.refDatabase.list("refs/")) {
+            val id = when (ref) {
+                is DirectRef -> ref.objectId
+                is SymbolicRef -> source.fixture.repository.refDatabase.resolve(ref.name) ?: continue
+            }
+            bare.refDatabase.update(ref.name, id, ObjectId.ZERO)
+        }
+        bare.refDatabase.setHeadSymbolic("refs/heads/main")
+
+        val targetGit = MemoryFileStore()
+        val targetWork = MemoryFileStore()
+        val result = CloneService.clone(
+            source = bare,
+            targetGitDir = targetGit,
+            targetWorkTree = targetWork,
+            bare = false,
+            sourceUrl = "/source/bare.git"
+        )
+
+        assertEquals(source.second, result.headCommitId)
+        assertEquals("main", result.headBranch)
+        assertEquals("second\n", targetWork.read("file.txt").decodeToString())
+        assertTrue(result.repository.indexFile.read().entries.isNotEmpty())
+        assertEquals(source.second, result.repository.refDatabase.resolve("refs/heads/main"))
+    }
+
+    @Test
+    fun clonesADetachedHeadWithoutAMatchingBranchAsDetached() {
+        val source = repositoryWithHistory()
+        val detachedTree = source.fixture.tree(
+            listOf(TestFile.text("detached.txt", "detached\n"))
+        )
+        val detachedCommit = source.fixture.commit(
+            detachedTree,
+            listOf(source.second),
+            message = "detached"
+        )
+        source.fixture.repository.refDatabase.setHeadDetached(detachedCommit)
+
+        val targetGit = MemoryFileStore()
+        val targetWork = MemoryFileStore()
+        val result = CloneService.clone(
+            source = source.fixture.repository,
+            targetGitDir = targetGit,
+            targetWorkTree = targetWork,
+            bare = false,
+            sourceUrl = "/source/repo"
+        )
+
+        assertNull(result.headBranch)
+        assertEquals(detachedCommit, result.headCommitId)
+        assertTrue(result.repository.refDatabase.head() is DirectRef)
+        assertEquals(detachedCommit, result.repository.refDatabase.resolve("HEAD"))
+        assertEquals("detached\n", targetWork.read("detached.txt").decodeToString())
+    }
+
+    @Test
+    fun rejectsANonEmptyDestinationAndAnEmptySourceClonesSuccessfully() {
+        val source = repositoryWithHistory()
+        val targetGit = MemoryFileStore()
+        val targetWork = MemoryFileStore()
+        targetWork.write("occupied.txt", "occupied\n".encodeToByteArray())
+        assertFailsWith<IllegalArgumentException> {
+            CloneService.clone(
+                source = source.fixture.repository,
+                targetGitDir = targetGit,
+                targetWorkTree = targetWork,
+                bare = false,
+                sourceUrl = "/source/repo"
+            )
+        }
+
+        val emptySource = Repository.init(MemoryFileStore(), MemoryFileStore())
+        val emptyTargetGit = MemoryFileStore()
+        val emptyTargetWork = MemoryFileStore()
+        val empty = CloneService.clone(
+            source = emptySource,
+            targetGitDir = emptyTargetGit,
+            targetWorkTree = emptyTargetWork,
+            bare = false,
+            sourceUrl = "/empty"
+        )
+        assertNull(empty.headCommitId)
+        assertEquals("main", empty.headBranch)
+        assertEquals(0, empty.copiedObjects)
+        assertTrue(emptyTargetWork.list("").isEmpty())
+        assertTrue(emptyTargetGit.isFile("HEAD"))
+    }
+
+    @Test
+    fun rejectsUrlsInTheServiceAsWellAsTheCli() {
+        val source = repositoryWithHistory()
+        assertFailsWith<IllegalArgumentException> {
+            CloneService.clone(
+                source = source.fixture.repository,
+                targetGitDir = MemoryFileStore(),
+                targetWorkTree = MemoryFileStore(),
+                bare = false,
+                sourceUrl = "https://example.com/repo.git"
+            )
+        }
+    }
+
+    private data class SourceRepository(
+        val fixture: WorktreeFixture,
+        val first: ObjectId,
+        val second: ObjectId,
+        val tag: ObjectId
+    )
+
+    private fun repositoryWithHistory(): SourceRepository {
+        val fixture = WorktreeFixture()
+        val firstTree = fixture.tree(listOf(TestFile.text("file.txt", "first\n")))
+        val first = fixture.commit(firstTree, message = "first")
+        fixture.setMain(first)
+        fixture.repository.refDatabase.update("refs/heads/side", first, ObjectId.ZERO)
+
+        val secondTree = fixture.tree(
+            listOf(
+                TestFile.text("file.txt", "second\n"),
+                TestFile.text("dir/nested.txt", "nested\n"),
+                TestFile.text("run.sh", "#!/bin/sh\n", executable = true)
+            )
+        )
+        val second = fixture.commit(secondTree, listOf(first), message = "second")
+        fixture.setMain(second)
+        val tag = fixture.objects.insert(
+            Tag(second, ObjectType.COMMIT, "v1", fixture.ident, "release\n")
+        )
+        fixture.repository.refDatabase.update("refs/tags/v1", tag, ObjectId.ZERO)
+        fixture.setIndex(secondTree)
+        return SourceRepository(fixture, first, second, tag)
+    }
+
+    private fun stageOnlyBlob(fixture: WorktreeFixture): ObjectId {
+        val stagedTree = fixture.tree(
+            listOf(TestFile.text("staged-only.txt", "staged only\n"))
+        )
+        fixture.setIndex(stagedTree)
+        return Tree.parse(fixture.objects.readRaw(stagedTree).data).entries.single().id
+    }
+}

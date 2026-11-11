@@ -16,6 +16,32 @@ import org.kgit.core.util.Sha1Digest
 import org.kgit.core.util.Zlib
 
 /**
+ * Metadata for one object in a pack, as needed by `verify-pack`.
+ *
+ * @property id object id from the index.
+ * @property type resolved object type (for deltas, the base's type).
+ * @property size uncompressed object payload size.
+ * @property compressedSize number of bytes occupied by the complete packed
+ * representation of this object, including its entry header, optional base
+ * reference, and compressed body. This equals the distance to the next object
+ * boundary (or the end of the pack data for the final object), matching Git's
+ * `size-in-packfile` column.
+ * @property offset byte offset of the entry inside the pack.
+ * @property deltaDepth number of delta links between this object and a
+ * non-delta base; 0 for non-delta entries.
+ * @property baseId immediate delta base id, or `null` for non-delta entries.
+ */
+data class PackEntryInfo(
+    val id: ObjectId,
+    val type: ObjectType,
+    val size: Long,
+    val compressedSize: Long,
+    val offset: Long,
+    val deltaDepth: Int,
+    val baseId: ObjectId?
+)
+
+/**
  * A read-only Git pack file (`.pack`) paired with its validated index (`.idx`).
  *
  * The pack header and trailer SHA-1 are verified when the file is opened. Every
@@ -120,6 +146,132 @@ class PackFile private constructor(
             externalBaseResolver = externalBaseResolver,
             depth = 0,
             activeOffsets = mutableSetOf()
+        )
+    }
+
+    /**
+     * Returns metadata for every entry in this pack, in pack-offset order.
+     *
+     * The complete entry bytes are verified (length, zlib stream, CRC-32, and
+     * object hash) and delta chains are resolved. Unlike [readRaw], ref-delta
+     * bases must be present in this pack: `verify-pack` validates a pack as a
+     * self-contained object store, not as a thin pack.
+     *
+     * @throws CorruptPackException for any invalid entry or unresolved base.
+     */
+    fun entryInfos(): List<PackEntryInfo> {
+        val result = ArrayList<PackEntryInfo>(objectCount)
+        for (offset in sortedOffsets) {
+            result.add(entryInfoAtOffset(offset))
+        }
+        return result
+    }
+
+    /**
+     * Returns metadata for the entry at [offset].
+     *
+     * @throws CorruptPackException when [offset] is not an object boundary or
+     * the entry/base chain is invalid.
+     */
+    fun entryInfoAtOffset(offset: Long): PackEntryInfo =
+        resolveInfoAt(offset, depth = 0, activeOffsets = mutableSetOf()).info
+
+    private fun resolveInfoAt(
+        offset: Long,
+        depth: Int,
+        activeOffsets: MutableSet<Long>
+    ): InfoResolution {
+        if (depth > maxDeltaDepth) {
+            throw CorruptPackException(
+                "pack delta chain at offset $offset exceeds the depth limit of $maxDeltaDepth"
+            )
+        }
+        if (!activeOffsets.add(offset)) {
+            throw CorruptPackException("pack delta cycle detected at offset $offset")
+        }
+        try {
+            val indexPosition = offsetToIndex[offset]
+                ?: throw CorruptPackException(
+                    "$packPath offset $offset is not an object boundary in $indexPath"
+                )
+            val id = this.index.objectIdAt(indexPosition)
+            val entry = readEntry(offset, id)
+            val span = nextOffset(offset) - offset
+            return when (entry.typeCode) {
+                TYPE_COMMIT, TYPE_TREE, TYPE_BLOB, TYPE_TAG -> {
+                    val type = ObjectType.fromCode(entry.typeCode)
+                    verifyObjectHash(id, type, entry.payload, offset)
+                    InfoResolution(
+                        PackEntryInfo(
+                            id = id,
+                            type = type,
+                            size = entry.payload.size.toLong(),
+                            compressedSize = span,
+                            offset = offset,
+                            deltaDepth = 0,
+                            baseId = null
+                        ),
+                        entry.payload
+                    )
+                }
+                TYPE_OFS_DELTA -> {
+                    val baseOffset = entry.baseOffset
+                        ?: throw CorruptPackException(
+                            "$packPath ofs-delta ${id.name()} has no base offset"
+                        )
+                    val base = resolveInfoAt(baseOffset, depth + 1, activeOffsets)
+                    deltaInfo(entry, id, base, span)
+                }
+                TYPE_REF_DELTA -> {
+                    val baseId = entry.baseId
+                        ?: throw CorruptPackException(
+                            "$packPath ref-delta ${id.name()} has no base id"
+                        )
+                    val baseIndex = this.index.find(baseId)
+                    if (baseIndex < 0) {
+                        throw CorruptPackException(
+                            "$packPath ref-delta base ${baseId.name()} is not present " +
+                                "in the same pack"
+                        )
+                    }
+                    val base = resolveInfoAt(
+                        this.index.offsetAt(baseIndex),
+                        depth + 1,
+                        activeOffsets
+                    )
+                    deltaInfo(entry, id, base, span)
+                }
+                else -> throw CorruptPackException(
+                    "$packPath offset $offset has unsupported object type ${entry.typeCode}"
+                )
+            }
+        } finally {
+            activeOffsets.remove(offset)
+        }
+    }
+
+    private fun deltaInfo(
+        entry: ParsedEntry,
+        expectedId: ObjectId,
+        base: InfoResolution,
+        entrySpan: Long
+    ): InfoResolution {
+        val resolved = applyDelta(
+            entry,
+            CachedObject(base.info.id, base.info.type, base.payload),
+            expectedId
+        )
+        return InfoResolution(
+            PackEntryInfo(
+                id = expectedId,
+                type = resolved.type,
+                size = resolved.data.size.toLong(),
+                compressedSize = entrySpan,
+                offset = entry.offset,
+                deltaDepth = base.info.deltaDepth + 1,
+                baseId = base.info.id
+            ),
+            resolved.data
         )
     }
 
@@ -524,6 +676,12 @@ class PackFile private constructor(
     ) {
         fun toRawObject(): RawObject = RawObject(id, type, data)
     }
+
+    /** Resolved metadata plus the payload needed to resolve dependent deltas. */
+    private class InfoResolution(
+        val info: PackEntryInfo,
+        val payload: ByteArray
+    )
 
     private class Resolution(
         val value: CachedObject,
