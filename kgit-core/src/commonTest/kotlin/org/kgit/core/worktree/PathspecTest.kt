@@ -192,20 +192,53 @@ class PathspecTest {
     }
 
     @Test
-    fun backslashBeforeAnOrdinaryCharacterIsLiteral() {
-        // Git keeps a backslash before an ordinary character as part of the
-        // path name; it does not unescape `\b` to `b`.
+    fun backslashPatternsMatchRawPrefixAndExactUnescapedPath() {
         val single = Pathspec.compile("back\\slash.txt")
+        // Git compares the raw spelling as a literal prefix and the unescaped
+        // spelling as an exact path.
         assertTrue(single.matches("back\\slash.txt"))
-        assertFalse(single.matches("backslash.txt"))
+        assertTrue(single.matches("backslash.txt"))
+        assertFalse(single.matches("backslash.txt/child"))
 
         val escaped = Pathspec.compile("back\\\\slash.txt")
         assertTrue(escaped.matches("back\\slash.txt"))
         assertFalse(escaped.matches("backslash.txt"))
 
-        // Escaping a metacharacter still removes the backslash.
-        assertTrue(Pathspec.compile("a\\*b").matches("a*b"))
-        assertFalse(Pathspec.compile("a\\*b").matches("a\\*b"))
+        // An escaped metacharacter is literal in both spellings.
+        val star = Pathspec.compile("a\\*b")
+        assertTrue(star.matches("a*b"))
+        assertTrue(star.matches("a\\*b"))
+        assertFalse(star.matches("axxb"))
+    }
+
+    @Test
+    fun wildcardEscapesUseGitSpelling() {
+        val ordinary = Pathspec.compile("x\\z*")
+        assertTrue(ordinary.matches("xz1"))
+        assertFalse(ordinary.matches("x\\z1"))
+
+        val literalStar = Pathspec.compile("x\\\\z*")
+        assertTrue(literalStar.matches("x\\z1"))
+        assertFalse(literalStar.matches("xz1"))
+
+        // `*` is an active wildcard and crosses `/`.
+        val active = Pathspec.compile("a*b")
+        assertTrue(active.matches("ab"))
+        assertTrue(active.matches("a\\b"))
+        assertTrue(active.matches("a/x/b"))
+    }
+
+    @Test
+    fun directoryOnlyPatternsAreLiteralPrefixes() {
+        assertTrue(Pathspec.compile("d1/").matches("d1/x"))
+        assertFalse(Pathspec.compile("d1/").matches("d10/x"))
+
+        // A wildcard character in a directory name is matched literally when
+        // the pathspec ends in `/`; it is not expanded as a glob.
+        assertTrue(Pathspec.compile("d*/").matches("d*/x"))
+        assertFalse(Pathspec.compile("d*/").matches("d1/x"))
+        assertTrue(Pathspec.compile("d\\*/").matches("d\\*/x"))
+        assertFalse(Pathspec.compile("d\\*/").matches("d*/x"))
     }
 
     @Test

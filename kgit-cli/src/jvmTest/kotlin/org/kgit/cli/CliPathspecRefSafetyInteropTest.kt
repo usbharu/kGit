@@ -319,9 +319,15 @@ class CliPathspecRefSafetyInteropTest {
                 initGitRepository(repo)
                 Files.createDirectories(repo.resolve("ab"))
                 Files.createDirectories(repo.resolve("a"))
+                Files.createDirectories(repo.resolve("d*"))
+                Files.createDirectories(repo.resolve("d1"))
                 Files.writeString(repo.resolve("ab/x.txt"), "x\n")
                 Files.writeString(repo.resolve("a/y.txt"), "y\n")
                 Files.writeString(repo.resolve("a\\b"), "backslash\n")
+                Files.writeString(repo.resolve("d*/x.txt"), "star dir\n")
+                Files.writeString(repo.resolve("d1/x.txt"), "d1\n")
+                Files.writeString(repo.resolve("xz1"), "z\n")
+                Files.writeString(repo.resolve("x\\z1"), "backslash z\n")
                 git(repo, "add", ".")
                 git(repo, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "base")
             }
@@ -343,6 +349,31 @@ class CliPathspecRefSafetyInteropTest {
             assertEquals(expectedWildcard.exitCode, actualWildcard.exitCode, actualWildcard.stderr)
             assertTrue(Files.exists(kgitRepo.resolve("ab/x.txt")))
             assertTrue(Files.exists(kgitRepo.resolve("a/y.txt")))
+
+            // Git removes the backslash before an ordinary character when the
+            // pattern contains an active wildcard.
+            val expectedBackslashWildcard = runGit(gitRepo, "rm", "-r", "--", "x\\z*")
+            val actualBackslashWildcard = runKg(kgitRepo, "rm", "-r", "--", "x\\z*")
+            assertEquals(
+                expectedBackslashWildcard.exitCode,
+                actualBackslashWildcard.exitCode,
+                actualBackslashWildcard.stderr
+            )
+            assertEquals(
+                expectedBackslashWildcard.stdoutText(),
+                actualBackslashWildcard.stdoutText()
+            )
+            assertFalse(Files.exists(kgitRepo.resolve("xz1")))
+            assertTrue(Files.exists(kgitRepo.resolve("x\\z1")))
+
+            // A trailing slash is a literal directory prefix, so `d*/` selects
+            // the directory literally named `d*`, not `d1`.
+            val expectedDirectory = runGit(gitRepo, "rm", "-r", "--", "d*/")
+            val actualDirectory = runKg(kgitRepo, "rm", "-r", "--", "d*/")
+            assertEquals(expectedDirectory.exitCode, actualDirectory.exitCode, actualDirectory.stderr)
+            assertEquals(expectedDirectory.stdoutText(), actualDirectory.stdoutText())
+            assertFalse(Files.exists(kgitRepo.resolve("d*/x.txt")))
+            assertTrue(Files.exists(kgitRepo.resolve("d1/x.txt")))
         }
     }
 

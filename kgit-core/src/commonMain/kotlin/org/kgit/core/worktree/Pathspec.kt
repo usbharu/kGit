@@ -42,6 +42,10 @@ class Pathspec private constructor(
     /** True when the pathspec ended in `/` and selects directory contents only. */
     val directoryOnly: Boolean
 ) {
+    /** The pattern without a trailing directory-only `/`. */
+    private val rawBody: String =
+        if (directoryOnly && pattern.endsWith("/")) pattern.dropLast(1) else pattern
+
     /** True when this pathspec contains an unescaped wildcard. */
     val hasWildcard: Boolean get() = wildcard != null
 
@@ -60,29 +64,23 @@ class Pathspec private constructor(
         if (matchesEverything) return true
 
         if (directoryOnly) {
-            // Git only expands a literal directory pathspec. A wildcard with a
-            // trailing slash (`a*/`) matches nothing: it is not treated as an
-            // instruction to glob every directory prefix.
-            if (wildcard != null) return false
-            return literal.isNotEmpty() && matchesDirectory(path, literal)
+            // Git treats a trailing-slash pathspec as a literal directory
+            // prefix. Wildcards are not expanded: `d*/` selects a directory
+            // literally named `d*`, and `d1/` selects `d1/...`.
+            return rawBody.isNotEmpty() && path.startsWith("$rawBody/")
         }
 
-        // Git's literal spelling is the pattern with only escapes of
-        // metacharacters removed. A backslash before an ordinary character is
-        // part of a POSIX file name, so `a\b` names the file `a\b`, not `ab`.
-        if (literal.isNotEmpty() && matchesLiteralOrSubtree(path, literal)) return true
+        // Git first compares the raw spelling as a literal prefix, then tries
+        // the unescaped spelling as an exact path, and finally runs wildmatch.
+        // The unescaped fallback is exact-only: `a\b` selects the file `ab`
+        // when it exists, but not the subtree `ab/...`.
+        if (rawBody.isNotEmpty() &&
+            (path == rawBody || path.startsWith("$rawBody/"))
+        ) {
+            return true
+        }
+        if (literal.isNotEmpty() && path == literal) return true
         return wildcard?.matches(path) ?: false
-    }
-
-    private fun matchesLiteralOrSubtree(path: String, text: String): Boolean {
-        if (text.isEmpty()) return false
-        return path == text || path.startsWith("$text/")
-    }
-
-    private fun matchesDirectory(path: String, text: String): Boolean {
-        if (text.isEmpty()) return false
-        val prefix = if (text.endsWith("/")) text else "$text/"
-        return path.startsWith(prefix)
     }
 
     override fun toString(): String = "Pathspec($pattern)"
@@ -179,7 +177,7 @@ class Pathspec private constructor(
             body: String,
             directoryOnly: Boolean
         ): Pathspec {
-            val wildcard = WildMatch.compile(normalizeWildcardEscapes(body), pathname = false)
+            val wildcard = WildMatch.compile(body, pathname = false)
             val literal = unescapeLiteral(body)
             return if (wildcard.hasWildcard) {
                 Pathspec(pattern, literal, wildcard, directoryOnly)
@@ -188,50 +186,14 @@ class Pathspec private constructor(
             }
         }
 
-        /**
-         * Removes backslash escapes for metacharacters only. A backslash before
-         * an ordinary character remains a literal backslash, matching Git's
-         * pathspec parsing on POSIX (`a\b` names the file `a\b`).
-         */
+        /** Removes all backslash escapes for Git's exact literal fallback. */
         private fun unescapeLiteral(pattern: String): String {
             val result = StringBuilder(pattern.length)
             var index = 0
             while (index < pattern.length) {
                 val character = pattern[index]
                 if (character == '\\' && index + 1 < pattern.length) {
-                    val next = pattern[index + 1]
-                    if (next in "\\*?[]") {
-                        result.append(next)
-                        index += 2
-                    } else {
-                        result.append('\\')
-                        index++
-                    }
-                } else {
-                    result.append(character)
-                    index++
-                }
-            }
-            return result.toString()
-        }
-
-        /**
-         * Protects literal backslashes from WildMatch, where `\\x` always
-         * removes the backslash. A backslash before an ordinary character is
-         * doubled so it matches the literal backslash byte.
-         */
-        private fun normalizeWildcardEscapes(pattern: String): String {
-            val result = StringBuilder(pattern.length + 4)
-            var index = 0
-            while (index < pattern.length) {
-                val character = pattern[index]
-                if (character == '\\' && index + 1 < pattern.length) {
-                    val next = pattern[index + 1]
-                    if (next in "\\*?[]") {
-                        result.append('\\').append(next)
-                    } else {
-                        result.append('\\').append('\\').append(next)
-                    }
+                    result.append(pattern[index + 1])
                     index += 2
                 } else {
                     result.append(character)

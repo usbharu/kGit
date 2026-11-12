@@ -4094,6 +4094,19 @@ object Cli {
                 else -> components.add(component)
             }
         }
+        // Directory-only pathspecs are literal prefixes, and `.`/`..` name
+        // the invocation directory itself. Escape sequences would make those
+        // prefixes compare against the backslashes instead of real names, so
+        // use the raw components for them. Other patterns keep the escaped
+        // prefix so wildcard matching still treats the cwd literally.
+        val navigationOnly = value.split('/').all {
+            it.isEmpty() || it == "." || it == ".."
+        }
+        if (directoryOnly || navigationOnly) {
+            val raw = components.joinToString("/")
+            if (raw.isEmpty()) return "."
+            return if (directoryOnly) "$raw/" else raw
+        }
         val resolved = components.withIndex().joinToString("/") { (index, component) ->
             if (index < literalPrefixLength) {
                 Pathspec.escapeLiteral(component)
@@ -4102,7 +4115,7 @@ object Cli {
             }
         }
         if (resolved.isEmpty()) return "."
-        return if (directoryOnly) "$resolved/" else resolved
+        return resolved
     }
 
     /**
