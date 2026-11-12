@@ -1932,6 +1932,8 @@ object Cli {
         var stat = false
         var nameOnly = false
         var nameStatus = false
+        var exitCode = false
+        var quiet = false
         var contextLines = 3
         val beforeTerminator = mutableListOf<String>()
         val afterTerminator = mutableListOf<String>()
@@ -1950,6 +1952,8 @@ object Cli {
                 argument == "--stat" -> stat = true
                 argument == "--name-only" -> nameOnly = true
                 argument == "--name-status" -> nameStatus = true
+                argument == "--exit-code" -> exitCode = true
+                argument == "--quiet" -> quiet = true
                 argument == "--no-color" -> Unit
                 argument == "-U" -> {
                     contextLines = parseContextLines(
@@ -2121,8 +2125,11 @@ object Cli {
                 quotePaths = quotePaths
             )
         )
-        out.bytes(formatter.format(entries))
-        return 0
+        // `--quiet` suppresses all output and, like `--exit-code`, reports a
+        // difference through the exit status. When both are given the quiet
+        // behavior for output wins while the exit status stays 1.
+        if (!quiet) out.bytes(formatter.format(entries))
+        return if ((exitCode || quiet) && entries.isNotEmpty()) 1 else 0
     }
 
     private fun commandShow(
@@ -4684,10 +4691,14 @@ object Cli {
         return dotGit
     }
 
+    /**
+     * Git calls an existing directory a reinitialization when it already has a
+     * `HEAD` file, even if `objects`/`refs` are missing (init creates them).
+     * Requiring the full layout would print "Initialized empty" for a partial
+     * `.git` directory that Git calls "Reinitialized existing".
+     */
     private fun looksLikeGitDir(host: CliHost, path: String): Boolean =
-        host.isRegularFile(host.resolvePath(path, "HEAD")) &&
-            host.isDirectory(host.resolvePath(path, "objects")) &&
-            host.isDirectory(host.resolvePath(path, "refs"))
+        host.isRegularFile(host.resolvePath(path, "HEAD"))
 
     private fun displayPath(path: String): String {
         val text = path.replace('\\', '/')
@@ -4862,8 +4873,8 @@ object Cli {
             "Commit history",
             "Show changes between commits, the index and the working tree",
             "usage: kgit diff [--cached|--staged] [--stat] [--name-only] " +
-                "[--name-status] [-U<n>] [--no-color] [<commit>] " +
-                "[<commit2>|A..B] [--] [<pathspec>...]"
+                "[--name-status] [--exit-code] [--quiet] [-U<n>] [--no-color] " +
+                "[<commit>] [<commit2>|A..B] [--] [<pathspec>...]"
         ),
         "show" to CommandSpec(
             "Commit history",

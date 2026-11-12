@@ -47,7 +47,12 @@ data class TreeItem(
  * loose objects in memory and for on-disk repositories. Malformed tree data and
  * object-type mismatches are reported as [CorruptObjectException]. A tree that
  * (directly or indirectly) refers to itself is rejected instead of recursing
- * forever, and [maxDepth] bounds hostile nesting below the root.
+ * forever, and [maxDepth], [maxPathBytes] and [maxEntries] bound hostile input.
+ *
+ * Git itself accepts trees nested as deeply as the filesystem path limit
+ * allows, so the default depth (4096) matches Git's PATH_MAX rather than
+ * imposing a much smaller policy limit. The walk is iterative to avoid host
+ * stack overflows on hostile nesting.
  *
  * The result is sorted by full path bytes. Git's tree-object ordering compares
  * directory names with a trailing `/`; that ordering is applied inside each
@@ -55,10 +60,14 @@ data class TreeItem(
  */
 class TreeFlattener(
     private val reader: ObjectReader,
-    private val maxDepth: Int = DEFAULT_MAX_DEPTH
+    private val maxDepth: Int = DEFAULT_MAX_DEPTH,
+    private val maxPathBytes: Int = DEFAULT_MAX_PATH_BYTES,
+    private val maxEntries: Int = DEFAULT_MAX_ENTRIES
 ) {
     init {
         require(maxDepth >= 0) { "maxDepth must not be negative: $maxDepth" }
+        require(maxPathBytes >= 0) { "maxPathBytes must not be negative: $maxPathBytes" }
+        require(maxEntries >= 0) { "maxEntries must not be negative: $maxEntries" }
     }
 
     /** Alias for [flatten]. */
@@ -68,21 +77,85 @@ class TreeFlattener(
     fun flatten(rootTree: ObjectId): List<TreeItem> {
         val result = ArrayList<TreeItem>()
         val active = HashSet<ObjectId>()
-        visit(rootTree, ByteArray(0), 0, result, active)
+        val stack = ArrayList<Frame>()
+
+        stack.add(readFrame(rootTree, ByteArray(0), 0, active))
+        while (stack.isNotEmpty()) {
+            val frame = stack[stack.lastIndex]
+            if (frame.index >= frame.entries.size) {
+                active.remove(frame.treeId)
+                stack.removeAt(stack.lastIndex)
+                continue
+            }
+            val entry = frame.entries[frame.index]
+            frame.index++
+
+            val name = entry.nameBytes
+            val separatorBytes = if (frame.prefix.isEmpty()) 0 else 1
+            val path = ByteArray(frame.prefix.size + separatorBytes + name.size)
+            frame.prefix.copyInto(path, 0)
+            if (separatorBytes == 1) path[frame.prefix.size] = '/'.code.toByte()
+            name.copyInto(path, frame.prefix.size + separatorBytes)
+            if (path.size > maxPathBytes) {
+                throw CorruptObjectException(
+                    "tree path exceeds the maximum length of $maxPathBytes bytes " +
+                        "at ${entry.id.name()}"
+                )
+            }
+
+            if (entry.mode.isTree) {
+                val childDepth = frame.depth + 1
+                if (childDepth > maxDepth) {
+                    throw CorruptObjectException(
+                        "tree nesting exceeds the maximum depth of $maxDepth " +
+                            "at ${entry.id.name()} (path '${path.decodeToString()}')"
+                    )
+                }
+                if (entry.id in active) {
+                    throw CorruptObjectException(
+                        "tree cycle detected at ${entry.id.name()} " +
+                            "(path '${path.decodeToString()}')"
+                    )
+                }
+                stack.add(readFrame(entry.id, path, childDepth, active))
+            } else {
+                if (result.size >= maxEntries) {
+                    throw CorruptObjectException(
+                        "tree contains more than the maximum of $maxEntries entries"
+                    )
+                }
+                result.add(
+                    TreeItem(
+                        path = path.decodeToString(),
+                        mode = entry.mode,
+                        id = entry.id,
+                        pathBytes = path.copyOf()
+                    )
+                )
+            }
+        }
         result.sortWith(PATH_ORDER)
         return result
     }
 
-    private fun visit(
+    private fun readFrame(
         treeId: ObjectId,
         prefix: ByteArray,
         depth: Int,
-        result: MutableList<TreeItem>,
         active: MutableSet<ObjectId>
-    ) {
-        if (depth > maxDepth) {
+    ): Frame {
+        val raw = reader.readRaw(treeId)
+        if (raw.type != ObjectType.TREE) {
             throw CorruptObjectException(
-                "tree nesting exceeds the maximum depth of $maxDepth at ${treeId.name()}"
+                "object ${treeId.name()} is a ${raw.type.label}, not a tree"
+            )
+        }
+        val tree = try {
+            Tree.parse(raw.data)
+        } catch (exception: IllegalArgumentException) {
+            throw CorruptObjectException(
+                "object ${treeId.name()} has a malformed tree payload: ${exception.message}",
+                exception
             )
         }
         if (!active.add(treeId)) {
@@ -90,48 +163,22 @@ class TreeFlattener(
                 "tree cycle detected at ${treeId.name()} (path '${prefix.decodeToString()}')"
             )
         }
-        try {
-            val raw = reader.readRaw(treeId)
-            if (raw.type != ObjectType.TREE) {
-                throw CorruptObjectException(
-                    "object ${treeId.name()} is a ${raw.type.label}, not a tree"
-                )
-            }
-            val tree = try {
-                Tree.parse(raw.data)
-            } catch (exception: IllegalArgumentException) {
-                throw CorruptObjectException(
-                    "object ${treeId.name()} has a malformed tree payload: ${exception.message}",
-                    exception
-                )
-            }
-            for (entry in tree.entries) {
-                val name = entry.nameBytes
-                val separatorBytes = if (prefix.isEmpty()) 0 else 1
-                val path = ByteArray(prefix.size + separatorBytes + name.size)
-                prefix.copyInto(path, 0)
-                if (separatorBytes == 1) path[prefix.size] = '/'.code.toByte()
-                name.copyInto(path, prefix.size + separatorBytes)
-                if (entry.mode.isTree) {
-                    visit(entry.id, path, depth + 1, result, active)
-                } else {
-                    result.add(
-                        TreeItem(
-                            path = path.decodeToString(),
-                            mode = entry.mode,
-                            id = entry.id,
-                            pathBytes = path.copyOf()
-                        )
-                    )
-                }
-            }
-        } finally {
-            active.remove(treeId)
-        }
+        return Frame(treeId, prefix, depth, tree.entries)
+    }
+
+    private class Frame(
+        val treeId: ObjectId,
+        val prefix: ByteArray,
+        val depth: Int,
+        val entries: List<TreeEntry>
+    ) {
+        var index: Int = 0
     }
 
     private companion object {
-        const val DEFAULT_MAX_DEPTH: Int = 100
+        const val DEFAULT_MAX_DEPTH: Int = 4096
+        const val DEFAULT_MAX_PATH_BYTES: Int = 4096
+        const val DEFAULT_MAX_ENTRIES: Int = 1_000_000
 
         val PATH_ORDER = Comparator<TreeItem> { left, right ->
             compareUnsigned(left.pathBytes, right.pathBytes)

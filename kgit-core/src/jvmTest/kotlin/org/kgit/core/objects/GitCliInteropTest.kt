@@ -74,6 +74,46 @@ class GitCliInteropTest {
     }
 
     @Test
+    fun deepTreeFromGitIsFlattenedAndCheckedOut() {
+        requireGit()
+        withTempDirectory { directory ->
+            initRepository(directory)
+            val blob = runGit(
+                directory,
+                "hash-object", "-w", "--stdin",
+                input = "leaf\n".encodeToByteArray()
+            ).stdoutText().trim()
+            var tree = runGit(
+                directory,
+                "mktree",
+                input = "100644 blob $blob\tf\n".encodeToByteArray()
+            ).stdoutText().trim()
+            repeat(149) {
+                tree = runGit(
+                    directory,
+                    "mktree",
+                    input = "040000 tree $tree\td\n".encodeToByteArray()
+                ).stdoutText().trim()
+            }
+            val commit = runGit(
+                directory,
+                "commit-tree", tree, "-m", "deep"
+            ).stdoutText().trim()
+            runGit(directory, "update-ref", "HEAD", commit)
+            runGit(directory, "reset", "-q", "--hard", "HEAD")
+            assertEquals("", runGit(directory, "status", "--porcelain").stdoutText())
+
+            val database = ObjectDatabase(NioFileStore(directory.resolve(".git")))
+            val items = TreeFlattener(database).flatten(ObjectId.fromString(tree))
+
+            assertEquals(1, items.size)
+            assertEquals("d/".repeat(149) + "f", items.single().path)
+            assertEquals(299, items.single().pathBytes.size)
+            assertTrue(Files.isRegularFile(directory.resolve(items.single().path)))
+        }
+    }
+
+    @Test
     fun commitHashMatchesGitAndGitCanReadKotlinCommit() {
         requireGit()
         withTempDirectory { directory ->

@@ -222,6 +222,25 @@ class TreeTest {
     }
 
     @Test
+    fun parseRejectsDuplicateNamesThatAreNotAdjacent() {
+        // A file and a tree may share a name. Their sort keys differ ("foo"
+        // versus "foo/"), so "foo.bar" can sit between two "foo" entries while
+        // the byte order still looks canonical.
+        val duplicate = ByteArrayBuilder().apply {
+            writeAscii("100644 foo")
+            writeByte(0)
+            write(blob.toByteArray())
+            writeAscii("100644 foo.bar")
+            writeByte(0)
+            write(blob.toByteArray())
+            writeAscii("40000 foo")
+            writeByte(0)
+            write(emptyTree.toByteArray())
+        }.toByteArray()
+        assertFailsWith<IllegalArgumentException> { Tree.parse(duplicate) }
+    }
+
+    @Test
     fun parseRejectsDuplicateNamesAndMalformedEntries() {
         val duplicate = ByteArrayBuilder().apply {
             repeat(2) {
