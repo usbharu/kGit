@@ -12,7 +12,7 @@ internal data class LooseObjectFile(
     val size: Long
 )
 
-/** A `pack-*.idx`/`pack-*.pack` pair that can be read as one pack. */
+/** An `<basename>.idx`/`<basename>.pack` pair that can be read as one pack. */
 internal data class PackFilePair(
     val indexPath: String,
     val packPath: String,
@@ -93,11 +93,10 @@ internal object ObjectStorageScan {
         for (entry in entries) {
             if (entry.isDirectory) continue
             val name = entry.name
+            if (isMultiPackIndexFile(name)) continue
             val parsed = parsePackFileName(name)
             if (parsed == null) {
-                if (!isMultiPackIndexFile(name)) {
-                    garbage.add(GarbageObjectFile("$PACK_DIRECTORY/$name", entry.size))
-                }
+                garbage.add(GarbageObjectFile("$PACK_DIRECTORY/$name", entry.size))
                 continue
             }
             val indexEntry = byName["${parsed.base}.idx"]
@@ -144,14 +143,18 @@ internal object ObjectStorageScan {
 
     private data class PackFileName(val base: String, val extension: String)
 
+    /**
+     * Splits any pack-related file name into its basename and extension.
+     *
+     * Git does not require `pack-<hash>` names for local packs, so neither does
+     * kGit: `custom.idx` and `custom.pack` form a valid pair. Files whose
+     * extension is not pack-related are garbage.
+     */
     private fun parsePackFileName(name: String): PackFileName? {
         val dot = name.lastIndexOf('.')
         if (dot <= 0) return null
         val base = name.substring(0, dot)
         val extension = name.substring(dot + 1)
-        if (!base.startsWith("pack-")) return null
-        if (base.length != "pack-".length + ObjectId.HEX_CHARS) return null
-        if (!base.substring(5).all { it in HEX }) return null
         if (extension !in PACK_EXTENSIONS) return null
         return PackFileName(base, extension)
     }

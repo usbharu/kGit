@@ -17,7 +17,7 @@ import org.kgit.core.storage.ObjectDatabase
  * [kgit]
  *     maxObjectSizeBytes = 268435456
  *     maxIndexSizeBytes = 1073741824
- *     maxDeltaDepth = 50
+ *     maxDeltaDepth = 4095
  *     maxCumulativeDeltaBytes = 1073741824
  *     maxPackSizeBytes = 1073741824
  *     maxPackObjects = 2147483647

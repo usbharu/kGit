@@ -150,9 +150,11 @@ Node の `process.stdout` は `process.exit()` 時に未 flush の出力を落�
   シリアライズ順序と stage の整合性 (stage 0 と 1..3 の共存禁止) を検証し、
   壊れた index を黙って並べ替えない。
 - pack: `PACK` v2/v3 の読み込み (ofs-delta / ref-delta 解決、CRC32・pack/idx チェックサム検証)、
-  idx v1/v2 の読み込みを実装する。ルーズオブジェクトを優先し、`objects/pack/pack-*.idx` と
-  同名の `.pack` を遅延検出して透過的に読む。pack 間の ref-delta は 1 つの解決コンテキストを
-  共有し、delta 深さ (既定 50)、累積展開量 (既定 1 GiB)、循環を pack 境界を越えて検査する。
+  idx v1/v2 の読み込みを実装する。ルーズオブジェクトを優先し、`objects/pack` 以下の任意の
+  `<basename>.idx` と同名の `.pack` を遅延検出して透過的に読む。pack ごとに開いて検証し、
+  壊れた pack は診断情報として保持したまま、正常な pack と loose による読み書きを継続する。
+  pack 間の ref-delta は 1 つの解決コンテキストを共有し、delta 深さ (既定 4095、git が生成し得る
+  上限)、累積展開量 (既定 1 GiB)、循環を pack 境界を越えて検査する。
   非空 pack は最初の index offset が 12 であること、空 pack は header 12 byte + trailer 20 byte
   の 32 byte ちょうどであることを検証する。pack v2 の書き出し (非 delta) と idx v2 の
   書き出し、reachability に基づく `gc`、`count-objects`、`verify-pack`、ローカルパスからの
@@ -302,7 +304,7 @@ Node の `process.stdout` は `process.exit()` 時に未 flush の出力を落�
   ID、pack の trailer、idx の checksum はすべて SHA-1 を前提とする。SHA-256 の pack を
   読もうとした場合は object id 長やチェックサムの不一致として明示的に失敗する。
 - 既定の上限は、オブジェクト 256 MiB (`kgit.maxObjectSizeBytes`)、idx 1 GiB
-  (`kgit.maxIndexSizeBytes`)、delta 深さ 50 (`kgit.maxDeltaDepth`)、1 オブジェクト解決あたりの
+  (`kgit.maxIndexSizeBytes`)、delta 深さ 4095 (`kgit.maxDeltaDepth`)、1 オブジェクト解決あたりの
   累積展開量 1 GiB (`kgit.maxCumulativeDeltaBytes`)、書き出す単一 pack 1 GiB
   (`kgit.maxPackSizeBytes`)、1 pack のオブジェクト数 2^31-1 (`kgit.maxPackObjects`)。
   これらは repository config の `[kgit]` セクション、または `RepositoryLimits` を

@@ -2,7 +2,10 @@ package org.kgit.core.pack
 
 import org.kgit.core.ObjectType
 import org.kgit.core.errors.CorruptPackException
+import org.kgit.core.fs.FileStore
 import org.kgit.core.fs.MemoryFileStore
+import org.kgit.core.fs.RootedFileStore
+import org.kgit.core.repo.RepositoryLimits
 import org.kgit.core.storage.ObjectDatabase
 import org.kgit.core.worktree.TestFile
 import org.kgit.core.worktree.WorktreeFixture
@@ -23,6 +26,8 @@ class VerifyPackServiceTest {
         )
 
         val result = VerifyPackService(fixture.gitStore).verify(packed.indexPath)
+        assertEquals(packed.indexPath, result.indexPath)
+        assertEquals(packed.packPath, result.packPath)
         assertEquals(packed.objectCount, result.entries.size)
         assertEquals(packed.objectCount, result.nonDeltaCount)
         assertTrue(result.chainLengths.isEmpty())
@@ -136,5 +141,73 @@ class VerifyPackServiceTest {
         val readBack = VerifyPackService(store).verify(written.indexPath)
         assertEquals(1, readBack.entries.size)
         assertEquals(blob, readBack.entries.single().id)
+
+        assertEquals("", VerifyPackService.render(emptyResult, summaryOnly = true))
+        assertEquals(
+            "${emptyResult.packPath}: ok\n",
+            VerifyPackService.render(emptyResult, verbose = true)
+        )
     }
+
+    @Test
+    fun verifiesDeltaChainsDeeperThanFiftyAndHonoursConfiguredLimits() {
+        val store = MemoryFileStore()
+        val base = "base\n".encodeToByteArray()
+        var payload = base
+        val builder = PackBuilder()
+        var offset = builder.addBase(ObjectType.BLOB, base)
+        repeat(60) {
+            payload = (payload.decodeToString() + "more\n").encodeToByteArray()
+            offset = builder.addOfsDelta(offset, payload)
+        }
+        val fixture = builder.build()
+        fixture.writeTo(store)
+        val deepest = PackTestData.objectId(ObjectType.BLOB, payload)
+
+        val result = VerifyPackService(store).verify("objects/pack/pack-test.idx")
+        assertEquals(60, result.entries.first { it.id == deepest }.deltaDepth)
+
+        val shallow = VerifyPackService(store, RepositoryLimits(maxDeltaDepth = 50))
+        assertFailsWith<CorruptPackException> {
+            shallow.verify("objects/pack/pack-test.idx")
+        }
+
+        val tinyIndex = VerifyPackService(store, RepositoryLimits(maxIndexSizeBytes = 8))
+        val indexFailure = assertFailsWith<CorruptPackException> {
+            tinyIndex.verify("objects/pack/pack-test.idx")
+        }
+        assertTrue("cannot read pack index" in (indexFailure.message ?: ""), indexFailure.message)
+    }
+
+    @Test
+    fun showsThePacksRootedPathWhenOnlyTheIndexBasenameIsGiven() {
+        val fixture = PackBuilder().apply {
+            addBase(ObjectType.BLOB, "rooted\n".encodeToByteArray())
+        }.build()
+        val delegate = MemoryFileStore()
+        delegate.write("pack-rooted.pack", fixture.pack)
+        delegate.write("pack-rooted.idx", fixture.index)
+        val store = RootedMemoryStore("/tmp/example/.git/objects/pack", delegate)
+
+        val result = VerifyPackService(store).verify("pack-rooted.idx")
+        assertEquals(
+            "/tmp/example/.git/objects/pack/pack-rooted.pack",
+            result.packPath
+        )
+        assertTrue(
+            "${result.packPath}: ok\n" in VerifyPackService.render(result, verbose = true)
+        )
+
+        // A caller that already supplies a directory component keeps it verbatim.
+        delegate.mkdirs("objects/pack")
+        delegate.write("objects/pack/pack-relative.pack", fixture.pack)
+        delegate.write("objects/pack/pack-relative.idx", fixture.index)
+        val relative = VerifyPackService(store).verify("objects/pack/pack-relative.idx")
+        assertEquals("objects/pack/pack-relative.pack", relative.packPath)
+    }
+
+    private class RootedMemoryStore(
+        override val rootPath: String,
+        delegate: FileStore
+    ) : FileStore by delegate, RootedFileStore
 }

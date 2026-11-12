@@ -308,6 +308,55 @@ class PackFileTest {
     }
 
     @Test
+    fun appliesObjectSizeLimitToResolvedDeltaRatherThanTheDeltaStream() {
+        val base = ByteArray(8) { 'a'.code.toByte() }
+        val result = ByteArray(16) { 'b'.code.toByte() }
+        val builder = PackBuilder()
+        val baseOffset = builder.addBase(ObjectType.BLOB, base)
+        builder.addOfsDelta(baseOffset, result)
+        val fixture = builder.build()
+        val store = MemoryFileStore()
+        fixture.writeTo(store)
+        val id = PackTestData.objectId(ObjectType.BLOB, result)
+        assertTrue(
+            PackTestData.literalDelta(base.size, result).size > result.size,
+            "the fixture must have a delta stream longer than the result"
+        )
+
+        // The declared size of a delta entry is the stream length; the 16-byte
+        // result is exactly at the object-size limit and must be accepted.
+        val pack = PackFile.open(
+            store,
+            "objects/pack/pack-test.idx",
+            maxObjectSizeBytes = result.size
+        )
+        assertContentEquals(result, pack.readRaw(id).data)
+
+        val tooSmall = PackFile.open(
+            store,
+            "objects/pack/pack-test.idx",
+            maxObjectSizeBytes = result.size - 1
+        )
+        val failure = assertFailsWith<CorruptPackException> { tooSmall.readRaw(id) }
+        assertTrue("result size" in (failure.message ?: ""), failure.message)
+    }
+
+    @Test
+    fun appliesObjectSizeLimitToNonDeltaDeclaredSize() {
+        val payload = ByteArray(17) { 'a'.code.toByte() }
+        val store = MemoryFileStore()
+        PackBuilder().apply { addBase(ObjectType.BLOB, payload) }.build().writeTo(store)
+        val pack = PackFile.open(
+            store,
+            "objects/pack/pack-test.idx",
+            maxObjectSizeBytes = 16
+        )
+        val id = PackTestData.objectId(ObjectType.BLOB, payload)
+        val failure = assertFailsWith<CorruptPackException> { pack.readRaw(id) }
+        assertTrue("declares 17 bytes" in (failure.message ?: ""), failure.message)
+    }
+
+    @Test
     fun rejectsTruncatedIndexesAndMismatchedIndexChecksums() {
         val fixture = PackBuilder().apply {
             addBase(ObjectType.BLOB, "payload\n".encodeToByteArray())

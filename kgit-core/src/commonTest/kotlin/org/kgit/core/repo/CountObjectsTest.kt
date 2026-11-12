@@ -1,11 +1,15 @@
 package org.kgit.core.repo
 
 import org.kgit.core.ObjectType
+import org.kgit.core.errors.FileTooLargeException
+import org.kgit.core.fs.MemoryFileStore
+import org.kgit.core.pack.PackBuilder
 import org.kgit.core.pack.PackWriter
 import org.kgit.core.worktree.TestFile
 import org.kgit.core.worktree.WorktreeFixture
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
 
 class CountObjectsTest {
@@ -68,6 +72,58 @@ class CountObjectsTest {
         assertEquals(2600L, stats.garbageBytes)
         assertEquals(2600L / 1024L, stats.sizeGarbageKiB)
         assertTrue("garbage: 2\n" in CountObjects.format(stats, verbose = true))
+    }
+
+    @Test
+    fun shortFormAlwaysUsesThePluralObjectWord() {
+        val one = CountObjectsStats(
+            count = 1,
+            sizeKiB = 0,
+            inPack = 0,
+            packs = 0,
+            sizePackKiB = 0,
+            prunePackable = 0,
+            garbage = 0,
+            sizeGarbageKiB = 0,
+            looseBytes = 10,
+            packBytes = 0,
+            garbageBytes = 0
+        )
+        assertEquals("1 objects, 0 kilobytes\n", CountObjects.format(one))
+    }
+
+    @Test
+    fun countsPacksWithArbitraryBaseNamesAndIgnoresMultiPackIndex() {
+        val store = MemoryFileStore()
+        val repository = Repository.init(store, MemoryFileStore())
+        val payload = "custom pack\n".encodeToByteArray()
+        repository.objectDatabase.insert(ObjectType.BLOB, payload)
+        PackBuilder().apply { addBase(ObjectType.BLOB, payload) }.build().writeTo(store, "custom")
+        store.write("objects/pack/multi-pack-index", ByteArray(4))
+
+        val stats = CountObjects(repository).count()
+        assertEquals(1, stats.packs)
+        assertEquals(1L, stats.inPack)
+        assertEquals(0L, stats.garbage)
+    }
+
+    @Test
+    fun indexReadsUseTheRepositoryIndexSizeLimit() {
+        val gitDir = MemoryFileStore()
+        val repository = Repository.init(
+            gitDir,
+            MemoryFileStore(),
+            limits = RepositoryLimits(maxIndexSizeBytes = 16)
+        )
+        val id = repository.objectDatabase.insert(
+            ObjectType.BLOB,
+            "limited index\n".encodeToByteArray()
+        )
+        PackWriter(repository.objectDatabase, gitDir).write(listOf(id))
+
+        assertFailsWith<FileTooLargeException> {
+            CountObjects(repository).count()
+        }
     }
 
     @Test

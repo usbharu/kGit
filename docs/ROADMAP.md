@@ -84,7 +84,7 @@ kGit が書いた pack を `git verify-pack` / `git fsck` が受理すること�
 
 実装:
 - pack v2 リーダ (non-delta, ofs-delta, ref-delta)。pack 間の ref-delta は共通の解決コンテキストで
-  delta 深さ (既定 50) と累積展開量 (既定 1 GiB) を制限し、循環も検出する。
+  delta 深さ (既定 4095、git が生成し得る上限) と累積展開量 (既定 1 GiB) を制限し、循環も検出する。
 - idx v1/v2 リーダ、idx v2 ライタ、CRC32
 - 非空 pack の先頭 offset が 12 であること、空 pack が 32 byte であることの厳密な検査
 - pack ライタ (非 delta)、`gc`, `count-objects`, `verify-pack` 相当

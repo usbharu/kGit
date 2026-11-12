@@ -359,6 +359,30 @@ class ObjectDatabaseTest {
     }
 
     @Test
+    fun insertWritesLooseObjectsWhenAPackIndexIsUnreadable() {
+        val store = MemoryFileStore()
+        val fixture = PackBuilder().apply {
+            addBase(ObjectType.BLOB, "damaged pack payload\n".encodeToByteArray())
+        }.build()
+        store.write("objects/pack/pack-damaged.pack", fixture.pack)
+        store.write(
+            "objects/pack/pack-damaged.idx",
+            fixture.index.copyOfRange(0, fixture.index.size - 8)
+        )
+
+        val database = ObjectDatabase(store)
+        val payload = "written despite the damaged pack\n".encodeToByteArray()
+        val id = database.insert(ObjectType.BLOB, payload)
+
+        val name = id.name()
+        assertTrue(
+            store.isFile("objects/${name.substring(0, 2)}/${name.substring(2)}"),
+            "insert did not write a loose copy"
+        )
+        assertContentEquals(payload, database.readRaw(id).data)
+    }
+
+    @Test
     fun packedObjectsRespectTheConfiguredSizeLimit() {
         val store = MemoryFileStore()
         val payload = ByteArray(100) { it.toByte() }
