@@ -122,7 +122,7 @@ class IdentityResolver(
             ?: GitDateValue(nowEpochSeconds, localOffsetMinutes)
 
     private fun parseDate(value: String): GitDateValue = try {
-        GitDate.parse(value)
+        GitDate.parse(value, localOffsetMinutes)
     } catch (exception: IllegalArgumentException) {
         throw IdentityException("invalid Git date '$value': ${exception.message}")
     }

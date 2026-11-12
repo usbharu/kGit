@@ -16,8 +16,8 @@ data class GitDateValue(val epochSeconds: Long, val offsetMinutes: Int) {
     }
 
     companion object {
-        /** Largest accepted offset, in minutes (`+1400`). */
-        const val MAX_OFFSET_MINUTES: Int = 14 * 60
+        /** Largest accepted offset, in minutes (`+9959`). */
+        const val MAX_OFFSET_MINUTES: Int = 99 * 60 + 59
     }
 }
 
@@ -42,23 +42,53 @@ object GitDate {
      *
      * - `@<epoch> <+HHMM>` or `<epoch> <+HHMM>`;
      * - ISO 8601 `YYYY-MM-DDTHH:MM:SS+HH:MM`, `...-HH:MM` and `...Z`
-     *   (a space instead of `T` and offsets without `:` are also accepted);
+     *   (a space instead of `T`, a space before the offset, offsets without `:`,
+     *   missing seconds and comma or dot fractional seconds are also accepted);
      * - RFC 2822 `Tue, 14 Nov 2023 22:13:20 +0900`;
      * - Git's default `EEE MMM d HH:mm:ss yyyy +HHMM`.
      *
      * Fractional seconds are accepted and truncated to whole seconds, matching
      * Git's second-resolution commit timestamps.
+     *
+     * This overload requires an explicit timezone, matching the historical API.
+     * Use [parse] with [defaultOffsetMinutes] for zone-less dates such as
+     * `2023-11-14 22:13:20` or `@1234567890`.
      */
-    fun parse(text: String): GitDateValue {
+    fun parse(text: String): GitDateValue = parseInternal(text, null)
+
+    /**
+     * Parses a Git date, using [defaultOffsetMinutes] for forms without a
+     * timezone: a bare epoch (`1234567890` or `@1234567890`) and ISO dates such
+     * as `2023-11-14 22:13:20`. Explicit zones in the input always win.
+     */
+    fun parse(text: String, defaultOffsetMinutes: Int): GitDateValue {
+        require(
+            defaultOffsetMinutes in
+                -GitDateValue.MAX_OFFSET_MINUTES..GitDateValue.MAX_OFFSET_MINUTES
+        ) {
+            "timezone offset out of range: $defaultOffsetMinutes minutes"
+        }
+        return parseInternal(text, defaultOffsetMinutes)
+    }
+
+    private fun parseInternal(text: String, defaultOffsetMinutes: Int?): GitDateValue {
         val trimmed = text.trim()
         if (trimmed.isEmpty()) throw IllegalArgumentException("empty Git date")
 
         val tokens = trimmed.split(' ', '\t').filter { it.isNotEmpty() }
         if (tokens.size == 2 && looksLikeEpoch(tokens[0]) && looksLikeOffset(tokens[1])) {
-            return parseRawEpoch(tokens, text)
+            return parseRawEpoch(tokens[0], tokens[1], text)
+        }
+        if (tokens.size == 1 && looksLikeEpoch(tokens[0])) {
+            if (defaultOffsetMinutes == null) {
+                throw IllegalArgumentException(
+                    "Git date '$text' is missing its timezone; pass a default offset"
+                )
+            }
+            return parseRawEpoch(tokens[0], null, text, defaultOffsetMinutes)
         }
 
-        parseIso8601(trimmed)?.let { return it }
+        parseIso8601(trimmed, defaultOffsetMinutes)?.let { return it }
         parseRfc2822(trimmed)?.let { return it }
         parseDefault(trimmed)?.let { return it }
 
@@ -68,8 +98,13 @@ object GitDate {
         )
     }
 
-    private fun parseRawEpoch(tokens: List<String>, text: String): GitDateValue {
-        val epochText = if (tokens[0].startsWith("@")) tokens[0].substring(1) else tokens[0]
+    private fun parseRawEpoch(
+        epochToken: String,
+        offsetToken: String?,
+        text: String,
+        defaultOffsetMinutes: Int? = null
+    ): GitDateValue {
+        val epochText = if (epochToken.startsWith("@")) epochToken.substring(1) else epochToken
         if (epochText.isEmpty() || epochText == "-" || epochText == "+") {
             throw IllegalArgumentException("invalid epoch seconds in Git date: '$text'")
         }
@@ -82,7 +117,12 @@ object GitDate {
         }
         val epoch = epochText.toLongOrNull()
             ?: throw IllegalArgumentException("epoch seconds out of range in Git date: '$text'")
-        return GitDateValue(epoch, parseOffset(tokens[1]))
+        val offset = when {
+            offsetToken != null -> parseOffset(offsetToken)
+            defaultOffsetMinutes != null -> defaultOffsetMinutes
+            else -> throw IllegalArgumentException("Git date '$text' is missing its timezone")
+        }
+        return GitDateValue(epoch, offset)
     }
 
     private fun looksLikeEpoch(token: String): Boolean {
@@ -97,23 +137,25 @@ object GitDate {
             (token[0] == '+' || token[0] == '-') &&
             token.substring(1).all { it in '0'..'9' }
 
-    private fun parseIso8601(text: String): GitDateValue? {
+    private fun parseIso8601(text: String, defaultOffsetMinutes: Int?): GitDateValue? {
         val match = ISO_DATE.matchEntire(text) ?: return null
         val year = match.groupValues[1]
         val month = match.groupValues[2]
         val day = match.groupValues[3]
         val hour = match.groupValues[4]
         val minute = match.groupValues[5]
-        val second = match.groupValues[6]
+        val second = match.groupValues[6].ifEmpty { "0" }
         val zone = match.groupValues[7]
         val sign = match.groupValues[8]
         val offsetHours = match.groupValues[9]
         val offsetMinutes = match.groupValues[10]
-        val offset = if (zone.equals("Z", ignoreCase = true)) {
-            0
-        } else {
-            if (sign.isEmpty()) return null
-            parseOffsetParts(sign, offsetHours, offsetMinutes)
+        val offset = when {
+            zone.isEmpty() -> defaultOffsetMinutes ?: return null
+            zone.equals("Z", ignoreCase = true) -> 0
+            else -> {
+                if (sign.isEmpty()) return null
+                parseOffsetParts(sign, offsetHours, offsetMinutes)
+            }
         }
         return civilToValue(
             year.toLong(), month.toInt(), day.toInt(),
@@ -310,9 +352,7 @@ object GitDate {
         }
         val hours = hoursText.toInt()
         val minutes = minutesText.toInt()
-        if (minutes !in 0..59) {
-            throw IllegalArgumentException("invalid timezone offset: $sign$hoursText$minutesText")
-        }
+        // Git accepts minute fields 60..99 and normalizes them into hours.
         val total = hours * 60 + minutes
         if (total > GitDateValue.MAX_OFFSET_MINUTES) {
             throw IllegalArgumentException("timezone offset out of range: $sign$hoursText$minutesText")
@@ -361,8 +401,8 @@ object GitDate {
     private const val SECONDS_PER_DAY: Long = 86_400L
 
     private val ISO_DATE = Regex(
-        "^(\\d{4})-(\\d{2})-(\\d{2})[T ](\\d{2}):(\\d{2}):(\\d{2})" +
-            "(?:\\.\\d+)?(Z|([+-])(\\d{2}):?(\\d{2}))$",
+        "^(\\d{4})-(\\d{2})-(\\d{2})[T ](\\d{2}):(\\d{2})(?::(\\d{2})(?:[.,]\\d+)?)?" +
+            "(?:\\s*(Z|([+-])(\\d{2}):?(\\d{2})))?$",
         RegexOption.IGNORE_CASE
     )
 

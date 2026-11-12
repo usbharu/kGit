@@ -4,6 +4,7 @@ import org.kgit.core.ObjectId
 import org.kgit.core.ObjectType
 import org.kgit.core.errors.CorruptObjectException
 import org.kgit.core.errors.NoSuchObjectException
+import org.kgit.core.errors.ObjectTooLargeException
 import org.kgit.core.fs.MemoryFileStore
 import org.kgit.core.objects.Blob
 import org.kgit.core.objects.Commit
@@ -21,10 +22,33 @@ import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class ObjectDatabaseTest {
     private val helloId = ObjectId.fromString("ce013625030ba8dba906f756967f9e9ca394464a")
+
+    @Test
+    fun insertRejectsPayloadsAboveTheLimitBeforeWriting() {
+        val store = MemoryFileStore()
+        val database = ObjectDatabase(store, maxObjectSizeBytes = 8)
+        val oversized = "123456789".encodeToByteArray()
+        val header = "blob ${oversized.size}\u0000".encodeToByteArray()
+        val id = ObjectId(Sha1.digest(header, oversized))
+
+        val failure = assertFailsWith<ObjectTooLargeException> {
+            database.insert(ObjectType.BLOB, oversized)
+        }
+        assertTrue("9 bytes" in (failure.message ?: ""))
+        assertFalse(
+            store.exists("objects/${id.name().substring(0, 2)}/${id.name().substring(2)}"),
+            "an oversized insert must not create a loose object"
+        )
+
+        val atLimit = "12345678".encodeToByteArray()
+        val atLimitId = database.insert(ObjectType.BLOB, atLimit)
+        assertContentEquals(atLimit, database.readRaw(atLimitId).data)
+    }
 
     @Test
     fun insertsAndReadsEveryObjectType() {

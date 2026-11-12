@@ -82,6 +82,30 @@ class ZlibTest {
     }
 
     @Test
+    fun incompressibleLargeInputFallsBackToStoredBlocks() {
+        val input = randomBytes(4_900_000)
+        val compressed = Zlib.deflate(input, 6)
+        // The first deflate block must be stored (BTYPE = 00), not fixed Huffman.
+        assertEquals(0, (compressed[2].toInt() ushr 1) and 0x03)
+        assertTrue(
+            compressed.size.toLong() <= Zlib.maxDeflatedSize(input.size.toLong()),
+            "stored fallback expanded ${input.size} bytes to ${compressed.size}"
+        )
+        assertContentEquals(input, Zlib.inflate(compressed))
+    }
+
+    @Test
+    fun storedFallbackHandlesCompressionBoundaries() {
+        val empty = Zlib.deflate(ByteArray(0), 6)
+        assertContentEquals(ByteArray(0), Zlib.inflate(empty))
+
+        val zeros = ByteArray(4_900_000)
+        val compressed = Zlib.deflate(zeros, 6)
+        assertContentEquals(zeros, Zlib.inflate(compressed))
+        assertTrue(compressed.size < 100_000, "all-zero input should still compress, got ${compressed.size}")
+    }
+
+    @Test
     fun levelZeroUsesStoredBlocksWithAValidHeader() {
         val input = repetitiveBytes(200_000)
         val compressed = Zlib.deflate(input, 0)

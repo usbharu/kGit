@@ -122,6 +122,74 @@ class RefDatabaseTest {
     }
 
     @Test
+    fun oneLevelPseudoRefsCanBeReadWrittenAndDeleted() {
+        val store = MemoryFileStore()
+        val database = RefDatabase(store)
+
+        database.update("ORIG_HEAD", id(1))
+        assertEquals(DirectRef("ORIG_HEAD", id(1)), database.get("ORIG_HEAD"))
+        assertEquals(id(1), database.resolve("ORIG_HEAD"))
+        assertEquals(listOf("ORIG_HEAD"), database.list("ORIG_HEAD").map { it.name })
+
+        database.update("ORIG_HEAD", id(2), expectedOld = id(1))
+        assertEquals(id(2), database.resolve("ORIG_HEAD"))
+        assertFailsWith<RefUpdateException> {
+            database.update("ORIG_HEAD", id(3), expectedOld = id(1))
+        }
+
+        database.writeDirect("AUTO_MERGE", id(4))
+        assertEquals(id(4), database.resolve("AUTO_MERGE"))
+
+        database.delete("ORIG_HEAD", expectedOld = id(2))
+        assertNull(database.get("ORIG_HEAD"))
+        assertFailsWith<RefUpdateException> { database.update("bad name", id(1)) }
+        assertFailsWith<RefUpdateException> { database.update("lowercase", id(1)) }
+    }
+
+    @Test
+    fun fetchHeadResolvesTheFirstObjectIdFromMultipleLines() {
+        val store = MemoryFileStore()
+        store.write(
+            "FETCH_HEAD",
+            (
+                "${id(1).name()}\t\tbranch 'main' of https://example.com/repo\n" +
+                    "${id(2).name()}\t\tbranch 'next' of https://example.com/repo\n"
+                ).encodeToByteArray()
+        )
+        val database = RefDatabase(store)
+
+        assertEquals(DirectRef("FETCH_HEAD", id(1)), database.get("FETCH_HEAD"))
+        assertEquals(id(1), database.resolve("FETCH_HEAD"))
+    }
+
+    @Test
+    fun detachedHeadCannotBeDeleted() {
+        val store = MemoryFileStore()
+        val database = RefDatabase(store)
+        database.setHeadDetached(id(1))
+
+        assertFailsWith<RefUpdateException> { database.delete("HEAD") }
+        assertEquals(DirectRef("HEAD", id(1)), database.get("HEAD"))
+    }
+
+    @Test
+    fun expectedZeroRejectsAnExistingSymbolicRef() {
+        val store = MemoryFileStore()
+        val database = RefDatabase(store)
+        database.update("refs/heads/main", id(1))
+        database.link("refs/heads/alias", "refs/heads/main")
+
+        assertFailsWith<RefUpdateException> {
+            database.writeDirect("refs/heads/alias", id(2), expectedOld = ObjectId.ZERO)
+        }
+        // A non-zero expected value cannot be compared with a symbolic ref.
+        assertFailsWith<RefUpdateException> {
+            database.writeDirect("refs/heads/alias", id(2), expectedOld = id(1))
+        }
+        assertEquals(SymbolicRef("refs/heads/alias", "refs/heads/main"), database.get("refs/heads/alias"))
+    }
+
+    @Test
     fun updateIsAtomicAndChecksExpectedOldValues() {
         val store = MemoryFileStore()
         val database = RefDatabase(store)

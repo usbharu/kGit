@@ -19,9 +19,12 @@ class InflateResult(val data: ByteArray, val bytesConsumed: Int)
  * the compression method, FCHECK, the absence of a preset dictionary and the
  * Adler-32 trailer.
  *
- * Compression uses LZ77 matching and fixed Huffman codes. The output is a regular
- * zlib stream that Java's `Inflater`, zlib and Git can read. Level 0 produces
- * stored blocks; levels 1 through 9 increase the match-search effort.
+ * Compression uses LZ77 matching and fixed Huffman codes. When the fixed-code
+ * stream would be larger than a stored-block stream (incompressible data), it
+ * falls back to stored blocks so the output never expands pathologically. The
+ * output is a regular zlib stream that Java's `Inflater`, zlib and Git can read.
+ * Level 0 always produces stored blocks; levels 1 through 9 increase the
+ * match-search effort.
  */
 object Zlib {
     private const val MAX_STORED_LENGTH = 65535
@@ -99,20 +102,57 @@ object Zlib {
      */
     fun deflate(input: ByteArray, level: Int = 6): ByteArray {
         require(level in 0..9) { "compression level must be in 0..9, was $level" }
-        val writer = BitWriter()
-        if (level == 0) {
-            writeStoredBlocks(writer, input)
-        } else {
-            writeFixedHuffmanBlock(writer, input, level)
-        }
-        writer.alignToByte()
 
-        val result = ByteArrayBuilder(2 + writer.size + 4)
+        val storedSize = storedBodySize(input.size.toLong())
+        var stored = level == 0
+        val body: ByteArray
+        if (level == 0) {
+            val writer = BitWriter()
+            writeStoredBlocks(writer, input)
+            writer.alignToByte()
+            body = writer.toByteArray()
+        } else {
+            val writer = BitWriter()
+            writeFixedHuffmanBlock(writer, input, level)
+            writer.alignToByte()
+            val fixed = writer.toByteArray()
+            if (fixed.size.toLong() >= storedSize) {
+                // Uncompressible input: fixed Huffman codes expand high bytes to
+                // nine bits each. Stored blocks cap the output at the input size
+                // plus a five-byte header per 64 KiB block.
+                stored = true
+                val storedWriter = BitWriter()
+                writeStoredBlocks(storedWriter, input)
+                storedWriter.alignToByte()
+                body = storedWriter.toByteArray()
+            } else {
+                body = fixed
+            }
+        }
+
+        val result = ByteArrayBuilder(2 + body.size + 4)
         result.writeByte(0x78)
-        result.writeByte(if (level == 0) 0x01 else 0x9C)
-        result.write(writer.toByteArray())
+        result.writeByte(if (stored) 0x01 else 0x9C)
+        result.write(body)
         writeBigEndianInt(result, adler32(input))
         return result.toByteArray()
+    }
+
+    /**
+     * Upper bound on the size of the zlib stream [deflate] can produce for
+     * [inputSize] uncompressed bytes.
+     *
+     * Because incompressible input falls back to stored blocks, the bound is the
+     * zlib header and trailer plus a five-byte block header per 64 KiB block.
+     */
+    fun maxDeflatedSize(inputSize: Long): Long {
+        require(inputSize >= 0) { "input size must not be negative: $inputSize" }
+        return storedBodySize(inputSize) + 6L
+    }
+
+    private fun storedBodySize(inputSize: Long): Long {
+        val blocks = maxOf(1L, (inputSize + MAX_STORED_LENGTH - 1L) / MAX_STORED_LENGTH)
+        return inputSize + blocks * 5L
     }
 
     /**
@@ -531,8 +571,6 @@ object Zlib {
         private val output = ByteArrayBuilder()
         private var bits = 0
         private var bitCount = 0
-
-        val size: Int get() = output.size
 
         fun writeBits(value: Int, count: Int) {
             if (count == 0) return

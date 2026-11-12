@@ -55,6 +55,20 @@ class IdentityResolverTest {
     }
 
     @Test
+    fun zoneLessEnvironmentDatesUseTheHostLocalOffset() {
+        val identities = resolver(
+            env = mapOf(
+                "GIT_AUTHOR_DATE" to "2023-11-14 22:13:20",
+                "GIT_COMMITTER_DATE" to "@1700000000"
+            )
+        ).resolveIdentities()
+        assertEquals(1_699_967_600, identities.author.whenSeconds)
+        assertEquals(540, identities.author.tzOffsetMinutes)
+        assertEquals(1_700_000_000, identities.committer.whenSeconds)
+        assertEquals(540, identities.committer.tzOffsetMinutes)
+    }
+
+    @Test
     fun explicitAuthorOverridesNameAndEmailButNotDate() {
         val identities = resolver(
             env = mapOf("GIT_AUTHOR_DATE" to "@123 +0200")

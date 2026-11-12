@@ -3,6 +3,7 @@ package org.kgit.core.repo
 import org.kgit.core.errors.NoSuchFileException
 import org.kgit.core.fs.MemoryFileStore
 import kotlin.test.Test
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
@@ -41,8 +42,8 @@ class GitConfigTest {
     @Test
     fun acceptsAllGitBooleanSpellings() {
         val config = GitConfig()
-        val trueValues = listOf("true", "yes", "on", "1", "TRUE")
-        val falseValues = listOf("false", "no", "off", "0", "No")
+        val trueValues = listOf("true", "yes", "on", "1", "TRUE", "2", "-1", "1k", "0x10")
+        val falseValues = listOf("false", "no", "off", "0", "No", "", "0k", "0x0")
         var index = 0
         for (value in trueValues) {
             config.setString("flags", null, "v${index++}", value)
@@ -58,11 +59,25 @@ class GitConfigTest {
 
     @Test
     fun parsesIntegersAndRejectsInvalidOnes() {
-        val config = GitConfig.parse("[core]\n\trepositoryformatversion = 0\n\tcount = 42\n")
+        val config = GitConfig.parse(
+            "[core]\n\trepositoryformatversion = 0\n\tcount = 42\n" +
+                "\tsmall = 1k\n\tmedium = 2m\n\tlarge = 1g\n\thex = 0x10\n" +
+                "\toctal = 010\n\tnegative = -1k\n"
+        )
         assertEquals(0, config.getInt("core", null, "repositoryformatversion"))
         assertEquals(42, config.getInt("core", null, "count"))
+        assertEquals(1024, config.getInt("core", null, "small"))
+        assertEquals(2 * 1024 * 1024, config.getInt("core", null, "medium"))
+        assertEquals(1024L * 1024L * 1024L, config.getLong("core", null, "large"))
+        assertEquals(16, config.getInt("core", null, "hex"))
+        assertEquals(8, config.getInt("core", null, "octal"))
+        assertEquals(-1024, config.getInt("core", null, "negative"))
 
         config.setString("core", null, "count", "many")
+        assertFailsWith<IllegalArgumentException> { config.getInt("core", null, "count") }
+        config.setString("core", null, "count", "")
+        assertFailsWith<IllegalArgumentException> { config.getInt("core", null, "count") }
+        config.setString("core", null, "count", "08")
         assertFailsWith<IllegalArgumentException> { config.getInt("core", null, "count") }
     }
 
@@ -102,6 +117,64 @@ class GitConfigTest {
         assertEquals("a\"b\\c\nd\te\bf", config.getString("values", null, "escaped"))
         assertEquals("one two three", config.getString("values", null, "continued"))
         assertEquals("true", config.getString("values", null, "implicitTrue"))
+    }
+
+    @Test
+    fun commentLinesEndingInBackslashDoNotContinue() {
+        val config = GitConfig.parse(
+            "# Windows path C:\\\n" +
+                "[core]\n" +
+                "\tfilemode = false\n" +
+                "; another C:\\\n" +
+                "[other]\n" +
+                "\tkey = value\n"
+        )
+        assertEquals(false, config.getBoolean("core", null, "filemode"))
+        assertEquals("value", config.getString("other", null, "key"))
+    }
+
+    @Test
+    fun continuationsPreserveIndentationAndTabsInsideValues() {
+        val config = GitConfig.parse(
+            "[values]\n" +
+                "\tjoined = one \\\n" +
+                "\t\ttwo\tthree\n" +
+                "\tinline = a\tb   c\n"
+        )
+        assertEquals("one \t\ttwo\tthree", config.getString("values", null, "joined"))
+        assertEquals("a\tb   c", config.getString("values", null, "inline"))
+    }
+
+    @Test
+    fun oldStyleSubsectionsAreLowercasedButQuotedOnesAreCaseSensitive() {
+        val config = GitConfig.parse(
+            "[foo.BAR.Baz]\n" +
+                "\tkey = old\n" +
+                "[foo \"BAR\"]\n" +
+                "\tkey = quoted\n"
+        )
+        assertEquals("old", config.getString("foo", "bar.baz", "key"))
+        assertEquals("quoted", config.getString("foo", "BAR", "key"))
+        assertNull(config.getString("foo", "bar", "key"))
+    }
+
+    @Test
+    fun loadAcceptsBomAndNonUtf8ValuesAndPreservesOriginalBytes() {
+        val store = MemoryFileStore()
+        val original = byteArrayOf(0xEF.toByte(), 0xBB.toByte(), 0xBF.toByte()) +
+            "[core]\n\tfilemode = false\n\tlabel = caf".encodeToByteArray() +
+            byteArrayOf(0xE9.toByte()) +
+            "\n".encodeToByteArray()
+        store.write("config", original)
+
+        val config = GitConfig.load(store, "config")
+        assertEquals(false, config.getBoolean("core", null, "filemode"))
+        assertEquals("caf\uFFFD", config.getString("core", null, "label"))
+
+        // An untouched load keeps the original bytes, including the BOM and the
+        // Latin-1 value, so saving a repository config does not corrupt it.
+        config.save(store, "config")
+        assertContentEquals(original, store.read("config"))
     }
 
     @Test

@@ -23,6 +23,10 @@ class PersonIdentTest {
             "Extreme <e@example.com> 1 +1400",
             PersonIdent("Extreme", "e@example.com", 1, 840).toGitString()
         )
+        assertEquals(
+            "Pseudo <p@example.com> 2 +9959",
+            PersonIdent("Pseudo", "p@example.com", 2, 5999).toGitString()
+        )
     }
 
     @Test
@@ -53,6 +57,27 @@ class PersonIdentTest {
     }
 
     @Test
+    fun acceptsIdentityShapesThatGitConsidersValid() {
+        val spacedEmail = PersonIdent.parse("A <a b@c> 1700000000 +0000")
+        assertEquals("A", spacedEmail.name)
+        assertEquals("a b@c", spacedEmail.email)
+
+        val padded = PersonIdent.parse("  Alice   <alice@example.com>    1700000000   +0900")
+        assertEquals("Alice", padded.name)
+        assertEquals(1_700_000_000, padded.whenSeconds)
+        assertEquals(540, padded.tzOffsetMinutes)
+
+        // Git normalizes minute fields 60..99 into hours.
+        val normalized = PersonIdent.parse("A <a@b> 0 +0160")
+        assertEquals(120, normalized.tzOffsetMinutes)
+        assertEquals("+0200", normalized.toGitString().substringAfterLast(' '))
+
+        val maximum = PersonIdent.parse("A <a@b> 0 +9959")
+        assertEquals(5999, maximum.tzOffsetMinutes)
+        assertEquals("A <a@b> 0 +9959", maximum.toGitString())
+    }
+
+    @Test
     fun offsetZeroIsAlwaysSerializedAsPlusZero() {
         val ident = PersonIdent.parse("A <a@example.com> 0 -0000")
         assertEquals(0, ident.tzOffsetMinutes)
@@ -65,13 +90,16 @@ class PersonIdentTest {
             PersonIdent("A <B", "a@example.com", 0, 0)
         }
         assertFailsWith<IllegalArgumentException> {
-            PersonIdent("A", "a b@example.com", 0, 0)
+            PersonIdent("A", "a<b@example.com", 0, 0)
         }
         assertFailsWith<IllegalArgumentException> {
-            PersonIdent("A", "a@example.com", 0, 841)
+            PersonIdent("A", "a>b@example.com", 0, 0)
         }
         assertFailsWith<IllegalArgumentException> {
-            PersonIdent("A", "a@example.com", 0, -841)
+            PersonIdent("A", "a@example.com", 0, 6000)
+        }
+        assertFailsWith<IllegalArgumentException> {
+            PersonIdent("A", "a@example.com", 0, -6000)
         }
     }
 
@@ -85,11 +113,11 @@ class PersonIdentTest {
             "Alice <alice@example.com> 0",
             "Alice <alice@example.com> nope +0000",
             "Alice <alice@example.com> 0 +900",
-            "Alice <alice@example.com> 0 +0960",
-            "Alice <alice@example.com> 0 +1500",
+            "Alice <alice@example.com> 0 +0960x",
+            "Alice <alice@example.com> 0 +9999",
             "Alice <alice@example.com> 0 0900",
             "Alice <alice@example.com> 0 +09x0",
-            "Alice <alice@example.com> 0 +1401",
+            "Alice <alice@example.com> 0 +1401x",
             "Alice <alice@example.com>\n0 +0000"
         )
         for (value in malformed) {

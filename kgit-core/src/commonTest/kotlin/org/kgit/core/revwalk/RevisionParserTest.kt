@@ -206,6 +206,22 @@ class RevisionParserTest {
     }
 
     @Test
+    fun resolvesOneLevelPseudoRefs() {
+        val fixture = Fixture()
+        fixture.repository.refDatabase.update("ORIG_HEAD", fixture.second)
+        fixture.gitStore.write(
+            "FETCH_HEAD",
+            ("${fixture.first.name()}\t\tbranch 'main' of https://example.com/repo\n")
+                .encodeToByteArray()
+        )
+
+        assertEquals(fixture.second, fixture.parser.resolve("ORIG_HEAD"))
+        assertEquals("ORIG_HEAD", fixture.parser.resolveRefName("ORIG_HEAD"))
+        assertEquals(fixture.first, fixture.parser.resolve("FETCH_HEAD"))
+        assertEquals(fixture.second, fixture.parser.resolve("ORIG_HEAD^{commit}"))
+    }
+
+    @Test
     fun packedRefsAreVisibleToTheRevisionParser() {
         val fixture = Fixture()
         fixture.gitStore.write(
