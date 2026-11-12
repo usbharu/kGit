@@ -8,3 +8,4 @@ dependencyResolutionManagement {
 
 include(":kgit-core")
 include(":kgit-cli")
+include(":kgit-cli-launcher")

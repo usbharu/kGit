@@ -8,6 +8,24 @@
 この文書は「どこまで git と互換か」を正直に示すためのものです。網羅的な仕様適合の
 主張ではなく、実際にテストした範囲と既知の差分を記録します。
 
+## CLI ホストとプラットフォーム
+
+| ホスト | 状態 | 検証内容 | 既知の制限 |
+| --- | --- | --- | --- |
+| JVM (`JvmCliHost`) | 対応 | `jvmTest` と `scripts/interop-smoke.sh` | なし (従来どおり) |
+| JS / Node.js (`JsCliHost`) | 対応 | `jsTest`、生成 JS 実行ファイルで init → add → commit → log → status、`git fsck --strict` | symlink は Windows の権限に依存。実行ビットは Windows では false / no-op |
+| macOS Arm64 (`NativeCliHost`) | 対応 | `macosArm64Test`、生成 `.kexe` で同フロー、`git fsck --strict` | Okio のメタデータ制限。TOCTOU は JVM と同様 |
+| Linux x64 (`NativeCliHost`) | 対応 (クロスコンパイル) | `compileKotlinLinuxX64` / `linkDebugExecutableLinuxX64` | この環境では実行していない。Linux 上で `linuxX64Test` を実行する必要がある |
+| MinGW x64 (`NativeCliHost`) | 対応 (クロスコンパイル) | `compileKotlinMingwX64` / `linkDebugExecutableMingwX64` | 実行ビットなし、symlink は権限依存。この環境では実行していない |
+| WasmJs (Node.js) (`WasmCliHost`) | 対応 | `wasmJsTest`、生成 Wasm 実行ファイルで init → add → commit → log → status / diff、`git fsck --strict` | Node.js 専用。実行ビットは Node の `chmod`、symlink は Node の `symlink` に依存。Windows では実行ビット無効・symlink は権限依存。`core.excludesFile` の絶対パスは未読 |
+
+JS / Native / Wasm の CLI コマンドロジックは JVM と同じ commonMain を共有する。差分は
+`CliHost` 実装だけで、コマンドの出力・終了コード・Git 形式の読み書きは共通である。
+`OkioFileStore` は `FileStorePaths` のパス検証、`FileTooLargeException`、
+`NoSuchFileException` への変換を JVM 実装と共有する。`WasmNodeFileStore` も同じ
+パス規則と例外を使い、Node `fs` の `lstat` / `readRange` / `rename` / `chmod` /
+`symlink` を直接呼ぶ。
+
 ## CLI コマンド
 
 | コマンド | 状態 | git 2.56.0 で検証 | 備考 |
@@ -186,6 +204,8 @@ git がある環境で実行され、git が無い環境ではスキップされ
 | `kgit-cli` `CliStage3BInteropTest` | branch / checkout / switch / reset / tag |
 | `kgit-cli` `CliStage3CInteropTest` | ff / 3-way / conflict / abort / merge commit / fsck |
 | `kgit-cli` `CliStage4BInteropTest` | gc / count-objects / verify-pack / clone の ref 配置、worktree、競合ファイル保持 |
+| `kgit-cli` `JsCliHostTest` | Node.js の実ファイルで init → add → commit → log → status、OkioFileStore 契約、`.git` ファイル探索 |
+| `kgit-cli` `MacosNativeCliHostTest` | Native の実ファイルで同じフロー、OkioFileStore 契約、`.git` ファイル探索 |
 | `scripts/interop-smoke.sh` | init → add → commit → log → diff → gc → clone の一気通貫 |
 
 `scripts/interop-smoke.sh` は次を確認します。
@@ -232,6 +252,14 @@ git がある環境で実行され、git が無い環境ではスキップされ
   そのディレクトリだけを削除します。コア `CloneService` は既定で宛先を所有せず、
   失敗時に部分的な内容を残して報告します。SIGKILL 時は一時ディレクトリが残る可能性が
   あります。
+- **プラットフォーム**: JS / Native / Wasm の CLI は JVM と同じコマンド実装を
+  使いますが、ファイルシステムの差分は残ります。Okio が返さないメタデータ (作成時刻
+  など) は 0、実行ビットはプラットフォーム別ヘルパー、MinGW では実行ビットなし・
+  symlink は権限依存です。`OkioFileStore` と `WasmNodeFileStore` の symlink 検査は
+  JVM と同じ TOCTOU の窓を持ちます。
+- **Wasm**: wasmJs/Node の CLI は動作しますが Node.js 専用です。ブラウザ / WASI
+  では動作せず、Node の `fs` / `os` / `process` が必要です。`core.excludesFile` の
+  絶対パスは読まず、`HOME` / `USERPROFILE` による `~` 展開だけを行います。
 - **ライセンス**: `LICENSE` ファイルは未作成 (TBD) です。第三者向けリリース前の
   リリース判断事項であり、本レビューでは決定していません。
 
@@ -241,10 +269,18 @@ git がある環境で実行され、git が無い環境ではスキップされ
 
 | ターゲット | テスト数 |
 | --- | ---: |
-| core JVM | 668 |
-| core JS | 590 |
-| core WasmJs | 590 |
-| core macOS Arm64 | 590 |
-| CLI (JVM) | 143 |
+| core JVM | 675 |
+| core JS | 597 |
+| core WasmJs | 597 |
+| core macOS Arm64 | 597 |
+| CLI JVM | 149 |
+| CLI JS (Node.js) | 8 |
+| CLI macOS Arm64 | 8 |
+| CLI WasmJs (Node.js) | 8 |
 
-2026-11-12 の実行では、上記に加えて `scripts/interop-smoke.sh` がすべて成功しました。
+2026-11-12 の実行では、上記に加えて `scripts/interop-smoke.sh`、JS 実行ファイル、
+Wasm 実行ファイル、macOS Native 実行ファイル (`.kexe`) の init → add → commit →
+log → status がすべて成功し、生成したリポジトリを `git fsck --strict` が受理しました。
+JS / Native / Wasm の 8 / 8 / 8 テストには、FileStore の契約、`.git` ファイル探索、
+パス正規化、CLI スモーク、Wasm の executable / symlink staging とバイナリ入出力が
+含まれます。

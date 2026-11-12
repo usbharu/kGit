@@ -1,0 +1,153 @@
+package org.kgit.cli.host
+
+import org.kgit.core.fs.FileStore
+import org.kgit.core.repo.Repository
+
+/**
+ * A binary-safe command output sink.
+ *
+ * Commands write object payloads and `-z` path records as raw bytes, so sinks
+ * must never transcode or append a terminator on their own. Text helpers use
+ * UTF-8, matching the rest of the CLI.
+ */
+interface CliOutput {
+    fun writeBytes(data: ByteArray)
+
+    fun writeText(text: String) {
+        writeBytes(text.encodeToByteArray())
+    }
+
+    fun writeLine(text: String = "") {
+        writeText(text)
+        writeBytes(byteArrayOf('\n'.code.toByte()))
+    }
+
+    fun flush()
+}
+
+/**
+ * Everything the common CLI needs from its host platform.
+ *
+ * Command implementations live in `commonMain` and use only this interface for
+ * environment variables, standard streams, path handling, time, and repository
+ * creation/opening. A host is therefore the single platform boundary:
+ *
+ * - JVM: `JvmCliHost` over `java.nio.file` and `JvmRepository`;
+ * - future JS / Native / Wasm hosts: their own path and filesystem bindings,
+ *   with a `FileStore` implementation for repository storage.
+ *
+ * Path values are opaque host strings. Command code may compare them only via
+ * [isSamePath] and [pathStartsWith], and may inspect them only via the path
+ * helpers below. The initial [cwd] is expected to be absolute and normalized;
+ * [resolvePath] returns absolute normalized paths.
+ */
+interface CliHost {
+    val env: Map<String, String>
+
+    /** Initial working directory as a platform path string. */
+    val cwd: String
+
+    /** Reads all remaining standard input. */
+    fun readStdin(): ByteArray
+
+    val stdout: CliOutput
+    val stderr: CliOutput
+
+    /** Resolves [value] against [base]; absolute values are normalized. */
+    fun resolvePath(base: String, value: String): String
+
+    /** Returns an absolute, lexically normalized path. */
+    fun normalizePath(path: String): String
+
+    fun parentPath(path: String): String?
+
+    fun fileName(path: String): String?
+
+    fun isAbsolutePath(path: String): Boolean
+
+    /** Resolves [name] as a sibling of [path] (same parent directory). */
+    fun resolveSibling(path: String, name: String): String
+
+    fun isSamePath(left: String, right: String): Boolean
+
+    /** Component-aware `Path.startsWith`; `/a/bc` does not start with `/a/b`. */
+    fun pathStartsWith(path: String, prefix: String): Boolean
+
+    /** Returns [path] relative to [base], joined with `/`. */
+    fun relativePath(base: String, path: String): String
+
+    fun pathExists(path: String): Boolean
+
+    fun isDirectory(path: String): Boolean
+
+    fun isRegularFile(path: String): Boolean
+
+    /** Returns the direct child names of [path]. */
+    fun listDirectory(path: String): List<String>
+
+    fun readFile(path: String): ByteArray
+
+    fun writeFile(path: String, data: ByteArray)
+
+    fun readText(path: String): String
+
+    fun writeText(path: String, text: String)
+
+    fun createDirectories(path: String)
+
+    /** Creates a uniquely named directory under [parent] and returns its path. */
+    fun createTempDirectory(parent: String, prefix: String): String
+
+    /**
+     * Moves [source] to [target], atomically when the platform supports it.
+     * When [replaceExisting] is true an existing empty directory or file is
+     * replaced; otherwise the move fails if [target] exists.
+     */
+    fun atomicMove(source: String, target: String, replaceExisting: Boolean)
+
+    /** Deletes [path] recursively. A missing path is a no-op. */
+    fun deleteRecursively(path: String)
+
+    /** Opens a rooted file store for [path]. */
+    fun fileStore(path: String): FileStore
+
+    fun currentEpochSeconds(): Long
+
+    /** Local timezone offset from UTC in minutes at the current instant. */
+    fun currentOffsetMinutes(): Int
+
+    /**
+     * Opens the repository for command execution. When [gitDirOption] is given
+     * it is used directly; otherwise discovery walks up from [workDir].
+     */
+    fun openRepository(workDir: String, gitDirOption: String?): Repository
+
+    /** Opens a repository rooted directly at [path] (a work tree or Git dir). */
+    fun openRepositoryAt(path: String): Repository
+
+    /** Initializes a repository at [path], following `core.bare`. */
+    fun initRepository(path: String, bare: Boolean, initialBranch: String): Repository
+
+    /**
+     * Initializes a repository with an explicit Git directory. A `null`
+     * [workTree] creates a bare repository.
+     */
+    fun initRepository(
+        gitDir: String,
+        workTree: String?,
+        bare: Boolean,
+        initialBranch: String
+    ): Repository
+
+    /**
+     * Installs host services on a repository opened outside a host factory,
+     * such as the external `core.excludesFile` reader and home directory.
+     */
+    fun attachRepositoryHooks(repository: Repository)
+
+    /** Host path of [repository]'s Git directory. */
+    fun gitDirPath(repository: Repository): String
+
+    /** Host path of [repository]'s working tree, or `null` for a bare repo. */
+    fun workTreePath(repository: Repository): String?
+}

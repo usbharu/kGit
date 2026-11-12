@@ -1,0 +1,420 @@
+package org.kgit.cli.fs
+
+import okio.Buffer
+import okio.FileSystem
+import okio.FileNotFoundException
+import okio.IOException
+import okio.Path
+import okio.Path.Companion.toPath
+import okio.buffer
+import okio.use
+import org.kgit.core.errors.FileTooLargeException
+import org.kgit.core.errors.NoSuchFileException
+import org.kgit.core.fs.FileInfo
+import org.kgit.core.fs.FileStorePaths
+import org.kgit.core.fs.RootedFileStore
+import kotlin.random.Random
+
+/**
+ * A [RootedFileStore] over an injected Okio [FileSystem].
+ *
+ * JS hosts inject `NodeJsFileSystem`; Native hosts inject `FileSystem.SYSTEM`.
+ * Keeping the file system as a constructor parameter lets tests use a real
+ * temporary directory while the production host chooses the platform backend.
+ *
+ * Paths follow the common [FileStorePaths] rules exactly: relative,
+ * `/`-separated, no absolute paths, no `..`, and no NUL. Symlinks are reported
+ * as links, never as directories, and writes refuse to follow a link that
+ * resolves outside the store root.
+ */
+class OkioFileStore(
+    private val fileSystem: FileSystem,
+    rootPath: String
+) : RootedFileStore {
+    private val windows: Boolean = HostPath.hasDrivePrefix(rootPath)
+    private val absoluteRoot: Path = HostPath.normalize(rootPath, windows).toPath()
+    private val realRoot: Path
+
+    override val rootPath: String = absoluteRoot.toString()
+
+    init {
+        if (!fileSystem.exists(absoluteRoot)) {
+            fileSystem.createDirectories(absoluteRoot)
+        }
+        if (fileSystem.metadataOrNull(absoluteRoot)?.isDirectory != true) {
+            throw IllegalArgumentException("file store root is not a directory: $rootPath")
+        }
+        realRoot = try {
+            fileSystem.canonicalize(absoluteRoot)
+        } catch (_: IOException) {
+            absoluteRoot
+        }
+    }
+
+    override fun exists(path: String): Boolean =
+        fileSystem.metadataOrNull(resolve(path)) != null
+
+    override fun isDirectory(path: String): Boolean {
+        val metadata = fileSystem.metadataOrNull(resolve(path)) ?: return false
+        return metadata.isDirectory && metadata.symlinkTarget == null
+    }
+
+    override fun isFile(path: String): Boolean {
+        val metadata = fileSystem.metadataOrNull(resolve(path)) ?: return false
+        return metadata.isRegularFile && metadata.symlinkTarget == null
+    }
+
+    override fun isSymbolicLink(path: String): Boolean =
+        fileSystem.metadataOrNull(resolve(path))?.symlinkTarget != null
+
+    override fun readSymbolicLink(path: String): String {
+        val target = resolve(path)
+        val metadata = fileSystem.metadataOrNull(target) ?: throw NoSuchFileException(path)
+        return metadata.symlinkTarget?.toString()
+            ?: throw IllegalArgumentException("not a symbolic link: $path")
+    }
+
+    override fun writeSymbolicLink(path: String, target: String) {
+        val link = resolve(path)
+        if (link == absoluteRoot) {
+            throw IllegalArgumentException("cannot create a symbolic link at the store root")
+        }
+        if (fileSystem.metadataOrNull(link)?.isDirectory == true) {
+            throw IOException("cannot replace a directory with a symbolic link: $path")
+        }
+        val parent = link.parent ?: absoluteRoot
+        ensureWritablePathInsideRoot(parent, path)
+        fileSystem.createDirectories(parent)
+        if (fileSystem.metadataOrNull(link) != null) {
+            fileSystem.delete(link, mustExist = false)
+        }
+        try {
+            fileSystem.createSymlink(link, target.toPath())
+        } catch (exception: UnsupportedOperationException) {
+            throw UnsupportedOperationException(
+                "symbolic links are not supported on this filesystem: ${exception.message}",
+                exception
+            )
+        }
+    }
+
+    override fun isExecutable(path: String): Boolean {
+        val target = resolve(path)
+        val metadata = fileSystem.metadataOrNull(target) ?: return false
+        if (!metadata.isRegularFile || metadata.symlinkTarget != null) return false
+        return platformIsExecutable(target.toString())
+    }
+
+    override fun read(path: String): ByteArray {
+        val target = resolve(path)
+        ensureReadableInsideRoot(target, path)
+        return try {
+            fileSystem.read(target) { readByteArray() }
+        } catch (_: FileNotFoundException) {
+            throw NoSuchFileException(path)
+        }
+    }
+
+    override fun readRange(path: String, offset: Long, length: Int): ByteArray {
+        require(offset >= 0) { "offset must not be negative: $offset" }
+        require(length >= 0) { "length must not be negative: $length" }
+        require(offset <= Long.MAX_VALUE - length.toLong()) {
+            "range overflows: offset=$offset, length=$length"
+        }
+        val target = resolve(path)
+        ensureReadableInsideRoot(target, path)
+        val handle = try {
+            fileSystem.openReadOnly(target)
+        } catch (_: FileNotFoundException) {
+            throw NoSuchFileException(path)
+        }
+        try {
+            val size = handle.size()
+            FileStorePaths.requireRange(path, offset, length, size)
+            if (length == 0) return ByteArray(0)
+            val result = ByteArray(length)
+            var total = 0
+            while (total < length) {
+                val read = handle.read(offset + total, result, total, length - total)
+                if (read <= 0) {
+                    throw IOException(
+                        "unexpected end of file while reading $path at " +
+                            "offset ${offset + total} (wanted $length bytes)"
+                    )
+                }
+                total += read
+            }
+            return result
+        } finally {
+            handle.close()
+        }
+    }
+
+    override fun readLimited(path: String, maxBytes: Long): ByteArray {
+        require(maxBytes >= 0) { "maxBytes must not be negative: $maxBytes" }
+        val target = resolve(path)
+        ensureReadableInsideRoot(target, path)
+        val source = try {
+            fileSystem.source(target)
+        } catch (_: FileNotFoundException) {
+            throw NoSuchFileException(path)
+        }
+        source.buffer().use { buffered ->
+            val output = Buffer()
+            val limit = if (maxBytes == Long.MAX_VALUE) Long.MAX_VALUE else maxBytes + 1
+            var total = 0L
+            while (total < limit) {
+                val read = buffered.read(output, limit - total)
+                if (read <= 0L) break
+                total += read
+                if (total > maxBytes) {
+                    throw FileTooLargeException(path, total, maxBytes)
+                }
+            }
+            return output.readByteArray()
+        }
+    }
+
+    override fun write(path: String, data: ByteArray, executable: Boolean) {
+        val target = resolve(path)
+        if (target == absoluteRoot) throw IllegalArgumentException("cannot write to the store root")
+        val metadata = fileSystem.metadataOrNull(target)
+        if (metadata?.isDirectory == true) {
+            throw IOException("cannot write to a directory: $path")
+        }
+        if (metadata?.symlinkTarget != null) {
+            throw IOException("refusing to write through symbolic link: $path")
+        }
+        val parent = target.parent ?: absoluteRoot
+        ensureWritablePathInsideRoot(parent, path)
+        fileSystem.createDirectories(parent)
+
+        val temporary = temporaryPath(parent)
+        try {
+            fileSystem.write(temporary) { write(data) }
+            platformSetExecutable(temporary.toString(), executable)
+            atomicMoveReplacing(temporary, target)
+        } finally {
+            if (fileSystem.metadataOrNull(temporary) != null) {
+                try {
+                    fileSystem.delete(temporary, mustExist = false)
+                } catch (_: IOException) {
+                    // Preserve the original failure.
+                }
+            }
+        }
+    }
+
+    override fun createNew(path: String, data: ByteArray, executable: Boolean): Boolean {
+        val target = resolve(path)
+        if (target == absoluteRoot) throw IllegalArgumentException("cannot create the store root")
+        if (fileSystem.metadataOrNull(target) != null) return false
+        val parent = target.parent ?: absoluteRoot
+        ensureWritablePathInsideRoot(parent, path)
+        fileSystem.createDirectories(parent)
+
+        val sink = try {
+            fileSystem.sink(target, mustCreate = true)
+        } catch (exception: IOException) {
+            // A competing creator may have won between the metadata check and
+            // O_EXCL. Report ownership, not an error, in that case.
+            if (fileSystem.metadataOrNull(target) != null) return false
+            throw exception
+        }
+        try {
+            sink.buffer().use { it.write(data) }
+            platformSetExecutable(target.toString(), executable)
+        } catch (failure: Throwable) {
+            try {
+                fileSystem.delete(target, mustExist = false)
+            } catch (_: IOException) {
+                // Preserve the original failure.
+            }
+            throw failure
+        }
+        return true
+    }
+
+    override fun mkdirs(path: String) {
+        val target = resolve(path)
+        if (target == absoluteRoot) return
+        if (fileSystem.metadataOrNull(target)?.symlinkTarget != null) {
+            throw IOException("cannot create a directory through a symbolic link: $path")
+        }
+        ensureWritablePathInsideRoot(target, path)
+        try {
+            fileSystem.createDirectories(target)
+        } catch (_: FileNotFoundException) {
+            throw NoSuchFileException(path)
+        }
+    }
+
+    override fun list(path: String): List<FileInfo> {
+        val directory = resolve(path)
+        ensureReadableInsideRoot(directory, path)
+        if (fileSystem.metadataOrNull(directory)?.isDirectory != true) {
+            throw IllegalArgumentException("not a directory: $path")
+        }
+        val entries = ArrayList<FileInfo>()
+        for (entry in fileSystem.list(directory)) {
+            val name = entry.name
+            if (name == "." || name == "..") continue
+            val metadata = fileSystem.metadataOrNull(entry)
+            val symbolicLink = metadata?.symlinkTarget != null
+            val isDirectory = metadata?.isDirectory == true && !symbolicLink
+            entries.add(
+                FileInfo(
+                    name = name,
+                    isDirectory = isDirectory,
+                    size = if (isDirectory) 0L else metadata?.size ?: 0L,
+                    lastModified = metadata?.lastModifiedAtMillis ?: 0L,
+                    isSymbolicLink = symbolicLink
+                )
+            )
+        }
+        entries.sortBy { it.name }
+        return entries
+    }
+
+    override fun delete(path: String) {
+        val target = resolve(path)
+        if (target == absoluteRoot) throw IllegalArgumentException("cannot delete the store root")
+        if (fileSystem.metadataOrNull(target) == null) throw NoSuchFileException(path)
+        ensureWritablePathInsideRoot(target.parent ?: absoluteRoot, path)
+        try {
+            fileSystem.delete(target, mustExist = true)
+        } catch (_: FileNotFoundException) {
+            throw NoSuchFileException(path)
+        }
+    }
+
+    override fun deleteRecursively(path: String) {
+        val target = resolve(path)
+        if (target == absoluteRoot) {
+            for (child in list("")) deleteRecursively(child.name)
+            return
+        }
+        if (fileSystem.metadataOrNull(target) == null) return
+        ensureWritablePathInsideRoot(target.parent ?: absoluteRoot, path)
+        fileSystem.deleteRecursively(target, mustExist = false)
+    }
+
+    override fun move(from: String, to: String) {
+        val source = resolve(from)
+        val target = resolve(to)
+        if (source == absoluteRoot || target == absoluteRoot) {
+            throw IllegalArgumentException("cannot move the store root")
+        }
+        if (fileSystem.metadataOrNull(source) == null) throw NoSuchFileException(from)
+        ensureWritablePathInsideRoot(source.parent ?: absoluteRoot, from)
+        val parent = target.parent ?: absoluteRoot
+        ensureWritablePathInsideRoot(parent, to)
+        fileSystem.createDirectories(parent)
+        atomicMoveReplacing(source, target)
+    }
+
+    override fun size(path: String): Long {
+        val target = resolve(path)
+        val metadata = fileSystem.metadataOrNull(target) ?: throw NoSuchFileException(path)
+        if (metadata.symlinkTarget != null) return metadata.size ?: 0L
+        ensureReadableInsideRoot(target, path)
+        if (metadata.isDirectory) return 0L
+        return metadata.size ?: 0L
+    }
+
+    override fun lastModified(path: String): Long {
+        val target = resolve(path)
+        val metadata = fileSystem.metadataOrNull(target) ?: throw NoSuchFileException(path)
+        if (metadata.symlinkTarget == null) ensureReadableInsideRoot(target, path)
+        return metadata.lastModifiedAtMillis ?: 0L
+    }
+
+    override fun setExecutable(path: String, executable: Boolean) {
+        val target = resolve(path)
+        val metadata = fileSystem.metadataOrNull(target) ?: throw NoSuchFileException(path)
+        if (metadata.symlinkTarget != null) {
+            throw IllegalArgumentException("not a regular file: $path")
+        }
+        ensureReadableInsideRoot(target, path)
+        platformSetExecutable(target.toString(), executable)
+    }
+
+    private fun resolve(path: String): Path {
+        val canonical = FileStorePaths.normalize(path)
+        return if (canonical.isEmpty()) absoluteRoot else absoluteRoot / canonical
+    }
+
+    private fun temporaryPath(parent: Path): Path {
+        repeat(16) {
+            val candidate = parent / ".kgit-${Random.nextLong().toULong().toString(16)}.tmp"
+            if (fileSystem.metadataOrNull(candidate) == null) return candidate
+        }
+        throw IOException("could not allocate a temporary file in $parent")
+    }
+
+    private fun atomicMoveReplacing(source: Path, target: Path) {
+        try {
+            fileSystem.atomicMove(source, target)
+        } catch (first: IOException) {
+            if (fileSystem.metadataOrNull(target) == null) throw first
+            // Windows rename does not replace an existing destination. Delete it
+            // first and retry. POSIX hosts normally take the branch above.
+            fileSystem.delete(target, mustExist = false)
+            try {
+                fileSystem.atomicMove(source, target)
+            } catch (_: IOException) {
+                throw first
+            }
+        }
+    }
+
+    /**
+     * Verifies that [path] and every existing ancestor up to the root stay
+     * inside the canonical store root when symbolic links are followed.
+     */
+    private fun ensureWritablePathInsideRoot(path: Path, displayPath: String) {
+        if (!isWithin(path, absoluteRoot)) {
+            throw IllegalArgumentException("path escapes the store root: $displayPath")
+        }
+        var current = absoluteRoot
+        val relative = try {
+            path.relativeTo(absoluteRoot)
+        } catch (_: IllegalArgumentException) {
+            throw IllegalArgumentException("path escapes the store root: $displayPath")
+        }
+        for (component in relative.segments) {
+            current = current / component
+            val metadata = fileSystem.metadataOrNull(current) ?: break
+            val linkTarget = metadata.symlinkTarget
+            val resolved = if (linkTarget != null) {
+                val parent = current.parent ?: absoluteRoot
+                if (linkTarget.isAbsolute) linkTarget else parent / linkTarget
+            } else {
+                current
+            }
+            val canonical = try {
+                fileSystem.canonicalize(resolved)
+            } catch (_: IOException) {
+                throw IOException("cannot resolve symbolic link in path: $current")
+            }
+            if (!isWithin(canonical, realRoot)) {
+                throw IOException("symbolic link escapes the store root: $current")
+            }
+        }
+    }
+
+    private fun ensureReadableInsideRoot(target: Path, displayPath: String) {
+        if (fileSystem.metadataOrNull(target) == null) throw NoSuchFileException(displayPath)
+        val canonical = try {
+            fileSystem.canonicalize(target)
+        } catch (_: FileNotFoundException) {
+            throw NoSuchFileException(displayPath)
+        }
+        if (!isWithin(canonical, realRoot)) {
+            throw IOException("path escapes the store root through a symbolic link: $displayPath")
+        }
+    }
+
+    private fun isWithin(path: Path, root: Path): Boolean =
+        HostPath.pathStartsWith(path.toString(), root.toString(), windows)
+}

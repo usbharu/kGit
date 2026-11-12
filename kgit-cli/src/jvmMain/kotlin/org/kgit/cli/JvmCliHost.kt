@@ -1,0 +1,201 @@
+package org.kgit.cli
+
+import org.kgit.cli.host.CliHost
+import org.kgit.cli.host.CliOutput
+import org.kgit.core.fs.FileStore
+import org.kgit.core.fs.NioFileStore
+import org.kgit.core.fs.RootedFileStore
+import org.kgit.core.repo.JvmRepository
+import org.kgit.core.repo.Repository
+import java.io.InputStream
+import java.io.OutputStream
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.Path
+import java.nio.file.StandardCopyOption
+import java.util.Comparator
+import java.util.TimeZone
+
+/**
+ * JVM implementation of the common [CliHost] boundary.
+ *
+ * Paths are `java.nio.file.Path` values converted to absolute strings at the
+ * interface. Repository creation, discovery and host hooks delegate to
+ * [JvmRepository], so JVM behavior (including `.git` files and bare discovery)
+ * stays in one place.
+ */
+class JvmCliHost(
+    cwd: String,
+    override val env: Map<String, String> = System.getenv(),
+    private val stdin: InputStream = System.`in`,
+    stdout: OutputStream = System.out,
+    stderr: OutputStream = System.err
+) : CliHost {
+    override val cwd: String = Path.of(cwd).toAbsolutePath().normalize().toString()
+    override val stdout: CliOutput = StreamCliOutput(stdout)
+    override val stderr: CliOutput = StreamCliOutput(stderr)
+
+    override fun readStdin(): ByteArray = stdin.readBytes()
+
+    override fun resolvePath(base: String, value: String): String {
+        val path = Path.of(value)
+        return if (path.isAbsolute) {
+            path.normalize().toString()
+        } else {
+            Path.of(base).resolve(path).normalize().toString()
+        }
+    }
+
+    override fun normalizePath(path: String): String =
+        Path.of(path).toAbsolutePath().normalize().toString()
+
+    override fun parentPath(path: String): String? =
+        Path.of(path).parent?.toString()
+
+    override fun fileName(path: String): String? =
+        Path.of(path).fileName?.toString()
+
+    override fun isAbsolutePath(path: String): Boolean =
+        Path.of(path).isAbsolute
+
+    override fun resolveSibling(path: String, name: String): String =
+        Path.of(path).resolveSibling(name).toString()
+
+    override fun isSamePath(left: String, right: String): Boolean =
+        Path.of(left) == Path.of(right)
+
+    override fun pathStartsWith(path: String, prefix: String): Boolean =
+        Path.of(path).startsWith(Path.of(prefix))
+
+    override fun relativePath(base: String, path: String): String =
+        Path.of(base).relativize(Path.of(path)).joinToString("/") { it.toString() }
+
+    override fun pathExists(path: String): Boolean =
+        Files.exists(Path.of(path))
+
+    override fun isDirectory(path: String): Boolean =
+        Files.isDirectory(Path.of(path))
+
+    override fun isRegularFile(path: String): Boolean =
+        Files.isRegularFile(Path.of(path))
+
+    override fun listDirectory(path: String): List<String> =
+        Files.list(Path.of(path)).use { stream ->
+            stream.map { it.fileName.toString() }.sorted().toList()
+        }
+
+    override fun readFile(path: String): ByteArray =
+        Files.readAllBytes(Path.of(path))
+
+    override fun writeFile(path: String, data: ByteArray) {
+        Files.write(Path.of(path), data)
+    }
+
+    override fun readText(path: String): String =
+        Files.readString(Path.of(path))
+
+    override fun writeText(path: String, text: String) {
+        Files.writeString(Path.of(path), text)
+    }
+
+    override fun createDirectories(path: String) {
+        Files.createDirectories(Path.of(path))
+    }
+
+    override fun createTempDirectory(parent: String, prefix: String): String =
+        Files.createTempDirectory(Path.of(parent), prefix).toString()
+
+    override fun atomicMove(source: String, target: String, replaceExisting: Boolean) {
+        val from = Path.of(source)
+        val to = Path.of(target)
+        val atomicOptions = if (replaceExisting) {
+            arrayOf(StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+        } else {
+            arrayOf(StandardCopyOption.ATOMIC_MOVE)
+        }
+        try {
+            Files.move(from, to, *atomicOptions)
+        } catch (_: AtomicMoveNotSupportedException) {
+            if (replaceExisting) {
+                Files.move(from, to, StandardCopyOption.REPLACE_EXISTING)
+            } else {
+                Files.move(from, to)
+            }
+        }
+    }
+
+    override fun deleteRecursively(path: String) {
+        val target = Path.of(path)
+        if (!Files.exists(target)) return
+        Files.walk(target).use { stream ->
+            stream.sorted(Comparator.reverseOrder()).forEach { Files.deleteIfExists(it) }
+        }
+    }
+
+    override fun fileStore(path: String): FileStore = NioFileStore(Path.of(path))
+
+    override fun currentEpochSeconds(): Long = System.currentTimeMillis() / 1000L
+
+    override fun currentOffsetMinutes(): Int =
+        TimeZone.getDefault().getOffset(System.currentTimeMillis()) / 60_000
+
+    override fun openRepository(workDir: String, gitDirOption: String?): Repository {
+        val repository = if (gitDirOption != null) {
+            JvmRepository.openGitDir(Path.of(gitDirOption))
+        } else {
+            JvmRepository.discover(Path.of(workDir))
+        }
+        attachRepositoryHooks(repository)
+        return repository
+    }
+
+    override fun openRepositoryAt(path: String): Repository {
+        val repository = JvmRepository.open(Path.of(path))
+        attachRepositoryHooks(repository)
+        return repository
+    }
+
+    override fun initRepository(
+        path: String,
+        bare: Boolean,
+        initialBranch: String
+    ): Repository {
+        val repository = JvmRepository.init(Path.of(path), bare, initialBranch)
+        attachRepositoryHooks(repository)
+        return repository
+    }
+
+    override fun initRepository(
+        gitDir: String,
+        workTree: String?,
+        bare: Boolean,
+        initialBranch: String
+    ): Repository {
+        val gitStore = NioFileStore(Path.of(gitDir))
+        val workTreeStore = if (bare) null else workTree?.let { NioFileStore(Path.of(it)) }
+        val repository = Repository.init(gitStore, workTreeStore, initialBranch)
+        attachRepositoryHooks(repository)
+        return repository
+    }
+
+    override fun attachRepositoryHooks(repository: Repository) {
+        JvmRepository.withHostFileReader(repository)
+    }
+
+    override fun gitDirPath(repository: Repository): String =
+        (repository.gitDir as? RootedFileStore)?.rootPath
+            ?: error("JVM repository Git directory is not rooted")
+
+    override fun workTreePath(repository: Repository): String? =
+        (repository.workTree as? RootedFileStore)?.rootPath
+
+    private class StreamCliOutput(private val stream: OutputStream) : CliOutput {
+        override fun writeBytes(data: ByteArray) {
+            stream.write(data)
+        }
+
+        override fun flush() {
+            stream.flush()
+        }
+    }
+}

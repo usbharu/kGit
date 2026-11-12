@@ -4,7 +4,7 @@
 # Requirements:
 #   - git 2.56.0 (or a reasonably recent git) on PATH
 #   - a built kGit CLI. Build it with:
-#       ./gradlew :kgit-cli:installDist
+#       ./gradlew :kgit-cli-launcher:installDist
 #     Override the executable with KGIT=/path/to/kgit-cli.
 #
 # The script creates a temporary repository, exercises init/add/commit/log/diff,
@@ -15,7 +15,7 @@ set -eu
 
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 ROOT_DIR=$(dirname "$SCRIPT_DIR")
-KGIT=${KGIT:-"$ROOT_DIR/kgit-cli/build/install/kgit-cli/bin/kgit-cli"}
+KGIT=${KGIT:-"$ROOT_DIR/kgit-cli-launcher/build/install/kgit-cli/bin/kgit-cli"}
 
 if ! command -v git >/dev/null 2>&1; then
     echo "error: git is required on PATH" >&2
@@ -23,7 +23,7 @@ if ! command -v git >/dev/null 2>&1; then
 fi
 if [ ! -x "$KGIT" ]; then
     echo "error: kGit CLI not found or not executable: $KGIT" >&2
-    echo "       build it with: ./gradlew :kgit-cli:installDist" >&2
+    echo "       build it with: ./gradlew :kgit-cli-launcher:installDist" >&2
     echo "       or set KGIT=/path/to/kgit-cli" >&2
     exit 2
 fi

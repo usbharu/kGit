@@ -112,7 +112,10 @@ kGit が書いた pack を `git verify-pack` / `git fsck` が受理すること�
 
 ## Stage 5: 仕上げ
 
-状態: 完了 (2026-11-12)。JVM 668 tests + CLI 143 tests + JS/Wasm/macOS 590 tests。
+状態: 完了 (2026-11-12)。JVM 675 tests + CLI 149 tests + JS/Wasm/macOS 597 tests。
+CLI コマンド実装は `kgit-cli` commonMain に移設し、JVM / JS(Node) / WasmJs(Node) /
+macOS Arm64 / Linux x64 / MinGW x64 の実行ファイルを持つ。JVM 用 `kgit-cli-launcher` は
+起動スクリプトのみで、コマンドロジックを持たない。
 CLI の help / usage / 終了コード、README、互換性文書、相互運用スモークテストを整備。
 Codex による全体レビューを 3 回実施し、公開順序のトランザクション、rollback、
 gc prune、clone ownership、ref lock の解放を修正済み。
@@ -127,6 +130,8 @@ gc prune、clone ownership、ref lock の解放を修正済み。
 - [x] API ドキュメント、README、利用例
   - [README.md](../README.md) を刷新し、[docs/COMPATIBILITY.md](COMPATIBILITY.md) を追加
 - [x] 全体の Codex レビューと修正
+- [x] CLI の KMP 化: 共通 `CliHost`、JVM/JS/Wasm/Native ホスト、各実行ファイル、
+  マルチバックエンド相互運用スモーク (`scripts/interop-smoke-multiplatform.sh`)
 - [x] パフォーマンスの基礎確認 (10,000 ファイルの add / status の概算を README に記載)
 
 受け入れ条件:

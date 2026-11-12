@@ -1,0 +1,271 @@
+@file:OptIn(kotlin.experimental.ExperimentalNativeApi::class)
+
+package org.kgit.cli.native
+
+import okio.FileSystem
+import okio.IOException
+import okio.Path.Companion.toPath
+import org.kgit.cli.fs.HostPath
+import org.kgit.cli.fs.OkioFileStore
+import org.kgit.cli.fs.OkioRepositoryPath
+import org.kgit.cli.host.CliHost
+import org.kgit.cli.host.CliOutput
+import org.kgit.core.fs.FileStore
+import org.kgit.core.fs.RootedFileStore
+import org.kgit.core.repo.GitConfig
+import org.kgit.core.repo.Repository
+import org.kgit.core.repo.RepositoryLocation
+import org.kgit.core.repo.RepositoryLocator
+import org.kgit.core.repo.RepositoryPath
+import kotlin.native.OsFamily
+import kotlin.native.Platform
+import kotlin.random.Random
+
+/**
+ * POSIX/Native implementation of the common [CliHost].
+ *
+ * Paths are absolute lexical strings so the same implementation works on
+ * macOS and Linux. MinGW builds use the same code with Windows path rules
+ * (`C:/...`), and executable-bit operations become no-ops there.
+ *
+ * Repository storage is Okio's [FileSystem.SYSTEM], wrapped in
+ * [OkioFileStore]. Standard streams use the C `stdio`/`read(2)` APIs so binary
+ * object payloads are never transcoded.
+ */
+class NativeCliHost(
+    override val cwd: String = nativePlatformCwd(),
+    envOverrides: Map<String, String> = emptyMap(),
+    private val stdinOverride: ByteArray? = null,
+    override val stdout: CliOutput = nativeStdoutOutput(),
+    override val stderr: CliOutput = nativeStderrOutput()
+) : CliHost {
+    private val windows: Boolean = Platform.osFamily == OsFamily.WINDOWS
+    private val fileSystem = FileSystem.SYSTEM
+
+    override val env: Map<String, String> = NativeEnvironment(envOverrides)
+
+    override fun readStdin(): ByteArray = stdinOverride ?: nativePlatformReadStdin()
+
+    override fun resolvePath(base: String, value: String): String =
+        HostPath.resolve(base, value, windows)
+
+    override fun normalizePath(path: String): String =
+        if (HostPath.isAbsolute(path, windows)) {
+            HostPath.normalize(path, windows)
+        } else {
+            HostPath.resolve(cwd, path, windows)
+        }
+
+    override fun parentPath(path: String): String? = HostPath.parent(path, windows)
+
+    override fun fileName(path: String): String? = HostPath.fileName(path, windows)
+
+    override fun isAbsolutePath(path: String): Boolean = HostPath.isAbsolute(path, windows)
+
+    override fun resolveSibling(path: String, name: String): String =
+        HostPath.resolveSibling(path, name, windows)
+
+    override fun isSamePath(left: String, right: String): Boolean =
+        HostPath.isSamePath(left, right, windows)
+
+    override fun pathStartsWith(path: String, prefix: String): Boolean =
+        HostPath.pathStartsWith(path, prefix, windows)
+
+    override fun relativePath(base: String, path: String): String =
+        HostPath.relativePath(base, path, windows)
+
+    override fun pathExists(path: String): Boolean =
+        fileSystem.metadataOrNull(path.toPath()) != null
+
+    override fun isDirectory(path: String): Boolean =
+        followedMetadata(path)?.isDirectory == true
+
+    override fun isRegularFile(path: String): Boolean =
+        followedMetadata(path)?.isRegularFile == true
+
+    override fun listDirectory(path: String): List<String> =
+        fileSystem.list(path.toPath()).map { it.name }.sorted()
+
+    override fun readFile(path: String): ByteArray =
+        fileSystem.read(path.toPath()) { readByteArray() }
+
+    override fun writeFile(path: String, data: ByteArray) {
+        fileSystem.write(path.toPath()) { write(data) }
+    }
+
+    override fun readText(path: String): String =
+        fileSystem.read(path.toPath()) { readUtf8() }
+
+    override fun writeText(path: String, text: String) {
+        writeFile(path, text.encodeToByteArray())
+    }
+
+    override fun createDirectories(path: String) {
+        fileSystem.createDirectories(path.toPath())
+    }
+
+    override fun createTempDirectory(parent: String, prefix: String): String {
+        fileSystem.createDirectories(parent.toPath())
+        repeat(32) {
+            val candidate = HostPath.resolve(
+                parent,
+                "$prefix${Random.nextLong().toULong().toString(16)}",
+                windows
+            )
+            try {
+                fileSystem.createDirectory(candidate.toPath(), mustCreate = true)
+                return candidate
+            } catch (exception: IOException) {
+                if (fileSystem.metadataOrNull(candidate.toPath()) == null) {
+                    throw exception
+                }
+            }
+        }
+        throw IOException("could not create a temporary directory under $parent")
+    }
+
+    override fun atomicMove(source: String, target: String, replaceExisting: Boolean) {
+        val from = source.toPath()
+        val to = target.toPath()
+        if (!replaceExisting && fileSystem.metadataOrNull(to) != null) {
+            throw IOException("target already exists: $target")
+        }
+        try {
+            fileSystem.atomicMove(from, to)
+        } catch (first: IOException) {
+            if (!replaceExisting || fileSystem.metadataOrNull(to) == null) throw first
+            fileSystem.delete(to, mustExist = false)
+            try {
+                fileSystem.atomicMove(from, to)
+            } catch (_: IOException) {
+                throw first
+            }
+        }
+    }
+
+    override fun deleteRecursively(path: String) {
+        val target = path.toPath()
+        if (fileSystem.metadataOrNull(target) == null) return
+        fileSystem.deleteRecursively(target, mustExist = false)
+    }
+
+    override fun fileStore(path: String): FileStore = OkioFileStore(fileSystem, path)
+
+    override fun currentEpochSeconds(): Long = nativePlatformEpochSeconds()
+
+    override fun currentOffsetMinutes(): Int = nativePlatformOffsetMinutes()
+
+    override fun openRepository(workDir: String, gitDirOption: String?): Repository {
+        val location = if (gitDirOption != null) {
+            RepositoryLocator.locateGitDir(repositoryPath(gitDirOption))
+        } else {
+            RepositoryLocator.locate(repositoryPath(workDir))
+        }
+        return openLocation(location, inferWorkTree = true)
+    }
+
+    override fun openRepositoryAt(path: String): Repository =
+        openLocation(RepositoryLocator.locateAt(repositoryPath(path)), inferWorkTree = true)
+
+    override fun initRepository(
+        path: String,
+        bare: Boolean,
+        initialBranch: String
+    ): Repository {
+        val workTree = HostPath.normalize(path, windows)
+        val gitDir = if (bare) workTree else resolveDotGitFile(workTree)
+        val repository = Repository.init(
+            fileStore(gitDir),
+            if (bare) null else fileStore(workTree),
+            initialBranch
+        )
+        attachRepositoryHooks(repository)
+        return repository
+    }
+
+    override fun initRepository(
+        gitDir: String,
+        workTree: String?,
+        bare: Boolean,
+        initialBranch: String
+    ): Repository {
+        val repository = Repository.init(
+            fileStore(gitDir),
+            if (bare) null else workTree?.let { fileStore(it) },
+            initialBranch
+        )
+        attachRepositoryHooks(repository)
+        return repository
+    }
+
+    override fun attachRepositoryHooks(repository: Repository) {
+        repository.externalFileReader = null
+        repository.homeDirectory = (env["HOME"] ?: env["USERPROFILE"])?.takeIf { it.isNotEmpty() }
+    }
+
+    override fun gitDirPath(repository: Repository): String =
+        (repository.gitDir as? RootedFileStore)?.rootPath
+            ?: error("Native repository Git directory is not rooted")
+
+    override fun workTreePath(repository: Repository): String? =
+        (repository.workTree as? RootedFileStore)?.rootPath
+
+    private fun repositoryPath(path: String): RepositoryPath =
+        OkioRepositoryPath(fileSystem, HostPath.normalize(path, windows), windows)
+
+    private fun openLocation(location: RepositoryLocation, inferWorkTree: Boolean): Repository {
+        val gitStore = fileStore(location.gitDir.value)
+        var workTree = location.workTree
+        if (workTree == null && inferWorkTree) {
+            val config = GitConfig.load(gitStore, "config", missingOk = true)
+            val bare = config.getBoolean("core", null, "bare") ?: true
+            if (!bare) workTree = location.gitDir.parent()
+        }
+        val repository = Repository.open(gitStore, workTree?.let { fileStore(it.value) })
+        attachRepositoryHooks(repository)
+        return repository
+    }
+
+    private fun resolveDotGitFile(workTree: String): String {
+        val dotGit = HostPath.resolve(workTree, ".git", windows)
+        if (!isRegularFile(dotGit)) return dotGit
+        val text = try {
+            readText(dotGit)
+        } catch (_: Exception) {
+            return dotGit
+        }
+        val line = text.lineSequence().firstOrNull()?.trim() ?: return dotGit
+        if (!line.startsWith("gitdir:")) return dotGit
+        val value = line.substringAfter("gitdir:").trim()
+        if (value.isEmpty()) return dotGit
+        return if (HostPath.isAbsolute(value, windows)) {
+            HostPath.normalize(value, windows)
+        } else {
+            HostPath.resolve(workTree, value, windows)
+        }
+    }
+
+    private fun followedMetadata(path: String): okio.FileMetadata? {
+        val resolved = try {
+            fileSystem.canonicalize(path.toPath())
+        } catch (_: IOException) {
+            return null
+        }
+        return fileSystem.metadataOrNull(resolved)
+    }
+
+    private class NativeEnvironment(
+        private val overrides: Map<String, String>
+    ) : Map<String, String> {
+        override val size: Int get() = overrides.size
+        override val keys: Set<String> get() = overrides.keys
+        override val values: Collection<String> get() = overrides.values
+        override val entries: Set<Map.Entry<String, String>> get() = overrides.entries
+
+        override fun containsKey(key: String): Boolean = get(key) != null
+        override fun containsValue(value: String): Boolean = overrides.containsValue(value)
+        override fun get(key: String): String? =
+            overrides[key] ?: nativePlatformGetEnv(key)
+        override fun isEmpty(): Boolean = overrides.isEmpty()
+    }
+}

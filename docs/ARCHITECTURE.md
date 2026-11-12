@@ -4,8 +4,10 @@ kGit は jGit と同じ層構造を参考にした、Pure Kotlin の Kotlin Mult
 実装である。実装は Git の形式仕様と観測可能な挙動をもとにした独自実装であり、
 jGit / Eclipse のソースコードはコピーしていない。Git のリポジトリ形式・オブジェクト形式・
 インデックス形式・パック形式に対する読み書きの互換性を
-最優先し、まず JVM で git CLI との相互運用を検証する。コアは共通コードのみで構成し、
-プラットフォーム固有機能は小さな `expect`/`actual` 境界に閉じ込める。
+最優先し、まず JVM で git CLI との相互運用を検証する。コアと CLI のコマンド実装は
+commonMain の共通コードで構成し、プラットフォーム固有機能は `CliHost` と
+`expect`/`actual` の小さな境界に閉じ込める。CLI は JVM / JS(Node) / WasmJs(Node) /
+macOS Arm64 / Linux x64 / MinGW x64 の実行ファイルを持つ。
 互換性の検証範囲と既知の差分は [COMPATIBILITY.md](COMPATIBILITY.md) に記録する。
 
 ## モジュール
@@ -13,11 +15,110 @@ jGit / Eclipse のソースコードはコピーしていない。Git のリポ�
 | モジュール | 内容 |
 | --- | --- |
 | `kgit-core` | 共通実装。オブジェクトモデル、ストレージ、refs、index、revwalk、diff、merge、pack |
-| `kgit-cli` | JVM 製コマンドライン。`kgit <command>` として動作する |
+| `kgit-cli` | Kotlin Multiplatform 製 CLI コア。コマンド実装は `commonMain`、JVM / JS / Native ホストと実行ファイルを提供 |
+| `kgit-cli-launcher` | JVM ホストを起動する `application` ランチャー。`installDist` を提供 |
 
 `kgit-core` は JVM / JS(IR) / WasmJs / macOS Arm64 / Linux x64 / MinGW x64 の
 6 ターゲットを宣言する。ファイルシステムに依存するリポジトリ操作は `FileStore` 抽象を介し、
-JVM では `java.nio.file`、共通コードとテストではメモリ実装を使う。
+JVM では `java.nio.file`、JS / Native では Okio、共通コードとテストではメモリ実装を使う。
+
+## CLI のホスト境界
+
+CLI のコマンド解析・help・終了コード・diff / merge / clone の手順はすべて
+`kgit-cli` の commonMain にある。プラットフォーム固有の処理は
+`org.kgit.cli.host.CliHost` に閉じ込める。
+
+| 境界 | 内容 |
+| --- | --- |
+| `CliHost` | 環境変数、標準入力の全読み、バイナリ安全な stdout / stderr、パス解決・正規化・親・ファイル名・存在判定・一覧・読み書き・一時ディレクトリ・atomic move・再帰削除 |
+| `CliOutput` | 生バイトとテキストを区別せずそのまま書く出力シンク。`-z` や blob 出力を変換しない |
+| 時刻 | `currentEpochSeconds()` と `currentOffsetMinutes()` |
+| リポジトリ | `openRepository` / `openRepositoryAt` / `initRepository` / `attachRepositoryHooks` / `gitDirPath` / `workTreePath` |
+| `RootedFileStore` | ルートをホストパス文字列でも公開する `FileStore`。`NioFileStore`、`OkioFileStore`、`WasmNodeFileStore` が実装する |
+
+CLI はパスをホストが返す不透明な文字列として扱い、比較・相対化・親子判定も
+`CliHost` 経由で行う。commonMain に `java.*` は置かない。
+
+### ホスト実装
+
+| ホスト | ターゲット | パス | ファイルシステム | 標準入出力 | 時刻・タイムゾーン |
+| --- | --- | --- | --- | --- | --- |
+| `JvmCliHost` | JVM | `java.nio.file.Path` | `NioFileStore` | `System.in/out/err` | `System.currentTimeMillis` / `TimeZone` |
+| `JsCliHost` | JS (Node.js) | 共通 `HostPath` (POSIX / Windows) | `OkioFileStore` + `NodeJsFileSystem` | `fs.readFileSync(0)` / `fs.writeSync(1,2)` | `Date` |
+| `NativeCliHost` | macOS / Linux / MinGW | 共通 `HostPath` | `OkioFileStore` + `FileSystem.SYSTEM` | POSIX `read(0)` / `fwrite` + `fflush` | `time` + `localtime` |
+| `WasmCliHost` | wasmJs (Node.js) | 共通 `HostPath` (POSIX / Windows) | `WasmNodeFileStore` + Node `fs` interop | `fs.readFileSync(0)` / `fs.writeSync(1,2)` | `Date` |
+
+`kgit-cli-launcher` は `org.kgit.cli.main` を起動するだけで、コマンドロジックを持たない。
+JS / Wasm / Native の `main` は `kgit-cli` 自身の `jsMain` / `wasmJsMain` /
+`nativeMain` にあり、それぞれ `JsCliHost` / `WasmCliHost` / `NativeCliHost` を
+構築して `runCli` を呼ぶ。Wasm の `main` は `process.exit` で終了コードを返し、
+標準出力は `fs.writeSync` で書き切ってから終了する。
+
+JVM 以外のリポジトリ探索は `org.kgit.core.repo.RepositoryLocator` と
+`RepositoryPath` を使う。`OkioRepositoryPath` (JS / Native) と
+`WasmRepositoryPath` (Wasm) が実ファイルを参照し、`.git` ディレクトリ・
+`gitdir:` ファイル・bare リポジトリを共通ルールで解決する。JVM ホストは
+従来どおり `JvmRepository` を使うため、既存の挙動とテストは変わらない。
+
+### パス共通化
+
+`HostPath` は `commonMain` にあり、JS / Wasm / Native が同じ POSIX / Windows の
+字句パス規則を使う。JVM は従来どおり `java.nio.file.Path` を使う。`HostPath` は
+ファイルシステムに触れず、`.` / `..` / 重複 separator の正規化、親・ファイル名・
+コンポーネント単位の prefix 判定・相対化だけを行う。
+
+### Okio バックエンド (JS / Native)
+
+`kgit-cli` は JVM 以外で次の層を使う。
+
+- `commonMain`: `HostPath` と `CliHost` / `FileStore` 境界。プラットフォーム API は
+  置かない。
+- `okioMain`: `OkioFileStore`、`OkioRepositoryPath`。`jsMain` と `nativeMain` が
+  共有する。`com.squareup.okio:okio` のみに依存する。
+- `jsMain`: `okio-nodefilesystem` の `NodeJsFileSystem` と、`node:fs` /
+  `node:process` の型付き外部宣言。
+- `nativeMain`: `NativeCliHost`、リポジトリ探索、Okio の `FileSystem.SYSTEM`。
+  `nativeMain` は共通化メタデータとしてもコンパイルされるため、`platform.posix` は
+  ここに置かない。C 関数の actual は `src/posixNativeMain` にまとめ、macOS / Linux /
+  MinGW の各 leaf ソースセットが個別にコンパイルする。
+
+`OkioFileStore` は `FileStorePaths.normalize` を JVM 実装と共有し、絶対パス、
+`..`、NUL を拒否する。書き込み時は既存の祖先を `canonicalize` してルート外へ
+出る symlink を拒否する。Okio にパーミッション API がないため、実行ビットだけは
+`expect fun platformIsExecutable` / `platformSetExecutable` として
+JVM (`java.nio`)、JS (`fs.statSync` / `chmodSync`)、Wasm/Node (`fs.statSync` /
+`chmodSync`)、Native (`stat` / `chmod`) が実装する。MinGW では両方とも
+no-op / false である。
+
+### Wasm/Node バックエンド
+
+Okio は wasmJs の共通コアを公開するが、`okio-nodefilesystem` の wasmJs 版は提供して
+いない。`wasmJsMain` は Okio を使わず、`process.getBuiltinModule('fs')` /
+`('path')` / `('os')` を `@JsFun` で同期的に呼ぶ小さな interop を持つ。
+
+- `NodeInterop`: `lstat` / `stat` / `readFile` / `readRange` / `writeFile`（temp +
+  rename）/ `mkdir` / `readdir` / `rm` / `rename` / `readlink` / `symlink` /
+  `chmod` / `realpath` / `mkdtemp` と、fd 0/1/2 の読み書き。Long を JS に直接渡さず、
+  範囲読みの offset は文字列で受け渡す。
+- `WasmNodeFileStore`: `FileStorePaths` で絶対パス・`..`・NUL を拒否し、`lstat` の
+  mode から file / directory / symlink を判定する。書き込みは同一ディレクトリの
+  temp file + `rename` で、`createNew` は `wx`、実行ビットは `chmod`、symlink は
+  `symlink` / `readlink` を使う。読み書きの前後に `realpath` でルート外リンクを
+  拒否する。欠損は `NoSuchFileException`、上限超過は `FileTooLargeException` に
+  変換する。
+- `WasmCliHost`: `process.cwd()` / `process.env` / `process.exit`、fd 経由の
+  バイナリ安全な標準入出力、`os.tmpdir()` + `mkdtemp` の一時ディレクトリ、
+  `Date` ベースの時刻を提供する。リポジトリ探索は `RepositoryLocator` と
+  `WasmRepositoryPath` を使い、`Repository.open` / `Repository.init` には
+  `WasmNodeFileStore` を渡す。
+- バイナリデータは Kotlin/Wasm の `Base64` と Node `Buffer` の間で往復する。
+  `process.stdout` は使わず `fs.writeSync(fd, Buffer)` で書き切るため、
+  `process.exit()` 後も出力が欠けない。
+
+stdout / stderr はバイナリ安全でなければならない。JVM は `OutputStream`、JS と
+Wasm は同期 `fs.writeSync(fd, Buffer)`、Native は `fwrite` + `fflush` を使う。
+Node の `process.stdout` は `process.exit()` 時に未 flush の出力を落とすことが
+あるため使わない。
 
 ## パッケージ構成 (jGit との対応)
 
@@ -78,6 +179,23 @@ JVM では `java.nio.file`、共通コードとテストではメモリ実装を
   検査と実際のファイル操作の間に親ディレクトリを外部への symlink に差し替えられると
   競合 (TOCTOU) が成立する。POSIX の `openat(2)` / `O_NOFOLLOW` 相当を共通 API に
   持ち込むまでの既知の制限とし、ストアルート外への書き込みは通常経路では拒否する。
+- `OkioFileStore` は Okio の `FileMetadata` に存在しない値 (作成時刻など) を
+  `0` として返す。`lastModifiedAtMillis` と `size` はバックエンドが返す場合だけ
+  実値になる。Okio の `FileSystem` はパーミッションを公開しないため、実行ビットは
+  プラットフォーム別ヘルパーで処理する。
+- MinGW では POSIX 実行ビットが存在しないため `platformIsExecutable` は常に
+  `false`、`platformSetExecutable` は no-op である。Git の index 上の mode は
+  読み書きできるが、Windows のファイル属性には反映されない。symlink の作成も
+  Windows の開発者モード / 管理者権限に依存する。
+- `OkioFileStore` の symlink 検査も「検査してから操作する」方式であり、
+  JVM の `NioFileStore` と同じ TOCTOU の窓が残る。Okio は `openat` /
+  `O_NOFOLLOW` 相当を公開しない。
+- Wasm/Node は Node.js 専用である。ブラウザにも WASI にも対応せず、Node の `fs` /
+  `os` / `process` が存在しない環境では起動できない。絶対パスの `core.excludesFile`
+  は読まず、`HOME` / `USERPROFILE` による `~` 展開だけを行う。
+- `WasmNodeFileStore` の symlink 検査も「realpath で確認してから操作する」方式で
+  あり、JVM / Okio と同じ TOCTOU の窓が残る。Windows では実行ビットが常に false、
+  symlink 作成は Node の権限・設定に依存する。
 - index v4 (path の prefix compression) と split index (`link` 拡張) は未対応。
   Git の既定 v2 と v3 のみ読み書きする。また `core.filemode=false` の環境では
   実行ビットを index の既存モードから保持するが、Windows での完全な filemode
@@ -205,5 +323,10 @@ JVM では `java.nio.file`、共通コードとテストではメモリ実装を
   index バイナリのゴールデンデータ、diff、revwalk。
 - JVM 相互運用テスト: 一時ディレクトリで git CLI を実行し、双方向の読み書きを確認する。
   git が無い環境ではスキップする。
-- プラットフォーム検証: `compileKotlinJs`, `compileKotlinWasmJs`, `compileKotlinMacosArm64` 等。
+- プラットフォーム検証: `jsTest`、`macosArm64Test`、`wasmJsTest` が実際の一時
+  ディレクトリで `FileStore`、`RepositoryLocator`、init → add → commit → log →
+  status → diff を実行する。Wasm テストは executable / symlink を含む
+  `ls-files --stage` と、利用可能なら `git fsck --strict` も確認する。
+  `compileKotlinJs`, `compileKotlinWasmJs`, `compileKotlinMacosArm64`,
+  `compileKotlinLinuxX64`, `compileKotlinMingwX64` を CI / 開発機で確認する。
 - テストは実装の内部構造ではなく、外部から観測できる振る舞いを検証する。

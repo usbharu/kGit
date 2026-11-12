@@ -1,0 +1,165 @@
+package org.kgit.cli.wasm
+
+import org.kgit.cli.fs.HostPath
+import org.kgit.core.errors.FileTooLargeException
+import org.kgit.core.errors.NoSuchFileException
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
+
+/**
+ * Contract exercise for the wasmJs Node filesystem backend.
+ *
+ * The same operations are covered for Okio on JS/Native. Keeping this test in
+ * wasmJsTest verifies that the Node `fs` interop (base64 payloads, lstat
+ * metadata, exclusive create, rename, chmod and symlinks) actually behaves like
+ * the common [org.kgit.core.fs.FileStore] contract.
+ */
+class WasmNodeFileStoreTest {
+    private val windows = nodePlatform() == "win32"
+
+    @Test
+    fun fileStoreContract() {
+        val scratch = wasmTestTempRoot("kgit-wasm-store-")
+        try {
+            val root = HostPath.resolve(scratch, "store", windows)
+            val store = WasmNodeFileStore(root)
+            assertEquals(root, store.rootPath)
+
+            // Basic write/read, binary safety, listing, sizes and timestamps.
+            val binary = byteArrayOf(0, 1, 2, 10, 13, 127, -1, -128)
+            store.write("dir/hello.bin", binary)
+            assertTrue(store.exists("dir/hello.bin"))
+            assertTrue(store.isFile("dir/hello.bin"))
+            assertFalse(store.isDirectory("dir/hello.bin"))
+            assertFalse(store.isSymbolicLink("dir/hello.bin"))
+            assertEquals(binary.toList(), store.read("dir/hello.bin").toList())
+            assertEquals(8L, store.size("dir/hello.bin"))
+            assertEquals(0L, store.size("dir"))
+            assertEquals(listOf("hello.bin"), store.list("dir").map { it.name })
+            assertTrue(store.lastModified("dir/hello.bin") >= 0L)
+
+            // Unicode names survive base64 encode/decode; POSIX control
+            // characters are covered when the host filesystem allows them.
+            store.write("dir/café.txt", "unicode\n".encodeToByteArray())
+            if (!windows) store.write("dir/line\nbreak.txt", "odd\n".encodeToByteArray())
+            val names = store.list("dir").map { it.name }
+            assertTrue(names.contains("café.txt"))
+            if (!windows) assertTrue(names.contains("line\nbreak.txt"))
+            val binaryInfo = store.list("dir").first { it.name == "hello.bin" }
+            assertEquals(8L, binaryInfo.size)
+            assertTrue(binaryInfo.lastModified >= 0L)
+            assertFalse(binaryInfo.isDirectory)
+
+            // Ranged and bounded reads reject out-of-range requests.
+            store.write("range.txt", "hello\n".encodeToByteArray())
+            assertEquals("ell", store.readRange("range.txt", 1, 3).decodeToString())
+            assertEquals(ByteArray(0).toList(), store.readRange("range.txt", 6, 0).toList())
+            assertFailsWith<IllegalArgumentException> {
+                store.readRange("range.txt", 5, 2)
+            }
+            assertEquals("hello\n", store.readLimited("range.txt", 6).decodeToString())
+            assertFailsWith<FileTooLargeException> {
+                store.readLimited("range.txt", 5)
+            }
+            assertFailsWith<NoSuchFileException> { store.read("missing.txt") }
+            assertFailsWith<NoSuchFileException> { store.readRange("missing.txt", 0, 1) }
+            assertFailsWith<NoSuchFileException> { store.readLimited("missing.txt", 1) }
+
+            // Exclusive create is the lock primitive.
+            assertTrue(store.createNew("lock", "first".encodeToByteArray()))
+            assertFalse(store.createNew("lock", "second".encodeToByteArray()))
+            assertEquals("first", store.read("lock").decodeToString())
+
+            // Atomic writes leave no temporary file behind.
+            store.write("atomic.txt", "old".encodeToByteArray())
+            store.write("atomic.txt", "new".encodeToByteArray())
+            assertEquals("new", store.read("atomic.txt").decodeToString())
+            assertTrue(store.list("").none { it.name.startsWith(".kgit-") })
+
+            // Move replaces an existing file and creates destination parents.
+            store.write("moved/old.txt", "old".encodeToByteArray())
+            store.move("moved/old.txt", "moved/new/deep.txt")
+            assertFalse(store.exists("moved/old.txt"))
+            assertEquals("old", store.read("moved/new/deep.txt").decodeToString())
+            store.write("moved/replacement.txt", "replacement".encodeToByteArray())
+            store.move("moved/replacement.txt", "moved/new/deep.txt")
+            assertFalse(store.exists("moved/replacement.txt"))
+            assertEquals("replacement", store.read("moved/new/deep.txt").decodeToString())
+
+            // Directory operations, recursive delete and file delete.
+            store.mkdirs("a/b/c")
+            assertTrue(store.isDirectory("a/b/c"))
+            store.write("a/b/c/file.txt", byteArrayOf(1, 2, 3))
+            assertEquals(listOf("file.txt"), store.list("a/b/c").map { it.name })
+            store.delete("a/b/c/file.txt")
+            assertFalse(store.exists("a/b/c/file.txt"))
+            assertFailsWith<NoSuchFileException> { store.delete("a/b/c/file.txt") }
+            store.deleteRecursively("a")
+            assertFalse(store.exists("a"))
+            store.deleteRecursively("a")
+
+            // Path traversal is rejected before touching the filesystem.
+            assertFailsWith<IllegalArgumentException> {
+                store.write("../escape.txt", byteArrayOf(1))
+            }
+            assertFailsWith<IllegalArgumentException> {
+                store.read("/absolute.txt")
+            }
+            assertFailsWith<IllegalArgumentException> { store.exists("bad\u0000name") }
+
+            if (!windows) {
+                store.write("script.sh", "#!/bin/sh\n".encodeToByteArray(), executable = true)
+                assertTrue(store.isExecutable("script.sh"))
+                store.setExecutable("script.sh", false)
+                assertFalse(store.isExecutable("script.sh"))
+                store.setExecutable("script.sh", true)
+                assertTrue(store.isExecutable("script.sh"))
+            }
+
+            if (!windows) {
+                store.write("target.txt", "target-content".encodeToByteArray())
+                store.writeSymbolicLink("link.txt", "target.txt")
+                assertTrue(store.isSymbolicLink("link.txt"))
+                assertFalse(store.isDirectory("link.txt"))
+                assertFalse(store.isFile("link.txt"))
+                assertEquals("target.txt", store.readSymbolicLink("link.txt"))
+                assertEquals("target-content", store.read("link.txt").decodeToString())
+                val listed = store.list("").associateBy { it.name }
+                assertTrue(listed.getValue("link.txt").isSymbolicLink)
+                assertFalse(listed.getValue("link.txt").isDirectory)
+
+                // Writes may not escape the root through a symlink.
+                val outside = HostPath.resolve(scratch, "outside", windows)
+                decodeNodeUnit(outside, nodeMkdirs(outside))
+                store.writeSymbolicLink("escape", "../outside")
+                assertFailsWith<NodeFileSystemException> {
+                    store.write("escape/escaped.txt", "nope".encodeToByteArray())
+                }
+                val escaped = HostPath.resolve(outside, "escaped.txt", windows)
+                assertTrue(decodeNodeMetadataOrNull(escaped, nodeLstat(escaped)) == null)
+
+                // Replacing a link is allowed even when the old target pointed
+                // outside the store; the link itself is deleted, not followed.
+                store.writeSymbolicLink("escape", "target.txt")
+                assertEquals("target.txt", store.readSymbolicLink("escape"))
+
+                // Dangling links outside the store fail closed instead of
+                // being treated as an inside path.
+                store.writeSymbolicLink("dangling", "../missing-outside")
+                assertFailsWith<NodeFileSystemException> {
+                    store.write("dangling/file.txt", "nope".encodeToByteArray())
+                }
+            }
+
+            // Re-opening an existing root is allowed.
+            val reopened = WasmNodeFileStore(root)
+            assertEquals(root, reopened.rootPath)
+            assertTrue(reopened.exists("dir/hello.bin"))
+        } finally {
+            wasmTestCleanup(scratch)
+        }
+    }
+}

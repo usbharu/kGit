@@ -1,0 +1,177 @@
+package org.kgit.cli.fs
+
+import okio.FileSystem
+import okio.Path
+import okio.Path.Companion.toPath
+import org.kgit.core.errors.FileTooLargeException
+import org.kgit.core.errors.NoSuchFileException
+import org.kgit.core.repo.RepositoryLocator
+import kotlin.random.Random
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+
+/**
+ * Contract exercise for [OkioFileStore] against a real temporary directory.
+ *
+ * Platform tests inject their own [FileSystem] (`NodeJsFileSystem` for JS and
+ * `FileSystem.SYSTEM` for Native) so this stays free of expect/actual.
+ */
+internal fun exerciseOkioFileStore(
+    fileSystem: FileSystem,
+    scratch: Path,
+    symlinksSupported: Boolean,
+    executableSupported: Boolean
+) {
+    val root = scratch / "store"
+    val store = OkioFileStore(fileSystem, root.toString())
+
+    // Basic write/read, listing, sizes and timestamps.
+    store.write("dir/hello.txt", "hello\n".encodeToByteArray())
+    assertTrue(store.exists("dir/hello.txt"))
+    assertTrue(store.isFile("dir/hello.txt"))
+    assertFalse(store.isDirectory("dir/hello.txt"))
+    assertFalse(store.isSymbolicLink("dir/hello.txt"))
+    assertEquals("hello\n", store.read("dir/hello.txt").decodeToString())
+    assertEquals(6L, store.size("dir/hello.txt"))
+    assertEquals(0L, store.size("dir"))
+    assertEquals(listOf("hello.txt"), store.list("dir").map { it.name })
+    assertTrue(store.lastModified("dir/hello.txt") >= 0L)
+
+    // Ranged and bounded reads reject out-of-range requests.
+    assertEquals("ell", store.readRange("dir/hello.txt", 1, 3).decodeToString())
+    assertEquals(ByteArray(0).toList(), store.readRange("dir/hello.txt", 6, 0).toList())
+    assertFailsWith<IllegalArgumentException> {
+        store.readRange("dir/hello.txt", 5, 2)
+    }
+    assertEquals("hello\n", store.readLimited("dir/hello.txt", 6).decodeToString())
+    assertFailsWith<FileTooLargeException> {
+        store.readLimited("dir/hello.txt", 5)
+    }
+    assertFailsWith<NoSuchFileException> { store.read("missing.txt") }
+    assertFailsWith<NoSuchFileException> { store.readRange("missing.txt", 0, 1) }
+
+    // Exclusive create is the lock primitive.
+    assertTrue(store.createNew("lock", "first".encodeToByteArray()))
+    assertFalse(store.createNew("lock", "second".encodeToByteArray()))
+    assertEquals("first", store.read("lock").decodeToString())
+
+    // Move replaces an existing file and creates destination parents.
+    store.write("moved/old.txt", "old".encodeToByteArray())
+    store.move("moved/old.txt", "moved/new/deep.txt")
+    assertFalse(store.exists("moved/old.txt"))
+    assertEquals("old", store.read("moved/new/deep.txt").decodeToString())
+    store.write("moved/replacement.txt", "replacement".encodeToByteArray())
+    store.move("moved/replacement.txt", "moved/new/deep.txt")
+    assertFalse(store.exists("moved/replacement.txt"))
+    assertEquals("replacement", store.read("moved/new/deep.txt").decodeToString())
+
+    // Directory operations, recursive delete and file delete.
+    store.mkdirs("a/b/c")
+    assertTrue(store.isDirectory("a/b/c"))
+    store.write("a/b/c/file.txt", byteArrayOf(1, 2, 3))
+    assertEquals(
+        listOf("file.txt"),
+        store.list("a/b/c").map { it.name }
+    )
+    store.delete("a/b/c/file.txt")
+    assertFalse(store.exists("a/b/c/file.txt"))
+    assertFailsWith<NoSuchFileException> { store.delete("a/b/c/file.txt") }
+    store.deleteRecursively("a")
+    assertFalse(store.exists("a"))
+    store.deleteRecursively("a")
+
+    // Path traversal is rejected before touching the filesystem.
+    assertFailsWith<IllegalArgumentException> { store.write("../escape.txt", byteArrayOf(1)) }
+    assertFailsWith<IllegalArgumentException> { store.read("/absolute.txt") }
+    assertFailsWith<IllegalArgumentException> { store.exists("bad\u0000name") }
+
+    if (executableSupported) {
+        store.write("script.sh", "#!/bin/sh\n".encodeToByteArray(), executable = true)
+        assertTrue(store.isExecutable("script.sh"))
+        store.setExecutable("script.sh", false)
+        assertFalse(store.isExecutable("script.sh"))
+        store.setExecutable("script.sh", true)
+        assertTrue(store.isExecutable("script.sh"))
+    }
+
+    if (symlinksSupported) {
+        store.write("target.txt", "target-content".encodeToByteArray())
+        store.writeSymbolicLink("link.txt", "target.txt")
+        assertTrue(store.isSymbolicLink("link.txt"))
+        assertFalse(store.isDirectory("link.txt"))
+        assertFalse(store.isFile("link.txt"))
+        assertEquals("target.txt", store.readSymbolicLink("link.txt"))
+        assertEquals("target-content", store.read("link.txt").decodeToString())
+        val listed = store.list("").associateBy { it.name }
+        assertTrue(listed.getValue("link.txt").isSymbolicLink)
+        assertFalse(listed.getValue("link.txt").isDirectory)
+
+        // Writes may not escape the root through a symlink.
+        val outside = scratch / "outside"
+        fileSystem.createDirectories(outside)
+        store.writeSymbolicLink("escape", "../outside")
+        assertFailsWith<okio.IOException> {
+            store.write("escape/escaped.txt", "nope".encodeToByteArray())
+        }
+        assertFalse(fileSystem.exists(outside / "escaped.txt"))
+    }
+}
+
+/**
+ * Discovery beyond the JVM: Okio paths must find `.git` directories, follow
+ * `.git` file indirection and recognize bare repositories.
+ */
+internal fun exerciseOkioRepositoryLocator(
+    fileSystem: FileSystem,
+    scratch: Path,
+    windows: Boolean
+) {
+    val work = scratch / "work"
+    val nested = work / "sub"
+    val dotGit = work / ".git"
+    fileSystem.createDirectories(nested)
+    fileSystem.createDirectories(dotGit / "objects")
+    fileSystem.createDirectories(dotGit / "refs")
+    fileSystem.write(dotGit / "HEAD") { writeUtf8("ref: refs/heads/main\n") }
+
+    val location = RepositoryLocator.locate(
+        OkioRepositoryPath(fileSystem, nested.toString(), windows)
+    )
+    assertEquals(dotGit.toString(), location.gitDir.value)
+    assertEquals(work.toString(), location.workTree?.value)
+
+    val separate = scratch / "separate.git"
+    fileSystem.createDirectories(separate / "objects")
+    fileSystem.createDirectories(separate / "refs")
+    fileSystem.write(separate / "HEAD") { writeUtf8("ref: refs/heads/main\n") }
+
+    val linked = scratch / "linked"
+    fileSystem.createDirectories(linked)
+    fileSystem.write(linked / ".git") { writeUtf8("gitdir: ../separate.git\n") }
+    val linkedLocation = RepositoryLocator.locate(
+        OkioRepositoryPath(fileSystem, linked.toString(), windows)
+    )
+    assertEquals(separate.toString(), linkedLocation.gitDir.value)
+    assertEquals(linked.toString(), linkedLocation.workTree?.value)
+
+    val bare = RepositoryLocator.locate(
+        OkioRepositoryPath(fileSystem, separate.toString(), windows)
+    )
+    assertEquals(separate.toString(), bare.gitDir.value)
+    assertNull(bare.workTree)
+}
+
+internal fun okioTestTempDirectory(fileSystem: FileSystem, prefix: String): Path {
+    val base = FileSystem.SYSTEM_TEMPORARY_DIRECTORY
+    repeat(32) {
+        val candidate = base / "$prefix${Random.nextLong().toULong().toString(16)}"
+        if (fileSystem.metadataOrNull(candidate) == null) {
+            fileSystem.createDirectory(candidate, mustCreate = true)
+            return candidate
+        }
+    }
+    throw IllegalStateException("could not allocate a temporary test directory")
+}

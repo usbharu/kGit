@@ -30,9 +30,11 @@ import java.nio.file.NoSuchFileException as JavaNoSuchFileException
  * destination directory followed by an atomic rename where the filesystem
  * supports it.
  */
-class NioFileStore(val root: Path) : FileStore {
+class NioFileStore(val root: Path) : RootedFileStore {
     private val absoluteRoot: Path = root.toAbsolutePath().normalize()
     private val realRoot: Path
+
+    override val rootPath: String get() = root.toString()
 
     init {
         if (!Files.exists(absoluteRoot)) {

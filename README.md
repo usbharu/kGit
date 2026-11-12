@@ -1,8 +1,9 @@
 # kGit
 
 kGit は Pure Kotlin / Kotlin Multiplatform で書かれた Git 互換実装です。JVM / JS /
-Wasm / Native で共通のコアを持ち、Git のオブジェクト・ref・index・pack 形式を
-直接読み書きします。jGit と同じ層構造 (Repository / ObjectDatabase / RefDatabase /
+Wasm / Native で共通のコアと CLI コマンドロジックを持ち、Git のオブジェクト・ref・
+index・pack 形式を直接読み書きします。CLI は JVM、Node.js (JS と wasmJs)、macOS /
+Linux / MinGW の Native 実行ファイルとして動作します。jGit と同じ層構造 (Repository / ObjectDatabase / RefDatabase /
 DirCache / RevWalk / Diff / Pack) を参考にしていますが、実装は Git の形式仕様と
 実際の挙動をもとにした独自実装です。jGit / Eclipse のソースコードはコピーして
 いません。
@@ -94,8 +95,8 @@ CLI の実行ファイル名は `kgit-cli` です。以下のコマンドはす�
 ## クイックスタート
 
 ```sh
-./gradlew :kgit-cli:installDist
-export PATH="$PWD/kgit-cli/build/install/kgit-cli/bin:$PATH"
+./gradlew :kgit-cli-launcher:installDist
+export PATH="$PWD/kgit-cli-launcher/build/install/kgit-cli/bin:$PATH"
 
 mkdir demo && cd demo
 kgit-cli init
@@ -127,8 +128,13 @@ kgit-cli clone demo demo-clone
 ## ライブラリとして使う
 
 コア API は `kgit-core` の commonMain にあり、JVM / JS / Wasm / Native で共通です。
-JVM のファイルシステムを使う `JvmRepository` と CLI だけが JVM 固有です。テストや
-他プラットフォームでは `MemoryFileStore` を `Repository` に渡せます。
+CLI のコマンド実装も `kgit-cli` の commonMain にあり、環境変数・標準入出力・
+ファイルシステム・時刻・リポジトリの開閉だけを `CliHost` 境界に分離しています。
+ホスト実装は JVM (`JvmCliHost`)、Node.js の JS (`JsCliHost`) と wasmJs
+(`WasmCliHost`)、Native (`NativeCliHost`) の 4 つです。wasmJs は Node の `fs` を
+`process.getBuiltinModule` 経由で同期的に呼び出す専用バックエンド
+(`WasmNodeFileStore`) を持ち、ブラウザや WASI では動作しません。テストや任意の
+プラットフォームでは `MemoryFileStore` を `Repository` に渡せます。
 
 ```kotlin
 import org.kgit.core.ObjectType
@@ -166,17 +172,59 @@ fun main() {
 
 ## プラットフォーム
 
-| ターゲット | コア | CLI | 永続化 | テスト数 (2026-11-12 時点) |
-| --- | --- | --- | --- | ---: |
-| JVM | 対応 | 対応 | `NioFileStore` (`java.nio.file`) | core 633 + CLI 141 |
-| JS (Node.js) | 対応 | なし | `MemoryFileStore` / アプリ側の `FileStore` | 555 |
-| WasmJs (Node.js) | 対応 | なし | `MemoryFileStore` / アプリ側の `FileStore` | 555 |
-| macOS Arm64 | 対応 | なし | `MemoryFileStore` / アプリ側の `FileStore` | 555 |
-| Linux x64 | コンパイル対象 | なし | `MemoryFileStore` / アプリ側の `FileStore` | この環境では未実行 |
-| MinGW x64 | コンパイル対象 | なし | `MemoryFileStore` / アプリ側の `FileStore` | この環境では未実行 |
+| ターゲット | コア | CLI | 永続化 | この環境でのテスト |
+| --- | --- | --- | --- | --- |
+| JVM | 対応 | 対応 (`JvmCliHost`) | `NioFileStore` (`java.nio.file`) | `jvmTest` 実行済み |
+| JS (Node.js) | 対応 | 対応 (`JsCliHost`) | `OkioFileStore` + `NodeJsFileSystem` | `jsTest` / JS 実行ファイル実行済み |
+| WasmJs (Node.js) | 対応 | 対応 (`WasmCliHost`) | `WasmNodeFileStore` (Node `fs` interop) | `wasmJsTest` / Wasm 実行ファイル実行済み |
+| macOS Arm64 | 対応 | 対応 (`NativeCliHost`) | `OkioFileStore` + `FileSystem.SYSTEM` | `macosArm64Test` / 実行ファイル実行済み |
+| Linux x64 | 対応 | 対応 (`NativeCliHost`) | `OkioFileStore` + `FileSystem.SYSTEM` | クロスコンパイルのみ (実行は Linux 上で) |
+| MinGW x64 | 対応 | 対応 (`NativeCliHost`) | `OkioFileStore` + `FileSystem.SYSTEM` | クロスコンパイルのみ。実行ビットと symlink は Windows の制限に従う |
 
-テスト数は実行環境や追加テストで変わります。CLI は JVM 向けで、Gradle の
-`installDist` が生成する起動スクリプトはホスト OS 用です。
+CLI のコマンドロジックは `kgit-cli` の commonMain にあり、JVM の `kgit-cli-launcher` は
+`installDist` 用の起動スクリプトだけを持つ小さなランチャーです。JS / Wasm / Native の
+実行ファイルは `kgit-cli` から直接生成します。Wasm 実行ファイルは Node.js 専用で、
+`process.getBuiltinModule('fs')` / `('path')` を使うため Node 24 以降を推奨します。
+ブラウザ、WASI、Deno / Bun は対象外です。
+
+### 実行ファイルの場所
+
+```sh
+# JVM (インストール済みランチャー)
+./gradlew :kgit-cli-launcher:installDist
+kgit-cli-launcher/build/install/kgit-cli/bin/kgit-cli
+
+# macOS Arm64 / Linux x64 / MinGW x64
+./gradlew :kgit-cli:linkDebugExecutableMacosArm64
+kgit-cli/build/bin/macosArm64/debugExecutable/kgit-cli.kexe
+
+./gradlew :kgit-cli:linkDebugExecutableLinuxX64
+kgit-cli/build/bin/linuxX64/debugExecutable/kgit-cli.kexe
+
+./gradlew :kgit-cli:linkDebugExecutableMingwX64
+kgit-cli/build/bin/mingwX64/debugExecutable/kgit-cli.exe
+
+# JS (Node.js)
+./gradlew :kgit-cli:jsDevelopmentExecutableCompileSync
+node kgit-cli/build/compileSync/js/main/developmentExecutable/kotlin/kgit-kgit-cli.js --help
+
+# Wasm (Node.js)
+./gradlew :kgit-cli:wasmJsDevelopmentExecutableCompileSync
+node kgit-cli/build/compileSync/wasmJs/main/developmentExecutable/kotlin/kgit-kgit-cli.mjs --help
+
+# Gradle の実行タスク (既定で --version を実行)
+./gradlew :kgit-cli:wasmJsNodeDevelopmentRun
+```
+
+Wasm 実行ファイルは `.mjs` と `.wasm`、import object などの補助ファイルで構成されます。
+同じ `kotlin/` ディレクトリを保ったまま Node で起動してください。`process.exit` の前に
+`fs.writeSync(1/2, Buffer)` で出力を書き切るため、パイプやリダイレクトでもバイナリ
+出力が欠けません。`wasmJsNodeDevelopmentRun` は CLI 引数を渡せないため、任意の
+コマンドは生成された `.mjs` を直接 `node` で起動します。
+
+Native 実行ファイルは自己完結した `.kexe` / `.exe` です。JS 実行ファイルは同じ
+`kotlin/` ディレクトリ内の依存 `.js` を `require` するため、ディレクトリごと配布して
+ください。
 
 ## ビルドとテスト
 
@@ -185,12 +233,20 @@ fun main() {
 ./gradlew build
 
 # CLI の実行ファイルを生成
-./gradlew :kgit-cli:installDist
+./gradlew :kgit-cli-launcher:installDist
 
 # JVM のコアテストと CLI テスト
-./gradlew :kgit-core:jvmTest :kgit-cli:test
+./gradlew :kgit-core:jvmTest :kgit-cli:jvmTest
 
-# ホストで実行できる全ターゲット (JVM / JS / Wasm / macOS など)
+# JS (Node.js)、macOS Native、Wasm/Node のホストテスト
+./gradlew :kgit-cli:jsTest :kgit-cli:macosArm64Test :kgit-cli:wasmJsTest
+
+# 全ターゲットのコンパイル (Wasm / Linux / MinGW を含む)
+./gradlew :kgit-cli:compileKotlinJs :kgit-cli:compileKotlinWasmJs \
+    :kgit-cli:compileKotlinMacosArm64 :kgit-cli:compileKotlinLinuxX64 \
+    :kgit-cli:compileKotlinMingwX64
+
+# コアの共通テスト
 ./gradlew :kgit-core:allTests
 ```
 
@@ -199,6 +255,8 @@ fun main() {
 git 2.56.0 を基準に、次のような検証を行っています。
 
 - kGit が初期化・作成したリポジトリを `git fsck --strict` が受理する
+- JS / Wasm / Native の実行ファイルが作ったリポジトリも `git fsck --strict` と
+  `git status --porcelain` を通過する
 - kGit が書いた pack を `git verify-pack` と `git fsck` が受理する
 - `git status --porcelain` が空になる (add / commit / checkout / merge 後)
 - `git log --oneline` と `kgit-cli log --oneline` が一致する
@@ -208,12 +266,21 @@ git 2.56.0 を基準に、次のような検証を行っています。
 
 `scripts/interop-smoke.sh` は、ビルド済み CLI と git を使って
 init → add → commit → log → diff → gc → clone を一通り検証します。
+`scripts/interop-smoke-multiplatform.sh` は JVM / macOS Native / JS / Wasm の
+4 バックエンドで同じ init → add → commit → status → git fsck を実行します。
 
 ```sh
-./gradlew :kgit-cli:installDist
+./gradlew :kgit-cli-launcher:installDist
 ./scripts/interop-smoke.sh
 # CLI の場所を変える場合
 KGIT=/path/to/kgit-cli ./scripts/interop-smoke.sh
+
+# 全 CLI バックエンド (JVM / macOS Native / JS / Wasm)
+./gradlew :kgit-cli-launcher:installDist \
+    :kgit-cli:linkDebugExecutableMacosArm64 \
+    :kgit-cli:jsDevelopmentExecutableCompileSync \
+    :kgit-cli:wasmJsDevelopmentExecutableCompileSync
+./scripts/interop-smoke-multiplatform.sh
 ```
 
 ## 性能の目安
@@ -243,6 +310,20 @@ KGIT=/path/to/kgit-cli ./scripts/interop-smoke.sh
 - pack ライタは delta を作らず、pack 全体をメモリ上で組み立てる。サイズ上限は
   `kgit.*` 設定または `RepositoryLimits` で変更できる
 - コミットメッセージの対話的エディタは起動しない (`-m` / `-F` が必要)
+- Wasm/Node の CLI ホストは Node.js 専用。Node の `fs` を直接呼ぶため、ブラウザや
+  WASI では動作しない。実行ビットは Node の `chmod`、symlink は Node の `symlink`
+  に依存し、Windows では実行ビットが常に false、symlink は権限・設定に依存する
+- Wasm/Node の `WasmNodeFileStore` は絶対パス・`..`・NUL を拒否し、読み書き時に
+  `realpath` でストアルート外へ出る symlink を拒否する。ただし JVM / Okio と同様に
+  検査と操作の間の TOCTOU の窓は残る
+- Wasm/Node は `core.excludesFile` の絶対パスを読まない (`externalFileReader = null`)。
+  `~` 展開は `HOME` / `USERPROFILE` を使って行う
+- Windows (MinGW) では POSIX の実行ビットを設定できず、`isExecutable` は常に false。
+  symlink の作成は Windows の権限・設定に依存する
+- JS / Native の `OkioFileStore` は Okio が公開しないメタデータ (作成時刻など) を
+  0 として扱う。ファイルサイズと最終更新時刻は取得できる範囲で返す
+- JS / Native の symlink 検査も「検査してから操作する」方式のため、TOCTOU の窓は
+  JVM と同様に残る
 
 ## 実装とライセンス
 

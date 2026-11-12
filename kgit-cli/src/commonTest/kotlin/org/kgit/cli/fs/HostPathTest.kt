@@ -1,0 +1,59 @@
+package org.kgit.cli.fs
+
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
+
+/** String path rules shared by the JS and Native hosts. */
+class HostPathTest {
+    @Test
+    fun normalizesPosixAndWindowsPaths() {
+        assertEquals("/a/c", HostPath.normalize("/a/./b/../c", windows = false))
+        assertEquals("/", HostPath.normalize("/..", windows = false))
+        assertEquals("C:/repo", HostPath.normalize("C:\\work\\..\\repo", windows = true))
+        assertEquals("C:/", HostPath.normalize("C:\\", windows = true))
+        assertEquals("//server/share", HostPath.normalize("//server/share", windows = true))
+    }
+
+    @Test
+    fun resolvesRelativeAndDrivePaths() {
+        assertEquals("/work/repo/a", HostPath.resolve("/work/repo", "a", false))
+        assertEquals("/work/repo", HostPath.resolve("/work/repo", ".", false))
+        assertEquals("C:/repo/sub", HostPath.resolve("C:/repo", "sub", true))
+        assertEquals("C:/other", HostPath.resolve("C:/repo", "C:/other", true))
+        assertEquals("C:/", HostPath.resolve("C:/repo", "C:\\", true))
+    }
+
+    @Test
+    fun parentAndFileNameHandleRoots() {
+        assertEquals("/work", HostPath.parent("/work/repo", false))
+        assertEquals("/", HostPath.parent("/work", false))
+        assertEquals(null, HostPath.parent("/", false))
+        assertEquals("C:/", HostPath.parent("C:/repo", true))
+        assertEquals(null, HostPath.parent("C:/", true))
+        assertEquals("repo", HostPath.fileName("/work/repo", false))
+        assertEquals(null, HostPath.fileName("/", false))
+    }
+
+    @Test
+    fun detectsAbsolutePathsAndDriveLetters() {
+        assertTrue(HostPath.isAbsolute("/tmp", false))
+        assertTrue(HostPath.isAbsolute("C:/tmp", true))
+        assertTrue(HostPath.isAbsolute("C:\\tmp", true))
+        assertFalse(HostPath.isAbsolute("tmp", true))
+        assertFalse(HostPath.isAbsolute("C:tmp", true))
+        assertTrue(HostPath.hasDrivePrefix("C:/tmp"))
+    }
+
+    @Test
+    fun prefixAndRelativePathsAreComponentAware() {
+        assertTrue(HostPath.pathStartsWith("/a/b/c", "/a/b", false))
+        assertTrue(HostPath.pathStartsWith("/a/b", "/a/b", false))
+        assertFalse(HostPath.pathStartsWith("/a/bc", "/a/b", false))
+        assertTrue(HostPath.pathStartsWith("C:/A/B", "c:/a", true))
+        assertEquals("c", HostPath.relativePath("/a/b", "/a/b/c", false))
+        assertEquals("../d", HostPath.relativePath("/a/b/c", "/a/b/d", false))
+        assertEquals("", HostPath.relativePath("/a/b", "/a/b", false))
+    }
+}

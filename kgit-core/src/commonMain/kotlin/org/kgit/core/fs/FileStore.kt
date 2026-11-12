@@ -180,8 +180,12 @@ interface FileStore {
 
 /**
  * Path validation and canonicalization shared by [FileStore] implementations.
+ *
+ * This is public so out-of-module [FileStore] backends, such as the CLI's
+ * Okio-backed implementation, apply exactly the same traversal rules as
+ * `NioFileStore` and `MemoryFileStore`.
  */
-internal object FileStorePaths {
+object FileStorePaths {
     /**
      * Converts a caller-supplied path into the canonical relative form used by
      * [FileStore]. Backslashes are treated as separators so the same logical
