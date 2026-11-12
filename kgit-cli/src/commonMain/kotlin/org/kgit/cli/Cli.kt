@@ -4105,7 +4105,9 @@ object Cli {
         if (directoryOnly || navigationOnly) {
             val raw = components.joinToString("/")
             if (raw.isEmpty()) return "."
-            return if (directoryOnly) "$raw/" else raw
+            // `.` and `..` name a directory, so they behave like a trailing
+            // slash: only paths below that literal directory are selected.
+            return "$raw/"
         }
         val resolved = components.withIndex().joinToString("/") { (index, component) ->
             if (index < literalPrefixLength) {

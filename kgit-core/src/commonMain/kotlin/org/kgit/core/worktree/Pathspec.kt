@@ -46,6 +46,9 @@ class Pathspec private constructor(
     private val rawBody: String =
         if (directoryOnly && pattern.endsWith("/")) pattern.dropLast(1) else pattern
 
+    /** The pattern without a trailing directory-only `/`, before unescaping. */
+    val rawPattern: String get() = rawBody
+
     /** True when this pathspec contains an unescaped wildcard. */
     val hasWildcard: Boolean get() = wildcard != null
 

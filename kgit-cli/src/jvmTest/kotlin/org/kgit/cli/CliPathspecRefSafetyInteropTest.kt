@@ -377,6 +377,66 @@ class CliPathspecRefSafetyInteropTest {
         }
     }
 
+
+    @Test
+    fun trailingSlashAndConsecutiveBackslashesMatchGit() {
+        requireGit()
+        assumePosix()
+        withTempDir { root ->
+            val gitRepo = root.resolve("git-repo")
+            val kgitRepo = root.resolve("kgit-repo")
+            for (repo in listOf(gitRepo, kgitRepo)) {
+                initGitRepository(repo)
+                Files.createDirectories(repo.resolve("d*"))
+                Files.createDirectories(repo.resolve("d\\*"))
+                Files.writeString(repo.resolve("d*/file"), "star\n")
+                Files.writeString(repo.resolve("d\\*/file"), "backslash star\n")
+                Files.writeString(repo.resolve("a\\\\b"), "two\n")
+                Files.writeString(repo.resolve("a\\b"), "one\n")
+                Files.writeString(repo.resolve("ab"), "plain\n")
+            }
+
+            val expectedAdd = runGit(gitRepo, "add", "--", "d\\*/")
+            val actualAdd = runKg(kgitRepo, "add", "--", "d\\*/")
+            assertEquals(expectedAdd.exitCode, actualAdd.exitCode, actualAdd.stderr)
+            assertEquals(git(gitRepo, "ls-files"), git(kgitRepo, "ls-files"))
+
+            val expectedRm = runGit(gitRepo, "rm", "--", "a\\\\b")
+            val actualRm = runKg(kgitRepo, "rm", "--", "a\\\\b")
+            assertEquals(expectedRm.exitCode, actualRm.exitCode, actualRm.stderr)
+            assertEquals(expectedRm.stdoutText(), actualRm.stdoutText())
+            assertEquals(git(gitRepo, "ls-files"), git(kgitRepo, "ls-files"))
+            assertEquals(
+                git(gitRepo, "status", "--porcelain"),
+                git(kgitRepo, "status", "--porcelain")
+            )
+        }
+    }
+
+    @Test
+    fun dotFromAMetacharacterDirectoryIsALiteralDirectoryPrefix() {
+        requireGit()
+        assumePosix()
+        withTempDir { root ->
+            val gitRepo = root.resolve("git-repo")
+            val kgitRepo = root.resolve("kgit-repo")
+            for (repo in listOf(gitRepo, kgitRepo)) {
+                initGitRepository(repo)
+                Files.createDirectories(repo.resolve("star*"))
+                Files.createDirectories(repo.resolve("star1"))
+                Files.writeString(repo.resolve("star*/file"), "star\n")
+                Files.writeString(repo.resolve("star1/file"), "sibling\n")
+                git(repo, "add", ".")
+                git(repo, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "base")
+            }
+            val expected = runGit(gitRepo.resolve("star*"), "ls-files", "--", ".")
+            val actual = runKg(kgitRepo.resolve("star*"), "ls-files", "--", ".")
+            assertEquals(expected.exitCode, actual.exitCode, actual.stderr)
+            assertEquals(expected.stdoutText(), actual.stdoutText())
+            assertEquals("file\n", actual.stdoutText())
+        }
+    }
+
     private fun assumePosix() {
         assumeTrue(
             !System.getProperty("os.name").lowercase().contains("win"),

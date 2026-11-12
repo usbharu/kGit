@@ -25,7 +25,11 @@ class UnrepresentablePathException(message: String) : RuntimeException(message)
  * itself, so such paths are refused before any file is written or deleted.
  */
 object WorktreePathValidator {
-    fun validate(paths: Iterable<ByteArray>, context: String) {
+    fun validate(
+        paths: Iterable<ByteArray>,
+        context: String,
+        windows: Boolean = false
+    ) {
         val seen = HashMap<String, ByteArray>()
         for (pathBytes in paths) {
             if (pathBytes.isEmpty()) {
@@ -47,7 +51,7 @@ object WorktreePathValidator {
                         "string-based worktree API"
                 )
             }
-            validateGitPath(decoded, context)
+            validateGitPath(decoded, context, windows)
             val previous: ByteArray? = seen[decoded]
             if (previous == null) {
                 seen[decoded] = pathBytes.copyOf()
@@ -65,7 +69,11 @@ object WorktreePathValidator {
      * as a last line of defence for callers that build mutation roots straight
      * from tree paths (merge conflict publication and merge abort).
      */
-    internal fun validateText(paths: Iterable<String>, context: String) {
+    internal fun validateText(
+        paths: Iterable<String>,
+        context: String,
+        windows: Boolean = false
+    ) {
         for (path in paths) {
             if (path.isEmpty()) {
                 throw UnrepresentablePathException("$context contains an empty path")
@@ -73,7 +81,7 @@ object WorktreePathValidator {
             if ('\u0000' in path) {
                 throw UnrepresentablePathException("$context contains a path with a NUL byte")
             }
-            validateGitPath(path, context)
+            validateGitPath(path, context, windows)
         }
     }
 
@@ -82,13 +90,14 @@ object WorktreePathValidator {
      * rooted at the repository directory. Both `/` and `\` are treated as
      * separators because [FileStorePaths] normalizes backslashes to `/`.
      */
-    private fun validateGitPath(path: String, context: String) {
+    private fun validateGitPath(path: String, context: String, windows: Boolean) {
         if (path.length >= 2 && isAsciiLetter(path[0]) && path[1] == ':') {
             throw UnrepresentablePathException(
                 "$context contains an absolute path '$path'"
             )
         }
-        for (component in path.split('/', '\\')) {
+        val components = if (windows) path.split('/', '\\') else path.split('/')
+        for (component in components) {
             when {
                 component.isEmpty() -> throw UnrepresentablePathException(
                     "$context contains a path with an empty component: '$path'"
@@ -180,9 +189,10 @@ internal sealed interface WorktreeSnapshot {
 internal object WorktreeTransactions {
     fun capture(
         workTree: FileStore,
-        roots: Collection<String>
+        roots: Collection<String>,
+        windows: Boolean = false
     ): Map<String, WorktreeSnapshot> {
-        WorktreePathValidator.validateText(roots, "worktree snapshot")
+        WorktreePathValidator.validateText(roots, "worktree snapshot", windows)
         val result = LinkedHashMap<String, WorktreeSnapshot>()
         for (root in roots) {
             capturePath(workTree, root, result)

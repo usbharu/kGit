@@ -339,7 +339,7 @@ class IndexOperations(private val repository: Repository) {
             // fails, restore what was already removed and leave the index
             // untouched, matching Git.
             val snapshots = if (cached) emptyMap() else {
-                WorktreeTransactions.capture(workTree, ordered)
+                WorktreeTransactions.capture(workTree, ordered, repository.isWindows)
             }
             val deleted = ArrayList<String>()
             try {

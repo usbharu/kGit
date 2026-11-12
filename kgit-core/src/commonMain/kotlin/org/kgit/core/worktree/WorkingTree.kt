@@ -241,10 +241,10 @@ class WorkingTree(
     }
 
     private fun literalSpellings(spec: Pathspec): List<String> =
-        if (spec.pattern == spec.literalPath) {
+        if (spec.rawPattern == spec.literalPath) {
             listOf(spec.literalPath)
         } else {
-            listOf(spec.pattern, spec.literalPath)
+            listOf(spec.rawPattern, spec.literalPath)
         }
 
     private fun matchesAny(path: String, specs: List<Pathspec>, all: Boolean): Boolean {

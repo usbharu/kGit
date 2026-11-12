@@ -151,7 +151,7 @@ class WorktreeUpdater(private val repository: Repository) {
             originalIndex = repository.indexFile.readRaw()
             indexCaptured = true
             val plan = prepareUpdate(currentIndex, targetTree, policy)
-            snapshots = WorktreeTransactions.capture(workTree, plan.mutationRoots)
+            snapshots = WorktreeTransactions.capture(workTree, plan.mutationRoots, repository.isWindows)
             mutationRoots = plan.mutationRoots
             val mutatedRoots = LinkedHashSet<String>()
             try {
@@ -550,7 +550,7 @@ class WorktreeUpdater(private val repository: Repository) {
         var restored = 0
         repository.indexFile.updateTransaction { currentIndex, publish ->
             val plan = prepareRestore(currentIndex, normalized, source)
-            val snapshots = WorktreeTransactions.capture(workTree, plan.mutationRoots)
+            val snapshots = WorktreeTransactions.capture(workTree, plan.mutationRoots, repository.isWindows)
             val mutatedRoots = LinkedHashSet<String>()
             try {
                 val newIndex = applyRestore(currentIndex, plan, mutatedRoots)

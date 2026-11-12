@@ -321,7 +321,7 @@ class MergeService(private val repository: Repository) {
                         mergeMode
                     )
                     val plan = prepareConflictPlan(outcomes, ourItems)
-                    val snapshots = WorktreeTransactions.capture(workTree, plan.mutationRoots)
+                    val snapshots = WorktreeTransactions.capture(workTree, plan.mutationRoots, repository.isWindows)
                     try {
                         val newIndex = applyConflictPlan(plan, currentIndex)
                         // Git records the conflicted working-tree result as a
@@ -550,7 +550,11 @@ class MergeService(private val repository: Repository) {
                 if (!same(items[key], origItems[key])) involved.add(key)
             }
         }
-        WorktreePathValidator.validate(involved.map { it.bytes }, "merge abort")
+        WorktreePathValidator.validate(
+            involved.map { it.bytes },
+            "merge abort",
+            repository.isWindows
+        )
 
         val ordered = involved.sortedWith(PATH_ORDER)
         val writes = LinkedHashMap<PathKey, TreeItem>()
@@ -604,7 +608,7 @@ class MergeService(private val repository: Repository) {
             stateTransaction.clearMergeFiles()
             val newIndex = IndexBuilder.fromTree(objects, origCommit.tree)
             repository.indexFile.updateTransaction { _, publish ->
-                val snapshots = WorktreeTransactions.capture(workTree, mutationRoots)
+                val snapshots = WorktreeTransactions.capture(workTree, mutationRoots, repository.isWindows)
                 try {
                     // Delete deepest paths first, then restore every involved path
                     // from ORIG_HEAD. Unrelated worktree files are never touched.
@@ -1670,7 +1674,11 @@ class MergeService(private val repository: Repository) {
                 is Outcome.Conflict -> affected.add(key)
             }
         }
-        WorktreePathValidator.validate(affected.map { it.bytes }, "merge result")
+        WorktreePathValidator.validate(
+            affected.map { it.bytes },
+            "merge result",
+            repository.isWindows
+        )
 
         val deletions = outcomes.entries
             .filter { (key, outcome) -> key in affected && outcome is Outcome.Delete }
@@ -1803,7 +1811,11 @@ class MergeService(private val repository: Repository) {
 
     private fun flatten(tree: ObjectId): Map<PathKey, TreeItem> {
         val items = TreeFlattener(objects).flatten(tree)
-        WorktreePathValidator.validate(items.map { it.pathBytes }, "merge input tree")
+        WorktreePathValidator.validate(
+            items.map { it.pathBytes },
+            "merge input tree",
+            repository.isWindows
+        )
         val result = LinkedHashMap<PathKey, TreeItem>()
         for (item in items) {
             result[PathKey(item.pathBytes)] = item
