@@ -95,6 +95,53 @@ class IndexInteropTest {
         }
     }
 
+    @Test
+    fun addPreservesGitlinksAndRmRemovesTheirDirectoryLikeGit() {
+        requireGit()
+        withTempDir { directory ->
+            git(directory, "init", "-q", "-b", "main")
+            git(directory, "config", "user.name", "Alice")
+            git(directory, "config", "user.email", "alice@example.com")
+            Files.writeString(directory.resolve("a.txt"), "a\n")
+            git(directory, "add", "a.txt")
+            git(directory, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "base")
+            val gitlinkId = git(directory, "rev-parse", "HEAD").trim()
+            Files.createDirectories(directory.resolve("sub"))
+            Files.writeString(directory.resolve("sub/inner.txt"), "inner\n")
+            git(
+                directory,
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                "160000,$gitlinkId,sub"
+            )
+            git(directory, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "gitlink")
+
+            val repository = JvmRepository.open(directory)
+            IndexOperations(repository).add(emptyList(), updateOnly = true)
+            IndexOperations(repository).add(listOf("."), all = true)
+            assertEquals(
+                listOf(
+                    "100644 78981922613b2afb6025042ff6bd878ac1994e85 0\ta.txt",
+                    "160000 $gitlinkId 0\tsub"
+                ),
+                git(directory, "ls-files", "-s").lineSequence()
+                    .filter { it.isNotEmpty() }
+                    .toList()
+            )
+            assertFalse(git(directory, "ls-files").contains("sub/inner.txt"))
+
+            assertEquals(1, IndexOperations(repository).remove(listOf("sub")))
+            assertFalse(Files.exists(directory.resolve("sub")))
+            assertEquals(
+                listOf("D  sub"),
+                git(directory, "status", "--porcelain").lineSequence()
+                    .filter { it.isNotEmpty() }
+                    .toList()
+            )
+        }
+    }
+
     private fun requireGit() {
         val available = try {
             val process = ProcessBuilder("git", "--version").redirectErrorStream(true).start()

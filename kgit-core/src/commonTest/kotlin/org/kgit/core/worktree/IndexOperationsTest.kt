@@ -532,6 +532,165 @@ class IndexOperationsTest {
         assertTrue(f.index.getEntry("a.txt") != null)
     }
 
+    @Test
+    fun addAndCommitAllPreserveGitlinkEntriesInsteadOfDeletingOrRecursing() {
+        val f = Fixture()
+        f.workTree.write("a.txt", "a\n".encodeToByteArray())
+        f.operations.add(listOf("a.txt"))
+        f.commitAll()
+        val gitlinkId = f.repository.objectDatabase.insert(
+            ObjectType.BLOB,
+            "submodule commit placeholder\n".encodeToByteArray()
+        )
+        f.repository.indexFile.update { index ->
+            DirCache(
+                index.entries + DirCacheEntry(
+                    path = "sub",
+                    objectId = gitlinkId,
+                    mode = FileMode.GITLINK
+                ),
+                index.version
+            )
+        }
+        f.commitAll(message = "add submodule\n")
+        f.workTree.write("sub/inner.txt", "inner\n".encodeToByteArray())
+
+        assertEquals(0, f.operations.add(emptyList(), updateOnly = true))
+        assertEquals(FileMode.GITLINK, f.index.getEntry("sub")!!.mode)
+        assertEquals(gitlinkId, f.index.getEntry("sub")!!.objectId)
+        assertNull(f.index.getEntry("sub/inner.txt"))
+
+        assertEquals(0, f.operations.add(listOf("."), all = true))
+        assertEquals(FileMode.GITLINK, f.index.getEntry("sub")!!.mode)
+        assertEquals(gitlinkId, f.index.getEntry("sub")!!.objectId)
+        assertNull(f.index.getEntry("sub/inner.txt"))
+
+        assertEquals(0, f.operations.add(listOf("sub")))
+        assertEquals(gitlinkId, f.index.getEntry("sub")!!.objectId)
+    }
+
+    @Test
+    fun addStagesAnUntrackedEmbeddedRepositoryAsAGitlink() {
+        val f = Fixture()
+        val nestedHead = f.repository.objectDatabase.insert(
+            ObjectType.BLOB,
+            "nested head placeholder\n".encodeToByteArray()
+        )
+        f.workTree.write("embedded/.git/HEAD", "ref: refs/heads/main\n".encodeToByteArray())
+        f.workTree.write(
+            "embedded/.git/refs/heads/main",
+            "${nestedHead.name()}\n".encodeToByteArray()
+        )
+        f.workTree.write("embedded/inner.txt", "inner\n".encodeToByteArray())
+        f.workTree.write("top.txt", "top\n".encodeToByteArray())
+
+        assertEquals(0, f.operations.add(emptyList(), updateOnly = true))
+        assertTrue(f.index.entries.isEmpty())
+
+        assertEquals(2, f.operations.add(listOf("."), all = true))
+
+        val entry = f.index.getEntry("embedded")!!
+        assertEquals(FileMode.GITLINK, entry.mode)
+        assertEquals(nestedHead, entry.objectId)
+        assertEquals("top.txt", f.index.entries.single { it.path != "embedded" }.path)
+        assertNull(f.index.getEntry("embedded/inner.txt"))
+        assertNull(f.index.getEntry("embedded/.git/HEAD"))
+    }
+
+    @Test
+    fun addRefusesAnEmbeddedRepositoryWithoutACommitAndLeavesTheIndexAlone() {
+        val f = Fixture()
+        f.workTree.write("a.txt", "a\n".encodeToByteArray())
+        f.operations.add(listOf("a.txt"))
+        val before = f.index
+        f.workTree.write("unborn/.git/HEAD", "ref: refs/heads/main\n".encodeToByteArray())
+        f.workTree.write("unborn/inner.txt", "inner\n".encodeToByteArray())
+
+        val failure = assertFailsWith<IllegalArgumentException> {
+            f.operations.add(listOf("."), all = true)
+        }
+        assertTrue(failure.message!!.contains("does not have a commit checked out"), failure.message)
+        assertEquals(before, f.index)
+        assertFalse(f.gitDir.exists("index.lock"))
+    }
+
+    @Test
+    fun rmRemovesAGitlinkDirectoryAndItsIndexEntry() {
+        val f = Fixture()
+        f.workTree.write("a.txt", "a\n".encodeToByteArray())
+        f.operations.add(listOf("a.txt"))
+        val gitlinkId = f.repository.objectDatabase.insert(
+            ObjectType.BLOB,
+            "submodule commit placeholder\n".encodeToByteArray()
+        )
+        f.repository.indexFile.update { index ->
+            DirCache(
+                index.entries + DirCacheEntry(
+                    path = "sub",
+                    objectId = gitlinkId,
+                    mode = FileMode.GITLINK
+                ),
+                index.version
+            )
+        }
+        f.commitAll(message = "add submodule\n")
+        f.workTree.write("sub/inner.txt", "inner\n".encodeToByteArray())
+
+        assertEquals(1, f.operations.remove(listOf("sub")))
+
+        assertNull(f.index.getEntry("sub"))
+        assertFalse(f.workTree.exists("sub"))
+        assertTrue(f.workTree.exists("a.txt"))
+    }
+
+    @Test
+    fun rmRestoresAlreadyDeletedFilesWhenALaterDeletionFails() {
+        val f = Fixture()
+        f.workTree.write("a.txt", "a\n".encodeToByteArray())
+        f.workTree.write("b.txt", "b\n".encodeToByteArray())
+        f.operations.add(listOf("."))
+        f.commitAll()
+        val before = f.index
+        var failed = false
+        val faultyWorkTree = object : org.kgit.core.fs.FileStore by f.workTree {
+            override fun delete(path: String) {
+                if (path == "b.txt" && !failed) {
+                    failed = true
+                    throw IllegalStateException("injected delete failure")
+                }
+                f.workTree.delete(path)
+            }
+        }
+        val repository = Repository.open(f.gitDir, faultyWorkTree)
+
+        assertFailsWith<IllegalStateException> {
+            IndexOperations(repository).remove(listOf("a.txt", "b.txt"))
+        }
+
+        assertEquals(before, f.index)
+        assertContentEquals("a\n".encodeToByteArray(), f.workTree.read("a.txt"))
+        assertContentEquals("b\n".encodeToByteArray(), f.workTree.read("b.txt"))
+        assertFalse(f.gitDir.exists("index.lock"))
+    }
+
+    @Test
+    fun rmIgnoresExecutableBitChangesWhenCoreFilemodeIsFalse() {
+        val f = Fixture()
+        f.workTree.write("f.txt", "f\n".encodeToByteArray())
+        f.operations.add(listOf("f.txt"))
+        f.commitAll()
+        f.workTree.setExecutable("f.txt", true)
+
+        assertFailsWith<RemoveRefusedException> {
+            IndexOperations(f.repository).remove(listOf("f.txt"))
+        }
+
+        f.repository.config.setString("core", null, "filemode", "false")
+        assertEquals(1, IndexOperations(f.repository).remove(listOf("f.txt")))
+        assertFalse(f.workTree.exists("f.txt"))
+        assertNull(f.index.getEntry("f.txt"))
+    }
+
     private fun DirCacheEntry.withSkipWorktree(): DirCacheEntry =
         withFlags(skipWorktree = true)
 

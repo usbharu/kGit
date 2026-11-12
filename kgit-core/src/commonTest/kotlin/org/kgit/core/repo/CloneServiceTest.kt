@@ -5,11 +5,15 @@ import org.kgit.core.ObjectType
 import org.kgit.core.errors.NoSuchObjectException
 import org.kgit.core.fs.FileStore
 import org.kgit.core.fs.MemoryFileStore
+import org.kgit.core.index.DirCache
+import org.kgit.core.index.DirCacheEntry
 import org.kgit.core.objects.Commit
+import org.kgit.core.objects.FileMode
 import org.kgit.core.objects.Tag
 import org.kgit.core.objects.Tree
 import org.kgit.core.objects.TreeFlattener
 import org.kgit.core.worktree.TestFile
+import org.kgit.core.worktree.TreeBuilder
 import org.kgit.core.worktree.WorktreeFixture
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
@@ -100,6 +104,54 @@ class CloneServiceTest {
         assertTrue(targetGit.read("logs/HEAD").decodeToString().contains("clone: from /source/repo"))
         assertTrue(targetGit.isFile("logs/refs/heads/main"))
         assertTrue(result.checkoutUpdated > 0)
+    }
+
+    @Test
+    fun createsEmptyDirectoriesForGitlinkEntriesWithoutInitialisingSubmodules() {
+        val source = repositoryWithHistory()
+        val gitlinkTree = TreeBuilder(source.fixture.objects).writeTree(
+            DirCache(
+                listOf(
+                    DirCacheEntry(
+                        path = "file.txt",
+                        objectId = source.fixture.objects.insert(
+                            ObjectType.BLOB,
+                            "second\n".encodeToByteArray()
+                        ),
+                        mode = FileMode.REGULAR_FILE
+                    ),
+                    DirCacheEntry(
+                        path = "sub",
+                        objectId = source.first,
+                        mode = FileMode.GITLINK
+                    )
+                )
+            )
+        )
+        val gitlinkCommit = source.fixture.commit(
+            gitlinkTree,
+            listOf(source.second),
+            message = "with submodule"
+        )
+        source.fixture.setMain(gitlinkCommit)
+
+        val targetGit = MemoryFileStore()
+        val targetWork = MemoryFileStore()
+        val result = CloneService.clone(
+            source = source.fixture.repository,
+            targetGitDir = targetGit,
+            targetWorkTree = targetWork,
+            bare = false,
+            sourceUrl = "/source/repo"
+        )
+
+        assertEquals(gitlinkCommit, result.headCommitId)
+        assertEquals("second\n", targetWork.read("file.txt").decodeToString())
+        assertTrue(targetWork.isDirectory("sub"))
+        assertFalse(targetWork.exists("sub/.git"))
+        val entry = result.repository.indexFile.read().getEntry("sub")!!
+        assertEquals(FileMode.GITLINK, entry.mode)
+        assertEquals(source.first, entry.objectId)
     }
 
     @Test
