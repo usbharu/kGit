@@ -103,6 +103,7 @@ class CloneServiceTest {
         assertTrue(targetGit.isFile("logs/HEAD"))
         assertTrue(targetGit.read("logs/HEAD").decodeToString().contains("clone: from /source/repo"))
         assertTrue(targetGit.isFile("logs/refs/heads/main"))
+        assertTrue(targetGit.isFile("logs/refs/remotes/origin/HEAD"))
         assertTrue(result.checkoutUpdated > 0)
     }
 

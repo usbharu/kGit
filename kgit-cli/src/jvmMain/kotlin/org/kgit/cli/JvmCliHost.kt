@@ -11,11 +11,13 @@ import org.kgit.core.repo.Repository
 import java.io.InputStream
 import java.io.OutputStream
 import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.FileAlreadyExistsException
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
 import java.util.Comparator
 import java.util.TimeZone
+import java.util.UUID
 
 /**
  * JVM implementation of the common [CliHost] boundary.
@@ -110,12 +112,58 @@ class JvmCliHost(
         Files.createDirectories(Path.of(path))
     }
 
-    override fun createTempDirectory(parent: String, prefix: String): String =
-        Files.createTempDirectory(Path.of(parent), prefix).toString()
+    override fun createTempDirectory(parent: String, prefix: String): String {
+        // Files.createTempDirectory always requests 0700. A clone staging
+        // directory is renamed into place unchanged, so use an ordinary
+        // directory creation instead: the operating system applies the user's
+        // umask, exactly like `git clone` and `mkdir`.
+        val parentPath = Path.of(parent)
+        repeat(1000) {
+            val candidate = parentPath.resolve(prefix + UUID.randomUUID())
+            try {
+                Files.createDirectory(candidate)
+                return candidate.toString()
+            } catch (_: FileAlreadyExistsException) {
+                // Extremely unlikely; try another name.
+            }
+        }
+        throw java.io.IOException("unable to create a unique temporary directory in $parent")
+    }
 
     override fun atomicMove(source: String, target: String, replaceExisting: Boolean) {
         val from = Path.of(source)
-        val to = Path.of(target)
+        var to = Path.of(target)
+
+        // `git clone <src> <existing symlink to a directory>` writes through the
+        // link and leaves the link itself in place. Moving onto the link would
+        // replace the link instead, so resolve it to the directory it names.
+        if (Files.isSymbolicLink(to) && Files.exists(to)) {
+            to = to.toRealPath()
+        }
+
+        // A pre-existing empty destination keeps its own permissions. The
+        // staging directory replaces its inode, so carry the mode across.
+        val existingPermissions = if (replaceExisting && Files.exists(to)) {
+            try {
+                Files.getPosixFilePermissions(to)
+            } catch (_: UnsupportedOperationException) {
+                null
+            } catch (_: java.io.IOException) {
+                null
+            }
+        } else {
+            null
+        }
+        if (existingPermissions != null) {
+            try {
+                Files.setPosixFilePermissions(from, existingPermissions)
+            } catch (_: UnsupportedOperationException) {
+                // Non-POSIX filesystem: there is no mode to preserve.
+            } catch (_: java.io.IOException) {
+                // Best effort; the clone itself must still be published.
+            }
+        }
+
         val atomicOptions = if (replaceExisting) {
             arrayOf(StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
         } else {

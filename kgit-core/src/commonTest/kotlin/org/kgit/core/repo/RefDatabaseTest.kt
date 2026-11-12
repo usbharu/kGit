@@ -289,6 +289,42 @@ class RefDatabaseTest {
     }
 
     @Test
+    fun deleteRemovesTheReflogAndStaleLogsForMissingRefs() {
+        val store = MemoryFileStore()
+        store.write("refs/heads/main", "${id(1).name()}\n".encodeToByteArray())
+        store.write(
+            "logs/refs/heads/main",
+            "${"0".repeat(40)} ${id(1).name()} A <a@example.com> 1700000000 +0000\tcreate\n"
+                .encodeToByteArray()
+        )
+        val database = RefDatabase(store)
+
+        database.delete("refs/heads/main", expectedOld = id(1))
+        assertFalse(store.exists("logs/refs/heads/main"))
+
+        store.write(
+            "logs/refs/heads/stale",
+            "${"0".repeat(40)} ${id(1).name()} A <a@example.com> 1700000000 +0000\tstale\n"
+                .encodeToByteArray()
+        )
+        database.delete("refs/heads/stale")
+        assertFalse(store.exists("logs/refs/heads/stale"))
+
+        // A failed expected-old check must leave both the ref and its log.
+        store.write("refs/heads/kept", "${id(2).name()}\n".encodeToByteArray())
+        store.write(
+            "logs/refs/heads/kept",
+            "${"0".repeat(40)} ${id(2).name()} A <a@example.com> 1700000000 +0000\tkeep\n"
+                .encodeToByteArray()
+        )
+        assertFailsWith<RefUpdateException> {
+            database.delete("refs/heads/kept", expectedOld = id(1))
+        }
+        assertTrue(store.exists("refs/heads/kept"))
+        assertTrue(store.exists("logs/refs/heads/kept"))
+    }
+
+    @Test
     fun deleteRemovesLooseOverrideAndPackedEntryTogether() {
         val store = MemoryFileStore()
         store.write(
