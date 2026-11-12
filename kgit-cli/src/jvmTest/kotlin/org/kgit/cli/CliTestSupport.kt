@@ -15,6 +15,16 @@ internal data class CliResult(
     fun stdoutText(): String = stdout.decodeToString()
 }
 
+/**
+ * An empty HOME used by in-process CLI tests. Without it, a developer's real
+ * global Git config would supply identities and ignore patterns that the tests
+ * do not expect. Tests that exercise home-relative settings pass their own
+ * HOME in [runKg]'s `env`, which overrides these defaults.
+ */
+private val isolatedHome: Path = Files.createTempDirectory("kgit-cli-home-").also {
+    it.toFile().deleteOnExit()
+}
+
 internal fun runKg(
     cwd: Path,
     vararg args: String,
@@ -23,13 +33,18 @@ internal fun runKg(
 ): CliResult {
     val stdout = ByteArrayOutputStream()
     val stderr = ByteArrayOutputStream()
+    val environment = mapOf(
+        "HOME" to isolatedHome.toString(),
+        "XDG_CONFIG_HOME" to isolatedHome.resolve(".config").toString(),
+        "GIT_CONFIG_NOSYSTEM" to "1"
+    ) + env
     val exitCode = Cli.execute(
         args = args.toList(),
         cwd = cwd,
         stdout = stdout,
         stderr = stderr,
         stdin = ByteArrayInputStream(stdin),
-        env = env
+        env = environment
     )
     return CliResult(exitCode, stdout.toByteArray(), stderr.toString(Charsets.UTF_8))
 }

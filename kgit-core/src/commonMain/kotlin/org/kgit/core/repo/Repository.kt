@@ -21,7 +21,8 @@ class Repository private constructor(
     val workTree: FileStore?,
     val isBare: Boolean,
     /** Limits applied to this repository's object database and pack writer. */
-    val limits: RepositoryLimits
+    val limits: RepositoryLimits,
+    initialConfig: GitConfig
 ) {
     /** The loose and packed object database. */
     val objectDatabase: ObjectDatabase = ObjectDatabase(
@@ -84,13 +85,21 @@ class Repository private constructor(
     var homeDirectory: String? = null
 
     /**
+     * `$XDG_CONFIG_HOME` (or `~/.config` when unset) supplied by the platform
+     * factory. Used for Git's default global ignore file.
+     */
+    var xdgConfigHome: String? = null
+
+    /**
      * The repository configuration, loaded during [open] and [init].
      *
-     * Mutating the returned object does not write it back automatically; call
-     * [saveConfig] when persistence is required. Assigning a new [GitConfig]
-     * instance does persist it immediately.
+     * When [open] receives external configurations, this object reads them as
+     * lower-priority fallbacks while [render] and [save] only contain values
+     * belonging to `<gitDir>/config`. Mutating the returned object does not
+     * write it back automatically; call [saveConfig] when persistence is
+     * required. Assigning a new [GitConfig] instance does persist it immediately.
      */
-    var config: GitConfig = GitConfig.load(gitDir, CONFIG, missingOk = true)
+    var config: GitConfig = initialConfig
         set(value) {
             field = value
             value.save(gitDir, CONFIG)
@@ -186,7 +195,10 @@ class Repository private constructor(
             workTree: FileStore?,
             initialBranch: String = "main",
             reinitialize: Boolean = false,
-            limits: RepositoryLimits? = null
+            limits: RepositoryLimits? = null,
+            externalConfigs: List<GitConfig> = emptyList(),
+            ignoreCase: Boolean? = null,
+            precomposeUnicode: Boolean? = null
         ): Repository {
             val bare = workTree == null
             if (!RefDatabase(gitDir).isValidRefName("refs/heads/$initialBranch")) {
@@ -195,14 +207,14 @@ class Repository private constructor(
 
             val existed = isGitDir(gitDir)
             if (!existed || reinitialize) {
-                writeInitialConfig(gitDir, bare)
+                writeInitialConfig(gitDir, bare, ignoreCase, precomposeUnicode)
                 gitDir.write("HEAD", "ref: refs/heads/$initialBranch\n".encodeToByteArray())
             } else if (!gitDir.exists(CONFIG)) {
-                writeInitialConfig(gitDir, bare)
+                writeInitialConfig(gitDir, bare, ignoreCase, precomposeUnicode)
             }
 
             ensureLayout(gitDir)
-            return open(gitDir, workTree, limits)
+            return open(gitDir, workTree, limits, externalConfigs)
         }
 
         /**
@@ -210,6 +222,9 @@ class Repository private constructor(
          *
          * @param limits explicit limits, or `null` to read `kgit.*` overrides
          * from the repository configuration.
+         * @param externalConfigs lower-priority configurations (system, global)
+         * read by the platform factory. They are consulted for values the
+         * repository configuration does not set, matching Git's precedence.
          * @throws RepositoryNotFoundException when [gitDir] does not contain a
          * Git directory.
          * @throws IllegalStateException when the repository format version is
@@ -218,12 +233,18 @@ class Repository private constructor(
         fun open(
             gitDir: FileStore,
             workTree: FileStore? = null,
-            limits: RepositoryLimits? = null
+            limits: RepositoryLimits? = null,
+            externalConfigs: List<GitConfig> = emptyList()
         ): Repository {
             if (!isGitDir(gitDir)) {
                 throw RepositoryNotFoundException("not a git repository: missing HEAD, objects or refs")
             }
-            val config = GitConfig.load(gitDir, CONFIG, missingOk = true)
+            val localConfig = GitConfig.load(gitDir, CONFIG, missingOk = true)
+            val config = if (externalConfigs.isEmpty()) {
+                localConfig
+            } else {
+                localConfig.withFallbacks(externalConfigs)
+            }
             val version = config.getInt("core", null, "repositoryformatversion") ?: 0
             if (version != 0) {
                 throw IllegalStateException(
@@ -234,7 +255,8 @@ class Repository private constructor(
                 gitDir,
                 workTree,
                 workTree == null,
-                limits ?: RepositoryLimits.fromConfig(config)
+                limits ?: RepositoryLimits.fromConfig(config),
+                config
             )
         }
 
@@ -242,7 +264,17 @@ class Repository private constructor(
         fun isGitDir(store: FileStore): Boolean =
             store.isFile("HEAD") && store.isDirectory("objects") && store.isDirectory("refs")
 
-        private fun writeInitialConfig(gitDir: FileStore, bare: Boolean) {
+        private fun writeInitialConfig(
+            gitDir: FileStore,
+            bare: Boolean,
+            ignoreCase: Boolean?,
+            precomposeUnicode: Boolean?
+        ) {
+            val probe = if (ignoreCase == null || precomposeUnicode == null) {
+                probeCaseSettings(gitDir)
+            } else {
+                null
+            }
             val config = GitConfig()
             config.setString("core", null, "repositoryformatversion", "0")
             config.setString("core", null, "filemode", "true")
@@ -250,8 +282,90 @@ class Repository private constructor(
             if (!bare) {
                 config.setString("core", null, "logallrefupdates", "true")
             }
+            // An explicitly supplied value is always written, including false.
+            // A probed value is only written when true so filesystems that are
+            // case-sensitive (and do not normalize Unicode) keep Git's default
+            // config shape instead of gaining explicit `false` settings.
+            if (ignoreCase != null || probe?.first == true) {
+                config.setString(
+                    "core",
+                    null,
+                    "ignorecase",
+                    (ignoreCase ?: true).toString()
+                )
+            }
+            if (precomposeUnicode != null || probe?.second == true) {
+                config.setString(
+                    "core",
+                    null,
+                    "precomposeunicode",
+                    (precomposeUnicode ?: true).toString()
+                )
+            }
             config.save(gitDir, CONFIG)
         }
+
+        /**
+         * Probes the Git directory's filesystem for case-insensitivity and
+         * Unicode normalization. This mirrors what Git does during `init`, and
+         * lets the common `init` path (including clone) write the macOS/Windows
+         * settings without a platform API. Failures are treated as negative so
+         * a read-only or unusual filesystem never prevents initialization.
+         */
+        private fun probeCaseSettings(gitDir: FileStore): Pair<Boolean, Boolean> {
+            var caseFile = "kgit-init-case-probe"
+            var unicodeFile = "kgit-init-unicode-probe-e\u0301"
+            var attempt = 0
+            while (attempt < 20 && (
+                gitDir.exists(caseFile) ||
+                    gitDir.exists(caseFile.lowercase()) ||
+                    gitDir.exists(unicodeFile) ||
+                    gitDir.exists(composedProbeName(unicodeFile))
+                )
+            ) {
+                attempt++
+                caseFile = "kgit-init-case-probe-$attempt"
+                unicodeFile = "kgit-init-unicode-probe-$attempt-e\u0301"
+            }
+            if (attempt >= 20) return false to false
+
+            var caseWritten = false
+            var unicodeWritten = false
+            try {
+                gitDir.write(caseFile, ByteArray(0))
+                caseWritten = true
+                val ignoreCase = gitDir.exists(caseFile.lowercase())
+
+                var precomposeUnicode = false
+                try {
+                    gitDir.write(unicodeFile, ByteArray(0))
+                    unicodeWritten = true
+                    precomposeUnicode = gitDir.exists(composedProbeName(unicodeFile))
+                } catch (_: Exception) {
+                    // Filesystems without Unicode semantics simply report false.
+                }
+                return ignoreCase to precomposeUnicode
+            } catch (_: Exception) {
+                return false to false
+            } finally {
+                if (caseWritten) {
+                    try {
+                        gitDir.delete(caseFile)
+                    } catch (_: Exception) {
+                        // Best effort; the probe name is reserved for this check.
+                    }
+                }
+                if (unicodeWritten) {
+                    try {
+                        gitDir.delete(unicodeFile)
+                    } catch (_: Exception) {
+                        // Best effort.
+                    }
+                }
+            }
+        }
+
+        private fun composedProbeName(name: String): String = name.replace("e\u0301", "\u00e9")
 
         private fun ensureLayout(gitDir: FileStore) {
             gitDir.mkdirs("objects/info")

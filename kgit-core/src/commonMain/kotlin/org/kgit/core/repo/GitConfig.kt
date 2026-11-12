@@ -10,8 +10,14 @@ import org.kgit.core.fs.FileStore
  * exactly, as Git does for quoted subsection names. Entries are kept in insertion
  * order and duplicate keys are preserved on load so that unknown or repeated
  * settings survive a parse/render round trip.
+ *
+ * @property fallbacks lower-priority configurations consulted when this one has
+ * no value for a key. They are read-only: [setString], [remove], [render] and
+ * [save] only operate on this configuration's own entries. This models Git's
+ * system/global/repository layering without copying global values into the
+ * repository file.
  */
-class GitConfig {
+class GitConfig(private var fallbacks: List<GitConfig> = emptyList()) {
     private class Section(val name: String, val subsection: String?) {
         val entries = mutableListOf<Entry>()
 
@@ -22,6 +28,13 @@ class GitConfig {
     private class Entry(val key: String, var value: String)
 
     private val sections = mutableListOf<Section>()
+
+    /**
+     * Host context used to resolve Git defaults that are not on-disk settings,
+     * such as `$XDG_CONFIG_HOME/git/ignore` when `core.excludesFile` is unset.
+     * It is never rendered by [render] or written by [save].
+     */
+    var xdgConfigHome: String? = null
 
     /** Original bytes from [load], preserved when saving an unmodified config. */
     private var sourceBytes: ByteArray? = null
@@ -44,8 +57,78 @@ class GitConfig {
                 if (entry.key.equals(key, ignoreCase = true)) result = entry.value
             }
         }
+        if (result != null) return result
+        // Later files have higher priority, so consult fallbacks in reverse.
+        for (fallback in fallbacks.asReversed()) {
+            fallback.getString(section, subsection, key)?.let { return it }
+        }
+        return null
+    }
+
+    /**
+     * Attaches lower-priority [configs] used when this configuration has no value
+     * for a key. The returned object is this same instance, so later mutations
+     * still affect only the local entries rendered by [render] and [save].
+     */
+    fun withFallbacks(configs: List<GitConfig>): GitConfig {
+        if (configs.isNotEmpty()) fallbacks = configs
+        return this
+    }
+
+    /**
+     * Returns a copy in which every `include.path` and `includeIf.<condition>.path`
+     * directive is replaced by the configuration returned by [resolver] at the
+     * directive's position. A `null` result removes only the include's content;
+     * the directive itself is retained.
+     *
+     * The resolver is responsible for path resolution, condition matching and
+     * cycle/depth limits; this method only preserves Git's file-order precedence.
+     */
+    fun expandIncludes(
+        resolver: (section: String, subsection: String?, value: String) -> GitConfig?
+    ): GitConfig {
+        val result = GitConfig()
+        for (section in sections) {
+            val target = Section(section.name, section.subsection)
+            result.sections.add(target)
+            for (entry in section.entries) {
+                target.entries.add(Entry(entry.key, entry.value))
+                if (!isIncludeSection(section) || !entry.key.equals(PATH_KEY, ignoreCase = true)) {
+                    continue
+                }
+                val included = resolver(section.name, section.subsection, entry.value) ?: continue
+                result.sections.addAll(included.sections)
+            }
+        }
+        result.sourceBytes = sourceBytes
+        result.modified = modified
         return result
     }
+
+    /**
+     * Returns a configuration containing only the content pulled in by this
+     * configuration's include directives, in file order. This is used to model a
+     * repository's includes as a layer below its own values without exposing the
+     * included entries as local data that could be written back into `config`.
+     */
+    fun includesOnly(
+        resolver: (section: String, subsection: String?, value: String) -> GitConfig?
+    ): GitConfig {
+        val result = GitConfig()
+        for (section in sections) {
+            if (!isIncludeSection(section)) continue
+            for (entry in section.entries) {
+                if (!entry.key.equals(PATH_KEY, ignoreCase = true)) continue
+                val included = resolver(section.name, section.subsection, entry.value) ?: continue
+                result.sections.addAll(included.sections)
+            }
+        }
+        return result
+    }
+
+    private fun isIncludeSection(section: Section): Boolean =
+        section.name.equals("include", ignoreCase = true) ||
+            section.name.equals("includeif", ignoreCase = true)
 
     /**
      * Returns a boolean value. Git's `true/yes/on/1` and `false/no/off/0` spellings
@@ -310,6 +393,8 @@ class GitConfig {
     }
 
     companion object {
+        private const val PATH_KEY = "path"
+
         /**
          * Parses Git configuration text.
          *

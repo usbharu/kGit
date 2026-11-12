@@ -283,6 +283,79 @@ class GitConfigTest {
     }
 
     @Test
+    fun fallbacksAreReadOnlyAndLaterConfigsWin() {
+        val system = GitConfig().apply {
+            setString("user", null, "email", "system@example.com")
+            setString("core", null, "filemode", "false")
+        }
+        val global = GitConfig().apply {
+            setString("user", null, "name", "Global")
+            setString("user", null, "email", "global@example.com")
+        }
+        val local = GitConfig().apply {
+            setString("user", null, "name", "Local")
+        }
+        local.withFallbacks(listOf(system, global))
+
+        assertEquals("Local", local.getString("user", null, "name"))
+        assertEquals("global@example.com", local.getString("user", null, "email"))
+        assertEquals(false, local.getBoolean("core", null, "filemode"))
+        assertFalse(local.render().contains("global@example.com"))
+
+        local.setString("user", null, "email", "local@example.com")
+        assertEquals("local@example.com", local.getString("user", null, "email"))
+        assertFalse(local.render().contains("system@example.com"))
+    }
+
+    @Test
+    fun expandIncludesKeepsFileOrderAroundTheDirective() {
+        val config = GitConfig.parse(
+            """
+            [user]
+                email = before@example.com
+            [include]
+                path = included
+            [user]
+                email = after@example.com
+            """.trimIndent()
+        )
+        val included = GitConfig.parse("[user]\n\temail = included@example.com\n\tname = Included\n")
+        var calls = 0
+        val expanded = config.expandIncludes { section, subsection, value ->
+            assertEquals("include", section)
+            assertNull(subsection)
+            assertEquals("included", value)
+            calls++
+            included
+        }
+
+        assertEquals(1, calls)
+        // The later local value wins over included content, while included
+        // content comes after the earlier local value.
+        assertEquals("after@example.com", expanded.getString("user", null, "email"))
+        assertEquals("Included", expanded.getString("user", null, "name"))
+        assertTrue(expanded.render().contains("[include]"))
+    }
+
+    @Test
+    fun includesOnlyReturnsPulledInContentWithoutLocalValues() {
+        val local = GitConfig.parse(
+            "[user]\n\tname = Local\n[includeIf \"gitdir:/repo/\"]\n\tpath = conditional\n"
+        )
+        val included = GitConfig.parse("[user]\n\tname = Included\n")
+        val result = local.includesOnly { section, subsection, value ->
+            assertTrue(section.equals("includeif", ignoreCase = true), section)
+            assertEquals("gitdir:/repo/", subsection)
+            assertEquals("conditional", value)
+            included
+        }
+
+        assertEquals("Included", result.getString("user", null, "name"))
+        assertFalse(result.render().contains("[includeIf"))
+        assertFalse(result.render().contains("Local"))
+    }
+
+    @Test
     fun malformedInputIsRejected() {
         assertFailsWith<IllegalArgumentException> { GitConfig.parse("key = value\n") }
         assertFailsWith<IllegalArgumentException> { GitConfig.parse("[unterminated\n") }

@@ -13,7 +13,8 @@ import org.kgit.core.util.GitDateValue
  * 1. an explicit `--author` value (author only);
  * 2. `GIT_AUTHOR_*` / `GIT_COMMITTER_*` environment variables;
  * 3. `user.name` / `user.email` from the repository configuration;
- * 4. the supplied "now" and local timezone offset when no date was given.
+ * 4. the `EMAIL` environment variable when `user.email` is not configured;
+ * 5. the supplied "now" and local timezone offset when no date was given.
  *
  * When an author-specific name or email is absent it falls back to the
  * committer's value, which in the usual case is also the shared `user.*`
@@ -78,10 +79,12 @@ class IdentityResolver(
                 "unable to auto-detect committer name; set user.name in the repository " +
                     "configuration or GIT_COMMITTER_NAME in the environment"
             )
-        val email = envValue("GIT_COMMITTER_EMAIL") ?: configValue("email")
+        val email = envValue("GIT_COMMITTER_EMAIL")
+            ?: configValue("email")
+            ?: envValue("EMAIL")
             ?: throw IdentityException(
                 "unable to auto-detect committer email; set user.email in the repository " +
-                    "configuration or GIT_COMMITTER_EMAIL in the environment"
+                    "configuration, GIT_COMMITTER_EMAIL, or EMAIL in the environment"
             )
         val date = committerDate()
         return PersonIdent(name, email, date.epochSeconds, date.offsetMinutes)

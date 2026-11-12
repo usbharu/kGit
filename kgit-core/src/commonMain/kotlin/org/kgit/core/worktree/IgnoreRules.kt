@@ -10,7 +10,8 @@ import org.kgit.core.repo.GitConfig
  *
  * Pattern sources, from lowest to highest precedence:
  *
- * 1. `core.excludesFile` from the repository configuration (root scope);
+ * 1. `core.excludesFile` from the repository configuration (root scope), or
+ *    Git's default global ignore file when that setting is absent;
  * 2. `<gitDir>/info/exclude` (root scope);
  * 3. `.gitignore` in the working-tree root;
  * 4. `.gitignore` in each deeper directory, in path order.
@@ -21,9 +22,12 @@ import org.kgit.core.repo.GitConfig
  *
  * `core.excludesFile` may be absolute, relative to the working-tree root, or
  * start with `~` / `~/`. The latter is expanded through [homeDirectory], which
- * platform-specific repository factories populate. Absolute paths need
- * [externalFileReader] because the common [FileStore] abstraction is rooted at
- * the working tree; the JVM factory installs a host-filesystem reader.
+ * platform-specific repository factories populate. When the setting is absent,
+ * Git's default `$XDG_CONFIG_HOME/git/ignore` is used; [xdgConfigHome] or the
+ * host context on [config] supplies that directory, and callers that have
+ * neither fall back to `~/.config/git/ignore` through [homeDirectory]. Absolute
+ * paths need [externalFileReader] because the common [FileStore] abstraction is
+ * rooted at the working tree; the JVM factory installs a host-filesystem reader.
  *
  * Loaded pattern files are cached per directory. [reload] clears the cache for
  * tests or after an external change.
@@ -33,7 +37,8 @@ class IgnoreRules(
     private val workTree: FileStore,
     private val config: GitConfig? = null,
     private val externalFileReader: ((String) -> ByteArray?)? = null,
-    private val homeDirectory: String? = null
+    private val homeDirectory: String? = null,
+    private val xdgConfigHome: String? = null
 ) {
     private val directoryRules = mutableMapOf<String, List<IgnoreRule>>()
     private var excludeRules: List<IgnoreRule>? = null
@@ -106,8 +111,8 @@ class IgnoreRules(
         val configured = config?.getString("core", null, "excludesfile")
             ?.trim()
             ?.takeIf { it.isNotEmpty() }
-            ?: return emptyList()
-        val expanded = expandHome(configured) ?: return emptyList()
+        val source = configured ?: defaultGlobalIgnoreFile() ?: return emptyList()
+        val expanded = expandHome(source) ?: return emptyList()
         if (isAbsolutePath(expanded)) {
             val bytes = externalFileReader?.invoke(expanded) ?: return emptyList()
             return parsePatternBytes(bytes, "")
@@ -124,6 +129,21 @@ class IgnoreRules(
             return emptyList()
         }
         return parsePatternBytes(bytes, "")
+    }
+
+    /**
+     * Git's default global ignore file, used only when `core.excludesFile` is
+     * absent. It is `$XDG_CONFIG_HOME/git/ignore`, or `~/.config/git/ignore`
+     * when no XDG directory is configured.
+     */
+    private fun defaultGlobalIgnoreFile(): String? {
+        val configHome = xdgConfigHome?.takeIf { it.isNotEmpty() }
+            ?: config?.xdgConfigHome?.takeIf { it.isNotEmpty() }
+        if (configHome != null) {
+            return configHome.trimEnd('/', '\\') + "/git/ignore"
+        }
+        val home = homeDirectory?.takeIf { it.isNotEmpty() } ?: return null
+        return home.trimEnd('/', '\\') + "/.config/git/ignore"
     }
 
     private fun parsePatternBytes(bytes: ByteArray, base: String): List<IgnoreRule> {

@@ -117,6 +117,26 @@ class IdentityResolverTest {
     }
 
     @Test
+    fun emailEnvironmentVariableSuppliesAMissingConfiguredEmail() {
+        val identities = resolver(
+            config = config("Config Name", email = null),
+            env = mapOf("EMAIL" to "env@example.com")
+        ).resolveIdentities()
+        assertEquals("Config Name", identities.committer.name)
+        assertEquals("env@example.com", identities.committer.email)
+        assertEquals("env@example.com", identities.author.email)
+    }
+
+    @Test
+    fun configuredEmailWinsOverTheEmailEnvironmentVariable() {
+        val identities = resolver(
+            config = config("Config Name", "config@example.com"),
+            env = mapOf("EMAIL" to "env@example.com")
+        ).resolveIdentities()
+        assertEquals("config@example.com", identities.committer.email)
+    }
+
+    @Test
     fun malformedExplicitAuthorIsRejected() {
         for (value in listOf("No Email", "<only@example.com>", "Name <>")) {
             assertFailsWith<IdentityException>(value) {
