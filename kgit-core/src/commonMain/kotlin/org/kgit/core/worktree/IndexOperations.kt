@@ -126,19 +126,29 @@ class IndexOperations(private val repository: Repository) {
                             foldedPath == foldedLiteral ||
                                 foldedPath.startsWith("$foldedLiteral/")
                         })
-                val literalPath = if (ignoreCase && literal.isNotEmpty()) {
-                    workingTree.resolvePath(literal)
+                // Git accepts `add` of an untracked FIFO/socket as a no-op,
+                // even though the worktree walk skips those entries. A regular
+                // file or directory must be selected by the pathspec itself;
+                // merely existing under an unescaped spelling is not enough
+                // (for example `d\*/` must not match the directory `d*`).
+                val exactSpecial = if (!updateOnlyEffective && !pathspec.directoryOnly) {
+                    listOf(pathspec.rawPattern, literal).distinct().any { candidate ->
+                        candidate.isNotEmpty() &&
+                            workTree.exists(candidate) &&
+                            !workTree.isDirectory(candidate) &&
+                            !workTree.isRegularFile(candidate) &&
+                            !workTree.isSymbolicLink(candidate)
+                    }
                 } else {
-                    literal.takeIf { it.isNotEmpty() && workTree.exists(it) }
+                    false
                 }
                 // `-u` only updates paths known to the index, so an untracked
                 // path must not satisfy its pathspec.
                 val matched = implicitAll || indexMatch ||
                     (!updateOnlyEffective && (
                         pathspec.matchesEverything ||
-                            (literalPath != null &&
-                                (!pathspec.directoryOnly || workTree.isDirectory(literalPath))) ||
-                            workFiles.any { matchesPathspec(it.path, spec) }
+                            workFiles.any { matchesPathspec(it.path, spec) } ||
+                            exactSpecial
                         ))
                 if (matched) matchedSpecs.add(spec)
             }

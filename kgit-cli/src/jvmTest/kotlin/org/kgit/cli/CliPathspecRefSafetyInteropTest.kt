@@ -414,6 +414,37 @@ class CliPathspecRefSafetyInteropTest {
     }
 
     @Test
+    fun escapedStarDirectoryPathspecRequiresTheLiteralName() {
+        requireGit()
+        assumePosix()
+        withTempDir { root ->
+            val gitRepo = root.resolve("git-repo")
+            val kgitRepo = root.resolve("kgit-repo")
+            for (repo in listOf(gitRepo, kgitRepo)) {
+                initGitRepository(repo)
+                Files.createDirectories(repo.resolve("d*"))
+                Files.writeString(repo.resolve("d*/file"), "star\n")
+            }
+
+            val expected = runGit(gitRepo, "add", "--", "d\\*/")
+            val actual = runKg(kgitRepo, "add", "--", "d\\*/")
+            assertEquals(128, expected.exitCode, expected.stderr)
+            assertEquals(expected.exitCode, actual.exitCode, actual.stderr)
+            assertEquals(git(gitRepo, "ls-files"), git(kgitRepo, "ls-files"))
+
+            for (repo in listOf(gitRepo, kgitRepo)) {
+                Files.createDirectories(repo.resolve("d\\*"))
+                Files.writeString(repo.resolve("d\\*/file"), "backslash star\n")
+            }
+            val expectedWithMatch = runGit(gitRepo, "add", "--", "d\\*/")
+            val actualWithMatch = runKg(kgitRepo, "add", "--", "d\\*/")
+            assertEquals(expectedWithMatch.exitCode, actualWithMatch.exitCode, actualWithMatch.stderr)
+            assertEquals(git(gitRepo, "ls-files"), git(kgitRepo, "ls-files"))
+            assertEquals("\"d\\\\*/file\"\n", git(kgitRepo, "ls-files"))
+        }
+    }
+
+    @Test
     fun dotFromAMetacharacterDirectoryIsALiteralDirectoryPrefix() {
         requireGit()
         assumePosix()
