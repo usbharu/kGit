@@ -80,16 +80,16 @@ class WorktreeUpdater(private val repository: Repository) {
     private val workTree = repository.workTree
         ?: throw IllegalStateException("this operation must be run in a work tree")
     private val objects = repository.objectDatabase
-    private val workingTree = WorkingTree(
+    private val ignoreRules = IgnoreRules(
+        repository.gitDir,
         workTree,
-        IgnoreRules(
-            repository.gitDir,
-            workTree,
-            repository.config,
-            repository.externalFileReader,
-            repository.homeDirectory
-        )
+        repository.config,
+        repository.externalFileReader,
+        repository.homeDirectory
     )
+    private val workingTree = WorkingTree(workTree, ignoreRules)
+    private val fileModeTrusted: Boolean =
+        repository.config.getBoolean("core", null, "filemode") ?: true
 
     /**
      * Updates the working tree and index to [targetTree].
@@ -336,8 +336,11 @@ class WorktreeUpdater(private val repository: Repository) {
         for (write in plan.writes) {
             val item = write.item
             if (item.mode.isGitlink) {
-                plan.warnings.add(
-                    "submodule '${item.path}' is not checked out (gitlink entries are index-only)"
+                val replacesTrackedBlob =
+                    plan.currentIndex.getEntry(item.path, 0)?.mode?.isBlob == true
+                ensureGitlinkDirectory(
+                    item.path,
+                    allowReplace = plan.policy.force || replacesTrackedBlob
                 )
                 writtenEntries[item.path] = DirCacheEntry(
                     pathBytes = item.pathBytes,
@@ -533,6 +536,7 @@ class WorktreeUpdater(private val repository: Repository) {
                 is RestoreAction.Write -> {
                     val target = action.item
                     if (target.mode.isGitlink) {
+                        ensureGitlinkDirectory(path, allowReplace = true)
                         replacement[path] = DirCacheEntry(
                             pathBytes = target.pathBytes,
                             objectId = target.id,
@@ -540,7 +544,7 @@ class WorktreeUpdater(private val repository: Repository) {
                         )
                         continue
                     }
-                    prepareWritePath(path, force = false)
+                    prepareWritePath(path, force = false, explicit = true)
                     val data = action.data
                         ?: throw IllegalStateException("missing preloaded blob for $path")
                     WorktreeFiles.writeFile(workTree, path, target.mode, data)
@@ -587,7 +591,7 @@ class WorktreeUpdater(private val repository: Repository) {
         if (workTree.isDirectory(path)) return false
         val symbolicLink = workTree.isSymbolicLink(path)
         if (entry.mode.isSymlink != symbolicLink) return false
-        if (!symbolicLink &&
+        if (!symbolicLink && fileModeTrusted &&
             entry.mode.isExecutableFile != workTree.isExecutable(path)
         ) {
             return false
@@ -743,15 +747,23 @@ class WorktreeUpdater(private val repository: Repository) {
     /**
      * Finds an untracked file that occupies [path]. A directory counts only when
      * it contains at least one file not present in the index; tracked files that
-     * are being removed by the same checkout are not untracked.
+     * are being removed by the same checkout are not untracked, and ignored
+     * untracked paths are overwritten like Git does.
      */
     private fun untrackedCollision(
         path: String,
         current: Map<String, DirCacheEntry>
     ): String? {
         if (!workTree.exists(path)) return null
-        if (!workTree.isDirectory(path)) return path
-        val offending = listFilesUnder(path).firstOrNull { it !in current }
+        if (!workTree.isDirectory(path)) {
+            if (path !in current && ignoreRules.isIgnored(path, isDirectory = false)) {
+                return null
+            }
+            return path
+        }
+        val offending = listFilesUnder(path).firstOrNull {
+            it !in current && !ignoreRules.isIgnored(it, isDirectory = false)
+        }
         return if (offending != null) path else null
     }
 
@@ -764,7 +776,8 @@ class WorktreeUpdater(private val repository: Repository) {
             val ancestor = path.substring(0, slash)
             if (workTree.exists(ancestor) &&
                 !workTree.isDirectory(ancestor) &&
-                ancestor !in current
+                ancestor !in current &&
+                !ignoreRules.isIgnored(ancestor, isDirectory = false)
             ) {
                 return ancestor
             }
@@ -774,15 +787,63 @@ class WorktreeUpdater(private val repository: Repository) {
     }
 
     /**
-     * Clears a file, symlink, or empty directory that blocks writing [path].
-     * With [force], a non-empty directory and untracked ancestors are removed.
+     * Clears a file, symlink, or directory that blocks writing [path].
+     *
+     * With [force], or for an explicit path checkout ([explicit]), any blocker
+     * is removed. During a normal checkout the conflict checks have already
+     * refused non-ignored untracked blockers, so ignored files and ignored
+     * directory contents can be discarded here without losing user data.
      */
-    private fun prepareWritePath(path: String, force: Boolean) {
+    private fun prepareWritePath(
+        path: String,
+        force: Boolean,
+        explicit: Boolean = false
+    ) {
+        clearBlockingAncestors(path, allowReplace = force || explicit)
+
+        if (!workTree.exists(path)) return
+        if (workTree.isDirectory(path)) {
+            when {
+                force || explicit -> workTree.deleteRecursively(path)
+                workTree.list(path).isEmpty() -> workTree.delete(path)
+                containsOnlyIgnoredFiles(path) -> workTree.deleteRecursively(path)
+                else -> throw WorktreeConflictException(
+                    "error: unable to write '$path': directory is not empty\nAborting"
+                )
+            }
+        } else if (workTree.isSymbolicLink(path)) {
+            workTree.delete(path)
+        }
+    }
+
+    /**
+     * Creates the empty working-tree directory Git leaves behind for a gitlink
+     * entry. Submodule contents are never initialised by checkout or clone.
+     */
+    private fun ensureGitlinkDirectory(path: String, allowReplace: Boolean) {
+        clearBlockingAncestors(path, allowReplace)
+        if (!workTree.exists(path)) {
+            workTree.mkdirs(path)
+            return
+        }
+        if (workTree.isDirectory(path)) return
+        if (!allowReplace && !ignoreRules.isIgnored(path, isDirectory = false)) {
+            throw WorktreeConflictException(
+                "error: '$path' is in the way of the submodule directory\nAborting"
+            )
+        }
+        WorktreeFiles.deletePath(workTree, path, recursive = true)
+        workTree.mkdirs(path)
+    }
+
+    private fun clearBlockingAncestors(path: String, allowReplace: Boolean) {
         var slash = path.indexOf('/')
         while (slash >= 0) {
             val ancestor = path.substring(0, slash)
             if (workTree.exists(ancestor) && !workTree.isDirectory(ancestor)) {
-                if (!force) {
+                if (!allowReplace &&
+                    !ignoreRules.isIgnored(ancestor, isDirectory = false)
+                ) {
                     throw WorktreeConflictException(
                         "error: '$ancestor' is in the way of '$path'\nAborting"
                     )
@@ -791,22 +852,13 @@ class WorktreeUpdater(private val repository: Repository) {
             }
             slash = path.indexOf('/', slash + 1)
         }
-
-        if (!workTree.exists(path)) return
-        if (workTree.isDirectory(path)) {
-            if (force) {
-                workTree.deleteRecursively(path)
-            } else if (workTree.list(path).isEmpty()) {
-                workTree.delete(path)
-            } else {
-                throw WorktreeConflictException(
-                    "error: unable to write '$path': directory is not empty\nAborting"
-                )
-            }
-        } else if (workTree.isSymbolicLink(path)) {
-            workTree.delete(path)
-        }
     }
+
+    /** True when every file below [directory] is ignored by an ignore rule. */
+    private fun containsOnlyIgnoredFiles(directory: String): Boolean =
+        listFilesUnder(directory).all {
+            ignoreRules.isIgnored(it, isDirectory = false)
+        }
 
     private fun listFilesUnder(directory: String): List<String> {
         val result = ArrayList<String>()

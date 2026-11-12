@@ -1,5 +1,6 @@
 package org.kgit.core.worktree
 
+import org.kgit.core.ObjectId
 import org.kgit.core.ObjectType
 import org.kgit.core.errors.NoSuchFileException
 import org.kgit.core.fs.FileStorePaths
@@ -72,7 +73,31 @@ class IndexOperations(private val repository: Repository) {
             rejectExplicitIgnoredPaths(specs, compiledSpecs, index, force)
             val trackedPaths = linkedSetOf<String>()
             for (entry in index.entries) trackedPaths.add(entry.path)
-            val workFiles = workingTree.walk(specs, includeIgnored = force)
+            val indexGitlinks = index.entries
+                .filter { it.mode.isGitlink }
+                .mapTo(LinkedHashSet()) { it.path }
+            val walked = workingTree.walk(specs, includeIgnored = force)
+            // An untracked directory that contains `.git` is an embedded
+            // repository: Git records it as a gitlink instead of adding its
+            // contents as ordinary blobs. Once a directory is tracked, Git
+            // keeps traversing it like any other directory.
+            val embeddedRepositories = detectEmbeddedRepositories(
+                walked,
+                compiledSpecs,
+                index,
+                indexGitlinks,
+                force
+            )
+            val gitlinkPrefixes: Set<String> = indexGitlinks + embeddedRepositories.keys
+            // Never descend into a gitlink. Its contents belong to another
+            // repository and must not become blob entries in this index.
+            val workFiles = if (gitlinkPrefixes.isEmpty()) {
+                walked
+            } else {
+                walked.filterNot { file ->
+                    gitlinkPrefixes.any { file.path.startsWith("$it/") }
+                }
+            }
             val builder = DirCacheBuilder(index.version, index.extensions)
             val processed = HashSet<String>()
             val matchedSpecs = HashSet<String>()
@@ -105,12 +130,22 @@ class IndexOperations(private val repository: Repository) {
             // Git never applies ignore rules to files that are already tracked.
             for (path in trackedPaths) {
                 if (!covered(path, compiledSpecs)) continue
+                // Entries below a directory now represented by a gitlink are
+                // replaced (or removed by `-u`) when the gitlink is handled.
+                if (gitlinkPrefixes.any { path != it && path.startsWith("$it/") }) continue
                 processed.add(path)
                 val oldEntries = index.getEntries(path)
                 // Git trusts the index for skip-worktree and assume-unchanged
                 // paths. Updating them (or turning a missing one into a
                 // deletion) would discard the reason the flag was set.
                 if (oldEntries.any { it.assumeValid || it.skipWorktree }) {
+                    for (entry in oldEntries) builder.add(entry)
+                    continue
+                }
+                // A gitlink stays a gitlink while its working-tree directory
+                // exists. Git never stages the checked-out submodule contents
+                // as blobs in the superproject.
+                if (oldEntries.any { it.mode.isGitlink } && workTree.isDirectory(path)) {
                     for (entry in oldEntries) builder.add(entry)
                     continue
                 }
@@ -133,6 +168,25 @@ class IndexOperations(private val repository: Repository) {
                     if (!covered(file.path, compiledSpecs)) continue
                     val entry = entryFor(file, index.getEntry(file.path, 0))
                     builder.add(entry)
+                    affected++
+                }
+                for ((path, head) in embeddedRepositories) {
+                    if (path in processed) continue
+                    if (!embeddedRepositorySelected(path, walked, compiledSpecs)) continue
+                    if (head == null) {
+                        throw IllegalArgumentException(
+                            "'$path/' does not have a commit checked out: " +
+                                "unable to index the embedded repository"
+                        )
+                    }
+                    builder.add(
+                        DirCacheEntry(
+                            path = path,
+                            objectId = head,
+                            mode = FileMode.GITLINK
+                        )
+                    )
+                    processed.add(path)
                     affected++
                 }
             }
@@ -175,7 +229,7 @@ class IndexOperations(private val repository: Repository) {
 
         var removed = 0
         val removedPaths = linkedSetOf<String>()
-        repository.indexFile.update { index ->
+        repository.indexFile.updateTransaction { index, publish ->
             val toRemove = linkedSetOf<String>()
             for ((position, spec) in specs.withIndex()) {
                 val pathspec = compiledSpecs[position]
@@ -211,20 +265,71 @@ class IndexOperations(private val repository: Repository) {
                 checkRemovalSafety(index, ordered, cached)
             }
 
+            val gitlinks = ordered
+                .filterTo(HashSet()) { index.getEntry(it, 0)?.mode?.isGitlink == true }
             val builder = DirCacheBuilder(index.version, index.extensions)
             for (entry in index.entries) {
                 if (entry.path !in toRemove) builder.add(entry)
             }
+            val newIndex = builder.build()
+
+            // Removing files is part of the same transaction as the index
+            // update: publish only after every path was deleted. If a deletion
+            // fails, restore what was already removed and leave the index
+            // untouched, matching Git.
+            val snapshots = if (cached) emptyMap() else {
+                WorktreeTransactions.capture(workTree, ordered)
+            }
+            val deleted = ArrayList<String>()
+            try {
+                if (!cached) {
+                    for (path in ordered) {
+                        if (!workTree.exists(path)) {
+                            WorktreeFiles.deleteEmptyParents(workTree, path)
+                            continue
+                        }
+                        if (path in gitlinks) {
+                            // Remember recursive removals before starting so a
+                            // partially deleted directory can be rolled back.
+                            deleted.add(path)
+                            deleteWorkTreePath(path, recursive = true)
+                        } else {
+                            deleteWorkTreePath(path, recursive = false)
+                            deleted.add(path)
+                        }
+                    }
+                }
+                publish(newIndex)
+            } catch (failure: Throwable) {
+                // Restore only paths this attempt actually removed. Touching
+                // untouched files would fail (for example in a write-protected
+                // directory) and hide the original error.
+                val restoreSnapshots = snapshots.filterKeys { snapshotPath ->
+                    deleted.any {
+                        it == snapshotPath ||
+                            it.startsWith("$snapshotPath/") ||
+                            snapshotPath.startsWith("$it/")
+                    }
+                }
+                val rollbackErrors = WorktreeTransactions.rollback(
+                    workTree,
+                    restoreSnapshots,
+                    deleted
+                )
+                val message = buildString {
+                    append("unable to remove paths")
+                    failure.message?.let { append(": ").append(it) }
+                    if (rollbackErrors.isNotEmpty()) {
+                        append("; rollback also failed: ")
+                        append(rollbackErrors.joinToString("; "))
+                    }
+                }
+                throw IllegalStateException(message, failure)
+            }
             removed = ordered.size
             removedPaths.addAll(ordered)
-            builder.build()
         }
 
-        if (!cached) {
-            for (path in removedPaths) {
-                deleteWorkTreeFile(path)
-            }
-        }
         for (path in removedPaths) onRemoved(path)
         return removed
     }
@@ -247,7 +352,7 @@ class IndexOperations(private val repository: Repository) {
             val worktreeExists = workTree.exists(path)
             // assume-unchanged explicitly says local edits should be ignored.
             val worktreeDiffersFromIndex = worktreeExists && !entry.assumeValid &&
-                !workingTree.isUpToDate(entry)
+                !worktreeMatches(entry)
 
             when {
                 indexDiffersFromHead && worktreeDiffersFromIndex -> divergent.add(path)
@@ -415,30 +520,254 @@ class IndexOperations(private val repository: Repository) {
         }
     }
 
-    private fun deleteWorkTreeFile(path: String) {
-        try {
-            if (workTree.isSymbolicLink(path) || workTree.isFile(path)) {
+    /**
+     * Compares the working-tree entry with an index entry by content and mode.
+     *
+     * With `core.filemode=false` the executable bit is not meaningful, so an
+     * otherwise identical file must not look modified just because it was
+     * chmod'ed.
+     */
+    private fun worktreeMatches(entry: DirCacheEntry): Boolean {
+        val path = entry.path
+        if (!workTree.exists(path)) return false
+        if (entry.mode.isGitlink) return workTree.isDirectory(path)
+        if (workTree.isDirectory(path)) return false
+        val symbolicLink = workTree.isSymbolicLink(path)
+        if (entry.mode.isSymlink != symbolicLink) return false
+        if (!symbolicLink && fileModeTrusted &&
+            entry.mode.isExecutableFile != workTree.isExecutable(path)
+        ) {
+            return false
+        }
+        return workingTree.contentEquals(entry)
+    }
+
+    /**
+     * Deletes one path from the working tree as part of `rm`.
+     *
+     * A gitlink is removed recursively: `git rm sub` deletes the submodule's
+     * working-tree directory, not just the index entry. A non-gitlink path that
+     * has become a non-empty directory is refused so no untracked file is
+     * deleted silently; the caller then leaves the index unchanged.
+     */
+    private fun deleteWorkTreePath(path: String, recursive: Boolean) {
+        if (workTree.isDirectory(path)) {
+            if (recursive) {
+                workTree.deleteRecursively(path)
+            } else if (workTree.list(path).isEmpty()) {
                 workTree.delete(path)
+            } else {
+                throw IllegalStateException(
+                    "unable to remove '$path': directory is not empty"
+                )
             }
-        } catch (_: NoSuchFileException) {
-            // Already gone.
+        } else {
+            workTree.delete(path)
+        }
+        WorktreeFiles.deleteEmptyParents(workTree, path)
+    }
+
+    /**
+     * Finds untracked embedded repositories below the pathspecs and resolves
+     * their checked-out commit.
+     *
+     * A directory is an embedded repository when it contains `.git` and no part
+     * of it is tracked yet; Git records such a directory as a gitlink and warns
+     * that it did not add its contents. A tracked directory keeps normal
+     * traversal semantics even if it happens to contain `.git`.
+     *
+     * The returned value is `null` when the nested repository's HEAD cannot be
+     * resolved (for example, an unborn branch or an unreadable gitfile). The
+     * caller refuses to index it rather than adding its files as blobs.
+     */
+    private fun detectEmbeddedRepositories(
+        workFiles: List<WorkTreeFile>,
+        compiledSpecs: List<Pathspec>,
+        index: DirCache,
+        indexGitlinks: Set<String>,
+        force: Boolean
+    ): Map<String, ObjectId?> {
+        val candidates = LinkedHashSet<String>()
+
+        fun trackedUnder(path: String): Boolean =
+            index.entries.any { it.path == path || it.path.startsWith("$path/") }
+
+        fun insideIndexGitlink(path: String): Boolean =
+            indexGitlinks.any { path == it || path.startsWith("$it/") }
+
+        fun consider(path: String): Boolean {
+            if (path.isEmpty() || insideIndexGitlink(path)) return false
+            if (!workTree.exists("$path/.git")) return false
+            if (trackedUnder(path)) return false
+            candidates.add(path)
+            return true
         }
 
-        var directory = FileStorePaths.parent(path)
-        while (directory.isNotEmpty()) {
-            val empty = try {
-                workTree.isDirectory(directory) && workTree.list(directory).isEmpty()
-            } catch (_: NoSuchFileException) {
-                false
+        // Directories already known from the file walk: the nearest ancestor
+        // with a `.git` entry is the repository root.
+        for (file in workFiles) {
+            var directory = FileStorePaths.parent(file.path)
+            while (directory.isNotEmpty() && !insideIndexGitlink(directory)) {
+                if (consider(directory)) break
+                directory = FileStorePaths.parent(directory)
             }
-            if (!empty) return
-            try {
-                workTree.delete(directory)
-            } catch (_: Exception) {
+        }
+
+        // A nested repository may be empty, so directory traversal is also
+        // needed to find repositories that contain no files besides `.git`.
+        val roots = LinkedHashSet<String>()
+        for (spec in compiledSpecs) {
+            when {
+                spec.matchesEverything || spec.hasWildcard -> roots.add("")
+                else -> {
+                    val literal = spec.literalPath
+                    if (literal.isNotEmpty() && !insideIndexGitlink(literal) &&
+                        workTree.isDirectory(literal)
+                    ) {
+                        roots.add(literal)
+                    }
+                }
+            }
+        }
+        val visited = HashSet<String>()
+
+        fun scan(directory: String) {
+            if (!visited.add(directory)) return
+            if (consider(directory)) return
+            val children = try {
+                workTree.list(directory)
+            } catch (_: NoSuchFileException) {
                 return
             }
-            directory = FileStorePaths.parent(directory)
+            for (info in children) {
+                if (info.name == DOT_GIT || !info.isDirectory) continue
+                val path = if (directory.isEmpty()) info.name else "$directory/${info.name}"
+                if (insideIndexGitlink(path)) continue
+                if (!force && ignoreRules.isIgnored(path, isDirectory = true)) continue
+                scan(path)
+            }
         }
+        for (root in roots) scan(root)
+
+        return candidates.associateWith { embeddedRepositoryHead(it) }
+    }
+
+    private fun embeddedRepositorySelected(
+        path: String,
+        workFiles: List<WorkTreeFile>,
+        specs: List<Pathspec>
+    ): Boolean {
+        if (specs.any {
+                it.matchesEverything || it.matches(path) || it.literalPath == path
+            }
+        ) {
+            return true
+        }
+        return workFiles.any {
+            it.path.startsWith("$path/") && Pathspec.matchesAny(it.path, specs)
+        }
+    }
+
+    /**
+     * Reads the commit checked out in the nested repository at [path], or
+     * `null` when it is unborn or its `.git` pointer escapes the working tree.
+     */
+    private fun embeddedRepositoryHead(path: String): ObjectId? {
+        val dotGit = "$path/.git"
+        val gitDir = when {
+            workTree.isDirectory(dotGit) -> dotGit
+            workTree.isFile(dotGit) -> {
+                val text = readTextOrNull(dotGit) ?: return null
+                val line = text.lineSequence().firstOrNull { it.isNotBlank() }?.trim()
+                    ?: return null
+                if (!line.startsWith("gitdir:")) return null
+                resolveWithinWorkTree(
+                    path,
+                    line.substring("gitdir:".length).trim()
+                ) ?: return null
+            }
+            else -> return null
+        }
+        val head = readTextOrNull("$gitDir/HEAD") ?: return null
+        val line = head.lineSequence().firstOrNull { it.isNotBlank() }?.trim()
+            ?: return null
+        if (!line.startsWith("ref:")) return ObjectId.fromHexOrNull(line)
+        return readNestedReference(
+            gitDir,
+            line.substring("ref:".length).trim(),
+            depth = 0
+        )
+    }
+
+    private fun readNestedReference(
+        gitDir: String,
+        ref: String,
+        depth: Int
+    ): ObjectId? {
+        if (depth > MAX_NESTED_REF_DEPTH || ref.isEmpty()) return null
+        if (ref.startsWith("/") || ref.split('/').any {
+                it.isEmpty() || it == "." || it == ".."
+            }
+        ) {
+            return null
+        }
+        val text = readTextOrNull("$gitDir/$ref")
+        if (text != null) {
+            val value = text.lineSequence().firstOrNull { it.isNotBlank() }?.trim()
+                ?: return null
+            if (value.startsWith("ref:")) {
+                return readNestedReference(
+                    gitDir,
+                    value.substring("ref:".length).trim(),
+                    depth + 1
+                )
+            }
+            return ObjectId.fromHexOrNull(value)
+        }
+        val packed = readTextOrNull("$gitDir/packed-refs") ?: return null
+        for (rawLine in packed.lineSequence()) {
+            val packedLine = rawLine.trim()
+            if (packedLine.isEmpty() || packedLine.startsWith("#") ||
+                packedLine.startsWith("^")
+            ) {
+                continue
+            }
+            val space = packedLine.indexOf(' ')
+            if (space <= 0) continue
+            if (packedLine.substring(space + 1).trim() != ref) continue
+            ObjectId.fromHexOrNull(packedLine.substring(0, space))?.let { return it }
+        }
+        return null
+    }
+
+    /** Resolves a gitfile target without leaving the working-tree store. */
+    private fun resolveWithinWorkTree(base: String, target: String): String? {
+        val unified = target.replace('\\', '/')
+        if (unified.startsWith("/")) return null
+        if (unified.length >= 2 && unified[1] == ':' && unified[0].isLetter()) return null
+        val parts = ArrayList<String>()
+        for (component in base.replace('\\', '/').split('/')) {
+            if (component.isNotEmpty()) parts.add(component)
+        }
+        for (component in unified.split('/')) {
+            when (component) {
+                "", "." -> Unit
+                ".." -> {
+                    if (parts.isEmpty()) return null
+                    parts.removeAt(parts.lastIndex)
+                }
+                else -> parts.add(component)
+            }
+        }
+        return if (parts.isEmpty()) null else parts.joinToString("/")
+    }
+
+    private fun readTextOrNull(path: String): String? = try {
+        workTree.read(path).decodeToString()
+    } catch (_: NoSuchFileException) {
+        null
+    } catch (_: IllegalArgumentException) {
+        null
     }
 
     private fun covered(path: String, specs: List<Pathspec>): Boolean =
@@ -448,6 +777,9 @@ class IndexOperations(private val repository: Repository) {
         Pathspec.compile(spec).matches(path)
 
     private companion object {
+        const val DOT_GIT = ".git"
+        const val MAX_NESTED_REF_DEPTH = 8
+
         val PATH_ORDER = Comparator<String> { left, right ->
             val a = left.encodeToByteArray()
             val b = right.encodeToByteArray()

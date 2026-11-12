@@ -529,4 +529,145 @@ class WorktreeUpdaterTest {
         assertEquals("b\n", fixture.read("sub/deep/b.txt"))
         assertEquals("other\n", fixture.read("other.txt"))
     }
+
+    @Test
+    fun createsAnEmptyDirectoryForGitlinkEntries() {
+        val fixture = WorktreeFixture()
+        val base = fixture.tree(listOf(TestFile.text("a.txt", "a\n")))
+        val baseCommit = fixture.commit(base, message = "base")
+        fixture.initialise(baseCommit, base)
+        val nestedCommit = fixture.commit(base, message = "nested")
+        val target = TreeBuilder(fixture.objects).writeTree(
+            DirCache(
+                listOf(
+                    DirCacheEntry(
+                        path = "a.txt",
+                        objectId = fixture.objects.insert(
+                            ObjectType.BLOB,
+                            "a\n".encodeToByteArray()
+                        ),
+                        mode = FileMode.REGULAR_FILE
+                    ),
+                    DirCacheEntry(
+                        path = "sub",
+                        objectId = nestedCommit,
+                        mode = FileMode.GITLINK
+                    )
+                )
+            )
+        )
+
+        val result = WorktreeUpdater(fixture.repository).updateToTree(target)
+
+        assertTrue(fixture.workTree.isDirectory("sub"))
+        assertFalse(fixture.exists("sub/.git"))
+        assertEquals(
+            nestedCommit,
+            fixture.repository.indexFile.read().getEntry("sub")!!.objectId
+        )
+        assertEquals(FileMode.GITLINK, fixture.indexEntry("sub")!!.mode)
+        assertTrue(result.warnings.isEmpty(), result.warnings.joinToString())
+    }
+
+    @Test
+    fun ignoresExecutableBitDifferencesWhenCoreFilemodeIsFalse() {
+        val fixture = WorktreeFixture()
+        val base = fixture.tree(listOf(TestFile.text("a.txt", "one\n")))
+        val baseCommit = fixture.commit(base, message = "base")
+        fixture.initialise(baseCommit, base)
+        fixture.workTree.setExecutable("a.txt", true)
+        fixture.repository.config.setString("core", null, "filemode", "false")
+        val target = fixture.tree(listOf(TestFile.text("a.txt", "two\n")))
+
+        val result = WorktreeUpdater(fixture.repository).updateToTree(target)
+
+        assertEquals(1, result.updated)
+        assertEquals("two\n", fixture.read("a.txt"))
+    }
+
+    @Test
+    fun overwritesIgnoredUntrackedFilesInsteadOfReportingACollision() {
+        val fixture = WorktreeFixture()
+        val base = fixture.tree(listOf(TestFile.text("a.txt", "a\n")))
+        val baseCommit = fixture.commit(base, message = "base")
+        fixture.initialise(baseCommit, base)
+        val target = fixture.tree(
+            listOf(
+                TestFile.text("a.txt", "a\n"),
+                TestFile.text("ignored-file", "from target\n")
+            )
+        )
+        fixture.workTree.write(".gitignore", "ignored*\n".encodeToByteArray())
+        fixture.workTree.write("ignored-file", "local ignored\n".encodeToByteArray())
+
+        WorktreeUpdater(fixture.repository).updateToTree(target)
+
+        assertEquals("from target\n", fixture.read("ignored-file"))
+    }
+
+    @Test
+    fun overwritesADirectoryThatContainsOnlyIgnoredUntrackedFiles() {
+        val fixture = WorktreeFixture()
+        val base = fixture.tree(listOf(TestFile.text("a.txt", "a\n")))
+        val baseCommit = fixture.commit(base, message = "base")
+        fixture.initialise(baseCommit, base)
+        val target = fixture.tree(
+            listOf(
+                TestFile.text("a.txt", "a\n"),
+                TestFile.text("dir", "from target\n")
+            )
+        )
+        fixture.workTree.write(".gitignore", "*.tmp\n".encodeToByteArray())
+        fixture.workTree.write("dir/ignored.tmp", "ignored\n".encodeToByteArray())
+
+        WorktreeUpdater(fixture.repository).updateToTree(target)
+
+        assertEquals("from target\n", fixture.read("dir"))
+        assertFalse(fixture.exists("dir/ignored.tmp"))
+    }
+
+    @Test
+    fun stillRefusesADirectoryThatAlsoContainsNonIgnoredUntrackedFiles() {
+        val fixture = WorktreeFixture()
+        val base = fixture.tree(listOf(TestFile.text("a.txt", "a\n")))
+        val baseCommit = fixture.commit(base, message = "base")
+        fixture.initialise(baseCommit, base)
+        val target = fixture.tree(
+            listOf(
+                TestFile.text("a.txt", "a\n"),
+                TestFile.text("dir", "from target\n")
+            )
+        )
+        fixture.workTree.write(".gitignore", "*.tmp\n".encodeToByteArray())
+        fixture.workTree.write("dir/ignored.tmp", "ignored\n".encodeToByteArray())
+        fixture.workTree.write("dir/keep.txt", "keep\n".encodeToByteArray())
+
+        val failure = assertFailsWith<WorktreeConflictException> {
+            WorktreeUpdater(fixture.repository).updateToTree(target)
+        }
+        assertTrue(failure.message!!.contains("untracked"), failure.message)
+        assertTrue(fixture.exists("dir/keep.txt"))
+        assertTrue(fixture.exists("dir/ignored.tmp"))
+    }
+
+    @Test
+    fun explicitPathCheckoutReplacesANonEmptyDirectoryWithTheTrackedFile() {
+        val fixture = WorktreeFixture()
+        val base = fixture.tree(listOf(TestFile.text("f", "tracked\n")))
+        val baseCommit = fixture.commit(base, message = "base")
+        fixture.initialise(baseCommit, base)
+        fixture.workTree.delete("f")
+        fixture.workTree.write("f/block.txt", "blocking\n".encodeToByteArray())
+
+        val restored = WorktreeUpdater(fixture.repository)
+            .restorePaths(listOf("f"), baseCommit)
+
+        assertEquals(1, restored)
+        assertEquals("tracked\n", fixture.read("f"))
+        assertFalse(fixture.exists("f/block.txt"))
+        assertEquals(
+            fixture.objects.insert(ObjectType.BLOB, "tracked\n".encodeToByteArray()),
+            fixture.indexEntry("f")!!.objectId
+        )
+    }
 }

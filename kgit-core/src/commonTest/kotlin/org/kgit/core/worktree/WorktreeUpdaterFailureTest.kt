@@ -284,4 +284,33 @@ class WorktreeUpdaterFailureTest {
             fixture.indexEntry("keep.txt")!!.objectId
         )
     }
+
+    @Test
+    fun failedPathCheckoutRestoresADirectoryItReplaced() {
+        val fixture = WorktreeFixture()
+        val base = fixture.tree(
+            listOf(
+                TestFile.text("f", "tracked\n"),
+                TestFile.text("keep.txt", "keep\n")
+            )
+        )
+        val baseCommit = fixture.commit(base, message = "base")
+        fixture.initialise(baseCommit, base)
+        fixture.workTree.delete("f")
+        fixture.workTree.write("f/block.txt", "blocking\n".encodeToByteArray())
+        val workTree = FaultyStore(
+            fixture.workTree,
+            failWrite = { path -> path == "f" }
+        )
+        val repository = Repository.open(fixture.gitStore, workTree)
+        val before = repository.indexFile.read()
+
+        assertFailsWith<WorktreeUpdateException> {
+            WorktreeUpdater(repository).restorePaths(listOf("f"), baseCommit)
+        }
+
+        assertEquals(before, repository.indexFile.read())
+        assertEquals("blocking\n", fixture.read("f/block.txt"))
+        assertEquals("keep\n", fixture.read("keep.txt"))
+    }
 }
