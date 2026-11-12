@@ -116,7 +116,8 @@ class CliPathspecRefSafetyInteropTest {
     }
 
     @Test
-    fun directoryOnlyWildcardSelectsMatchingDirectoryContents() {
+    fun directoryOnlyWildcardMatchesNothingLikeGit() {
+        requireGit()
         withTempDir { repo ->
             initGitRepository(repo)
             Files.createDirectories(repo.resolve("d1"))
@@ -127,12 +128,16 @@ class CliPathspecRefSafetyInteropTest {
             git(repo, "add", ".")
             git(repo, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "baseline")
 
+            val expected = runGit(repo, "ls-files", "--", "d*/")
+            assertEquals(0, expected.exitCode, expected.stderr)
             val listed = runKg(repo, "ls-files", "--", "d*/")
             assertEquals(0, listed.exitCode, listed.stderr)
-            assertEquals(
-                listOf("d1/a.txt", "d2/b.md"),
-                listed.stdoutText().lineSequence().filter { it.isNotEmpty() }.toList()
-            )
+            assertEquals(expected.stdoutText(), listed.stdoutText())
+            assertEquals("", listed.stdoutText())
+
+            val literal = runKg(repo, "ls-files", "--", "d1/")
+            assertEquals(0, literal.exitCode, literal.stderr)
+            assertEquals("d1/a.txt\n", literal.stdoutText())
         }
     }
 

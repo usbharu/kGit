@@ -34,7 +34,7 @@ class CliReflogRevParseInteropTest {
     }
 
     @Test
-    fun logAllRefUpdatesFalseSuppressesEveryKgitReflogWrite() {
+    fun logAllRefUpdatesFalseKeepsExistingLogsButSuppressesNewOnes() {
         requireGit()
         withTempDir { root ->
             val repo = root.resolve("repo")
@@ -53,25 +53,31 @@ class CliReflogRevParseInteropTest {
 
             val headLog = repo.resolve(".git/logs/HEAD")
             val mainLog = repo.resolve(".git/logs/refs/heads/main")
-            val headBefore = Files.readString(headLog)
-            val mainBefore = Files.readString(mainLog)
+            fun lines(path: java.nio.file.Path): Int =
+                Files.readString(path).lineSequence().count { it.isNotEmpty() }
 
+            // Git continues appending to reflogs that already exist; the
+            // setting only stops creation of new logs.
+            var headLines = lines(headLog)
+            var mainLines = lines(mainLog)
             Files.writeString(repo.resolve("kgit.txt"), "kgit\n")
             kgOk(repo, "add", "-A")
             kgOk(repo, "commit", "-m", "kgit commit")
-            assertEquals(headBefore, Files.readString(headLog))
-            assertEquals(mainBefore, Files.readString(mainLog))
+            assertEquals(headLines + 1, lines(headLog))
+            assertEquals(mainLines + 1, lines(mainLog))
 
+            headLines = lines(headLog)
             kgOk(repo, "checkout", "-b", "feature")
             assertFalse(Files.exists(repo.resolve(".git/logs/refs/heads/feature")))
-            assertEquals(headBefore, Files.readString(headLog))
+            assertEquals(headLines + 1, lines(headLog))
 
+            headLines = lines(headLog)
             kgOk(repo, "reset", "--hard", "HEAD")
-            assertEquals(headBefore, Files.readString(headLog))
+            assertEquals(headLines + 1, lines(headLog))
 
+            headLines = lines(headLog)
             kgOk(repo, "merge", "--no-ff", "-m", "merge side", "side")
-            assertEquals(headBefore, Files.readString(headLog))
-            assertEquals(mainBefore, Files.readString(mainLog))
+            assertEquals(headLines + 1, lines(headLog))
 
             kgOk(repo, "tag", "t1")
             assertFalse(Files.exists(repo.resolve(".git/logs/refs/tags/t1")))
