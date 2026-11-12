@@ -178,6 +178,166 @@ class GitConfigTest {
     }
 
     @Test
+    fun editingAnotherKeyPreservesNonUtf8ValueBytes() {
+        val store = MemoryFileStore()
+        val original = "[x]\n\ty=".encodeToByteArray() +
+            byteArrayOf(0xFF.toByte()) +
+            "\n\tother = old\n".encodeToByteArray()
+        store.write("config", original)
+
+        val config = GitConfig.load(store, "config")
+        config.setString("x", null, "other", "new")
+        config.save(store, "config")
+
+        val expected = "[x]\n\ty=".encodeToByteArray() +
+            byteArrayOf(0xFF.toByte()) +
+            "\n\tother = new\n".encodeToByteArray()
+        assertContentEquals(expected, store.read("config"))
+        assertEquals("new", GitConfig.load(store, "config").getString("x", null, "other"))
+    }
+
+    @Test
+    fun removingAnotherKeyPreservesNonUtf8ValueBytes() {
+        val store = MemoryFileStore()
+        val original = "[x]\n\ty=".encodeToByteArray() +
+            byteArrayOf(0xFF.toByte()) +
+            "\n\tother = old\n".encodeToByteArray()
+        store.write("config", original)
+
+        val config = GitConfig.load(store, "config")
+        assertTrue(config.remove("x", null, "other"))
+        config.save(store, "config")
+
+        val expected = "[x]\n\ty=".encodeToByteArray() +
+            byteArrayOf(0xFF.toByte()) +
+            "\n".encodeToByteArray()
+        assertContentEquals(expected, store.read("config"))
+    }
+
+    @Test
+    fun addingEntriesAndSectionsKeepsCommentsBomAndCrlf() {
+        val store = MemoryFileStore()
+        val bom = byteArrayOf(0xEF.toByte(), 0xBB.toByte(), 0xBF.toByte())
+        val original = bom +
+            "# leading comment\r\n[x]\r\n\ty=".encodeToByteArray() +
+            byteArrayOf(0xFF.toByte()) +
+            "\r\n\t# keep me\r\n[z]\r\n\tvalue = 1\r\n".encodeToByteArray()
+        store.write("config", original)
+
+        val config = GitConfig.load(store, "config")
+        config.setString("x", null, "added", "new")
+        config.setString("added", "sub", "key", "value")
+        config.save(store, "config")
+
+        val expected = bom +
+            "# leading comment\r\n[x]\r\n\ty=".encodeToByteArray() +
+            byteArrayOf(0xFF.toByte()) +
+            "\r\n\tadded = new\r\n\t# keep me\r\n".encodeToByteArray() +
+            "[z]\r\n\tvalue = 1\r\n[added \"sub\"]\r\n\tkey = value\r\n".encodeToByteArray()
+        assertContentEquals(expected, store.read("config"))
+    }
+
+    @Test
+    fun replacingANonUtf8ValueWritesItsUtf8Replacement() {
+        val store = MemoryFileStore()
+        val original = "[x]\n\tlabel = caf".encodeToByteArray() +
+            byteArrayOf(0xE9.toByte()) +
+            "\n".encodeToByteArray()
+        store.write("config", original)
+
+        val config = GitConfig.load(store, "config")
+        assertEquals("caf\uFFFD", config.getString("x", null, "label"))
+        config.setString("x", null, "label", "café")
+        config.save(store, "config")
+
+        assertContentEquals(
+            "[x]\n\tlabel = café\n".encodeToByteArray(),
+            store.read("config")
+        )
+    }
+
+    @Test
+    fun addingAnEntryPreservesContinuationsAndMissingFinalNewline() {
+        val store = MemoryFileStore()
+        val original = "[x]\n\t# comment\n\tjoined = one \\\n\ttwo".encodeToByteArray()
+        store.write("config", original)
+
+        val config = GitConfig.load(store, "config")
+        assertEquals("one \ttwo", config.getString("x", null, "joined"))
+        config.setString("x", null, "other", "v")
+        config.save(store, "config")
+
+        assertContentEquals(
+            original + "\n\tother = v\n".encodeToByteArray(),
+            store.read("config")
+        )
+    }
+
+    @Test
+    fun removeKeepsCommentsThatPrecededDeletedEntries() {
+        val store = MemoryFileStore()
+        val original = "[x]\n\t# describes a\n\ta = 1\n\tb = 2\n".encodeToByteArray()
+        store.write("config", original)
+
+        val config = GitConfig.load(store, "config")
+        assertTrue(config.remove("x", null, "a"))
+        config.save(store, "config")
+
+        assertContentEquals(
+            "[x]\n\t# describes a\n\tb = 2\n".encodeToByteArray(),
+            store.read("config")
+        )
+    }
+
+    @Test
+    fun removingTheLastEntryOfASectionKeepsItsComments() {
+        val store = MemoryFileStore()
+        val original = "[x]\n\t# note\n\ta = 1\n[y]\n\tb = 2\n".encodeToByteArray()
+        store.write("config", original)
+
+        val config = GitConfig.load(store, "config")
+        assertTrue(config.remove("x", null, "a"))
+        config.save(store, "config")
+
+        assertContentEquals(
+            "\t# note\n[y]\n\tb = 2\n".encodeToByteArray(),
+            store.read("config")
+        )
+    }
+
+    @Test
+    fun expandIncludesKeepsRawBytesOfLocalAndIncludedEntries() {
+        val store = MemoryFileStore()
+        store.write(
+            "config",
+            "[x]\n\ty=".encodeToByteArray() +
+                byteArrayOf(0xFF.toByte()) +
+                "\n[include]\n\tpath = inc\n".encodeToByteArray()
+        )
+        store.write(
+            "inc",
+            "[z]\n\tq=".encodeToByteArray() +
+                byteArrayOf(0xFE.toByte()) +
+                "\n".encodeToByteArray()
+        )
+
+        val expanded = GitConfig.load(store, "config").expandIncludes { _, _, _ ->
+            GitConfig.load(store, "inc")
+        }
+        expanded.setString("x", null, "other", "v")
+        expanded.save(store, "expanded")
+
+        assertContentEquals(
+            "[x]\n\ty=".encodeToByteArray() +
+                byteArrayOf(0xFF.toByte()) +
+                "\n\tother = v\n[include]\n\tpath = inc\n[z]\n\tq=".encodeToByteArray() +
+                byteArrayOf(0xFE.toByte()) +
+                "\n".encodeToByteArray(),
+            store.read("expanded")
+        )
+    }
+
+    @Test
     fun supportsOldStyleSubsectionHeaders() {
         val config = GitConfig.parse("[section.sub]\n\tkey = value\n")
         assertEquals("value", config.getString("section", "sub", "key"))

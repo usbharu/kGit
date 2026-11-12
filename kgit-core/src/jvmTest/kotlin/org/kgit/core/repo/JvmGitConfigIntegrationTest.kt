@@ -7,6 +7,7 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.util.Comparator
 import kotlin.test.Test
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
@@ -248,6 +249,52 @@ class JvmGitConfigIntegrationTest {
     }
 
     @Test
+    fun gitCliReadsNonUtf8ValueAfterUnrelatedConfigEdit() {
+        requireGit()
+        withTempDirectory { root ->
+            val configPath = root.resolve("config")
+            Files.write(
+                configPath,
+                "[x]\n\ty=".encodeToByteArray() +
+                    byteArrayOf(0xFF.toByte()) +
+                    "\n\tother = old\n".encodeToByteArray()
+            )
+
+            val store = NioFileStore(root)
+            val config = GitConfig.load(store, "config")
+            config.setString("x", null, "other", "value")
+            config.save(store, "config")
+
+            val rawValue = runGitBytes(
+                root,
+                "config",
+                "--file",
+                configPath.toString(),
+                "--get",
+                "x.y",
+                environment = emptyMap()
+            )
+            assertEquals(0, rawValue.exitCode, rawValue.stderr.decodeToString())
+            assertContentEquals(
+                byteArrayOf(0xFF.toByte(), '\n'.code.toByte()),
+                rawValue.stdout
+            )
+            assertEquals(
+                "value\n",
+                git(
+                    root,
+                    "config",
+                    "--file",
+                    configPath.toString(),
+                    "--get",
+                    "x.other",
+                    environment = emptyMap()
+                )
+            )
+        }
+    }
+
+    @Test
     fun jvmInitWritesPlatformCaseSettings() {
         assumeTrue(
             System.getProperty("os.name").orEmpty().let {
@@ -291,11 +338,17 @@ class JvmGitConfigIntegrationTest {
         }
     }
 
-    private fun runGit(
+    private data class GitBytesResult(
+        val exitCode: Int,
+        val stdout: ByteArray,
+        val stderr: ByteArray
+    )
+
+    private fun gitProcess(
         directory: Path,
-        vararg args: String,
+        args: Array<out String>,
         environment: Map<String, String>
-    ): GitResult {
+    ): ProcessBuilder {
         val builder = ProcessBuilder(listOf("git") + args)
         builder.directory(directory.toFile())
         builder.environment().apply {
@@ -310,12 +363,33 @@ class JvmGitConfigIntegrationTest {
             put("GIT_PAGER", "cat")
             putAll(environment)
         }
-        val process = builder.start()
+        return builder
+    }
+
+    private fun runGit(
+        directory: Path,
+        vararg args: String,
+        environment: Map<String, String>
+    ): GitResult {
+        val bytes = runGitBytes(directory, *args, environment = environment)
+        return GitResult(
+            bytes.exitCode,
+            bytes.stdout.decodeToString(),
+            bytes.stderr.decodeToString()
+        )
+    }
+
+    private fun runGitBytes(
+        directory: Path,
+        vararg args: String,
+        environment: Map<String, String>
+    ): GitBytesResult {
+        val process = gitProcess(directory, args, environment).start()
         process.outputStream.close()
-        val stdout = process.inputStream.readBytes().decodeToString()
-        val stderr = process.errorStream.readBytes().decodeToString()
+        val stdout = process.inputStream.readBytes()
+        val stderr = process.errorStream.readBytes()
         val exitCode = process.waitFor()
-        return GitResult(exitCode, stdout, stderr)
+        return GitBytesResult(exitCode, stdout, stderr)
     }
 
     private fun git(

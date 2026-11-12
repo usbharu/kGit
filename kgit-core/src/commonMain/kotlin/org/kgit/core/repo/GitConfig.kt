@@ -21,11 +21,23 @@ class GitConfig(private var fallbacks: List<GitConfig> = emptyList()) {
     private class Section(val name: String, val subsection: String?) {
         val entries = mutableListOf<Entry>()
 
+        /** Raw bytes of comment/blank lines immediately before the header. */
+        var rawPrefix: ByteArray? = null
+
+        /** Raw bytes of the section header, including its line terminator. */
+        var rawHeader: ByteArray? = null
+
         fun matches(section: String, subsection: String?): Boolean =
             name.equals(section, ignoreCase = true) && this.subsection == subsection
     }
 
-    private class Entry(val key: String, var value: String)
+    private class Entry(val key: String, var value: String) {
+        /** Raw bytes of comment/blank lines immediately before the entry. */
+        var rawPrefix: ByteArray? = null
+
+        /** Raw bytes of the entry's logical line(s), including continuations. */
+        var rawLine: ByteArray? = null
+    }
 
     private val sections = mutableListOf<Section>()
 
@@ -39,7 +51,22 @@ class GitConfig(private var fallbacks: List<GitConfig> = emptyList()) {
     /** Original bytes from [load], preserved when saving an unmodified config. */
     private var sourceBytes: ByteArray? = null
 
-    /** True once a value has been changed and [render] no longer matches [sourceBytes]. */
+    /** UTF-8 byte-order mark from [load], emitted before the first line. */
+    private var rawBom: ByteArray? = null
+
+    /** Raw bytes before the first section (leading comments and blank lines). */
+    private var rawPreamble: ByteArray? = null
+
+    /** Raw bytes after the last entry (trailing comments and blank lines). */
+    private var rawTrailing: ByteArray? = null
+
+    /**
+     * Line terminator used when newly rendered entries or sections are written
+     * into a file loaded with [load]. Defaults to LF for [parse]d configs.
+     */
+    private var newline = "\n"
+
+    /** True once a value has been changed and [sourceBytes] no longer matches. */
     private var modified = false
 
     /**
@@ -88,11 +115,20 @@ class GitConfig(private var fallbacks: List<GitConfig> = emptyList()) {
         resolver: (section: String, subsection: String?, value: String) -> GitConfig?
     ): GitConfig {
         val result = GitConfig()
+        result.rawBom = rawBom
+        result.rawPreamble = rawPreamble
+        result.rawTrailing = rawTrailing
+        result.newline = newline
         for (section in sections) {
             val target = Section(section.name, section.subsection)
+            target.rawPrefix = section.rawPrefix
+            target.rawHeader = section.rawHeader
             result.sections.add(target)
             for (entry in section.entries) {
-                target.entries.add(Entry(entry.key, entry.value))
+                target.entries.add(Entry(entry.key, entry.value).also {
+                    it.rawPrefix = entry.rawPrefix
+                    it.rawLine = entry.rawLine
+                })
                 if (!isIncludeSection(section) || !entry.key.equals(PATH_KEY, ignoreCase = true)) {
                     continue
                 }
@@ -294,7 +330,11 @@ class GitConfig(private var fallbacks: List<GitConfig> = emptyList()) {
             ?: Section(section, subsection).also { sections.add(it) }
         val index = target.entries.indexOfLast { it.key.equals(key, ignoreCase = true) }
         if (index >= 0) {
-            target.entries[index].value = value
+            val entry = target.entries[index]
+            entry.value = value
+            // The replacement is rendered from its decoded value, so the old
+            // raw bytes (which may not be valid UTF-8) must not be reused.
+            entry.rawLine = null
         } else {
             target.entries.add(Entry(key, value))
         }
@@ -307,13 +347,47 @@ class GitConfig(private var fallbacks: List<GitConfig> = emptyList()) {
      */
     fun remove(section: String, subsection: String? = null, key: String): Boolean {
         var removed = false
-        val iterator = sections.iterator()
-        while (iterator.hasNext()) {
-            val candidate = iterator.next()
-            if (!candidate.matches(section, subsection)) continue
-            removed = candidate.entries.removeAll { it.key.equals(key, ignoreCase = true) } || removed
-            if (candidate.entries.isEmpty()) iterator.remove()
+        // Comments attached to deleted lines are moved forward to the next
+        // surviving item (or to the end of the file) instead of being dropped.
+        var carry: ByteArray? = null
+        val remaining = mutableListOf<Section>()
+        for (candidate in sections) {
+            if (!candidate.matches(section, subsection)) {
+                if (carry != null) {
+                    candidate.rawPrefix = concatBytes(carry, candidate.rawPrefix)
+                    carry = null
+                }
+                remaining.add(candidate)
+                continue
+            }
+
+            var pending = carry
+            carry = null
+            val keptEntries = mutableListOf<Entry>()
+            for (entry in candidate.entries) {
+                if (entry.key.equals(key, ignoreCase = true)) {
+                    removed = true
+                    pending = concatBytes(pending, entry.rawPrefix)
+                } else {
+                    if (pending != null) {
+                        entry.rawPrefix = concatBytes(pending, entry.rawPrefix)
+                        pending = null
+                    }
+                    keptEntries.add(entry)
+                }
+            }
+            candidate.entries.clear()
+            candidate.entries.addAll(keptEntries)
+            if (keptEntries.isEmpty()) {
+                carry = concatBytes(pending, candidate.rawPrefix)
+            } else {
+                remaining.add(candidate)
+                carry = pending
+            }
         }
+        if (carry != null) rawTrailing = concatBytes(carry, rawTrailing)
+        sections.clear()
+        sections.addAll(remaining)
         if (removed) modified = true
         return removed
     }
@@ -322,37 +396,105 @@ class GitConfig(private var fallbacks: List<GitConfig> = emptyList()) {
      * Writes this configuration to [store] at [path].
      *
      * A configuration loaded with [load] and not modified is written back with
-     * its original bytes, so a BOM or non-UTF-8 value is not damaged by loading
-     * and saving it. Modified configurations are rendered as UTF-8.
+     * its original bytes. When it has been modified, only entries that were
+     * changed, added, or removed are re-rendered as UTF-8: the original bytes of
+     * untouched section headers and entries (including non-UTF-8 values, BOM,
+     * CRLF and comments) are emitted unchanged.
      */
     fun save(store: FileStore, path: String) {
-        val bytes = if (!modified) sourceBytes else null
+        val bytes = if (!modified) sourceBytes else renderBytes()
         store.write(path, bytes ?: render().encodeToByteArray())
     }
 
     /** Renders the configuration in Git's standard textual form. */
     fun render(): String = buildString {
         for (section in sections) {
-            append('[')
-            append(section.name)
-            if (section.subsection != null) {
-                append(" \"")
-                append(escapeSubsection(section.subsection))
-                append('"')
-            }
-            append(']')
+            append(renderSectionHeader(section))
             append('\n')
             for (entry in section.entries) {
-                append('\t')
-                append(entry.key)
-                append(" = ")
-                append(renderValue(entry.value))
-                append('\n')
+                append(renderEntry(entry, "\n"))
             }
         }
     }
 
     override fun toString(): String = render()
+
+    private fun renderSectionHeader(section: Section): String = buildString {
+        append('[')
+        append(section.name)
+        if (section.subsection != null) {
+            append(" \"")
+            append(escapeSubsection(section.subsection))
+            append('"')
+        }
+        append(']')
+    }
+
+    private fun renderEntry(entry: Entry, lineSeparator: String): String =
+        "\t" + entry.key + " = " + renderValue(entry.value) + lineSeparator
+
+    /**
+     * Renders the configuration as bytes, reusing the raw bytes of every
+     * untouched section header and entry. A newline is inserted between chunks
+     * only when the previous chunk does not already end with one, so a missing
+     * final newline in the source is preserved for untouched trailing lines.
+     */
+    private fun renderBytes(): ByteArray {
+        val body = ByteChunkBuilder(newline.encodeToByteArray())
+        rawPreamble?.let(body::append)
+        for (section in sections) {
+            section.rawPrefix?.let(body::append)
+            val header = section.rawHeader
+            if (header != null) {
+                body.append(header)
+            } else {
+                body.append((renderSectionHeader(section) + newline).encodeToByteArray())
+            }
+            for (entry in section.entries) {
+                entry.rawPrefix?.let(body::append)
+                val raw = entry.rawLine
+                if (raw != null) {
+                    body.append(raw)
+                } else {
+                    body.append(renderEntry(entry, newline).encodeToByteArray())
+                }
+            }
+        }
+        rawTrailing?.let(body::append)
+        val rendered = body.toByteArray()
+        val bom = rawBom ?: return rendered
+        return bom + rendered
+    }
+
+    private class ByteChunkBuilder(private val newline: ByteArray) {
+        private var buffer = ByteArray(64)
+        private var size = 0
+
+        fun append(bytes: ByteArray) {
+            if (bytes.isEmpty()) return
+            if (size > 0 && buffer[size - 1] != LF) appendRaw(newline)
+            appendRaw(bytes)
+        }
+
+        private fun appendRaw(bytes: ByteArray) {
+            ensureCapacity(size + bytes.size)
+            bytes.copyInto(buffer, size)
+            size += bytes.size
+        }
+
+        private fun ensureCapacity(capacity: Int) {
+            if (capacity <= buffer.size) return
+            var next = buffer.size
+            while (next < capacity) next *= 2
+            buffer = buffer.copyOf(next)
+        }
+
+        fun toByteArray(): ByteArray = buffer.copyOf(size)
+
+        private companion object {
+            const val LF = '\n'.code.toByte()
+        }
+    }
 
     private fun escapeSubsection(value: String): String = buildString {
         for (character in value) {
@@ -400,48 +542,16 @@ class GitConfig(private var fallbacks: List<GitConfig> = emptyList()) {
         /**
          * Parses Git configuration text.
          *
+         * The resulting configuration keeps no raw byte representation, so
+         * [save] renders every entry as UTF-8. Use [load] when the source file
+         * may contain non-UTF-8 bytes that must survive an edit.
+         *
          * @throws IllegalArgumentException if the text is syntactically invalid.
          */
         fun parse(text: String): GitConfig {
-            val config = GitConfig()
-            var current: Section? = null
             val normalized = if (text.startsWith('\uFEFF')) text.substring(1) else text
-            val lines = normalized.split('\n')
-            var index = 0
-            while (index < lines.size) {
-                val lineNumber = index + 1
-                var line = lines[index].trimEnd('\r')
-                index++
-
-                // Join continuation lines. A trailing odd number of backslashes
-                // means the logical line continues on the next physical line;
-                // backslashes inside a comment do not continue anything. The
-                // next line's leading whitespace is part of the value, as in Git.
-                while (hasContinuation(line)) {
-                    line = line.dropLast(1)
-                    if (index >= lines.size) {
-                        throw IllegalArgumentException("line $lineNumber: dangling line continuation")
-                    }
-                    line += lines[index].trimEnd('\r')
-                    index++
-                }
-
-                val trimmed = line.trimStart()
-                if (trimmed.isEmpty() || trimmed.startsWith("#") || trimmed.startsWith(";")) {
-                    continue
-                }
-                if (trimmed.startsWith("[")) {
-                    current = parseSectionHeader(trimmed, lineNumber)
-                    config.sections.add(current)
-                    continue
-                }
-
-                val section = current
-                    ?: throw IllegalArgumentException("line $lineNumber: key outside a section")
-                val (key, value) = parseKeyValue(trimmed, lineNumber)
-                section.entries.add(Entry(key, value))
-            }
-            return config
+            val lines = normalized.split('\n').map { PhysicalLine(it.trimEnd('\r'), null) }
+            return parseLines(lines)
         }
 
         /** Writes [config] to [store] at [path]. */
@@ -456,23 +566,141 @@ class GitConfig(private var fallbacks: List<GitConfig> = emptyList()) {
                 throw NoSuchFileException(path)
             }
             val bytes = store.read(path)
-            val start = if (bytes.size >= 3 &&
+            val hasBom = bytes.size >= 3 &&
                 bytes[0] == 0xEF.toByte() &&
                 bytes[1] == 0xBB.toByte() &&
                 bytes[2] == 0xBF.toByte()
-            ) {
-                3
+            val bom = if (hasBom) bytes.copyOfRange(0, 3) else null
+            val contentStart = if (hasBom) 3 else 0
+
+            // Split the raw bytes into physical lines first so the exact bytes
+            // of each line can be reused when the configuration is saved after
+            // an unrelated edit. Git accepts arbitrary bytes in values, so each
+            // line is decoded leniently: bytes that are not valid UTF-8 become
+            // U+FFFD for in-memory lookups but stay intact on disk.
+            val lines = mutableListOf<PhysicalLine>()
+            var start = contentStart
+            while (start < bytes.size) {
+                var newlineAt = start
+                while (newlineAt < bytes.size && bytes[newlineAt] != '\n'.code.toByte()) {
+                    newlineAt++
+                }
+                val rawEnd = if (newlineAt < bytes.size) newlineAt + 1 else newlineAt
+                lines.add(
+                    PhysicalLine(
+                        bytes.decodeToString(start, newlineAt).trimEnd('\r'),
+                        bytes.copyOfRange(start, rawEnd)
+                    )
+                )
+                start = rawEnd
+            }
+
+            val config = parseLines(lines)
+            config.rawBom = bom
+            config.newline = detectLineSeparator(bytes)
+            config.sourceBytes = bytes
+            config.modified = false
+            return config
+        }
+
+        private class PhysicalLine(val text: String, val raw: ByteArray?)
+
+        private fun detectLineSeparator(bytes: ByteArray): String {
+            for (index in bytes.indices) {
+                if (bytes[index] == '\n'.code.toByte()) {
+                    return if (index > 0 && bytes[index - 1] == '\r'.code.toByte()) {
+                        "\r\n"
+                    } else {
+                        "\n"
+                    }
+                }
+            }
+            return "\n"
+        }
+
+        private fun parseLines(lines: List<PhysicalLine>): GitConfig {
+            val config = GitConfig()
+            var current: Section? = null
+            // Raw comment and blank lines waiting for the item that follows them.
+            val pending = mutableListOf<ByteArray>()
+            var sawContent = false
+            var index = 0
+            while (index < lines.size) {
+                val lineNumber = index + 1
+                val rawParts = mutableListOf<ByteArray>()
+                var line = lines[index].text
+                lines[index].raw?.let(rawParts::add)
+                index++
+
+                // Join continuation lines. A trailing odd number of backslashes
+                // means the logical line continues on the next physical line;
+                // backslashes inside a comment do not continue anything. The
+                // next line's leading whitespace is part of the value, as in Git.
+                while (hasContinuation(line)) {
+                    line = line.dropLast(1)
+                    if (index >= lines.size) {
+                        throw IllegalArgumentException("line $lineNumber: dangling line continuation")
+                    }
+                    line += lines[index].text
+                    lines[index].raw?.let(rawParts::add)
+                    index++
+                }
+
+                val trimmed = line.trimStart()
+                if (trimmed.isEmpty() || trimmed.startsWith("#") || trimmed.startsWith(";")) {
+                    pending.addAll(rawParts)
+                    continue
+                }
+                if (!sawContent) {
+                    config.rawPreamble = concatBytes(pending)
+                    pending.clear()
+                    sawContent = true
+                }
+                if (trimmed.startsWith("[")) {
+                    current = parseSectionHeader(trimmed, lineNumber)
+                    current.rawPrefix = concatBytes(pending)
+                    current.rawHeader = concatBytes(rawParts)
+                    pending.clear()
+                    config.sections.add(current)
+                    continue
+                }
+
+                val section = current
+                    ?: throw IllegalArgumentException("line $lineNumber: key outside a section")
+                val (key, value) = parseKeyValue(trimmed, lineNumber)
+                section.entries.add(
+                    Entry(key, value).also {
+                        it.rawPrefix = concatBytes(pending)
+                        it.rawLine = concatBytes(rawParts)
+                    }
+                )
+                pending.clear()
+            }
+            if (sawContent) {
+                config.rawTrailing = concatBytes(pending)
             } else {
-                0
+                config.rawPreamble = concatBytes(pending)
             }
-            // Git accepts arbitrary bytes in values; decode leniently instead of
-            // rejecting the whole configuration. Bytes that are not valid UTF-8
-            // become U+FFFD for in-memory lookups.
-            val text = bytes.decodeToString(start, bytes.size)
-            return parse(text).also {
-                it.sourceBytes = bytes
-                it.modified = false
+            return config
+        }
+
+        private fun concatBytes(parts: List<ByteArray>): ByteArray? {
+            var total = 0
+            for (part in parts) total += part.size
+            if (total == 0) return null
+            val result = ByteArray(total)
+            var offset = 0
+            for (part in parts) {
+                part.copyInto(result, offset)
+                offset += part.size
             }
+            return result
+        }
+
+        private fun concatBytes(first: ByteArray?, second: ByteArray?): ByteArray? {
+            if (first == null || first.isEmpty()) return second
+            if (second == null || second.isEmpty()) return first
+            return first + second
         }
 
         private fun parseSectionHeader(line: String, lineNumber: Int): Section {
