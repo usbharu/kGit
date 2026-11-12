@@ -63,7 +63,11 @@ data class ReflogEntry(
  * directly. `HEAD` is only deletable while it is symbolic, which keeps
  * `symbolic-ref -d HEAD` working; deleting a detached `HEAD` is rejected.
  */
-class RefDatabase(private val gitDir: FileStore) {
+class RefDatabase(
+    private val gitDir: FileStore,
+    /** Configuration used to decide whether ref transactions write reflogs. */
+    private val config: GitConfig? = null
+) {
     /** Returns the ref stored exactly at [name], or `null` when it does not exist. */
     fun get(name: String): Ref? {
         if (!isStorageRefName(name)) return null
@@ -331,7 +335,7 @@ class RefDatabase(private val gitDir: FileStore) {
                 if (name != "HEAD" && !name.startsWith("refs/")) {
                     throw RefUpdateException("invalid reflog ref name: $name")
                 }
-                val transaction = ReflogWriter(gitDir).open(name)
+                val transaction = ReflogWriter(gitDir, config).open(name)
                 reflogs.add(name to transaction)
                 for (entry in grouped.getValue(name)) {
                     transaction.append(

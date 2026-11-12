@@ -71,6 +71,20 @@ class CommitServiceTest {
     }
 
     @Test
+    fun logAllRefUpdatesFalseSuppressesCommitReflogs() {
+        val fixture = Fixture()
+        fixture.repository.config.setString("core", null, "logallrefupdates", "false")
+        fixture.workTree.write("a.txt", "a\n".encodeToByteArray())
+        fixture.stageAll()
+
+        val result = fixture.commit("first\n", reflog = "commit (initial): first")
+
+        assertEquals(result.id, fixture.repository.headCommitId())
+        assertFalse(fixture.gitStore.exists("logs/HEAD"))
+        assertFalse(fixture.gitStore.exists("logs/refs/heads/main"))
+    }
+
+    @Test
     fun secondCommitUsesTheOldHeadAsParentAndOldReflogValue() {
         val fixture = Fixture()
         fixture.workTree.write("a.txt", "one\n".encodeToByteArray())

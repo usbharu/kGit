@@ -2,8 +2,10 @@ package org.kgit.core.repo
 
 import org.kgit.core.ObjectId
 import org.kgit.core.ObjectType
+import org.kgit.core.objects.Commit
 import org.kgit.core.objects.PersonIdent
 import org.kgit.core.objects.Tag
+import org.kgit.core.util.GitDate
 import org.kgit.core.util.WildMatch
 
 /** Thrown when creating a tag whose ref already exists without `-f`. */
@@ -27,7 +29,8 @@ data class TagWriteResult(
     /** The tagged object id for annotated tags, or the ref target for lightweight tags. */
     val targetId: ObjectId,
     val previousId: ObjectId?,
-    val forced: Boolean
+    val forced: Boolean,
+    val warnings: List<String> = emptyList()
 )
 
 /**
@@ -58,11 +61,12 @@ class TagService(private val repository: Repository) {
     fun createLightweight(
         name: String,
         target: ObjectId,
-        force: Boolean = false
+        force: Boolean = false,
+        ident: PersonIdent = DEFAULT_IDENT
     ): TagWriteResult {
         validateName(name)
         objects.readRaw(target)
-        return createRef(name, target, target, force)
+        return createRef(name, target, target, force, ident)
     }
 
     /**
@@ -77,7 +81,8 @@ class TagService(private val repository: Repository) {
         messageBytes: ByteArray,
         tagger: PersonIdent,
         force: Boolean = false,
-        cleanupMessage: Boolean = true
+        cleanupMessage: Boolean = true,
+        ident: PersonIdent = tagger
     ): TagWriteResult {
         validateName(name)
         val targetRaw = objects.readRaw(target)
@@ -94,7 +99,7 @@ class TagService(private val repository: Repository) {
             messageBytes = message
         )
         val tagId = objects.insert(ObjectType.TAG, tag.encode())
-        return createRef(name, tagId, target, force)
+        return createRef(name, tagId, target, force, ident)
     }
 
     /** Deletes a tag and returns the object id it pointed at. */
@@ -110,7 +115,8 @@ class TagService(private val repository: Repository) {
         name: String,
         refObjectId: ObjectId,
         targetId: ObjectId,
-        force: Boolean
+        force: Boolean,
+        ident: PersonIdent
     ): TagWriteResult {
         val refName = "refs/tags/$name"
         val previous = refs.resolve(refName)
@@ -118,13 +124,60 @@ class TagService(private val repository: Repository) {
             throw TagAlreadyExistsException("tag '$name' already exists")
         }
         refs.update(refName, refObjectId, previous ?: ObjectId.ZERO)
+        val warnings = ArrayList<String>()
+        try {
+            ReflogWriter(repository.gitDir, repository.config).append(
+                refName,
+                previous ?: ObjectId.ZERO,
+                refObjectId,
+                ident,
+                tagReflogMessage(targetId)
+            )
+        } catch (exception: Throwable) {
+            warnings.add(
+                "unable to update reflog for $refName: " +
+                    (exception.message ?: exception::class.simpleName ?: "unknown error")
+            )
+        }
         return TagWriteResult(
             name = name,
             refObjectId = refObjectId,
             targetId = targetId,
             previousId = previous,
-            forced = previous != null
+            forced = previous != null,
+            warnings = warnings
         )
+    }
+
+    /**
+     * Builds Git's `tag: tagging ...` reflog message. A commit target adds its
+     * abbreviated id, subject and short date, matching `git tag`.
+     */
+    private fun tagReflogMessage(targetId: ObjectId): String {
+        val short = abbreviate(targetId)
+        val raw = try {
+            objects.readRaw(targetId)
+        } catch (_: Exception) {
+            return "tag: tagging $short"
+        }
+        if (raw.type != ObjectType.COMMIT) return "tag: tagging $short"
+        val commit = Commit.parse(raw.data)
+        val subject = CommitMessage.subject(commit.messageBytes)
+        val date = GitDate.formatIso(
+            commit.committer.whenSeconds,
+            commit.committer.tzOffsetMinutes
+        ).take(10)
+        return "tag: tagging $short ($subject, $date)"
+    }
+
+    private fun abbreviate(id: ObjectId): String {
+        var length = 7
+        while (length < ObjectId.HEX_CHARS) {
+            val prefix = id.name().substring(0, length)
+            if (objects.resolveAbbrev(prefix).size <= 1) return prefix
+            length++
+        }
+        return id.name()
     }
 
     private fun validateName(name: String) {
@@ -144,5 +197,9 @@ class TagService(private val repository: Repository) {
             index++
         }
         return a.size - b.size
+    }
+
+    private companion object {
+        val DEFAULT_IDENT = PersonIdent("kGit", "kgit@localhost", 0, 0)
     }
 }

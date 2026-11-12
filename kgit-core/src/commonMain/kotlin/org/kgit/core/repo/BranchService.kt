@@ -151,7 +151,7 @@ class BranchService(private val repository: Repository) {
             "branch: Reset to $startDisplay"
         }
         try {
-            ReflogWriter(repository.gitDir).append(
+            ReflogWriter(repository.gitDir, repository.config).append(
                 refName,
                 previous ?: ObjectId.ZERO,
                 target,
@@ -267,7 +267,7 @@ class BranchService(private val repository: Repository) {
         if (wasCurrent) refs.setHeadSymbolic(newRef)
         val warnings = ArrayList<String>()
         try {
-            ReflogWriter(repository.gitDir).append(
+            ReflogWriter(repository.gitDir, repository.config).append(
                 newRef,
                 previous ?: ObjectId.ZERO,
                 target,

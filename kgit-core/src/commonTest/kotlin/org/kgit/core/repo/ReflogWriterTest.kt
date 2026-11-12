@@ -7,6 +7,7 @@ import org.kgit.core.objects.PersonIdent
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -58,6 +59,60 @@ class ReflogWriterTest {
         }
         assertEquals(before, writer.read("HEAD"))
         assertEquals("other\n", gitDir.read("logs/HEAD.lock").decodeToString())
+    }
+
+    @Test
+    fun falseSuppressesWritesAndAlwaysExtendsStandardNamespaces() {
+        val gitDir = MemoryFileStore()
+        val disabled = GitConfig().apply {
+            setString("core", null, "logallrefupdates", "false")
+        }
+        val disabledWriter = ReflogWriter(gitDir, disabled)
+        assertFalse(disabledWriter.shouldLog("HEAD"))
+        assertFalse(disabledWriter.shouldLog("refs/heads/main"))
+        disabledWriter.append("HEAD", old, new, ident, "commit: first")
+        val transaction = disabledWriter.open("HEAD")
+        transaction.append(old, new, ident, "commit: first")
+        transaction.commit()
+        assertNull(disabledWriter.read("HEAD"))
+
+        val enabled = ReflogWriter(gitDir, GitConfig())
+        assertTrue(enabled.shouldLog("HEAD"))
+        assertTrue(enabled.shouldLog("refs/heads/main"))
+        assertTrue(enabled.shouldLog("refs/remotes/origin/main"))
+        assertTrue(enabled.shouldLog("refs/notes/commits"))
+        assertFalse(enabled.shouldLog("refs/tags/v1"))
+
+        val always = ReflogWriter(gitDir, GitConfig().apply {
+            setString("core", null, "logallrefupdates", "always")
+        })
+        assertTrue(always.shouldLog("refs/tags/v1"))
+        assertTrue(always.shouldLog("refs/custom/thing"))
+        always.append("refs/tags/v1", ObjectId.ZERO, new, ident, "tag: tagging")
+        assertTrue(always.read("refs/tags/v1")!!.endsWith("\ttag: tagging\n"))
+    }
+
+    @Test
+    fun defaultsFollowCoreBareAndTheRepositoryConfigFile() {
+        val gitDir = MemoryFileStore()
+        val nonBare = ReflogWriter(gitDir)
+        assertTrue(nonBare.shouldLog("HEAD"))
+        assertFalse(nonBare.shouldLog("refs/tags/v1"))
+
+        val bareDir = MemoryFileStore()
+        GitConfig().apply { setString("core", null, "bare", "true") }
+            .save(bareDir, "config")
+        assertFalse(ReflogWriter(bareDir).shouldLog("HEAD"))
+        assertFalse(ReflogWriter(bareDir).shouldLog("refs/heads/main"))
+
+        val explicitlyEnabled = MemoryFileStore()
+        GitConfig().apply {
+            setString("core", null, "bare", "true")
+            setString("core", null, "logallrefupdates", "true")
+        }.save(explicitlyEnabled, "config")
+        assertTrue(ReflogWriter(explicitlyEnabled).shouldLog("HEAD"))
+        assertTrue(ReflogWriter(explicitlyEnabled).shouldLog("refs/heads/main"))
+        assertFalse(ReflogWriter(explicitlyEnabled).shouldLog("refs/tags/v1"))
     }
 
     @Test

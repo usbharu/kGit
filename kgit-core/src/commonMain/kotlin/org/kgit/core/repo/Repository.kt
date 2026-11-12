@@ -75,7 +75,7 @@ class Repository private constructor(
     )
 
     /** The ref database. */
-    val refDatabase: RefDatabase = RefDatabase(gitDir)
+    val refDatabase: RefDatabase = RefDatabase(gitDir, initialConfig)
 
     /** Locked access to `<gitDir>/index`. */
     val indexFile: DirCacheFile = DirCacheFile(gitDir)
@@ -159,7 +159,7 @@ class Repository private constructor(
         ident: org.kgit.core.objects.PersonIdent,
         message: String
     ) {
-        ReflogWriter(gitDir).append(refName, oldId, newId, ident, message)
+        ReflogWriter(gitDir, config).append(refName, oldId, newId, ident, message)
     }
 
     /** Releases resources. Pack readers open files per access and retain no

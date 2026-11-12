@@ -193,7 +193,7 @@ class CommitService(private val repository: Repository) {
         reflogMessage: String
     ): List<String> {
         val database = repository.refDatabase
-        val reflog = ReflogWriter(repository.gitDir)
+        val reflog = ReflogWriter(repository.gitDir, repository.config)
         val gitDir = repository.gitDir
         val expectedOld = previousHead ?: ObjectId.ZERO
         val warnings = ArrayList<String>()
