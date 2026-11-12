@@ -127,8 +127,17 @@ class TagTest {
             )
         }
         assertFailsWith<IllegalArgumentException> {
-            Tag.parse("object ${target.name()}\ntype commit\ntag v1\n".encodeToByteArray())
+            Tag.parse("object ${target.name()}\ntype commit\ntag v1".encodeToByteArray())
         }
+    }
+
+    @Test
+    fun acceptsHeaderOnlyPayloadWithEmptyMessage() {
+        val payload = "object ${target.name()}\ntype commit\ntag v1\n".encodeToByteArray()
+        val tag = Tag.parse(payload)
+        assertEquals("", tag.message)
+        assertContentEquals(ByteArray(0), tag.messageBytes)
+        assertContentEquals(payload, tag.encode())
     }
 
     @Test

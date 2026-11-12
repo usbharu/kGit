@@ -57,6 +57,11 @@ data class ReflogEntry(
  * [head], [setHeadSymbolic], [setHeadDetached] and [link] methods, but it is not
  * considered a normal ref name by [isValidRefName] and is not returned by the
  * default [list].
+ *
+ * Other all-uppercase one-level refs such as `ORIG_HEAD`, `MERGE_HEAD` and
+ * `FETCH_HEAD` are pseudo-refs too. They may be read, written and deleted
+ * directly. `HEAD` is only deletable while it is symbolic, which keeps
+ * `symbolic-ref -d HEAD` working; deleting a detached `HEAD` is rejected.
  */
 class RefDatabase(private val gitDir: FileStore) {
     /** Returns the ref stored exactly at [name], or `null` when it does not exist. */
@@ -142,7 +147,7 @@ class RefDatabase(private val gitDir: FileStore) {
      * or an expected-old mismatch.
      */
     fun update(name: String, newId: ObjectId, expectedOld: ObjectId? = null) {
-        if (!name.startsWith("refs/") || !isValidRefName(name)) {
+        if (name == "HEAD" || !isStorageRefName(name)) {
             throw RefUpdateException("invalid ref name: $name")
         }
         publish(
@@ -255,9 +260,7 @@ class RefDatabase(private val gitDir: FileStore) {
                 val current = readCurrent(change.name)
                 val content = when (change) {
                     is RefChange.Direct -> {
-                        if (change.name != "HEAD" &&
-                            (!change.name.startsWith("refs/") || !isValidRefName(change.name))
-                        ) {
+                        if (change.name != "HEAD" && !isStorageRefName(change.name)) {
                             throw RefUpdateException("invalid ref name: ${change.name}")
                         }
                         checkExpectedOld(change.name, current, change.expectedOld)
@@ -362,7 +365,23 @@ class RefDatabase(private val gitDir: FileStore) {
      * A missing ref is a no-op unless [expectedOld] requires an existing value.
      */
     fun delete(name: String, expectedOld: ObjectId? = null) {
-        if (name != "HEAD" && (!name.startsWith("refs/") || !isValidRefName(name))) {
+        deleteInternal(name, expectedOld, allowHead = false)
+    }
+
+    private fun deleteInternal(
+        name: String,
+        expectedOld: ObjectId?,
+        allowHead: Boolean
+    ) {
+        if (!allowHead && name == "HEAD") {
+            // `update-ref -d --no-deref HEAD` must not remove a detached HEAD,
+            // but `symbolic-ref -d HEAD` is a supported Git operation, so a
+            // symbolic HEAD remains deletable through this API.
+            if (readCurrent(name) !is SymbolicRef) {
+                throw RefUpdateException("cannot delete HEAD")
+            }
+        }
+        if (!isStorageRefName(name)) {
             throw RefUpdateException("invalid ref name: $name")
         }
 
@@ -385,9 +404,6 @@ class RefDatabase(private val gitDir: FileStore) {
                     )
                 }
                 return
-            }
-            if (existing is SymbolicRef && expectedOld != null) {
-                throw RefUpdateException("cannot compare an object id with symbolic ref $name")
             }
             checkExpectedOld(name, existing, expectedOld)
 
@@ -418,14 +434,19 @@ class RefDatabase(private val gitDir: FileStore) {
     }
 
     /**
-     * Implements Git's basic ref-name rules. `HEAD` is deliberately rejected
-     * because it is a pseudo-ref; the explicit methods above still operate on it.
+     * Implements Git's basic ref-name rules for names below `refs/`. `HEAD` is
+     * deliberately rejected because it is a pseudo-ref; the explicit methods above
+     * still operate on it.
      */
     fun isValidRefName(name: String): Boolean {
         if (name.isEmpty()) return false
         // Normal refs live below refs/. HEAD is a pseudo-ref handled explicitly.
         if ('/' !in name) return false
         if (name == "HEAD" || name == "@") return false
+        return hasValidRefSyntax(name)
+    }
+
+    private fun hasValidRefSyntax(name: String): Boolean {
         if (name.startsWith("/") || name.endsWith("/")) return false
         if (name.startsWith(".") || name.endsWith(".")) return false
         if ("//" in name || ".." in name || "@{" in name) return false
@@ -443,8 +464,23 @@ class RefDatabase(private val gitDir: FileStore) {
         return true
     }
 
+    /**
+     * Pseudo-refs stored directly under the Git directory use uppercase names
+     * (`ORIG_HEAD`, `MERGE_HEAD`, `FETCH_HEAD`, ...). Lowercase one-level names
+     * are not treated as refs so ordinary Git-dir files such as `config` and
+     * `index` can never be mistaken for them.
+     */
+    private fun isValidOneLevelRefName(name: String): Boolean {
+        if (name.isEmpty() || name == "HEAD" || name == "@") return false
+        if ('/' in name) return false
+        if (name.any { it in 'a'..'z' }) return false
+        return hasValidRefSyntax(name)
+    }
+
     private fun isStorageRefName(name: String): Boolean =
-        name == "HEAD" || (name.startsWith("refs/") && isValidRefName(name))
+        name == "HEAD" ||
+            (name.startsWith("refs/") && isValidRefName(name)) ||
+            (!name.contains('/') && isValidOneLevelRefName(name))
 
     private fun collectLooseRefs(
         prefix: String,
@@ -486,8 +522,14 @@ class RefDatabase(private val gitDir: FileStore) {
             }
             return SymbolicRef(name, target)
         }
-        return ObjectId.fromHexOrNull(firstLine)?.let { DirectRef(name, it) }
-            ?: throw IllegalStateException("ref $name contains invalid data: $firstLine")
+        ObjectId.fromHexOrNull(firstLine)?.let { return DirectRef(name, it) }
+        if (name == FETCH_HEAD) {
+            // FETCH_HEAD stores one fetched head per line as
+            // `<oid>\t\t<description>`; only the first object id matters here.
+            val token = firstLine.substringBefore('\t').substringBefore(' ').trim()
+            ObjectId.fromHexOrNull(token)?.let { return DirectRef(name, it) }
+        }
+        throw IllegalStateException("ref $name contains invalid data: $firstLine")
     }
 
     /** Reads [name] from disk, preferring a loose ref over a packed entry. */
@@ -613,14 +655,22 @@ class RefDatabase(private val gitDir: FileStore) {
 
     private fun checkExpectedOld(name: String, existing: Ref?, expectedOld: ObjectId?) {
         if (expectedOld == null) return
-        val current = (existing as? DirectRef)?.objectId
         if (expectedOld == ObjectId.ZERO) {
-            if (current != null) {
+            if (existing != null) {
                 throw RefExpectedValueException(
-                    "ref $name already exists at ${current.name()}, expected it to be absent"
+                    "ref $name already exists as ${describeRef(existing)}, expected it to be absent"
                 )
             }
-        } else if (current != expectedOld) {
+            return
+        }
+        if (existing is SymbolicRef) {
+            throw RefExpectedValueException(
+                "ref $name is symbolic (${existing.target}) and cannot be compared " +
+                    "with ${expectedOld.name()}"
+            )
+        }
+        val current = (existing as? DirectRef)?.objectId
+        if (current != expectedOld) {
             throw RefExpectedValueException(
                 "ref $name is at ${current?.name() ?: "missing"}, expected ${expectedOld.name()}"
             )
@@ -754,7 +804,7 @@ class RefDatabase(private val gitDir: FileStore) {
                     null -> {
                         if (current != null) {
                             val expected = (current as? DirectRef)?.objectId
-                            delete(name, expected)
+                            deleteInternal(name, expected, allowHead = true)
                         }
                     }
                     is DirectRef -> {
@@ -814,5 +864,6 @@ class RefDatabase(private val gitDir: FileStore) {
 
         private const val PACKED_REFS: String = "packed-refs"
         private const val PACKED_REFS_LOCK: String = "packed-refs.lock"
+        private const val FETCH_HEAD: String = "FETCH_HEAD"
     }
 }

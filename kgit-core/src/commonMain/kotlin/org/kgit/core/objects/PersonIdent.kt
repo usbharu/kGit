@@ -5,11 +5,12 @@ package org.kgit.core.objects
  * `Name <email> <seconds since epoch> <+HHMM>`.
  *
  * The epoch seconds are kept separate from the timezone offset because Git commits
- * store both. Offsets are validated to the real-world range `-14:00 .. +14:00`.
+ * store both. Offsets accept Git's `-9959 .. +9959` range; minutes above 59
+ * are normalized to hours when parsing (`+0160` becomes `+0200`).
  *
  * @property name display name; may contain spaces and Unicode but not `<`, `>`,
  * CR, LF or NUL.
- * @property email address; must not contain whitespace, `<`, `>`, CR, LF or NUL.
+ * @property email address; may contain whitespace but not `<`, `>`, CR, LF or NUL.
  * @property whenSeconds seconds since the Unix epoch (may be negative).
  * @property tzOffsetMinutes offset east of UTC in minutes, e.g. 540 for `+0900`.
  */
@@ -23,7 +24,7 @@ class PersonIdent(
         require(name.none { it == '<' || it == '>' || it == '\n' || it == '\r' || it == '\u0000' }) {
             "invalid character in identity name: $name"
         }
-        require(email.none { it.isWhitespace() || it == '<' || it == '>' || it == '\u0000' }) {
+        require(email.none { it == '<' || it == '>' || it == '\n' || it == '\r' || it == '\u0000' }) {
             "invalid character in identity email: $email"
         }
         require(tzOffsetMinutes in -MAX_OFFSET_MINUTES..MAX_OFFSET_MINUTES) {
@@ -62,14 +63,15 @@ class PersonIdent(
     override fun toString(): String = toGitString()
 
     companion object {
-        /** Largest accepted timezone offset, in minutes (`+1400`). */
-        const val MAX_OFFSET_MINUTES: Int = 14 * 60
+        /** Largest accepted timezone offset, in minutes (`+9959`). */
+        const val MAX_OFFSET_MINUTES: Int = 99 * 60 + 59
 
         /**
          * Parses an identity line.
          *
          * The parser anchors on the final `<...>` pair, so names containing spaces
-         * (and other characters that Git permits) round-trip correctly.
+         * (and other characters that Git permits) round-trip correctly. Git allows
+         * spaces in the email address and any amount of whitespace after `>`.
          */
         fun parse(value: String): PersonIdent {
             require('\n' !in value && '\r' !in value && '\u0000' !in value) {
@@ -79,24 +81,20 @@ class PersonIdent(
             require(emailEnd > 0) { "identity is missing an email terminator: $value" }
             val emailStart = value.lastIndexOf('<', emailEnd - 1)
             require(emailStart > 0) { "identity is missing '<': $value" }
-            require(value[emailStart - 1] == ' ') { "identity name must be followed by ' <': $value" }
-            val name = value.substring(0, emailStart - 1)
+            val name = value.substring(0, emailStart).trim()
             val email = value.substring(emailStart + 1, emailEnd)
 
-            val suffixStart = emailEnd + 1
-            require(suffixStart < value.length && value[suffixStart] == ' ') {
+            var suffixStart = emailEnd + 1
+            while (suffixStart < value.length && value[suffixStart].isWhitespace()) suffixStart++
+            require(suffixStart < value.length) {
                 "identity is missing the timestamp separator: $value"
             }
-            val suffix = value.substring(suffixStart + 1)
-            val separator = suffix.lastIndexOf(' ')
-            require(separator > 0 && separator < suffix.length - 1) {
-                "identity is missing seconds or timezone: $value"
-            }
-            val secondsText = suffix.substring(0, separator)
-            val zoneText = suffix.substring(separator + 1)
-            val seconds = secondsText.toLongOrNull()
-                ?: throw IllegalArgumentException("invalid identity timestamp: $secondsText")
-            val offset = parseOffset(zoneText)
+            val tokens = value.substring(suffixStart).split(' ', '\t')
+                .filter { it.isNotEmpty() }
+            require(tokens.size == 2) { "identity is missing seconds or timezone: $value" }
+            val seconds = tokens[0].toLongOrNull()
+                ?: throw IllegalArgumentException("invalid identity timestamp: ${tokens[0]}")
+            val offset = parseOffset(tokens[1])
 
             return PersonIdent(name, email, seconds, offset)
         }
@@ -121,7 +119,8 @@ class PersonIdent(
                 }
                 index++
             }
-            require(minutes in 0..59) { "invalid timezone minutes: $text" }
+            // Git permits minutes 60..99 and normalizes them into hours, so
+            // `+0160` is the same offset as `+0200`.
             val total = hours * 60 + minutes
             require(total <= MAX_OFFSET_MINUTES) { "timezone offset out of range: $text" }
             return sign * total

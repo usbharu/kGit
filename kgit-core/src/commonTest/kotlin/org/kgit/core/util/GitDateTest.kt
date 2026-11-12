@@ -44,20 +44,46 @@ class GitDateTest {
             "1700000000",
             "@1700000000",
             "1700000000 +09",
-            "1700000000 +0960",
-            "1700000000 +1500",
+            "1700000000 +9999",
+            "1700000000 +1500x",
             "abc +0000",
             "1 +0000 extra",
             "2023-13-14T22:13:20Z",
             "2023-11-14T25:13:20Z",
             "Tue, 14 Foo 2023 22:13:20 +0900",
-            "2023-11-14T22:13:20"
+            "2023-11-14T22:13:20 +9999"
         )) {
             val failure = assertFailsWith<IllegalArgumentException>(value) {
                 GitDate.parse(value)
             }
             assertEquals(true, failure.message!!.isNotEmpty())
         }
+    }
+
+    @Test
+    fun parsesZoneLessAndBareEpochDatesWithDefaultOffset() {
+        assertEquals(GitDateValue(1_700_000_000, 540), GitDate.parse("@1700000000", 540))
+        assertEquals(GitDateValue(1_700_000_000, 540), GitDate.parse("1700000000", 540))
+        assertEquals(GitDateValue(-100, -330), GitDate.parse("@-100", -330))
+
+        val isoOffset = GitDateValue(1_699_967_600, 540)
+        assertEquals(isoOffset, GitDate.parse("2023-11-14 22:13:20", 540))
+        assertEquals(isoOffset, GitDate.parse("2023-11-14T22:13:20", 540))
+        // An explicit zone still wins over the default.
+        assertEquals(isoOffset, GitDate.parse("2023-11-14 22:13:20 +0900", 0))
+        // Seconds are optional, fractional seconds may use a comma, and spaces
+        // before the offset are accepted.
+        assertEquals(GitDateValue(1_699_967_580, 540), GitDate.parse("2023-11-14 22:13", 540))
+        assertEquals(isoOffset, GitDate.parse("2023-11-14T22:13:20,987 +09:00", 0))
+    }
+
+    @Test
+    fun acceptsGitTimezoneOffsetsBeyondFourteenHours() {
+        assertEquals(120, GitDate.parse("1700000000 +0160").offsetMinutes)
+        assertEquals(5999, GitDate.parse("1700000000 +9959").offsetMinutes)
+        assertEquals(-5999, GitDate.parse("1700000000 -9959").offsetMinutes)
+        assertEquals("+9959", GitDate.formatOffset(5999))
+        assertEquals("-9959", GitDate.formatOffset(-5999))
     }
 
     @Test

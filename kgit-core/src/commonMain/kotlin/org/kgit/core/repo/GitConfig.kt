@@ -23,6 +23,12 @@ class GitConfig {
 
     private val sections = mutableListOf<Section>()
 
+    /** Original bytes from [load], preserved when saving an unmodified config. */
+    private var sourceBytes: ByteArray? = null
+
+    /** True once a value has been changed and [render] no longer matches [sourceBytes]. */
+    private var modified = false
+
     /**
      * Returns the last value of `section.subsection.key`, or `null` when the key
      * is absent. `subsection` is `null` for sections without a subsection.
@@ -43,49 +49,153 @@ class GitConfig {
 
     /**
      * Returns a boolean value. Git's `true/yes/on/1` and `false/no/off/0` spellings
-     * are accepted, case-insensitively.
+     * are accepted, case-insensitively, as are integers (zero is false and any
+     * other integer is true). An empty value means false.
      *
      * @throws IllegalArgumentException when a value is present but not a boolean.
      */
     fun getBoolean(section: String, subsection: String? = null, key: String): Boolean? {
         val raw = getString(section, subsection, key) ?: return null
-        return when (raw.trim().lowercase()) {
+        val text = raw.trim().lowercase()
+        return when (text) {
+            "", "false", "no", "off", "0" -> false
             "true", "yes", "on", "1" -> true
-            "false", "no", "off", "0" -> false
-            else -> throw IllegalArgumentException(
-                "invalid boolean value '$raw' for $section" +
-                    (subsection?.let { ".$it" } ?: "") + ".$key"
-            )
+            else -> {
+                val number = try {
+                    parseIntegerValue(raw)
+                } catch (_: IllegalArgumentException) {
+                    throw invalidBoolean(section, subsection, key, raw)
+                }
+                number != 0L
+            }
         }
     }
 
     /**
-     * Returns an integer value.
+     * Returns an integer value. Git's `k`, `m` and `g` suffixes, `0x` hexadecimal
+     * values and leading-zero octal values are accepted.
      *
      * @throws IllegalArgumentException when a value is present but not an integer.
      */
     fun getInt(section: String, subsection: String? = null, key: String): Int? {
         val raw = getString(section, subsection, key) ?: return null
-        return raw.trim().toIntOrNull()
-            ?: throw IllegalArgumentException(
-                "invalid integer value '$raw' for $section" +
-                    (subsection?.let { ".$it" } ?: "") + ".$key"
-            )
+        val value = try {
+            parseIntegerValue(raw)
+        } catch (exception: IllegalArgumentException) {
+            throw invalidInteger(section, subsection, key, raw, exception)
+        }
+        if (value !in Int.MIN_VALUE.toLong()..Int.MAX_VALUE.toLong()) {
+            throw invalidInteger(section, subsection, key, raw)
+        }
+        return value.toInt()
     }
 
     /**
-     * Returns a long integer value.
+     * Returns a long integer value. The same Git suffixes and numeric bases as
+     * [getInt] are accepted.
      *
      * @throws IllegalArgumentException when a value is present but not an integer.
      */
     fun getLong(section: String, subsection: String? = null, key: String): Long? {
         val raw = getString(section, subsection, key) ?: return null
-        return raw.trim().toLongOrNull()
-            ?: throw IllegalArgumentException(
-                "invalid integer value '$raw' for $section" +
-                    (subsection?.let { ".$it" } ?: "") + ".$key"
-            )
+        return try {
+            parseIntegerValue(raw)
+        } catch (exception: IllegalArgumentException) {
+            throw invalidInteger(section, subsection, key, raw, exception)
+        }
     }
+
+    private fun parseIntegerValue(raw: String): Long {
+        val text = raw.trim()
+        if (text.isEmpty()) throw IllegalArgumentException("empty integer value")
+        var index = 0
+        val negative = when (text[0]) {
+            '-' -> {
+                index = 1
+                true
+            }
+            '+' -> {
+                index = 1
+                false
+            }
+            else -> false
+        }
+        var end = text.length
+        var multiplier = 1L
+        if (end > index) {
+            when (text[end - 1].lowercaseChar()) {
+                'k' -> {
+                    multiplier = 1024L
+                    end--
+                }
+                'm' -> {
+                    multiplier = 1024L * 1024L
+                    end--
+                }
+                'g' -> {
+                    multiplier = 1024L * 1024L * 1024L
+                    end--
+                }
+            }
+        }
+        if (end <= index) throw IllegalArgumentException("missing digits")
+        val body = text.substring(index, end)
+        val radix: Int
+        val digits: String
+        when {
+            body.length >= 2 && body[0] == '0' && body[1].lowercaseChar() == 'x' -> {
+                radix = 16
+                digits = body.substring(2)
+            }
+            body.length > 1 && body[0] == '0' -> {
+                radix = 8
+                digits = body.substring(1)
+            }
+            else -> {
+                radix = 10
+                digits = body
+            }
+        }
+        if (digits.isEmpty() || digits.any { digitValue(it) !in 0 until radix }) {
+            throw IllegalArgumentException("invalid digits")
+        }
+        val magnitude = digits.toLongOrNull(radix)
+            ?: throw IllegalArgumentException("integer out of range")
+        if (magnitude > Long.MAX_VALUE / multiplier) {
+            throw IllegalArgumentException("integer out of range")
+        }
+        val value = magnitude * multiplier
+        return if (negative) -value else value
+    }
+
+    private fun digitValue(character: Char): Int = when (character) {
+        in '0'..'9' -> character - '0'
+        in 'a'..'f' -> character - 'a' + 10
+        in 'A'..'F' -> character - 'A' + 10
+        else -> -1
+    }
+
+    private fun invalidBoolean(
+        section: String,
+        subsection: String?,
+        key: String,
+        raw: String
+    ): IllegalArgumentException = IllegalArgumentException(
+        "invalid boolean value '$raw' for $section" +
+            (subsection?.let { ".$it" } ?: "") + ".$key"
+    )
+
+    private fun invalidInteger(
+        section: String,
+        subsection: String?,
+        key: String,
+        raw: String,
+        cause: Throwable? = null
+    ): IllegalArgumentException = IllegalArgumentException(
+        "invalid integer value '$raw' for $section" +
+            (subsection?.let { ".$it" } ?: "") + ".$key",
+        cause
+    )
 
     /**
      * Sets `section.subsection.key` to [value].
@@ -103,6 +213,7 @@ class GitConfig {
         } else {
             target.entries.add(Entry(key, value))
         }
+        modified = true
     }
 
     /**
@@ -118,12 +229,20 @@ class GitConfig {
             removed = candidate.entries.removeAll { it.key.equals(key, ignoreCase = true) } || removed
             if (candidate.entries.isEmpty()) iterator.remove()
         }
+        if (removed) modified = true
         return removed
     }
 
-    /** Writes this configuration to [store] at [path]. */
+    /**
+     * Writes this configuration to [store] at [path].
+     *
+     * A configuration loaded with [load] and not modified is written back with
+     * its original bytes, so a BOM or non-UTF-8 value is not damaged by loading
+     * and saving it. Modified configurations are rendered as UTF-8.
+     */
     fun save(store: FileStore, path: String) {
-        store.write(path, render().encodeToByteArray())
+        val bytes = if (!modified) sourceBytes else null
+        store.write(path, bytes ?: render().encodeToByteArray())
     }
 
     /** Renders the configuration in Git's standard textual form. */
@@ -199,7 +318,8 @@ class GitConfig {
         fun parse(text: String): GitConfig {
             val config = GitConfig()
             var current: Section? = null
-            val lines = text.split('\n')
+            val normalized = if (text.startsWith('\uFEFF')) text.substring(1) else text
+            val lines = normalized.split('\n')
             var index = 0
             while (index < lines.size) {
                 val lineNumber = index + 1
@@ -207,13 +327,15 @@ class GitConfig {
                 index++
 
                 // Join continuation lines. A trailing odd number of backslashes
-                // means the logical line continues on the next physical line.
+                // means the logical line continues on the next physical line;
+                // backslashes inside a comment do not continue anything. The
+                // next line's leading whitespace is part of the value, as in Git.
                 while (hasContinuation(line)) {
                     line = line.dropLast(1)
                     if (index >= lines.size) {
                         throw IllegalArgumentException("line $lineNumber: dangling line continuation")
                     }
-                    line += lines[index].trimEnd('\r').trimStart()
+                    line += lines[index].trimEnd('\r')
                     index++
                 }
 
@@ -246,8 +368,24 @@ class GitConfig {
                 if (missingOk) return GitConfig()
                 throw NoSuchFileException(path)
             }
-            val text = store.read(path).decodeToString(throwOnInvalidSequence = true)
-            return parse(text)
+            val bytes = store.read(path)
+            val start = if (bytes.size >= 3 &&
+                bytes[0] == 0xEF.toByte() &&
+                bytes[1] == 0xBB.toByte() &&
+                bytes[2] == 0xBF.toByte()
+            ) {
+                3
+            } else {
+                0
+            }
+            // Git accepts arbitrary bytes in values; decode leniently instead of
+            // rejecting the whole configuration. Bytes that are not valid UTF-8
+            // become U+FFFD for in-memory lookups.
+            val text = bytes.decodeToString(start, bytes.size)
+            return parse(text).also {
+                it.sourceBytes = bytes
+                it.modified = false
+            }
         }
 
         private fun parseSectionHeader(line: String, lineNumber: Int): Section {
@@ -287,7 +425,7 @@ class GitConfig {
                 val dot = content.indexOf('.')
                 return if (dot >= 0) {
                     val name = content.substring(0, dot)
-                    val subsection = content.substring(dot + 1)
+                    val subsection = content.substring(dot + 1).lowercase()
                     validateSectionName(name, lineNumber)
                     validateSubsection(subsection, lineNumber)
                     Section(name, subsection)
@@ -379,7 +517,7 @@ class GitConfig {
 
         private fun parseValue(line: String, start: Int, lineNumber: Int): String {
             val result = StringBuilder()
-            var pendingWhitespace = 0
+            val pendingWhitespace = StringBuilder()
             var inQuotes = false
             var index = start
             while (index < line.length) {
@@ -399,17 +537,13 @@ class GitConfig {
                     when (character) {
                         '#' , ';' -> break
                         '"' -> {
-                            if (pendingWhitespace > 0) {
-                                repeat(pendingWhitespace) { result.append(' ') }
-                                pendingWhitespace = 0
-                            }
+                            result.append(pendingWhitespace)
+                            pendingWhitespace.clear()
                             inQuotes = true
                         }
                         '\\' -> {
-                            if (pendingWhitespace > 0) {
-                                repeat(pendingWhitespace) { result.append(' ') }
-                                pendingWhitespace = 0
-                            }
+                            result.append(pendingWhitespace)
+                            pendingWhitespace.clear()
                             val escaped = unescape(line, index, lineNumber)
                             result.append(escaped.first)
                             index = escaped.second
@@ -417,12 +551,12 @@ class GitConfig {
                         }
                         else -> {
                             if (character.isWhitespace()) {
-                                pendingWhitespace++
+                                // Preserve exact whitespace (including tabs) inside
+                                // the value; only trailing whitespace is dropped.
+                                pendingWhitespace.append(character)
                             } else {
-                                if (pendingWhitespace > 0) {
-                                    repeat(pendingWhitespace) { result.append(' ') }
-                                    pendingWhitespace = 0
-                                }
+                                result.append(pendingWhitespace)
+                                pendingWhitespace.clear()
                                 result.append(character)
                             }
                         }
@@ -450,11 +584,44 @@ class GitConfig {
         }
 
         private fun hasContinuation(line: String): Boolean {
+            var commentStart = line.length
+            var inQuotes = false
+            var index = 0
+            while (index < line.length) {
+                val character = line[index]
+                if (inQuotes) {
+                    if (character == '\\') {
+                        index += 2
+                        continue
+                    }
+                    if (character == '"') inQuotes = false
+                } else {
+                    when (character) {
+                        '"' -> inQuotes = true
+                        '\\' -> {
+                            // A backslash escapes the following character. A
+                            // trailing backslash is the continuation marker, so
+                            // leave it for the count below.
+                            if (index + 1 < line.length) {
+                                index += 2
+                                continue
+                            }
+                        }
+                        '#', ';' -> {
+                            commentStart = index
+                            index = line.length
+                            continue
+                        }
+                    }
+                }
+                index++
+            }
+
             var count = 0
-            var index = line.length - 1
-            while (index >= 0 && line[index] == '\\') {
+            var position = commentStart - 1
+            while (position >= 0 && line[position] == '\\') {
                 count++
-                index--
+                position--
             }
             return count % 2 == 1
         }

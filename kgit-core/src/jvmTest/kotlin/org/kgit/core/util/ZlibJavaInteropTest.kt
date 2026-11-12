@@ -6,6 +6,7 @@ import java.util.zip.Inflater
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
+import kotlin.test.assertTrue
 
 /**
  * Cross-implementation tests: streams produced by java.util.zip must be readable by
@@ -128,6 +129,19 @@ class ZlibJavaInteropTest {
     fun javaCanReadLargeRepetitiveKotlinStream() {
         val input = "kgit-compression-check-".repeat(20_000).encodeToByteArray()
         val compressed = Zlib.deflate(input, 6)
+        assertContentEquals(input, javaInflate(compressed))
+        assertContentEquals(input, Zlib.inflate(compressed))
+    }
+
+    @Test
+    fun javaReadsLargeIncompressibleKotlinStream() {
+        val input = randomBytes(4_900_000)
+        val compressed = Zlib.deflate(input, 6)
+        assertEquals(0, blockType(compressed))
+        assertTrue(
+            compressed.size.toLong() <= Zlib.maxDeflatedSize(input.size.toLong()),
+            "unexpected expansion: ${compressed.size} bytes for ${input.size} bytes"
+        )
         assertContentEquals(input, javaInflate(compressed))
         assertContentEquals(input, Zlib.inflate(compressed))
     }

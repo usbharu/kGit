@@ -6,6 +6,7 @@ import org.kgit.core.errors.CorruptObjectException
 import org.kgit.core.errors.FileTooLargeException
 import org.kgit.core.errors.NoSuchFileException
 import org.kgit.core.errors.NoSuchObjectException
+import org.kgit.core.errors.ObjectTooLargeException
 import org.kgit.core.fs.FileStore
 import org.kgit.core.objects.GitObject
 import org.kgit.core.objects.GitObjectCodec
@@ -60,12 +61,15 @@ class ObjectDatabase(
         maxCumulativeDeltaBytes = maxCumulativeDeltaBytes
     )
 
-    // A valid zlib stream for an object of at most maxObjectSizeBytes compresses
-    // to slightly more than the payload only for incompressible data. The slack
-    // also bounds the initial allocation and rejects huge loose-object files
-    // before they are read into memory.
-    private val maxCompressedSizeBytes: Long =
-        maxObjectSizeBytes.toLong() + maxOf(64L * 1024, maxObjectSizeBytes.toLong() / 1000)
+    // A zlib stream can exceed its payload even with the stored-block fallback:
+    // every 64 KiB block costs a five-byte header, plus the two-byte zlib header
+    // and four-byte Adler-32 trailer. Keep the historical 64 KiB slack as well so
+    // streams produced by other zlib implementations remain readable.
+    private val maxCompressedSizeBytes: Long = maxOf(
+        maxObjectSizeBytes.toLong() +
+            maxOf(64L * 1024, maxObjectSizeBytes.toLong() / 1000),
+        Zlib.maxDeflatedSize(maxObjectSizeBytes.toLong() + MAX_HEADER_BYTES)
+    )
 
     override fun has(id: ObjectId): Boolean =
         gitDir.isFile(pathOf(id)) || packRegistry.has(id)
@@ -210,6 +214,13 @@ class ObjectDatabase(
     override fun insert(obj: GitObject): ObjectId = insert(obj.type, obj.encode())
 
     override fun insert(type: ObjectType, data: ByteArray): ObjectId {
+        if (data.size > maxObjectSizeBytes) {
+            throw ObjectTooLargeException(
+                maxObjectSizeBytes,
+                "object size ${data.size} bytes exceeds the maximum of " +
+                    "$maxObjectSizeBytes bytes"
+            )
+        }
         val header = "${type.label} ${data.size}\u0000".encodeToByteArray()
         val id = ObjectId(Sha1.digest(header, data))
         if (!has(id)) {

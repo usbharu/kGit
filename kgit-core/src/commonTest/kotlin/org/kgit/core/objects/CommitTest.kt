@@ -115,6 +115,30 @@ class CommitTest {
     }
 
     @Test
+    fun acceptsHeaderOnlyPayloadWithEmptyMessage() {
+        val payload = buildString {
+            append("tree ${treeId.name()}\n")
+            append("author ${author.toGitString()}\n")
+            append("committer ${committer.toGitString()}\n")
+        }.encodeToByteArray()
+
+        val commit = Commit.parse(payload)
+        assertEquals("", commit.message)
+        assertContentEquals(ByteArray(0), commit.messageBytes)
+        assertContentEquals(payload, commit.encode())
+    }
+
+    @Test
+    fun rejectsHeaderOnlyPayloadWithoutFinalNewline() {
+        val payload = buildString {
+            append("tree ${treeId.name()}\n")
+            append("author ${author.toGitString()}\n")
+            append("committer ${committer.toGitString()}")
+        }.encodeToByteArray()
+        assertFailsWith<IllegalArgumentException> { Commit.parse(payload) }
+    }
+
+    @Test
     fun rejectsMissingOrDuplicateRequiredHeaders() {
         val valid = realWorldPayload()
         val text = valid.decodeToString()

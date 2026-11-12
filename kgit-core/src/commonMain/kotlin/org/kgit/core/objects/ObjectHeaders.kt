@@ -22,17 +22,30 @@ internal class HeaderBlock(
 internal object ObjectHeaders {
     fun parse(payload: ByteArray): HeaderBlock {
         val separator = indexOfBlankLine(payload)
-        if (separator < 0) {
-            throw IllegalArgumentException("object payload has no blank line between headers and message")
+        val headersOnly = separator < 0
+        val headerEnd: Int
+        val messageBytes: ByteArray
+        if (headersOnly) {
+            // Git accepts a header-only commit or tag with an empty message when
+            // the payload ends with a newline but has no blank separator line.
+            if (payload.isEmpty() || payload[payload.lastIndex] != '\n'.code.toByte()) {
+                throw IllegalArgumentException(
+                    "object payload has no blank line between headers and message"
+                )
+            }
+            headerEnd = payload.lastIndex
+            messageBytes = ByteArray(0)
+        } else {
+            if (separator == 0) throw IllegalArgumentException("object payload has no headers")
+            headerEnd = separator
+            messageBytes = payload.copyOfRange(separator + 2, payload.size)
         }
-        val messageBytes = payload.copyOfRange(separator + 2, payload.size)
-        if (separator == 0) throw IllegalArgumentException("object payload has no headers")
 
         val headers = ArrayList<Pair<String, String>>()
         var position = 0
-        while (position <= separator) {
+        while (position <= headerEnd) {
             var lineEnd = indexOf(payload, '\n'.code.toByte(), position)
-            if (lineEnd < 0 || lineEnd > separator) lineEnd = separator
+            if (lineEnd < 0 || lineEnd > headerEnd) lineEnd = headerEnd
             val lineText = payload.decodeToString(position, lineEnd)
             position = lineEnd + 1
 
