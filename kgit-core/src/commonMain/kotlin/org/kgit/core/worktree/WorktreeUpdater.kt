@@ -243,6 +243,7 @@ class WorktreeUpdater(private val repository: Repository) {
         }
 
         val current = stageZero(currentIndex)
+        val skipped = skippedPaths(currentIndex)
         val targetItems = TreeFlattener(objects).flatten(targetTree)
         val baseline = baselineItems()
         WorktreePathValidator.validate(
@@ -266,19 +267,28 @@ class WorktreeUpdater(private val repository: Repository) {
         val conflictsByFold = foldByPath(conflicts) { it.path }
 
         val affected = LinkedHashSet(
-            affectedPaths(baselineByFold, currentByFold, targetByFold, policy.force)
+            affectedPaths(
+                baselineByFold,
+                currentByFold,
+                targetByFold,
+                policy.force,
+                skipped
+            )
         )
         if (policy.force) {
             // Unmerged entries are not stage 0, so they are absent from
             // `current`; a forced reset must still remove their working-tree
-            // files when the target has no such path.
-            affected.addAll(conflicts.map { foldPath(it.path) })
+            // files when the target has no such path. Skip-worktree entries
+            // stay outside the working-tree update.
+            affected.addAll(
+                conflicts.map { foldPath(it.path) }.filter { it !in skipped }
+            )
         }
         val warnings = ArrayList<String>()
         val carried = if (policy.force) {
             emptyList()
         } else {
-            carriedOver(baselineByFold, current, affected)
+            carriedOver(baselineByFold, current, affected, skipped)
         }
 
         if (!policy.force) {
@@ -294,7 +304,10 @@ class WorktreeUpdater(private val repository: Repository) {
             }
             .sortedWith(PATH_COMPARATOR.reversed())
         val writeItems = target.values
-            .filter { policy.force || foldPath(it.path) in affected }
+            .filter { item ->
+                val folded = foldPath(item.path)
+                folded !in skipped && (policy.force || folded in affected)
+            }
             .sortedWith { left, right -> PATH_COMPARATOR.compare(left.path, right.path) }
 
         // A case-only rename needs the old spelling removed before the target
@@ -344,6 +357,7 @@ class WorktreeUpdater(private val repository: Repository) {
             currentIndex = currentIndex,
             policy = policy,
             target = target,
+            skipped = skipped,
             affected = affected,
             removals = removals,
             writes = writes,
@@ -388,11 +402,16 @@ class WorktreeUpdater(private val repository: Repository) {
             WorktreeFiles.deleteEmptyParents(workTree, actual)
         }
 
+        val previousByFold = foldByPath(
+            plan.currentIndex.entries.filter { it.stage == 0 }
+        ) { it.path }
+
         val writtenEntries = LinkedHashMap<String, DirCacheEntry>()
         for (write in plan.writes) {
             val item = write.item
+            val folded = foldPath(item.path)
+            val previous = previousByFold[folded]
             if (item.mode.isGitlink) {
-                val folded = foldPath(item.path)
                 val replacesTrackedBlob = plan.currentIndex.entries.any {
                     it.stage == 0 && foldPath(it.path) == folded && it.mode.isBlob
                 }
@@ -404,6 +423,11 @@ class WorktreeUpdater(private val repository: Repository) {
                     pathBytes = item.pathBytes,
                     objectId = item.id,
                     mode = item.mode
+                ).withFlags(
+                    // Checkout and reset retain assume-unchanged; a write
+                    // turns an intent-to-add entry into real staged content.
+                    assumeValid = previous?.assumeValid ?: false,
+                    intentToAdd = false
                 )
                 continue
             }
@@ -414,25 +438,57 @@ class WorktreeUpdater(private val repository: Repository) {
             val mtime = workTree.lastModified(item.path)
             val size = workTree.size(item.path)
             writtenEntries[item.path] = WorktreeFiles.indexEntry(item, mtime, size)
+                .withFlags(
+                    assumeValid = previous?.assumeValid ?: false,
+                    intentToAdd = false
+                )
             updated++
         }
 
-        val newEntries = LinkedHashMap<String, DirCacheEntry>()
+        val newEntries = ArrayList<DirCacheEntry>(plan.currentIndex.entries.size + writtenEntries.size)
         for (entry in plan.currentIndex.entries) {
+            val key = foldPath(entry.path)
+            // Skip-worktree entries never take part in the working-tree update.
+            // Their index data is refreshed from the target below so HEAD and
+            // the index stay consistent after a branch switch.
+            if (key in plan.skipped) continue
             if (entry.stage != 0) continue
-            if (foldPath(entry.path) !in plan.affected) newEntries[entry.path] = entry
+            if (key !in plan.affected) newEntries.add(entry)
         }
-        for ((path, entry) in writtenEntries) newEntries[path] = entry
+        newEntries.addAll(writtenEntries.values)
+        // Keep skip-worktree entries in the index with the target tree's object
+        // id and mode, but without materialising or deleting the worktree path.
+        for (item in plan.target.values) {
+            val key = foldPath(item.path)
+            if (key !in plan.skipped) continue
+            val previous = previousByFold[key]
+            newEntries.add(
+                DirCacheEntry(
+                    pathBytes = item.pathBytes,
+                    objectId = item.id,
+                    mode = item.mode,
+                    assumeValid = previous?.assumeValid ?: false,
+                    skipWorktree = true,
+                    intentToAdd = previous?.intentToAdd ?: false
+                )
+            )
+        }
         // A force update may include target paths that were skipped (gitlinks);
         // they must still appear in the index with the tree's id and mode.
         if (plan.policy.force) {
+            val present = newEntries.mapTo(HashSet()) { foldPath(it.path) }
             for (item in plan.target.values) {
-                if (item.path !in newEntries) {
-                    newEntries[item.path] = DirCacheEntry(
-                        pathBytes = item.pathBytes,
-                        objectId = item.id,
-                        mode = item.mode
+                val key = foldPath(item.path)
+                if (key in plan.skipped) continue
+                if (key !in present) {
+                    newEntries.add(
+                        DirCacheEntry(
+                            pathBytes = item.pathBytes,
+                            objectId = item.id,
+                            mode = item.mode
+                        )
                     )
+                    present.add(key)
                 }
             }
         }
@@ -444,7 +500,7 @@ class WorktreeUpdater(private val repository: Repository) {
             carriedOverLocalChanges = plan.carriedOverLocalChanges
         )
         return DirCache(
-            newEntries.values.toList(),
+            newEntries,
             plan.currentIndex.version,
             emptyList()
         )
@@ -515,6 +571,7 @@ class WorktreeUpdater(private val repository: Repository) {
     ): RestorePlan {
         val compiled = normalized.map { Pathspec.compile(it) }
         val current = stageZero(currentIndex)
+        val skipped = skippedPaths(currentIndex)
         val sourceItems = source?.let {
             TreeFlattener(objects).flatten(resolveTree(it)).associateBy { item -> item.path }
         }
@@ -533,11 +590,11 @@ class WorktreeUpdater(private val repository: Repository) {
         // may contain staged additions and deletions that do not exist in the
         // source; Git reports a pathspec mismatch for those instead of
         // deleting them from the index and working tree.
-        val candidates: Collection<String> = if (sourceItems == null) {
+        val candidates: Collection<String> = (if (sourceItems == null) {
             current.keys
         } else {
             sourceItems.keys
-        }
+        }).filter { foldPath(it) !in skipped }
         val selected = LinkedHashSet<String>()
         for (spec in compiled) {
             val matches = candidates.filter { spec.matches(it) }
@@ -580,10 +637,22 @@ class WorktreeUpdater(private val repository: Repository) {
                 }
             }
         }
-        return RestorePlan(actions, mutationRoots, selected.size, writeAttributes)
+        return RestorePlan(
+            actions,
+            mutationRoots,
+            selected.size,
+            writeAttributes,
+            // Restoring from the index keeps an intent-to-add entry as it is;
+            // restoring from a tree replaces it with real content.
+            preserveIntentToAdd = sourceItems == null
+        )
     }
 
     private fun applyRestore(currentIndex: DirCache, plan: RestorePlan): DirCache {
+        val previous = LinkedHashMap<String, DirCacheEntry>()
+        for (entry in currentIndex.entries) {
+            if (entry.stage == 0) previous[entry.path] = entry
+        }
         val replacement = LinkedHashMap<String, DirCacheEntry>()
         for (path in plan.actions.keys.sortedWith(PATH_COMPARATOR)) {
             when (val action = plan.actions.getValue(path)) {
@@ -599,12 +668,19 @@ class WorktreeUpdater(private val repository: Repository) {
                 }
                 is RestoreAction.Write -> {
                     val target = action.item
+                    val old = previous[path]
+                    // Path checkout keeps assume-unchanged so Git's "trust the
+                    // index" contract survives the rewrite.
+                    val flags = old?.assumeValid ?: false
                     if (target.mode.isGitlink) {
                         ensureGitlinkDirectory(path, allowReplace = true)
                         replacement[path] = DirCacheEntry(
                             pathBytes = target.pathBytes,
                             objectId = target.id,
                             mode = target.mode
+                        ).withFlags(
+                            assumeValid = flags,
+                            intentToAdd = plan.preserveIntentToAdd && old?.intentToAdd == true
                         )
                         continue
                     }
@@ -622,6 +698,9 @@ class WorktreeUpdater(private val repository: Repository) {
                         target,
                         workTree.lastModified(path),
                         workTree.size(path)
+                    ).withFlags(
+                        assumeValid = flags,
+                        intentToAdd = plan.preserveIntentToAdd && old?.intentToAdd == true
                     )
                 }
             }
@@ -643,6 +722,20 @@ class WorktreeUpdater(private val repository: Repository) {
         val result = LinkedHashMap<String, DirCacheEntry>()
         for (entry in index.entries) {
             if (entry.stage == 0) result[entry.path] = entry
+        }
+        return result
+    }
+
+    /**
+     * Returns the casefolded paths whose index entries carry skip-worktree.
+     *
+     * Git treats these paths as outside the working tree: checkout and reset
+     * must neither write nor delete them, whatever the update policy says.
+     */
+    private fun skippedPaths(index: DirCache): Set<String> {
+        val result = LinkedHashSet<String>()
+        for (entry in index.entries) {
+            if (entry.skipWorktree) result.add(foldPath(entry.path))
         }
         return result
     }
@@ -777,13 +870,15 @@ class WorktreeUpdater(private val repository: Repository) {
         baseline: Map<String, SnapshotEntry>,
         current: Map<String, DirCacheEntry>,
         target: Map<String, TreeItem>,
-        force: Boolean
+        force: Boolean,
+        skipped: Set<String>
     ): Set<String> {
         if (force) {
             val result = LinkedHashSet<String>()
             result.addAll(baseline.keys)
             result.addAll(current.keys)
             result.addAll(target.keys)
+            result.removeAll(skipped)
             return result
         }
         val result = LinkedHashSet<String>()
@@ -791,6 +886,7 @@ class WorktreeUpdater(private val repository: Repository) {
         paths.addAll(baseline.keys)
         paths.addAll(target.keys)
         for (path in paths) {
+            if (path in skipped) continue
             val base = baseline[path]
             val targetItem = target[path]
             if (!sameSnapshot(base, targetItem)) {
@@ -896,11 +992,13 @@ class WorktreeUpdater(private val repository: Repository) {
     private fun carriedOver(
         baseline: Map<String, SnapshotEntry>,
         current: Map<String, DirCacheEntry>,
-        affected: Set<String>
+        affected: Set<String>,
+        skipped: Set<String>
     ): List<String> {
         val result = ArrayList<String>()
         for ((path, entry) in current) {
-            if (foldPath(path) in affected) continue
+            val key = foldPath(path)
+            if (key in affected || key in skipped) continue
             val base = baseline[foldPath(path)]
             val staged = base == null || !sameSnapshot(base, entry)
             val local = workingTree.resolvePath(path) != null && !worktreeMatches(entry)
@@ -1110,6 +1208,7 @@ class WorktreeUpdater(private val repository: Repository) {
         val currentIndex: DirCache,
         val policy: WorktreeUpdatePolicy,
         val target: Map<String, TreeItem>,
+        val skipped: Set<String>,
         val affected: Set<String>,
         val removals: List<String>,
         val writes: List<PlannedWrite>,
@@ -1131,7 +1230,8 @@ class WorktreeUpdater(private val repository: Repository) {
         val actions: Map<String, RestoreAction>,
         val mutationRoots: Set<String>,
         val count: Int,
-        val attributes: GitAttributes
+        val attributes: GitAttributes,
+        val preserveIntentToAdd: Boolean
     )
 
     private companion object {

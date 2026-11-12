@@ -120,12 +120,31 @@ class DirCacheEntry(
     /** Returns a copy with a new mode. */
     fun withMode(mode: FileMode): DirCacheEntry = copy(mode = mode)
 
+    /**
+     * Returns a copy with the index-only flags replaced.
+     *
+     * Every flag defaults to its current value, so callers can preserve one
+     * flag while changing another.
+     */
+    fun withFlags(
+        assumeValid: Boolean = this.assumeValid,
+        skipWorktree: Boolean = this.skipWorktree,
+        intentToAdd: Boolean = this.intentToAdd
+    ): DirCacheEntry = copy(
+        assumeValid = assumeValid,
+        skipWorktree = skipWorktree,
+        intentToAdd = intentToAdd
+    )
+
     private fun copy(
         objectId: ObjectId = this.objectId,
         mode: FileMode = this.mode,
         mtimeSeconds: Int = this.mtimeSeconds,
         mtimeNanos: Int = this.mtimeNanos,
-        size: Long = this.size
+        size: Long = this.size,
+        assumeValid: Boolean = this.assumeValid,
+        skipWorktree: Boolean = this.skipWorktree,
+        intentToAdd: Boolean = this.intentToAdd
     ): DirCacheEntry = DirCacheEntry(
         pathBytes = rawPath,
         objectId = objectId,

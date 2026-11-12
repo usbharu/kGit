@@ -730,4 +730,213 @@ class WorktreeUpdaterTest {
             fixture.repository.indexFile.read().entries.map { it.path }
         )
     }
+
+    @Test
+    fun forceResetLeavesSkipWorktreeEntriesAbsentAndKeepsTheirFlags() {
+        val fixture = WorktreeFixture()
+        val base = fixture.tree(
+            listOf(
+                TestFile.text("a.txt", "a\n"),
+                TestFile.text("f", "one\n"),
+                TestFile.text("deep/x", "one\n")
+            )
+        )
+        val baseCommit = fixture.commit(base, message = "base")
+        fixture.initialise(baseCommit, base)
+        fixture.setIndexFlags(setOf("f", "deep/x"), skipWorktree = true)
+        fixture.workTree.delete("f")
+        fixture.workTree.delete("deep/x")
+        val before = fixture.repository.indexFile.read()
+
+        val result = WorktreeUpdater(fixture.repository)
+            .updateToTree(base, WorktreeUpdatePolicy(force = true))
+
+        // Only the non-skipped path is written by the force update.
+        assertEquals(1, result.updated)
+        assertEquals(0, result.removed)
+        assertFalse(fixture.exists("f"))
+        assertFalse(fixture.exists("deep/x"))
+        val after = fixture.repository.indexFile.read()
+        for (path in listOf("f", "deep/x")) {
+            val entry = after.getEntry(path)!!
+            assertTrue(entry.skipWorktree, path)
+            assertEquals(before.getEntry(path)!!.objectId, entry.objectId, path)
+        }
+
+        // Local content on a skipped path is never overwritten.
+        fixture.workTree.write("f", "local\n".encodeToByteArray())
+        WorktreeUpdater(fixture.repository)
+            .updateToTree(base, WorktreeUpdatePolicy(force = true))
+        assertEquals("local\n", fixture.read("f"))
+        assertTrue(fixture.indexEntry("f")!!.skipWorktree)
+    }
+
+    @Test
+    fun checkoutUpdatesSkipWorktreeIndexEntriesWithoutTouchingTheWorktree() {
+        val fixture = WorktreeFixture()
+        val base = fixture.tree(
+            listOf(
+                TestFile.text("a.txt", "a\n"),
+                TestFile.text("f", "one\n"),
+                TestFile.text("deep/x", "one\n")
+            )
+        )
+        val baseCommit = fixture.commit(base, message = "base")
+        fixture.initialise(baseCommit, base)
+        val target = fixture.tree(
+            listOf(
+                TestFile.text("a.txt", "a\n"),
+                TestFile.text("b.txt", "b\n"),
+                TestFile.text("f", "two\n"),
+                TestFile.text("deep/x", "two\n")
+            )
+        )
+        fixture.setIndexFlags(setOf("f", "deep/x"), skipWorktree = true)
+        fixture.workTree.write("f", "local\n".encodeToByteArray())
+        fixture.workTree.write("deep/x", "local\n".encodeToByteArray())
+
+        WorktreeUpdater(fixture.repository).updateToTree(target)
+
+        assertEquals("local\n", fixture.read("f"))
+        assertEquals("local\n", fixture.read("deep/x"))
+        assertEquals("b\n", fixture.read("b.txt"))
+        val expectedBlob = fixture.objects.insert(
+            ObjectType.BLOB,
+            "two\n".encodeToByteArray()
+        )
+        for (path in listOf("f", "deep/x")) {
+            val entry = fixture.indexEntry(path)!!
+            assertTrue(entry.skipWorktree, path)
+            assertEquals(expectedBlob, entry.objectId, path)
+        }
+    }
+
+    @Test
+    fun pathCheckoutSkipsSkipWorktreeEntries() {
+        val fixture = WorktreeFixture()
+        val base = fixture.tree(
+            listOf(
+                TestFile.text("a.txt", "a\n"),
+                TestFile.text("f", "one\n")
+            )
+        )
+        val baseCommit = fixture.commit(base, message = "base")
+        fixture.initialise(baseCommit, base)
+        fixture.setIndexFlags(setOf("f"), skipWorktree = true)
+        fixture.workTree.write("a.txt", "local\n".encodeToByteArray())
+        fixture.workTree.write("f", "local\n".encodeToByteArray())
+
+        val restored = WorktreeUpdater(fixture.repository).restorePaths(listOf("."), null)
+
+        assertEquals(1, restored)
+        assertEquals("a\n", fixture.read("a.txt"))
+        assertEquals("local\n", fixture.read("f"))
+        assertTrue(fixture.indexEntry("f")!!.skipWorktree)
+
+        // A pathspec that selects only skip-worktree paths is not a match, as
+        // in Git, and must not write the skipped file.
+        assertFailsWith<PathspecNotMatchedException> {
+            WorktreeUpdater(fixture.repository).restorePaths(listOf("f"), null)
+        }
+        assertEquals("local\n", fixture.read("f"))
+        assertTrue(fixture.indexEntry("f")!!.skipWorktree)
+
+        fixture.workTree.write("f", "local2\n".encodeToByteArray())
+        val fromTree = WorktreeUpdater(fixture.repository)
+            .restorePaths(listOf("."), baseCommit)
+        assertEquals(1, fromTree)
+        assertEquals("local2\n", fixture.read("f"))
+        assertTrue(fixture.indexEntry("f")!!.skipWorktree)
+    }
+
+    @Test
+    fun checkoutAndResetRestoreAssumeUnchangedContentAndKeepTheFlag() {
+        val fixture = WorktreeFixture()
+        val base = fixture.tree(
+            listOf(
+                TestFile.text("a.txt", "a\n"),
+                TestFile.text("f", "one\n")
+            )
+        )
+        val baseCommit = fixture.commit(base, message = "base")
+        fixture.initialise(baseCommit, base)
+        fixture.setIndexFlags(setOf("f"), assumeValid = true)
+        fixture.workTree.write("f", "local\n".encodeToByteArray())
+
+        WorktreeUpdater(fixture.repository)
+            .updateToTree(base, WorktreeUpdatePolicy(force = true))
+
+        assertEquals("one\n", fixture.read("f"))
+        val afterReset = fixture.indexEntry("f")!!
+        assertTrue(afterReset.assumeValid)
+        assertFalse(afterReset.skipWorktree)
+
+        fixture.workTree.write("f", "local2\n".encodeToByteArray())
+        WorktreeUpdater(fixture.repository).restorePaths(listOf("f"), null)
+
+        assertEquals("one\n", fixture.read("f"))
+        val afterRestore = fixture.indexEntry("f")!!
+        assertTrue(afterRestore.assumeValid)
+    }
+
+    @Test
+    fun pathCheckoutKeepsIntentToAddFromTheIndexAndClearsItForTreeContent() {
+        val fixture = WorktreeFixture()
+        val base = fixture.tree(listOf(TestFile.text("a.txt", "a\n")))
+        val baseCommit = fixture.commit(base, message = "base")
+        fixture.initialise(baseCommit, base)
+        val empty = fixture.objects.insert(ObjectType.BLOB, ByteArray(0))
+        fixture.repository.indexFile.update { index ->
+            DirCache(
+                index.entries + DirCacheEntry(
+                    path = "n",
+                    objectId = empty,
+                    mode = FileMode.REGULAR_FILE,
+                    intentToAdd = true
+                ),
+                version = 3
+            )
+        }
+        fixture.workTree.write("n", "draft\n".encodeToByteArray())
+
+        // Restoring from the index writes the empty intent-to-add blob but
+        // keeps the intent flag, so the path is still not staged content.
+        WorktreeUpdater(fixture.repository).restorePaths(listOf("n"), null)
+        assertEquals("", fixture.read("n"))
+        assertTrue(fixture.indexEntry("n")!!.intentToAdd)
+
+        val target = fixture.tree(
+            listOf(
+                TestFile.text("a.txt", "a\n"),
+                TestFile.text("n", "committed\n")
+            )
+        )
+        WorktreeUpdater(fixture.repository).restorePaths(listOf("n"), target)
+
+        assertEquals("committed\n", fixture.read("n"))
+        assertFalse(fixture.indexEntry("n")!!.intentToAdd)
+    }
+
+    private fun WorktreeFixture.setIndexFlags(
+        paths: Set<String>,
+        assumeValid: Boolean = false,
+        skipWorktree: Boolean = false
+    ) {
+        repository.indexFile.update { index ->
+            DirCache(
+                index.entries.map { entry ->
+                    if (entry.path in paths) {
+                        entry.withFlags(
+                            assumeValid = assumeValid,
+                            skipWorktree = skipWorktree
+                        )
+                    } else {
+                        entry
+                    }
+                },
+                version = 3,
+                extensions = index.extensions
+            )
+        }
+    }
 }
