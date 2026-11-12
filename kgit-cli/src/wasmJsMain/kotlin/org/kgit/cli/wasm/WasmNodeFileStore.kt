@@ -3,6 +3,7 @@ package org.kgit.cli.wasm
 import org.kgit.core.errors.NoSuchFileException
 import org.kgit.core.fs.FileInfo
 import org.kgit.core.fs.FileStorePaths
+import org.kgit.core.fs.decodeSymbolicLinkTarget
 import org.kgit.core.fs.RootedFileStore
 import org.kgit.cli.fs.HostPath
 
@@ -48,20 +49,38 @@ class WasmNodeFileStore(rootPath: String) : RootedFileStore {
     override fun isFile(path: String): Boolean =
         decodeNodeMetadataOrNull(path, nodeLstat(resolve(path)))?.isFile == true
 
+    override fun isRegularFile(path: String): Boolean {
+        val metadata = decodeNodeMetadataOrNull(path, nodeLstat(resolve(path)))
+            ?: return false
+        // lstat reports S_IFREG for regular files. The type field already
+        // excludes FIFOs, sockets and device nodes, but checking the mode bits
+        // keeps the answer correct even if a platform maps every entry to the
+        // generic "file" type.
+        val kind = metadata.mode and MODE_TYPE_MASK
+        return metadata.isFile && (kind == MODE_REGULAR || kind == 0)
+    }
+
     override fun isSymbolicLink(path: String): Boolean =
         decodeNodeMetadataOrNull(path, nodeLstat(resolve(path)))?.isSymbolicLink == true
 
-    override fun readSymbolicLink(path: String): String {
+    override fun readSymbolicLink(path: String): String =
+        decodeSymbolicLinkTarget(readSymbolicLinkBytes(path))
+
+    override fun readSymbolicLinkBytes(path: String): ByteArray {
         val target = resolve(path)
         val metadata = decodeNodeMetadataOrNull(path, nodeLstat(target))
             ?: throw NoSuchFileException(path)
         if (!metadata.isSymbolicLink) {
             throw IllegalArgumentException("not a symbolic link: $path")
         }
-        return decodeNodeBytes(path, nodeReadSymbolicLink(target)).decodeToString()
+        return decodeNodeBytes(path, nodeReadSymbolicLink(target))
     }
 
     override fun writeSymbolicLink(path: String, target: String) {
+        writeSymbolicLinkBytes(path, target.encodeToByteArray())
+    }
+
+    override fun writeSymbolicLinkBytes(path: String, target: ByteArray) {
         val canonical = FileStorePaths.normalize(path)
         val link = resolveCanonical(canonical)
         if (link == rootPath) {
@@ -78,7 +97,7 @@ class WasmNodeFileStore(rootPath: String) : RootedFileStore {
             path
         )
         val result = try {
-            nodeWriteSymbolicLink(link, target)
+            nodeWriteSymbolicLinkBytes(link, encodeBytes(target))
         } catch (failure: Throwable) {
             throw UnsupportedOperationException(
                 "symbolic links are not supported on this filesystem: ${failure.message}",
@@ -224,7 +243,8 @@ class WasmNodeFileStore(rootPath: String) : RootedFileStore {
                     isDirectory = isDirectory,
                     size = if (isDirectory) 0L else size,
                     lastModified = lastModified,
-                    isSymbolicLink = type == NodeMetadata.TYPE_SYMLINK
+                    isSymbolicLink = type == NodeMetadata.TYPE_SYMLINK,
+                    isRegularFile = type == NodeMetadata.TYPE_FILE
                 )
             )
         }
@@ -390,3 +410,6 @@ class WasmNodeFileStore(rootPath: String) : RootedFileStore {
 @OptIn(kotlin.io.encoding.ExperimentalEncodingApi::class)
 private fun encodeBytes(data: ByteArray): String =
     kotlin.io.encoding.Base64.encode(data)
+
+private const val MODE_TYPE_MASK = 0xF000
+private const val MODE_REGULAR = 0x8000

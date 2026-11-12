@@ -585,6 +585,34 @@ internal external fun nodeReadSymbolicLink(path: String): String
 internal external fun nodeWriteSymbolicLink(path: String, target: String): String
 
 @JsFun(
+    """(path, targetBase64) => {
+        try {
+            const fs = process.getBuiltinModule('fs');
+            const pathModule = process.getBuiltinModule('path');
+            const { Buffer } = process.getBuiltinModule('buffer');
+            const lstatOrNull = (candidate) => {
+                try { return fs.lstatSync(candidate); }
+                catch (e) {
+                    if (e && (e.code === 'ENOENT' || e.code === 'ENOTDIR')) return null;
+                    throw e;
+                }
+            };
+            fs.mkdirSync(pathModule.dirname(path), { recursive: true });
+            const existing = lstatOrNull(path);
+            if (existing && existing.isDirectory()) {
+                return 'E|EISDIR|cannot replace a directory with a symbolic link: ' + path;
+            }
+            if (existing) fs.unlinkSync(path);
+            fs.symlinkSync(Buffer.from(targetBase64, 'base64'), path);
+            return 'K';
+        } catch (e) {
+            return 'E|' + ((e && e.code) || 'EIO') + '|' + String((e && e.message) || e);
+        }
+    }"""
+)
+internal external fun nodeWriteSymbolicLinkBytes(path: String, targetBase64: String): String
+
+@JsFun(
     """(path, executable) => {
         try {
             const fs = process.getBuiltinModule('fs');

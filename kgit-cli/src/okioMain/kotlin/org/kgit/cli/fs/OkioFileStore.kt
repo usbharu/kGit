@@ -64,9 +64,20 @@ class OkioFileStore(
         return metadata.isRegularFile && metadata.symlinkTarget == null
     }
 
+    override fun isRegularFile(path: String): Boolean {
+        val metadata = fileSystem.metadataOrNull(resolve(path)) ?: return false
+        return metadata.isRegularFile && metadata.symlinkTarget == null
+    }
+
     override fun isSymbolicLink(path: String): Boolean =
         fileSystem.metadataOrNull(resolve(path))?.symlinkTarget != null
 
+    /**
+     * Okio models paths as strings on every backend, so a link target that is
+     * not valid UTF-8 cannot be recovered here. Callers that must preserve raw
+     * target bytes use the platform-specific `NioFileStore` (JVM) or
+     * `WasmNodeFileStore` (Node Buffer bindings) instead.
+     */
     override fun readSymbolicLink(path: String): String {
         val target = resolve(path)
         val metadata = fileSystem.metadataOrNull(target) ?: throw NoSuchFileException(path)
@@ -268,7 +279,8 @@ class OkioFileStore(
                     isDirectory = isDirectory,
                     size = if (isDirectory) 0L else metadata?.size ?: 0L,
                     lastModified = metadata?.lastModifiedAtMillis ?: 0L,
-                    isSymbolicLink = symbolicLink
+                    isSymbolicLink = symbolicLink,
+                    isRegularFile = !symbolicLink && metadata?.isRegularFile == true
                 )
             )
         }

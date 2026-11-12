@@ -32,6 +32,8 @@ internal fun exerciseOkioFileStore(
     store.write("dir/hello.txt", "hello\n".encodeToByteArray())
     assertTrue(store.exists("dir/hello.txt"))
     assertTrue(store.isFile("dir/hello.txt"))
+    assertTrue(store.isRegularFile("dir/hello.txt"))
+    assertFalse(store.isRegularFile("dir"))
     assertFalse(store.isDirectory("dir/hello.txt"))
     assertFalse(store.isSymbolicLink("dir/hello.txt"))
     assertEquals("hello\n", store.read("dir/hello.txt").decodeToString())
@@ -103,6 +105,7 @@ internal fun exerciseOkioFileStore(
         assertTrue(store.isSymbolicLink("link.txt"))
         assertFalse(store.isDirectory("link.txt"))
         assertFalse(store.isFile("link.txt"))
+        assertFalse(store.isRegularFile("link.txt"))
         assertEquals("target.txt", store.readSymbolicLink("link.txt"))
         assertEquals("target-content", store.read("link.txt").decodeToString())
         val listed = store.list("").associateBy { it.name }

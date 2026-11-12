@@ -88,6 +88,38 @@ class NioFileStoreTest : FileStoreContractTest() {
     }
 
     @Test
+    fun symbolicLinkByteApisPreserveRawTargets() {
+        assumeTrue(supportsSymlinks(), "symbolic links are not supported")
+        assumeTrue(java.io.File.separatorChar == '/', "raw link targets require POSIX")
+        val root = Files.createTempDirectory("kgit-nio-raw-link-")
+        temporaryDirectories.add(root)
+        val store = NioFileStore(root)
+
+        val raw = byteArrayOf(0xFF.toByte())
+        store.writeSymbolicLinkBytes("raw", raw)
+        assertContentEquals(raw, store.readSymbolicLinkBytes("raw"))
+        assertEquals(1L, store.size("raw"))
+        assertFalse(store.isRegularFile("raw"))
+        val rawInfo = store.list("").first { it.name == "raw" }
+        assertTrue(rawInfo.isSymbolicLink)
+        assertFalse(rawInfo.isRegularFile)
+        assertEquals(1L, rawInfo.size)
+
+        // Dot segments are part of the stored target and must not be normalized.
+        val dotted = "a/../b".encodeToByteArray()
+        store.writeSymbolicLinkBytes("dotted", dotted)
+        assertContentEquals(dotted, store.readSymbolicLinkBytes("dotted"))
+
+        val mixed = byteArrayOf('d'.code.toByte(), 0xFF.toByte(), '/'.code.toByte(), 0xFE.toByte())
+        store.writeSymbolicLinkBytes("mixed", mixed)
+        assertContentEquals(mixed, store.readSymbolicLinkBytes("mixed"))
+
+        val absolute = byteArrayOf('/'.code.toByte(), 't'.code.toByte(), 0xFF.toByte())
+        store.writeSymbolicLinkBytes("absolute", absolute)
+        assertContentEquals(absolute, store.readSymbolicLinkBytes("absolute"))
+    }
+
+    @Test
     fun readsThroughSymlinksInsideTheRoot() {
         assumeTrue(supportsSymlinks(), "symbolic links are not supported")
         val root = Files.createTempDirectory("kgit-nio-symlink-inside-")
@@ -96,6 +128,31 @@ class NioFileStoreTest : FileStoreContractTest() {
         store.write("real", "content".encodeToByteArray())
         Files.createSymbolicLink(root.resolve("alias"), root.resolve("real"))
         assertContentEquals("content".encodeToByteArray(), store.read("alias"))
+    }
+
+    @Test
+    fun listDoesNotReportFifosAsRegularFiles() {
+        assumeTrue(java.io.File.separatorChar == '/', "FIFOs require POSIX")
+        val root = Files.createTempDirectory("kgit-nio-fifo-")
+        temporaryDirectories.add(root)
+        val store = NioFileStore(root)
+        val fifo = root.resolve("pipe")
+        val process = try {
+            ProcessBuilder("mkfifo", fifo.toString()).redirectErrorStream(true).start()
+        } catch (exception: Exception) {
+            assumeTrue(false, "mkfifo is not available: ${exception.message}")
+            return
+        }
+        val output = process.inputStream.readBytes().decodeToString()
+        assumeTrue(process.waitFor() == 0, "mkfifo failed: $output")
+
+        val info = store.list("").single()
+        assertEquals("pipe", info.name)
+        assertFalse(info.isDirectory)
+        assertFalse(info.isSymbolicLink)
+        assertFalse(info.isRegularFile)
+        assertFalse(store.isRegularFile("pipe"))
+        assertFalse(store.isFile("pipe"))
     }
 
     @Test

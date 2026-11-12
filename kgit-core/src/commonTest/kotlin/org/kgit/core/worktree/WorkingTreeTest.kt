@@ -56,6 +56,42 @@ class WorkingTreeTest {
     }
 
     @Test
+    fun walkIgnoresFifosSocketsAndDeviceNodes() {
+        val f = Fixture()
+        f.workTree.writeSpecialFile("pipe", MemoryFileStore.SpecialFileType.FIFO)
+        f.workTree.writeSpecialFile("nested/socket", MemoryFileStore.SpecialFileType.SOCKET)
+        f.workTree.writeSpecialFile("device", MemoryFileStore.SpecialFileType.DEVICE)
+
+        val paths = f.tree.walk().map { it.path }
+        assertFalse("pipe" in paths)
+        assertFalse("nested/socket" in paths)
+        assertFalse("device" in paths)
+        assertEquals(emptyList(), f.tree.walk(listOf("pipe")))
+        assertEquals(emptyList(), f.tree.walk(listOf("nested/socket")))
+    }
+
+    @Test
+    fun rawSymbolicLinkTargetsSurviveReadContentAndUpToDateChecks() {
+        val f = Fixture()
+        val target = byteArrayOf(0xFF.toByte())
+        f.workTree.writeSymbolicLinkBytes("raw-link", target)
+
+        val file = f.tree.walk(listOf("raw-link")).single()
+        assertEquals(FileMode.SYMLINK, file.mode)
+        assertEquals(1L, file.size)
+        assertContentEquals(target, f.tree.readContent(file))
+
+        val entry = DirCacheEntry(
+            path = "raw-link",
+            objectId = GitObjectCodec.hashObject(ObjectType.BLOB, target),
+            mode = FileMode.SYMLINK
+        ).withStat(file.lastModifiedMillis, file.size)
+        assertTrue(f.tree.isUpToDate(entry))
+        f.workTree.writeSymbolicLinkBytes("raw-link", byteArrayOf(0xFE.toByte()))
+        assertFalse(f.tree.isUpToDate(entry))
+    }
+
+    @Test
     fun pathspecsSelectFilesAndDirectoryPrefixes() {
         val f = Fixture()
         assertEquals(listOf("src/main.kt"), f.tree.walk(listOf("src")).map { it.path })

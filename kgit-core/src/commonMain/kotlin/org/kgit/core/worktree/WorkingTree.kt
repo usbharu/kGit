@@ -20,9 +20,10 @@ data class WorkTreeFile(
  *
  * `.git` files and directories are skipped at every depth, ignored paths are
  * omitted (unless explicitly requested), and symlinks are reported as
- * [FileMode.SYMLINK] with their target length. Directories containing only
- * ignored entries are not represented at all because Git's index has no
- * directory entries.
+ * [FileMode.SYMLINK] with their target length. FIFOs, sockets and device nodes
+ * are skipped entirely, as Git does; reading one would block. Directories
+ * containing only ignored or non-regular entries are not represented at all
+ * because Git's index has no directory entries.
  */
 class WorkingTree(
     private val workTree: FileStore,
@@ -50,6 +51,10 @@ class WorkingTree(
                 workTree.list(directory)
             } catch (_: NoSuchFileException) {
                 return
+            } catch (_: Exception) {
+                // Git warns about unreadable directories and keeps scanning the
+                // rest of the work tree instead of aborting status/add.
+                return
             }
             for (info in children) {
                 if (info.name == DOT_GIT) continue
@@ -60,12 +65,13 @@ class WorkingTree(
                     info.isSymbolicLink -> {
                         if (!matchesAny(path, specs, all)) continue
                         if (!includeIgnored && ignore.isIgnored(path, isDirectory = false)) continue
-                        val target = workTree.readSymbolicLink(path)
                         result.add(
                             WorkTreeFile(
                                 path = path,
                                 mode = FileMode.SYMLINK,
-                                size = target.encodeToByteArray().size.toLong(),
+                                // FileInfo.size is the raw target length, which
+                                // avoids decoding an invalid-UTF-8 target here.
+                                size = info.size,
                                 lastModifiedMillis = info.lastModified
                             )
                         )
@@ -74,10 +80,10 @@ class WorkingTree(
                         if (!includeIgnored && ignore.isIgnored(path, isDirectory = true)) continue
                         walkDirectory(path)
                     }
-                    else -> {
+                    info.isRegularFile -> {
                         if (!matchesAny(path, specs, all)) continue
                         if (!includeIgnored && ignore.isIgnored(path, isDirectory = false)) continue
-                        val mode = if (workTree.isExecutable(path)) {
+                        val mode = if (isExecutable(path)) {
                             FileMode.EXECUTABLE_FILE
                         } else {
                             FileMode.REGULAR_FILE
@@ -91,6 +97,9 @@ class WorkingTree(
                             )
                         )
                     }
+                    // FIFOs, sockets and device nodes are invisible to Git's
+                    // work-tree traversal. Reading one would block forever.
+                    else -> Unit
                 }
             }
         }
@@ -100,11 +109,19 @@ class WorkingTree(
         return result
     }
 
-    /** Reads a regular file's bytes, or a symlink's target bytes. */
+    /**
+     * Reads a regular file's bytes, or a symlink's raw target bytes.
+     *
+     * Non-regular entries are rejected before a read so a FIFO or socket can
+     * never block the caller.
+     */
     fun readContent(file: WorkTreeFile): ByteArray =
         if (file.mode.isSymlink) {
-            workTree.readSymbolicLink(file.path).encodeToByteArray()
+            workTree.readSymbolicLinkBytes(file.path)
         } else {
+            require(workTree.isRegularFile(file.path)) {
+                "not a regular file: ${file.path}"
+            }
             workTree.read(file.path)
         }
 
@@ -126,7 +143,8 @@ class WorkingTree(
         val symbolicLink = workTree.isSymbolicLink(path)
         if (entry.mode.isSymlink != symbolicLink) return false
         if (!symbolicLink) {
-            if (entry.mode.isExecutableFile != workTree.isExecutable(path)) return false
+            if (!workTree.isRegularFile(path)) return false
+            if (entry.mode.isExecutableFile != isExecutable(path)) return false
             if (entry.size != workTree.size(path)) return false
         }
         return contentEquals(entry)
@@ -135,18 +153,27 @@ class WorkingTree(
     /** Returns true when the worktree content hashes to the entry's blob id. */
     fun contentEquals(entry: DirCacheEntry): Boolean {
         if (entry.mode.isGitlink) return false
+        if (!entry.mode.isSymlink && !workTree.isRegularFile(entry.path)) return false
         val data = try {
             if (entry.mode.isSymlink) {
-                workTree.readSymbolicLink(entry.path).encodeToByteArray()
+                workTree.readSymbolicLinkBytes(entry.path)
             } else {
                 workTree.read(entry.path)
             }
         } catch (_: NoSuchFileException) {
             return false
-        } catch (_: IllegalArgumentException) {
+        } catch (_: Exception) {
+            // An unreadable file is not up to date; Git reports it as modified
+            // instead of aborting the whole status/checkout.
             return false
         }
         return GitObjectCodec.hashObject(ObjectType.BLOB, data) == entry.objectId
+    }
+
+    private fun isExecutable(path: String): Boolean = try {
+        workTree.isExecutable(path)
+    } catch (_: Exception) {
+        false
     }
 
     private fun couldContain(path: String, specs: List<Pathspec>, all: Boolean): Boolean {
