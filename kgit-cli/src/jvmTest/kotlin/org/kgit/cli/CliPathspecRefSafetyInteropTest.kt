@@ -307,6 +307,45 @@ class CliPathspecRefSafetyInteropTest {
         }
     }
 
+
+    @Test
+    fun backslashLiteralAndDirectoryOnlyWildcardDoNotDeleteSiblings() {
+        requireGit()
+        assumePosix()
+        withTempDir { root ->
+            val gitRepo = root.resolve("git-repo")
+            val kgitRepo = root.resolve("kgit-repo")
+            for (repo in listOf(gitRepo, kgitRepo)) {
+                initGitRepository(repo)
+                Files.createDirectories(repo.resolve("ab"))
+                Files.createDirectories(repo.resolve("a"))
+                Files.writeString(repo.resolve("ab/x.txt"), "x\n")
+                Files.writeString(repo.resolve("a/y.txt"), "y\n")
+                Files.writeString(repo.resolve("a\\b"), "backslash\n")
+                git(repo, "add", ".")
+                git(repo, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "base")
+            }
+
+            val expectedRm = runGit(gitRepo, "rm", "--", "a\\b")
+            val actualRm = runKg(kgitRepo, "rm", "--", "a\\b")
+            assertEquals(expectedRm.exitCode, actualRm.exitCode, actualRm.stderr)
+            assertEquals(expectedRm.stdoutText(), actualRm.stdoutText())
+            assertTrue(Files.exists(kgitRepo.resolve("ab/x.txt")))
+            assertTrue(Files.exists(kgitRepo.resolve("a/y.txt")))
+            assertEquals(
+                git(gitRepo, "status", "--porcelain"),
+                git(kgitRepo, "status", "--porcelain")
+            )
+
+            val expectedWildcard = runGit(gitRepo, "rm", "-r", "--", "a*/")
+            val actualWildcard = runKg(kgitRepo, "rm", "-r", "--", "a*/")
+            assertEquals(128, expectedWildcard.exitCode, expectedWildcard.stderr)
+            assertEquals(expectedWildcard.exitCode, actualWildcard.exitCode, actualWildcard.stderr)
+            assertTrue(Files.exists(kgitRepo.resolve("ab/x.txt")))
+            assertTrue(Files.exists(kgitRepo.resolve("a/y.txt")))
+        }
+    }
+
     private fun assumePosix() {
         assumeTrue(
             !System.getProperty("os.name").lowercase().contains("win"),
