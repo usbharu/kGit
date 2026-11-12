@@ -30,20 +30,17 @@ class CaseInsensitiveInteropTest {
             Files.createDirectories(root.resolve("Dir"))
             Files.writeString(root.resolve("Dir/file"), "one\n")
 
-            // Git records the pathspec prefix spelling (`dir/file`); kGit
-            // preserves the on-disk spelling (`Dir/file`). Both are the same
-            // directory entry on a case-insensitive filesystem and the
-            // important compatibility property is that the add succeeds and
-            // status stays clean.
+            // Git records the pathspec prefix spelling (`dir/file`) rather
+            // than the on-disk spelling (`Dir/file`).
             val repository = JvmRepository.open(root)
             IndexOperations(repository).add(listOf("dir/"))
             assertEquals(
-                listOf("Dir/file"),
+                listOf("dir/file"),
                 repository.indexFile.read().entries.map { it.path }
             )
             val blob = git(root, "hash-object", "-w", "Dir/file").trim()
-            assertEquals("100644 $blob 0\tDir/file\n", git(root, "ls-files", "-s"))
-            assertEquals("A  Dir/file\n", git(root, "status", "--porcelain"))
+            assertEquals("100644 $blob 0\tdir/file\n", git(root, "ls-files", "-s"))
+            assertEquals("A  dir/file\n", git(root, "status", "--porcelain"))
         }
     }
 

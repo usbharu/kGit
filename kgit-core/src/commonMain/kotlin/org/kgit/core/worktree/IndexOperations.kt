@@ -257,7 +257,8 @@ class IndexOperations(private val repository: Repository) {
                         processedFolded.add(folded)
                         continue
                     }
-                    val entry = entryFor(file, index.getEntry(file.path, 0), file.path)
+                    val displayPath = indexSpelling(file.path, compiledSpecs)
+                    val entry = entryFor(file, index.getEntry(displayPath, 0), displayPath)
                     builder.add(entry)
                     affected++
                 }
@@ -585,6 +586,33 @@ class IndexOperations(private val repository: Repository) {
             size = workTree.size(actual),
             lastModifiedMillis = workTree.lastModified(actual)
         )
+    }
+
+    /**
+     * Git records an explicitly named path using the pathspec's spelling. On a
+     * case-insensitive filesystem `add dir/` therefore indexes `dir/file`
+     * even when the directory is on disk as `Dir`. A plain `.` or a wildcard
+     * keeps the on-disk spelling.
+     */
+    private fun indexSpelling(path: String, specs: List<Pathspec>): String {
+        if (!ignoreCase) return path
+        for (spec in specs) {
+            if (spec.matchesEverything || spec.hasWildcard) continue
+            if (spec.rawPattern != spec.literalPath) continue
+            val literal = spec.literalPath
+            if (literal.isEmpty()) continue
+            val foldedPath = foldPath(path)
+            val foldedLiteral = foldPath(literal)
+            val literalComponents = literal.split('/').filter { it.isNotEmpty() }
+            val pathComponents = path.split('/')
+            if (spec.directoryOnly || foldedPath.startsWith("$foldedLiteral/")) {
+                if (!foldedPath.startsWith("$foldedLiteral/")) continue
+                val rest = pathComponents.drop(literalComponents.size)
+                return (literalComponents + rest).joinToString("/")
+            }
+            if (foldedPath == foldedLiteral) return literal
+        }
+        return path
     }
 
     private fun entryFor(
