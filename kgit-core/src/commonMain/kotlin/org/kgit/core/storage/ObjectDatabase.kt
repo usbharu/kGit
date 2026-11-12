@@ -14,6 +14,7 @@ import org.kgit.core.objects.GitObject
 import org.kgit.core.objects.GitObjectCodec
 import org.kgit.core.pack.PackFile
 import org.kgit.core.pack.PackRegistry
+import org.kgit.core.pack.PackResolveContext
 import org.kgit.core.util.Sha1
 import org.kgit.core.util.Zlib
 
@@ -257,10 +258,13 @@ internal object AlternateObjectDirectoryResolver {
  *
  * Reads verify the zlib stream, the header type and size, and re-hash the exact
  * stored bytes, so corruption is reported rather than silently accepted. Loose
- * objects take precedence; packed objects are read through [packRegistry].
- * Writes are always loose, compressed with the pure-Kotlin zlib implementation
- * and delegated to [FileStore.write], which is atomic where the platform
- * supports it.
+ * objects take precedence, but a damaged loose copy does not hide a valid packed
+ * copy: [readRaw] falls back to [packRegistry] and reports the loose failure only
+ * when no packed copy can be read. Trailing bytes after a loose object's zlib
+ * stream are ignored by ordinary reads, as Git does, and rejected by
+ * [readRawStrict]. Writes are always loose, compressed with the pure-Kotlin zlib
+ * implementation and delegated to [FileStore.write], which is atomic where the
+ * platform supports it.
  */
 class ObjectDatabase(
     private val gitDir: FileStore,
@@ -321,13 +325,66 @@ class ObjectDatabase(
         Zlib.maxDeflatedSize(maxObjectSizeBytes.toLong() + MAX_HEADER_BYTES)
     )
 
+    /**
+     * Returns true when a loose file or a readable pack contains [id].
+     *
+     * The loose check is deliberately a cheap existence test. A damaged loose
+     * file is still reported as present, while [readRaw] falls back to a valid
+     * packed copy when one exists.
+     */
     override fun has(id: ObjectId): Boolean =
         objectDirectories.any { it.store.isFile(it.resolve(looseName(id))) } ||
             packRegistry.has(id)
 
+    /**
+     * Reads [id], preferring a readable loose object and falling back to a
+     * packed copy when the loose file is damaged.
+     *
+     * When neither storage location can provide the object, the original loose
+     * object failure is reported rather than a bare "missing object" error.
+     */
     override fun readRaw(id: ObjectId): RawObject {
-        readLooseRawOrNull(id)?.let { return it }
-        return packRegistry.readRaw(id) { baseId -> readLooseRawOrNull(baseId) }
+        var looseFailure: CorruptObjectException? = null
+        try {
+            readLooseRawOrNull(id)?.let { return it }
+        } catch (exception: CorruptObjectException) {
+            looseFailure = exception
+        }
+        try {
+            return packRegistry.readRaw(id) { baseId -> readLooseRawOrNullForFallback(baseId) }
+        } catch (exception: NoSuchObjectException) {
+            looseFailure?.let { throw it }
+            throw exception
+        }
+    }
+
+    /**
+     * Reads [id] with the strict checks used by verification commands.
+     *
+     * Unlike [readRaw], a loose object followed by bytes after its zlib stream is
+     * rejected, and packed entries must match their index CRC-32. Loose objects
+     * still take precedence, so a corrupt loose copy is reported even when an
+     * equivalent packed copy exists. This is a strict read of the copy selected
+     * by the normal precedence rules; a repository-wide check must additionally
+     * walk every loose directory and pack independently.
+     *
+     * @throws CorruptObjectException for a damaged loose object.
+     * @throws CorruptPackException for a damaged pack, an entry CRC mismatch, or
+     * a pack that cannot be opened.
+     */
+    fun readRawStrict(id: ObjectId): RawObject {
+        for (directory in objectDirectories) {
+            val path = directory.resolve(looseName(id))
+            if (directory.store.isFile(path)) {
+                return readLooseRaw(directory.store, path, id, strict = true)
+            }
+        }
+        val packs = packRegistry.strictPacks()
+        return readPackedStrict(
+            id = id,
+            packs = packs,
+            context = PackResolveContext(maxDeltaDepth, maxCumulativeDeltaBytes)
+        )
     }
 
     /**
@@ -341,13 +398,63 @@ class ObjectDatabase(
         for (directory in objectDirectories) {
             val path = directory.resolve(looseName(id))
             if (directory.store.isFile(path)) {
-                return readLooseRaw(directory.store, path, id)
+                return readLooseRaw(directory.store, path, id, strict = false)
             }
         }
         return null
     }
 
-    private fun readLooseRaw(store: FileStore, path: String, id: ObjectId): RawObject {
+    /**
+     * Loose resolver used while falling back to a packed copy. A corrupt loose
+     * object returns `null` so [PackRegistry] can finish searching packs and
+     * report the absence that lets [readRaw] rethrow the loose failure.
+     */
+    private fun readLooseRawOrNullForFallback(id: ObjectId): RawObject? = try {
+        readLooseRawOrNull(id)
+    } catch (_: CorruptObjectException) {
+        null
+    }
+
+    private fun readPackedStrict(
+        id: ObjectId,
+        packs: List<PackFile>,
+        context: PackResolveContext
+    ): RawObject {
+        for (pack in packs) {
+            if (!pack.has(id)) continue
+            return pack.readRawStrict(id, context) { baseId ->
+                readStrictBase(baseId, packs, context)
+            }
+        }
+        throw NoSuchObjectException(id)
+    }
+
+    private fun readStrictBase(
+        id: ObjectId,
+        packs: List<PackFile>,
+        context: PackResolveContext
+    ): RawObject? {
+        for (directory in objectDirectories) {
+            val path = directory.resolve(looseName(id))
+            if (directory.store.isFile(path)) {
+                return readLooseRaw(directory.store, path, id, strict = true)
+            }
+        }
+        for (pack in packs) {
+            if (!pack.has(id)) continue
+            return pack.readRawStrict(id, context) { baseId ->
+                readStrictBase(baseId, packs, context)
+            }
+        }
+        return null
+    }
+
+    private fun readLooseRaw(
+        store: FileStore,
+        path: String,
+        id: ObjectId,
+        strict: Boolean
+    ): RawObject {
         if (!store.isFile(path)) throw NoSuchObjectException(id)
 
         // readLimited opens the file once and stops at the bound, so a file that
@@ -377,7 +484,7 @@ class ObjectDatabase(
                 exception
             )
         }
-        if (inflated.bytesConsumed != compressed.size) {
+        if (strict && inflated.bytesConsumed != compressed.size) {
             throw CorruptObjectException(
                 "object ${id.name()} has ${compressed.size - inflated.bytesConsumed} " +
                     "trailing byte(s) after its zlib stream"
@@ -478,19 +585,51 @@ class ObjectDatabase(
         }
         val header = "${type.label} ${data.size}\u0000".encodeToByteArray()
         val id = ObjectId(Sha1.digest(header, data))
-        // A damaged pack must not block writes. If the object cannot be found
-        // in readable storage, writing a loose copy is always safe: Git permits
-        // the same object in several storage locations.
-        val alreadyStored = try {
-            has(id)
-        } catch (_: CorruptPackException) {
-            false
+        // Git allows the same object in several storage locations, but an
+        // existing loose file is only a reason to skip the write when it is
+        // actually readable. A damaged loose copy must be replaced, just as
+        // `git hash-object -w` repairs one, so that fsck sees a valid object.
+        val primary = objectDirectories.first()
+        val primaryPath = primary.resolve(looseName(id))
+        val primaryExists = primary.store.isFile(primaryPath)
+        val primaryValid = primaryExists && isLooseReadable(primary, id)
+        val alreadyStored = when {
+            primaryValid -> true
+            primaryExists -> false
+            else -> hasValidLooseCopyElsewhere(id) || packHas(id)
         }
         if (!alreadyStored) {
             val compressed = Zlib.deflate(header + data)
             gitDir.write(pathOf(id), compressed)
         }
         return id
+    }
+
+    /** Returns true when the loose file in [directory] is a valid object. */
+    private fun isLooseReadable(directory: ObjectDirectory, id: ObjectId): Boolean {
+        val path = directory.resolve(looseName(id))
+        if (!directory.store.isFile(path)) return false
+        return try {
+            readLooseRaw(directory.store, path, id, strict = true)
+            true
+        } catch (_: CorruptObjectException) {
+            false
+        } catch (_: NoSuchObjectException) {
+            false
+        }
+    }
+
+    private fun hasValidLooseCopyElsewhere(id: ObjectId): Boolean =
+        objectDirectories.drop(1).any { isLooseReadable(it, id) }
+
+    /**
+     * A damaged pack must not block writes. If the object cannot be found in
+     * readable storage, writing a loose copy is always safe.
+     */
+    private fun packHas(id: ObjectId): Boolean = try {
+        packRegistry.has(id)
+    } catch (_: CorruptPackException) {
+        false
     }
 
     override fun flush() {

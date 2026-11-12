@@ -115,12 +115,42 @@ class ObjectDatabaseTest {
     }
 
     @Test
-    fun corruptZlibStreamsAreRejected() {
+    fun corruptZlibStreamsWithoutAPackedCopyReportTheLooseFailure() {
         val store = MemoryFileStore()
         val database = ObjectDatabase(store)
         val id = ObjectId.fromString("2222222222222222222222222222222222222222")
         store.write("objects/22/${id.name().substring(2)}", byteArrayOf(1, 2, 3, 4))
+        val failure = assertFailsWith<CorruptObjectException> { database.readRaw(id) }
+        assertTrue("zlib" in (failure.message ?: ""), failure.message)
+    }
+
+    @Test
+    fun insertReplacesACorruptLooseObject() {
+        val store = MemoryFileStore()
+        val database = ObjectDatabase(store)
+        val payload = "repair this object\n".encodeToByteArray()
+        val id = database.insert(ObjectType.BLOB, payload)
+        val path = "objects/${id.name().substring(0, 2)}/${id.name().substring(2)}"
+        store.write(path, byteArrayOf(1, 2, 3, 4))
         assertFailsWith<CorruptObjectException> { database.readRaw(id) }
+
+        assertEquals(id, database.insert(ObjectType.BLOB, payload))
+        assertContentEquals(payload, database.readRaw(id).data)
+    }
+
+    @Test
+    fun insertReplacesACorruptLooseObjectEvenWhenAPackedCopyExists() {
+        val store = MemoryFileStore()
+        val payload = "packed but damaged loose\n".encodeToByteArray()
+        val id = PackTestData.objectId(ObjectType.BLOB, payload)
+        PackBuilder().apply { addBase(ObjectType.BLOB, payload) }.build().writeTo(store)
+        store.write("objects/${id.name().substring(0, 2)}/${id.name().substring(2)}", byteArrayOf(1, 2, 3))
+        val database = ObjectDatabase(store)
+        assertFailsWith<CorruptObjectException> { database.readRawStrict(id) }
+
+        assertEquals(id, database.insert(ObjectType.BLOB, payload))
+
+        assertContentEquals(payload, database.readRawStrict(id).data)
     }
 
     @Test
@@ -227,7 +257,7 @@ class ObjectDatabaseTest {
     }
 
     @Test
-    fun rejectsTrailingBytesAfterTheZlibStream() {
+    fun ignoresTrailingBytesForOrdinaryReadsAndRejectsThemForStrictReads() {
         val store = MemoryFileStore()
         val database = ObjectDatabase(store)
         val payload = "hello\n".encodeToByteArray()
@@ -235,10 +265,14 @@ class ObjectDatabaseTest {
         val id = ObjectId(Sha1.digest(header, payload))
         store.write(
             "objects/${id.name().substring(0, 2)}/${id.name().substring(2)}",
-            Zlib.deflate(header + payload) + byteArrayOf(0x42)
+            Zlib.deflate(header + payload) + byteArrayOf(0x42, 0x43)
         )
 
-        assertFailsWith<CorruptObjectException> { database.readRaw(id) }
+        // Git's object reader stops at the end of the zlib stream and ignores
+        // bytes that follow it; fsck reports them as garbage.
+        assertContentEquals(payload, database.readRaw(id).data)
+        val failure = assertFailsWith<CorruptObjectException> { database.readRawStrict(id) }
+        assertTrue("trailing byte" in (failure.message ?: ""), failure.message)
     }
 
     @Test
@@ -310,17 +344,18 @@ class ObjectDatabaseTest {
     }
 
     @Test
-    fun looseObjectsTakePrecedenceOverPackedCopies() {
+    fun corruptLooseObjectsFallBackToValidPackedCopies() {
         val store = MemoryFileStore()
         val payload = "same object\n".encodeToByteArray()
         val id = PackTestData.objectId(ObjectType.BLOB, payload)
         PackBuilder().apply { addBase(ObjectType.BLOB, payload) }.build().writeTo(store)
-        // A deliberately corrupt loose file must be reported instead of silently
-        // falling back to the valid packed copy.
+        // Git reads the valid packed copy even though the loose file at the same
+        // id is damaged. The strict path still reports the loose corruption.
         store.write("objects/${id.name().substring(0, 2)}/${id.name().substring(2)}", byteArrayOf(1, 2, 3))
 
         val database = ObjectDatabase(store)
-        assertFailsWith<CorruptObjectException> { database.readRaw(id) }
+        assertContentEquals(payload, database.readRaw(id).data)
+        assertFailsWith<CorruptObjectException> { database.readRawStrict(id) }
     }
 
     @Test
