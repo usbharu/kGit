@@ -47,9 +47,11 @@ data class PackEntryInfo(
  * The pack header and trailer SHA-1 are verified when the file is opened. Every
  * object read verifies the zlib stream length, the declared object or delta-data
  * size, the object type, and finally the object id produced by the resolved
- * content. Index version 2 entries also have their CRC-32 checked; legacy
- * version 1 indexes carry no CRC. Delta chains (ofs-delta and ref-delta) are
- * resolved recursively with a depth limit and cycle detection.
+ * content. Ordinary reads tolerate a CRC-32 mismatch in a version 2 index when
+ * the pack trailer and resolved object hash still agree, matching Git's reader;
+ * [readRawStrict], [entryInfos] and `verify-pack` check the CRC-32 as well.
+ * Legacy version 1 indexes carry no CRC. Delta chains (ofs-delta and ref-delta)
+ * are resolved recursively with a depth limit and cycle detection.
  *
  * A bounded LRU cache keeps recently resolved delta bases in memory. Cache
  * operations are protected by [withFileStoreLock]; resolution itself runs
@@ -156,6 +158,38 @@ class PackFile private constructor(
         id: ObjectId,
         context: PackResolveContext,
         externalBaseResolver: ((ObjectId) -> RawObject?)? = null
+    ): RawObject = readRaw(id, context, externalBaseResolver, verifyCrc = false)
+
+    /**
+     * Reads [id] and verifies the index CRC-32 in addition to the checks done by
+     * [readRaw].
+     *
+     * Git's ordinary object reader verifies the pack trailer and the object hash
+     * but not the per-entry CRC-32, so a resealed index with only a damaged CRC
+     * field still describes readable objects. Verification paths such as
+     * `verify-pack` use this method (or [entryInfos]) to report that damage.
+     */
+    fun readRawStrict(
+        id: ObjectId,
+        externalBaseResolver: ((ObjectId) -> RawObject?)? = null
+    ): RawObject = readRawStrict(
+        id = id,
+        context = newResolveContext(),
+        externalBaseResolver = externalBaseResolver
+    )
+
+    /** Strict counterpart to [readRaw] that shares [context] across packs. */
+    fun readRawStrict(
+        id: ObjectId,
+        context: PackResolveContext,
+        externalBaseResolver: ((ObjectId) -> RawObject?)? = null
+    ): RawObject = readRaw(id, context, externalBaseResolver, verifyCrc = true)
+
+    private fun readRaw(
+        id: ObjectId,
+        context: PackResolveContext,
+        externalBaseResolver: ((ObjectId) -> RawObject?)?,
+        verifyCrc: Boolean
     ): RawObject {
         val index = index.find(id)
         if (index < 0) throw NoSuchObjectException(id)
@@ -163,7 +197,8 @@ class PackFile private constructor(
             offset = this.index.offsetAt(index),
             expectedId = id,
             externalBaseResolver = externalBaseResolver,
-            context = context
+            context = context,
+            verifyCrc = verifyCrc
         )
     }
 
@@ -191,7 +226,8 @@ class PackFile private constructor(
             offset = offset,
             expectedId = this.index.objectIdAt(index),
             externalBaseResolver = externalBaseResolver,
-            context = context
+            context = context,
+            verifyCrc = false
         )
     }
 
@@ -236,7 +272,7 @@ class PackFile private constructor(
         val id = this.index.objectIdAt(indexPosition)
         context.enter(id)
         try {
-            val entry = readEntry(offset, id, context)
+            val entry = readEntry(offset, id, context, verifyCrc = true)
             val span = nextOffset(offset) - offset
             return when (entry.typeCode) {
                 TYPE_COMMIT, TYPE_TREE, TYPE_BLOB, TYPE_TAG -> {
@@ -322,13 +358,15 @@ class PackFile private constructor(
         offset: Long,
         expectedId: ObjectId,
         externalBaseResolver: ((ObjectId) -> RawObject?)?,
-        context: PackResolveContext
+        context: PackResolveContext,
+        verifyCrc: Boolean
     ): RawObject {
         return resolveInternal(
             offset = offset,
             expectedId = expectedId,
             externalBaseResolver = externalBaseResolver,
-            context = context
+            context = context,
+            verifyCrc = verifyCrc
         ).value.toRawObject()
     }
 
@@ -336,20 +374,25 @@ class PackFile private constructor(
         offset: Long,
         expectedId: ObjectId,
         externalBaseResolver: ((ObjectId) -> RawObject?)?,
-        context: PackResolveContext
+        context: PackResolveContext,
+        verifyCrc: Boolean
     ): Resolution {
         context.enter(expectedId)
         try {
-            cache.get(offset)?.let { cached ->
-                if (cached.id != expectedId) {
-                    throw CorruptPackException(
-                        "$packPath offset $offset is cached as ${cached.id.name()}, " +
-                            "but the index expects ${expectedId.name()}"
-                    )
+            // A cached object may have been read without checking the index CRC,
+            // so strict reads must bypass the cache and re-read the entry.
+            if (!verifyCrc) {
+                cache.get(offset)?.let { cached ->
+                    if (cached.id != expectedId) {
+                        throw CorruptPackException(
+                            "$packPath offset $offset is cached as ${cached.id.name()}, " +
+                                "but the index expects ${expectedId.name()}"
+                        )
+                    }
+                    return Resolution(cached, cacheable = true)
                 }
-                return Resolution(cached, cacheable = true)
             }
-            val entry = readEntry(offset, expectedId, context)
+            val entry = readEntry(offset, expectedId, context, verifyCrc)
             val resolution = when (entry.typeCode) {
                 TYPE_COMMIT, TYPE_TREE, TYPE_BLOB, TYPE_TAG -> {
                     val type = ObjectType.fromCode(entry.typeCode)
@@ -362,7 +405,8 @@ class PackFile private constructor(
                             offset = entry.baseOffset!!,
                             expectedId = entry.baseId!!,
                             externalBaseResolver = externalBaseResolver,
-                            context = context
+                            context = context,
+                            verifyCrc = verifyCrc
                         )
                     }
                     Resolution(
@@ -375,7 +419,8 @@ class PackFile private constructor(
                     val base = resolveRefBase(
                         baseId = baseId,
                         externalBaseResolver = externalBaseResolver,
-                        context = context
+                        context = context,
+                        verifyCrc = verifyCrc
                     )
                     Resolution(
                         applyDelta(entry, base.value, expectedId, context),
@@ -386,7 +431,7 @@ class PackFile private constructor(
                     "$packPath offset $offset has unsupported object type ${entry.typeCode}"
                 )
             }
-            if (resolution.cacheable) cache.put(offset, resolution.value)
+            if (resolution.cacheable && !verifyCrc) cache.put(offset, resolution.value)
             return resolution
         } finally {
             context.exit(expectedId)
@@ -396,7 +441,8 @@ class PackFile private constructor(
     private fun resolveRefBase(
         baseId: ObjectId,
         externalBaseResolver: ((ObjectId) -> RawObject?)?,
-        context: PackResolveContext
+        context: PackResolveContext,
+        verifyCrc: Boolean
     ): Resolution {
         val localIndex = index.find(baseId)
         if (localIndex >= 0) {
@@ -405,7 +451,8 @@ class PackFile private constructor(
                     offset = index.offsetAt(localIndex),
                     expectedId = baseId,
                     externalBaseResolver = externalBaseResolver,
-                    context = context
+                    context = context,
+                    verifyCrc = verifyCrc
                 )
             }
         }
@@ -475,7 +522,8 @@ class PackFile private constructor(
     private fun readEntry(
         offset: Long,
         expectedId: ObjectId,
-        context: PackResolveContext
+        context: PackResolveContext,
+        verifyCrc: Boolean
     ): ParsedEntry {
         val indexPosition = offsetToIndex[offset]
             ?: throw CorruptPackException(
@@ -505,8 +553,8 @@ class PackFile private constructor(
                 exception
             )
         }
-        val crc = Crc32.crc32(bytes)
-        if (index.version >= 2) {
+        if (verifyCrc && index.version >= 2) {
+            val crc = Crc32.crc32(bytes)
             val expectedCrc = index.crcAt(indexPosition)
             if (crc != expectedCrc) {
                 throw CorruptPackException(

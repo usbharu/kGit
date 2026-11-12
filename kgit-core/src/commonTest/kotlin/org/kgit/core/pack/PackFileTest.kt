@@ -156,7 +156,7 @@ class PackFileTest {
     }
 
     @Test
-    fun verifiesTheEntryCrcFromTheIndex() {
+    fun ordinaryReadsIgnoreACrcMismatchButVerificationReportsIt() {
         val fixture = PackBuilder().apply {
             addBase(ObjectType.BLOB, "first\n".encodeToByteArray())
             addBase(ObjectType.BLOB, "second\n".encodeToByteArray())
@@ -174,8 +174,17 @@ class PackFileTest {
         store.write("objects/pack/pack-test.pack", fixture.pack)
         store.write("objects/pack/pack-test.idx", resealed)
         val pack = PackFile.open(store, "objects/pack/pack-test.idx", maxSize)
-        val failure = assertFailsWith<CorruptPackException> { pack.readRaw(target.id) }
-        assertTrue("CRC-32" in (failure.message ?: ""), failure.message)
+
+        // The pack trailer and object hash still agree, so Git's ordinary reader
+        // returns the object even though the index CRC field is wrong.
+        assertContentEquals(target.payload, pack.readRaw(target.id).data)
+
+        val strictRead = assertFailsWith<CorruptPackException> {
+            pack.readRawStrict(target.id)
+        }
+        assertTrue("CRC-32" in (strictRead.message ?: ""), strictRead.message)
+        val verification = assertFailsWith<CorruptPackException> { pack.entryInfos() }
+        assertTrue("CRC-32" in (verification.message ?: ""), verification.message)
     }
 
     @Test
