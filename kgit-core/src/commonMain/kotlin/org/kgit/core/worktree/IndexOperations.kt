@@ -81,6 +81,23 @@ class IndexOperations(private val repository: Repository) {
         var affected = 0
 
         repository.indexFile.update { index ->
+            if (ignoreCase) {
+                val collisions = index.entries
+                    .filter { it.stage == 0 }
+                    .groupBy { foldPath(it.path) }
+                    .filterValues { it.size > 1 }
+                if (collisions.isNotEmpty()) {
+                    val touched = collisions.values.flatten().any { entry ->
+                        covered(entry.path, compiledSpecs)
+                    }
+                    if (touched) {
+                        val paths = collisions.values.flatten().map { it.path }.distinct()
+                        throw IllegalStateException(
+                            "file name collision in index: ${paths.joinToString(", ")}"
+                        )
+                    }
+                }
+            }
             rejectExplicitIgnoredPaths(specs, compiledSpecs, index, force)
             val trackedPaths = linkedSetOf<String>()
             for (entry in index.entries) trackedPaths.add(entry.path)

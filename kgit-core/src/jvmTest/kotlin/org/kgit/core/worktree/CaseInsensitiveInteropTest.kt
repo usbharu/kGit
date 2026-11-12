@@ -2,12 +2,16 @@ package org.kgit.core.worktree
 
 import org.junit.jupiter.api.Assumptions.assumeTrue
 import org.kgit.core.ObjectId
+import org.kgit.core.ObjectType
+import org.kgit.core.index.DirCache
+import org.kgit.core.index.DirCacheEntry
 import org.kgit.core.repo.JvmRepository
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.Comparator
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
@@ -66,6 +70,43 @@ class CaseInsensitiveInteropTest {
             )
             assertEquals("Dir/new\nDir/old\n", git(root, "ls-files"))
             assertEquals("A  Dir/new\n", git(root, "status", "--porcelain"))
+        }
+    }
+
+    @Test
+    fun addAllRefusesCaseCollidingIndexEntriesLikeGit() {
+        requireGit()
+        withTempDirectory { root ->
+            assumeTrue(isCaseInsensitive(root), "requires a case-insensitive filesystem")
+            git(root, "init", "-q", "-b", "main")
+            git(root, "config", "user.name", "Alice")
+            git(root, "config", "user.email", "alice@example.com")
+            Files.writeString(root.resolve("File"), "one\n")
+            val repository = JvmRepository.open(root)
+            val first = repository.objectDatabase.insert(
+                ObjectType.BLOB,
+                "one\n".encodeToByteArray()
+            )
+            val second = repository.objectDatabase.insert(
+                ObjectType.BLOB,
+                "two\n".encodeToByteArray()
+            )
+            repository.indexFile.update {
+                DirCache(
+                    listOf(
+                        DirCacheEntry("File", first, org.kgit.core.objects.FileMode.REGULAR_FILE),
+                        DirCacheEntry("file", second, org.kgit.core.objects.FileMode.REGULAR_FILE)
+                    )
+                )
+            }
+
+            assertFailsWith<IllegalStateException> {
+                IndexOperations(repository).add(emptyList(), all = true)
+            }
+            assertEquals(
+                listOf("File", "file"),
+                repository.indexFile.read().entries.map { it.path }.sorted()
+            )
         }
     }
 
