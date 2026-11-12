@@ -108,12 +108,92 @@ class RepositoryTest {
         Repository.init(gitDir, MemoryFileStore())
         gitDir.write(
             "config",
-            "[core]\n\trepositoryformatversion = 1\n".encodeToByteArray()
+            "[core]\n\trepositoryformatversion = 2\n".encodeToByteArray()
         )
         val failure = assertFailsWith<IllegalStateException> {
             Repository.open(gitDir, MemoryFileStore())
         }
         assertTrue(failure.message.orEmpty().contains("format version"))
+    }
+
+    @Test
+    fun versionOneAcceptsNoExtensionsOrKnownExtensions() {
+        val gitDir = MemoryFileStore()
+        val workTree = MemoryFileStore()
+        Repository.init(gitDir, workTree)
+        gitDir.write(
+            "config",
+            "[core]\n\trepositoryformatversion = 1\n".encodeToByteArray()
+        )
+        val withoutExtensions = Repository.open(gitDir, workTree)
+        assertFalse(withoutExtensions.isBare)
+
+        gitDir.write(
+            "config",
+            (
+                "[core]\n\trepositoryformatversion = 1\n" +
+                    "[extensions]\n\tnoop = true\n\tworktreeConfig = true\n"
+                ).encodeToByteArray()
+        )
+        val withExtensions = Repository.open(gitDir, workTree)
+        assertFalse(withExtensions.isBare)
+    }
+
+    @Test
+    fun versionOneRejectsUnknownExtensionsAndSha256ObjectFormat() {
+        val gitDir = MemoryFileStore()
+        val workTree = MemoryFileStore()
+        Repository.init(gitDir, workTree)
+        gitDir.write(
+            "config",
+            (
+                "[core]\n\trepositoryformatversion = 1\n" +
+                    "[extensions]\n\tfutureFeature = true\n"
+                ).encodeToByteArray()
+        )
+        val unknown = assertFailsWith<IllegalStateException> {
+            Repository.open(gitDir, workTree)
+        }
+        assertTrue(unknown.message.orEmpty().contains("unknown repository extension"))
+
+        gitDir.write(
+            "config",
+            (
+                "[core]\n\trepositoryformatversion = 1\n" +
+                    "[extensions]\n\tobjectFormat = sha256\n"
+                ).encodeToByteArray()
+        )
+        val sha256 = assertFailsWith<IllegalStateException> {
+            Repository.open(gitDir, workTree)
+        }
+        assertTrue(sha256.message.orEmpty().contains("object format"))
+    }
+
+    @Test
+    fun coreBareTrueRemovesTheWorkTreeEvenWhenOneWasSupplied() {
+        val gitDir = MemoryFileStore()
+        val workTree = MemoryFileStore()
+        val repository = Repository.init(gitDir, workTree)
+        repository.config.setString("core", null, "bare", "true")
+        repository.saveConfig()
+
+        val reopened = Repository.open(gitDir, workTree)
+
+        assertTrue(reopened.isBare)
+        assertNull(reopened.workTree)
+    }
+
+    @Test
+    fun initPreservesHeadWhenTheDirectoryOnlyHasHead() {
+        val gitDir = MemoryFileStore()
+        gitDir.write("HEAD", "ref: refs/heads/topic\n".encodeToByteArray())
+
+        val repository = Repository.init(gitDir, MemoryFileStore())
+
+        assertEquals("ref: refs/heads/topic\n", gitDir.read("HEAD").decodeToString())
+        assertTrue(gitDir.isDirectory("objects"))
+        assertTrue(gitDir.isDirectory("refs"))
+        assertFalse(repository.isBare)
     }
 
     @Test

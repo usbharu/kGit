@@ -21,14 +21,14 @@ class Tree(entries: List<TreeEntry>) : GitObject {
 
     init {
         val sorted = entries.sortedWith(TREE_ENTRY_ORDER)
-        var index = 1
-        while (index < sorted.size) {
-            require(
-                !sorted[index - 1].immutableNameBytes.contentEquals(sorted[index].immutableNameBytes)
-            ) {
-                "duplicate tree entry name: ${sorted[index].name}"
+        // Names, not sort keys, must be unique. A file and a tree can share a
+        // name (their sort keys differ by the trailing slash), so duplicates
+        // are not necessarily adjacent after sorting.
+        val seen = HashSet<String>(sorted.size)
+        for (entry in sorted) {
+            require(seen.add(rawNameKey(entry.immutableNameBytes))) {
+                "duplicate tree entry name: ${entry.name}"
             }
-            index++
         }
         this.entries = sorted
     }
@@ -111,6 +111,19 @@ class Tree(entries: List<TreeEntry>) : GitObject {
                 if (value >= 0x80) throw IllegalArgumentException("non-ASCII file mode in tree entry")
                 chars[out++] = value.toChar()
                 index++
+            }
+            return chars.concatToString()
+        }
+
+        /**
+         * Lossless map from raw name bytes to a set key. `decodeToString()` is
+         * unsuitable because distinct invalid UTF-8 byte sequences can decode
+         * to the same replacement-character string.
+         */
+        private fun rawNameKey(bytes: ByteArray): String {
+            val chars = CharArray(bytes.size)
+            for (index in bytes.indices) {
+                chars[index] = (bytes[index].toInt() and 0xFF).toChar()
             }
             return chars.concatToString()
         }

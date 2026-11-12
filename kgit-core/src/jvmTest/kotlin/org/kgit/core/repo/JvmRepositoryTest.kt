@@ -73,6 +73,40 @@ class JvmRepositoryTest {
     }
 
     @Test
+    fun coreBareTrueIsReflectedWhenOpeningOrDiscoveringAWorkTree() {
+        withTempDirectory { root ->
+            val workTree = root.resolve("project")
+            JvmRepository.init(workTree)
+            val gitDir = workTree.resolve(".git")
+            val config = GitConfig.load(NioFileStore(gitDir), "config")
+            config.setString("core", null, "bare", "true")
+            config.save(NioFileStore(gitDir), "config")
+
+            val opened = JvmRepository.open(workTree)
+            assertTrue(opened.isBare)
+            assertNull(opened.workTree)
+
+            val discovered = JvmRepository.discover(workTree)
+            assertTrue(discovered.isBare)
+            assertNull(discovered.workTree)
+        }
+    }
+
+    @Test
+    fun openGitDirWithoutCoreBareKeepsTreatingTheDirectoryAsBare() {
+        withTempDirectory { root ->
+            val gitDir = root.resolve("repository.git")
+            JvmRepository.init(gitDir, bare = true)
+            Files.delete(gitDir.resolve("config"))
+
+            val opened = JvmRepository.openGitDir(gitDir)
+
+            assertTrue(opened.isBare)
+            assertNull(opened.workTree)
+        }
+    }
+
+    @Test
     fun gitDirFileIndirectionIsFollowed() {
         withTempDirectory { root ->
             val original = root.resolve("original")

@@ -182,6 +182,23 @@ class Repository private constructor(
     companion object {
         private const val CONFIG = "config"
         private const val SHALLOW = "shallow"
+        private const val EXTENSIONS_SECTION = "extensions"
+
+        /**
+         * Extension names Git defines. kGit does not implement every one of
+         * them, but a version 1 repository that uses them is not malformed and
+         * must remain readable. Unknown names are fatal, as in Git.
+         */
+        private val KNOWN_EXTENSIONS = setOf(
+            "noop",
+            "worktreeconfig",
+            "preciousobjects",
+            "partialclone",
+            "refstorage",
+            "relativeworktrees",
+            "compatobjectformat",
+            "objectformat"
+        )
 
         /**
          * Reads the shallow boundary file.
@@ -241,7 +258,7 @@ class Repository private constructor(
                 throw IllegalArgumentException("invalid initial branch name: $initialBranch")
             }
 
-            val existed = isGitDir(gitDir)
+            val existed = gitDir.isFile("HEAD")
             if (!existed || reinitialize) {
                 writeInitialConfig(gitDir, bare, ignoreCase, precomposeUnicode)
                 gitDir.write("HEAD", "ref: refs/heads/$initialBranch\n".encodeToByteArray())
@@ -281,19 +298,70 @@ class Repository private constructor(
             } else {
                 localConfig.withFallbacks(externalConfigs)
             }
-            val version = config.getInt("core", null, "repositoryformatversion") ?: 0
-            if (version != 0) {
-                throw IllegalStateException(
-                    "unsupported repository format version: $version (only 0 is supported)"
-                )
-            }
+            validateRepositoryFormat(config)
+            // `core.bare=true` wins over the caller's notion of a working tree:
+            // Git refuses worktree operations for such a repository even when
+            // they were started from inside the directory.
+            val configuredBare = config.getBoolean("core", null, "bare")
+            val effectiveWorkTree = if (configuredBare == true) null else workTree
             return Repository(
                 gitDir,
-                workTree,
-                workTree == null,
+                effectiveWorkTree,
+                effectiveWorkTree == null,
                 limits ?: RepositoryLimits.fromConfig(config),
                 config
             )
+        }
+
+        /**
+         * Validates `core.repositoryformatversion` and, for version 1, the
+         * `extensions` section.
+         *
+         * Git accepts versions 0 and 1. Extensions are only meaningful at
+         * version 1; unknown extension names fail hard there, while version 0
+         * ignores the section entirely (matching Git). SHA-256 repositories are
+         * rejected because kGit only implements SHA-1 object names.
+         */
+        private fun validateRepositoryFormat(config: GitConfig) {
+            val version = config.getInt("core", null, "repositoryformatversion") ?: 0
+            when (version) {
+                0 -> Unit
+                1 -> validateRepositoryExtensions(GitConfig.parse(config.render()))
+                else -> throw IllegalStateException(
+                    "unsupported repository format version: $version " +
+                        "(only 0 and 1 are supported)"
+                )
+            }
+        }
+
+        private fun validateRepositoryExtensions(localConfig: GitConfig) {
+            var inExtensions = false
+            for (line in localConfig.render().lineSequence()) {
+                val trimmed = line.trim()
+                if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+                    val header = trimmed.substring(1, trimmed.length - 1).trim()
+                    inExtensions = header.equals(EXTENSIONS_SECTION, ignoreCase = true)
+                    continue
+                }
+                if (!inExtensions || trimmed.isEmpty()) continue
+                val key = trimmed.substringBefore('=').trim()
+                if (key.isEmpty()) continue
+                if (key.lowercase() !in KNOWN_EXTENSIONS) {
+                    throw IllegalStateException("unknown repository extension: $key")
+                }
+            }
+            val objectFormat = localConfig.getString(EXTENSIONS_SECTION, null, "objectFormat")
+            if (objectFormat != null && !objectFormat.equals("sha1", ignoreCase = true)) {
+                throw IllegalStateException(
+                    "unsupported object format: $objectFormat (only sha1 is supported)"
+                )
+            }
+            val refStorage = localConfig.getString(EXTENSIONS_SECTION, null, "refStorage")
+            if (refStorage != null && !refStorage.equals("files", ignoreCase = true)) {
+                throw IllegalStateException(
+                    "unsupported ref storage: $refStorage (only files is supported)"
+                )
+            }
         }
 
         /** Returns true when [store] looks like a Git directory. */

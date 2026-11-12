@@ -76,6 +76,68 @@ class TreeFlattenerTest {
     }
 
     @Test
+    fun defaultDepthAcceptsDeepTreesThatGitCanRepresent() {
+        // 150 nested directories give a 299-byte path, far beyond the old
+        // policy limit of 100 but well within Git's PATH_MAX.
+        val blob = id(200)
+        val objects = HashMap<String, RawObject>()
+        objects[blob.name()] = RawObject(blob, ObjectType.BLOB, "leaf\n".encodeToByteArray())
+        var child = blob
+        for (level in 149 downTo 0) {
+            val treeId = id(level + 1)
+            val entry = if (level == 149) {
+                TreeEntry(FileMode.REGULAR_FILE, "f", blob)
+            } else {
+                TreeEntry(FileMode.TREE, "d", child)
+            }
+            objects[treeId.name()] = RawObject(
+                treeId,
+                ObjectType.TREE,
+                Tree(listOf(entry)).encode()
+            )
+            child = treeId
+        }
+
+        val items = TreeFlattener(FakeReader(objects)).flatten(id(1))
+
+        assertEquals(1, items.size)
+        assertEquals(299, items.single().pathBytes.size)
+        assertEquals("d/".repeat(149) + "f", items.single().path)
+    }
+
+    @Test
+    fun enforcesConfiguredPathLengthAndEntryCountLimits() {
+        val root = id(1)
+        val child = id(2)
+        val blob = id(3)
+        val reader = FakeReader(
+            mapOf(
+                root.name() to RawObject(
+                    root,
+                    ObjectType.TREE,
+                    Tree(listOf(TreeEntry(FileMode.TREE, "d", child))).encode()
+                ),
+                child.name() to RawObject(
+                    child,
+                    ObjectType.TREE,
+                    Tree(listOf(TreeEntry(FileMode.REGULAR_FILE, "f", blob))).encode()
+                ),
+                blob.name() to RawObject(blob, ObjectType.BLOB, "x".encodeToByteArray())
+            )
+        )
+
+        val pathFailure = assertFailsWith<CorruptObjectException> {
+            TreeFlattener(reader, maxPathBytes = 2).flatten(root)
+        }
+        assertTrue(pathFailure.message!!.contains("maximum length"), pathFailure.message)
+
+        val entryFailure = assertFailsWith<CorruptObjectException> {
+            TreeFlattener(reader, maxEntries = 0).flatten(root)
+        }
+        assertTrue(entryFailure.message!!.contains("maximum of 0 entries"), entryFailure.message)
+    }
+
+    @Test
     fun preservesRawNonUtf8PathBytesForNulTerminatedOutput() {
         val root = id(1)
         val blob = id(2)
