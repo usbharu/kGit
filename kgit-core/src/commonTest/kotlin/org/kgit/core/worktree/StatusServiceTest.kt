@@ -168,6 +168,39 @@ class StatusServiceTest {
     }
 
     @Test
+    fun skipWorktreeHidesUnstagedEditsButNotStagedChangesOrTrackedState() {
+        val fixture = Fixture()
+        fixture.workTree.write("skip.txt", "one\n".encodeToByteArray())
+        fixture.commit()
+
+        fixture.workTree.write("skip.txt", "staged\n".encodeToByteArray())
+        fixture.stage()
+        fixture.workTree.write("skip.txt", "unstaged\n".encodeToByteArray())
+        fixture.repository.indexFile.update { index ->
+            DirCache(
+                index.entries.map { entry ->
+                    if (entry.path == "skip.txt") {
+                        copyEntry(entry, skipWorktree = true)
+                    } else {
+                        entry
+                    }
+                },
+                version = 3
+            )
+        }
+
+        val status = fixture.status(UntrackedFilesMode.NORMAL)
+
+        assertEquals(
+            "M ",
+            status.changed.single().let { "${it.indexStatus}${it.workTreeStatus}" }
+        )
+        assertEquals("skip.txt", status.changed.single().path)
+        assertEquals(emptyList(), status.unstaged)
+        assertEquals(emptyList(), status.untracked)
+    }
+
+    @Test
     fun nonRegularEntriesAreInvisibleWhenUntrackedAndModifiedWhenTracked() {
         val fixture = Fixture()
         fixture.workTree.write("f", "one\n".encodeToByteArray())
