@@ -719,7 +719,7 @@ class IndexOperationsTest {
     }
 
     @Test
-    fun ignoreCaseLiteralPathspecUpdatesTheExistingIndexEntry() {
+    fun ignoreCaseExplicitIndexSpellingUpdatesTheExistingEntry() {
         val f = Fixture(ignoreCase = true)
         f.workTree.write("File.txt", "one\n".encodeToByteArray())
         f.operations.add(listOf("."))
@@ -727,7 +727,7 @@ class IndexOperationsTest {
 
         f.workTree.move("File.txt", "file.txt")
         f.workTree.write("file.txt", "two\n".encodeToByteArray())
-        assertEquals(1, f.operations.add(listOf("file.txt")))
+        assertEquals(1, f.operations.add(listOf("File.txt")))
 
         assertEquals(listOf("File.txt"), f.index.entries.map { it.path })
         assertContentEquals(
@@ -737,7 +737,23 @@ class IndexOperationsTest {
     }
 
     @Test
-    fun ignoreCaseUpdateOnlyLiteralPathUpdatesTheExistingIndexEntry() {
+    fun ignoreCaseWorktreeSpellingDoesNotRestageTheExistingEntry() {
+        val f = Fixture(ignoreCase = true)
+        f.workTree.write("File.txt", "one\n".encodeToByteArray())
+        f.operations.add(listOf("."))
+        f.commitAll()
+        val first = f.index.getEntry("File.txt")!!.objectId
+
+        f.workTree.move("File.txt", "file.txt")
+        f.workTree.write("file.txt", "two\n".encodeToByteArray())
+        assertEquals(0, f.operations.add(listOf("file.txt")))
+
+        assertEquals(listOf("File.txt"), f.index.entries.map { it.path })
+        assertEquals(first, f.index.getEntry("File.txt")!!.objectId)
+    }
+
+    @Test
+    fun ignoreCaseUpdateOnlyUsesTheIndexSpelling() {
         val f = Fixture(ignoreCase = true)
         f.workTree.write("File.txt", "one\n".encodeToByteArray())
         f.operations.add(listOf("."))
@@ -745,13 +761,39 @@ class IndexOperationsTest {
 
         f.workTree.move("File.txt", "file.txt")
         f.workTree.write("file.txt", "two\n".encodeToByteArray())
-        assertEquals(1, f.operations.add(listOf("file.txt"), updateOnly = true))
-
-        assertEquals(listOf("File.txt"), f.index.entries.map { it.path })
+        assertFailsWith<IllegalArgumentException> {
+            f.operations.add(listOf("file.txt"), updateOnly = true)
+        }
+        assertEquals(1, f.operations.add(listOf("File.txt"), updateOnly = true))
         assertContentEquals(
             "two\n".encodeToByteArray(),
             f.repository.objectDatabase.readRaw(f.index.getEntry("File.txt")!!.objectId).data
         )
+    }
+
+    @Test
+    fun ignoreCaseDirectoryPathspecDoesNotRestateTheTrackedSpelling() {
+        val f = Fixture(ignoreCase = true)
+        f.workTree.write("Dir/old", "old\n".encodeToByteArray())
+        f.operations.add(listOf("."))
+        f.commitAll()
+        val oldBlob = f.index.getEntry("Dir/old")!!.objectId
+
+        f.workTree.move("Dir/old", "dir/old")
+        f.workTree.write("dir/old", "changed\n".encodeToByteArray())
+        f.workTree.write("dir/new", "new\n".encodeToByteArray())
+
+        assertEquals(1, f.operations.add(listOf("dir/")))
+        assertEquals(listOf("Dir/new", "Dir/old"), f.index.entries.map { it.path }.sorted())
+        assertEquals(oldBlob, f.index.getEntry("Dir/old")!!.objectId)
+
+        assertEquals(1, f.operations.add(listOf("Dir/")))
+        assertContentEquals(
+            "changed\n".encodeToByteArray(),
+            f.repository.objectDatabase.readRaw(f.index.getEntry("Dir/old")!!.objectId).data
+        )
+        assertEquals("new\n", f.repository.objectDatabase
+            .readRaw(f.index.getEntry("Dir/new")!!.objectId).data.decodeToString())
     }
 
     @Test

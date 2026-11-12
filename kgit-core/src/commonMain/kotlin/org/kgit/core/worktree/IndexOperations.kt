@@ -135,14 +135,10 @@ class IndexOperations(private val repository: Repository) {
                 // A literal path selects an index entry whose spelling differs
                 // only by case when core.ignorecase is set. Wildcards still use
                 // Git's case-sensitive pathspec matching.
-                val indexMatch = index.entries.any { matchesPathspec(it.path, spec) } ||
-                    (ignoreCase && !pathspec.hasWildcard && literal.isNotEmpty() &&
-                        index.entries.any { entry ->
-                            val foldedPath = foldPath(entry.path)
-                            val foldedLiteral = foldPath(literal)
-                            foldedPath == foldedLiteral ||
-                                foldedPath.startsWith("$foldedLiteral/")
-                        })
+                // Index matching stays case-sensitive, like Git's pathspec
+                // matching. core.ignorecase only makes the filesystem lookup of
+                // new worktree files case-insensitive.
+                val indexMatch = index.entries.any { matchesPathspec(it.path, spec) }
                 // Git accepts `add` of an untracked FIFO/socket as a no-op,
                 // even though the worktree walk skips those entries. A regular
                 // file or directory must be selected by the pathspec itself;
@@ -254,13 +250,25 @@ class IndexOperations(private val repository: Repository) {
                     if (file.path in processed) continue
                     val folded = foldPath(file.path)
                     if (folded in processedFolded) continue
-                    if (!covered(file.path, compiledSpecs)) continue
+                    if (!coveredUntracked(file.path, compiledSpecs)) continue
                     // core.ignorecase: the worktree may spell an existing index
                     // entry differently (`file.txt` vs `File.txt`). Update that
                     // entry in place and keep its spelling instead of adding a
                     // second, duplicate path.
                     val existing = if (ignoreCase) indexEntryByFold(index, file.path) else null
                     if (existing != null) {
+                        // Git only restages the tracked spelling when the
+                        // pathspec matches that spelling. `add file.txt` is a
+                        // no-op when the index entry is `File.txt`; `add .` or
+                        // `add File.txt` updates it.
+                        if (!compiledSpecs.any {
+                                it.matchesEverything || it.matches(existing.path)
+                            }
+                        ) {
+                            processed.add(file.path)
+                            processedFolded.add(folded)
+                            continue
+                        }
                         if (existing.assumeValid || existing.skipWorktree) {
                             builder.add(existing)
                             processed.add(existing.path)
@@ -1005,11 +1013,18 @@ class IndexOperations(private val repository: Repository) {
         return index.entries.firstOrNull { it.stage == 0 && foldPath(it.path) == folded }
     }
 
-    private fun covered(path: String, specs: List<Pathspec>): Boolean {
+    private fun covered(path: String, specs: List<Pathspec>): Boolean =
+        Pathspec.matchesAny(path, specs)
+
+    /**
+     * Matches an untracked worktree path. Git's pathspec matching is
+     * case-sensitive, but the filesystem lookup that discovers a new file is
+     * case-insensitive. Existing index entries are handled separately so an
+     * explicit `add file.txt` does not silently restage `File.txt`.
+     */
+    private fun coveredUntracked(path: String, specs: List<Pathspec>): Boolean {
         if (Pathspec.matchesAny(path, specs)) return true
         if (!ignoreCase) return false
-        // Literal paths (not wildcards) select an index entry whose spelling
-        // differs only by case; `-u file.txt` must update `File.txt` too.
         return specs.any { spec ->
             if (spec.hasWildcard || spec.rawPattern != spec.literalPath) return@any false
             val literal = spec.literalPath

@@ -320,10 +320,10 @@ git がある環境で実行され、git が無い環境ではスキップされ
 
 | ターゲット | テスト数 |
 | --- | ---: |
-| core JVM | 925 |
-| core JS | 786 |
-| core WasmJs | 786 |
-| core macOS Arm64 | 786 |
+| core JVM | 927 |
+| core JS | 788 |
+| core WasmJs | 788 |
+| core macOS Arm64 | 788 |
 | CLI JVM | 224 |
 | CLI JS (Node.js) | 10 |
 | CLI macOS Arm64 | 10 |
