@@ -4,6 +4,8 @@ import org.kgit.core.errors.NoSuchFileException
 import org.kgit.core.fs.FileStore
 import org.kgit.core.fs.FileStorePaths
 import org.kgit.core.repo.GitConfig
+import org.kgit.core.util.CompiledPattern
+import org.kgit.core.util.WildMatch
 
 /**
  * Git-compatible `.gitignore` matching.
@@ -267,17 +269,12 @@ class IgnoreRules(
 
         val hasSlash = '/' in line
         val basenameOnly = !leadingSlash && !hasSlash
-        val regexSource = translatePattern(line)
-        val regex = try {
-            if (ignoreCase) {
-                Regex("^$regexSource$", RegexOption.IGNORE_CASE)
-            } else {
-                Regex("^$regexSource$")
-            }
-        } catch (_: IllegalArgumentException) {
-            return null
-        }
-        return IgnoreRule(base, negated, directoryOnly, basenameOnly, regex, ignoreCase)
+        // Git matches ignore patterns with wildmatch(..., WM_PATHNAME): '*'
+        // and '?' do not cross '/', and component-aligned '**' spans
+        // directories. POSIX classes and byte-oriented matching come from the
+        // shared matcher.
+        val pattern = WildMatch.compile(line, pathname = true, ignoreCase = ignoreCase)
+        return IgnoreRule(base, negated, directoryOnly, basenameOnly, pattern, ignoreCase)
     }
 
     private fun trimTrailingSpaces(line: String): String {
@@ -305,129 +302,12 @@ class IgnoreRules(
         return backslashes % 2 == 1
     }
 
-    private fun translatePattern(pattern: String): String {
-        val result = StringBuilder(pattern.length * 2)
-        var index = 0
-        while (index < pattern.length) {
-            when (val character = pattern[index]) {
-                '\\' -> {
-                    if (index + 1 < pattern.length) {
-                        appendRegexLiteral(result, pattern[index + 1])
-                        index += 2
-                    } else {
-                        appendRegexLiteral(result, '\\')
-                        index++
-                    }
-                }
-                '*' -> {
-                    val doubleStar = index + 1 < pattern.length && pattern[index + 1] == '*'
-                    val componentStart = index == 0 || pattern[index - 1] == '/'
-                    val after = index + 2
-                    val componentEnd = after >= pattern.length || pattern[after] == '/'
-                    if (doubleStar && componentStart && componentEnd) {
-                        if (after < pattern.length) {
-                            // "**/" matches zero or more complete directories.
-                            result.append("(?:.*/)?")
-                            index = after + 1
-                        } else {
-                            // Trailing "/**" matches every path below.
-                            result.append(".*")
-                            index = after
-                        }
-                        continue
-                    }
-                    result.append("[^/]*")
-                    index++
-                    while (index < pattern.length && pattern[index] == '*') index++
-                }
-                '?' -> {
-                    result.append("[^/]")
-                    index++
-                }
-                '[' -> {
-                    val parsed = translateCharacterClass(pattern, index)
-                    if (parsed == null) {
-                        appendRegexLiteral(result, '[')
-                        index++
-                    } else {
-                        result.append(parsed.first)
-                        index = parsed.second
-                    }
-                }
-                else -> {
-                    appendRegexLiteral(result, character)
-                    index++
-                }
-            }
-        }
-        return result.toString()
-    }
-
-    /**
-     * Translates `[...]` into a regular-expression class. Returns the class text
-     * and the index after the closing bracket, or `null` for an unterminated
-     * class (which Git treats as a literal `[`).
-     */
-    private fun translateCharacterClass(pattern: String, start: Int): Pair<String, Int>? {
-        var index = start + 1
-        if (index >= pattern.length) return null
-
-        val result = StringBuilder("[")
-        if (pattern[index] == '!' || pattern[index] == '^') {
-            result.append('^')
-            index++
-        }
-
-        var first = true
-        var closed = false
-        while (index < pattern.length) {
-            val character = pattern[index]
-            if (character == ']' && !first) {
-                result.append(']')
-                index++
-                closed = true
-                break
-            }
-            if (character == '/') {
-                // Wildcards never match the path separator.
-                index++
-                continue
-            }
-            if (character == '\\' && index + 1 < pattern.length) {
-                appendCharacterClassChar(result, pattern[index + 1])
-                index += 2
-                first = false
-                continue
-            }
-            result.append(character)
-            index++
-            first = false
-        }
-        if (!closed) return null
-        return result.toString() to index
-    }
-
-    private fun appendCharacterClassChar(result: StringBuilder, character: Char) {
-        when (character) {
-            '\\', ']', '[' -> {
-                result.append('\\')
-                result.append(character)
-            }
-            else -> result.append(character)
-        }
-    }
-
-    private fun appendRegexLiteral(result: StringBuilder, character: Char) {
-        if (character in REGEX_SPECIAL) result.append('\\')
-        result.append(character)
-    }
-
     private class IgnoreRule(
         val base: String,
         val negated: Boolean,
         val directoryOnly: Boolean,
         val basenameOnly: Boolean,
-        val regex: Regex,
+        val pattern: CompiledPattern,
         val ignoreCase: Boolean
     ) {
         fun matches(path: String, isDirectory: Boolean): Boolean {
@@ -447,15 +327,11 @@ class IgnoreRules(
             }
             if (relative.isEmpty()) return false
             val subject = if (basenameOnly) relative.substringAfterLast('/') else relative
-            return regex.matches(subject)
+            return pattern.matches(subject)
         }
     }
 
     private companion object {
         const val EXCLUDE_PATH = "info/exclude"
-
-        val REGEX_SPECIAL = setOf(
-            '\\', '.', '+', '*', '?', '(', ')', '[', ']', '{', '}', '^', '$', '|'
-        )
     }
 }

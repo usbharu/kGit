@@ -462,4 +462,59 @@ class IgnoreRulesTest {
         assertTrue(f.rules.isIgnored("foo", false))
         assertFalse(f.rules.isIgnored("FOO", false))
     }
+
+    @Test
+    fun posixCharacterClassesMatchLikeGit() {
+        val f = fixture {
+            gitignore(
+                """
+                [[:digit:]]*.tmp
+                [![:digit:]]x.txt
+                file[[:space:]]name
+                [[:alpha:][:digit:]_].bin
+                """.trimIndent()
+            )
+        }
+        assertTrue(f.rules.isIgnored("1.tmp", false))
+        assertTrue(f.rules.isIgnored("42.tmp", false))
+        assertFalse(f.rules.isIgnored("a1.tmp", false))
+
+        assertTrue(f.rules.isIgnored("ax.txt", false))
+        assertFalse(f.rules.isIgnored("1x.txt", false))
+
+        assertTrue(f.rules.isIgnored("file name", false))
+        assertFalse(f.rules.isIgnored("fileXname", false))
+
+        assertTrue(f.rules.isIgnored("_.bin", false))
+        assertTrue(f.rules.isIgnored("7.bin", false))
+        assertFalse(f.rules.isIgnored("-.bin", false))
+    }
+
+    @Test
+    fun doubleAmpersandIsNotARegularExpressionIntersection() {
+        val f = fixture { gitignore("[a&&b].log\n") }
+        assertTrue(f.rules.isIgnored("a.log", false))
+        assertTrue(f.rules.isIgnored("b.log", false))
+        assertTrue(f.rules.isIgnored("&.log", false))
+        assertFalse(f.rules.isIgnored("c.log", false))
+    }
+
+    @Test
+    fun doubleStarRequiresWholeComponentsInNestedIgnorePatterns() {
+        val f = fixture {
+            gitignore(
+                """
+                logs/**/[[:digit:]].log
+                a/**b.txt
+                """.trimIndent()
+            )
+        }
+        assertTrue(f.rules.isIgnored("logs/7.log", false))
+        assertTrue(f.rules.isIgnored("logs/x/8.log", false))
+        assertTrue(f.rules.isIgnored("logs/x/y/9.log", false))
+        assertFalse(f.rules.isIgnored("logs/x.log", false))
+
+        assertTrue(f.rules.isIgnored("a/xxb.txt", false))
+        assertFalse(f.rules.isIgnored("a/x/b.txt", false))
+    }
 }
