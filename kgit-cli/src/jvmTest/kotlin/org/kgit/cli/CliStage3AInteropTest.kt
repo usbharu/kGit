@@ -10,6 +10,18 @@ import kotlin.test.assertTrue
 
 class CliStage3AInteropTest {
     @Test
+    fun diffPlacesRepeatedLinesWhereGitPlacesThem() {
+        requireGit()
+        withTempDir { root ->
+            val repo = root.resolve("repo")
+            initGitRepository(repo)
+            commitFile(repo, "f", "a\nb\n", "old")
+            commitFile(repo, "f", "b\na\nb\nb\n", "new")
+            assertDiffMatches(repo, "diff", "HEAD^", "HEAD")
+        }
+    }
+
+    @Test
     fun cachedDiffMatchesGitForTextModesBinaryUnicodeAndTypeChanges() {
         requireGit()
         assumePosix()

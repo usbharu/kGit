@@ -4,11 +4,14 @@ import org.junit.jupiter.api.Assumptions.assumeTrue
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.Comparator
+import kotlin.random.Random
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
 
-/** Compares kGit's content merge byte-for-byte with `git merge-file`. */
+/** Compares kGit's content merge byte-for-byte with Git. */
 class ThreeWayMergeInteropTest {
     private data class GitResult(val exitCode: Int, val stdout: ByteArray, val stderr: String)
 
@@ -30,8 +33,7 @@ class ThreeWayMergeInteropTest {
             "-L", "HEAD", "-L", "base", "-L", label,
             oursFile.toString(), baseFile.toString(), theirsFile.toString()
         ).directory(directory.toFile()).apply {
-            environment()["GIT_CONFIG_NOSYSTEM"] = "1"
-            environment()["GIT_CONFIG_GLOBAL"] = emptyGlobalConfig.toString()
+            environment().isolatedEnvironment()
         }.start()
         val stdout = process.inputStream.readBytes()
         val stderr = process.errorStream.readBytes().decodeToString()
@@ -43,8 +45,8 @@ class ThreeWayMergeInteropTest {
         ours: ByteArray,
         theirs: ByteArray,
         mergeFileStyle: Boolean = false
-    ) {
-        withTempDirectory { directory ->
+    ): MergeResult {
+        return withTempDirectory { directory ->
             val expected = mergeFile(directory, base, ours, theirs)
             val actual = ThreeWayMerge().merge(
                 base,
@@ -60,6 +62,7 @@ class ThreeWayMergeInteropTest {
                 actual.merged.decodeToString()
             )
             assertEquals(expected.exitCode, actual.conflictCount, expected.stderr)
+            actual
         }
     }
 
@@ -99,6 +102,201 @@ class ThreeWayMergeInteropTest {
         }
     }
 
+    /**
+     * Cases where the pre-compaction Myers script placed a repeated line
+     * differently from Git. Several were clean in Git but conflicts in kGit;
+     * others produced misplaced or blank-line-padded conflict markers.
+     */
+    @Test
+    fun changeCompactionRegressionMergesMatchGitMergeFile() {
+        requireGit()
+        val cleanCases = listOf(
+            Triple(
+                "  x\nb\n}\nc\n}\n  x\nb\nc\n\n",
+                "  x\nb\n}\nc\n}\nb\nc\n\n",
+                "  x\nb\n\n}\n  x\nb\nc\n"
+            ),
+            Triple(
+                "}\nfoo\nb\nfoo\n  x\n}\n}\n    y\n",
+                "}\nfoo\nb\nfoo\n}\n}\n    y\n",
+                "}\n  x\n  x\nfoo\n  x\n}\n    y\n}\n    y\n"
+            ),
+            Triple(
+                "foo\nb\n  x\n\n    y\n    y\n\nc\n\na\n",
+                "foo\nb\n    y\n\nc\n\na\nfoo\n",
+                "{\nb\n  x\n\n    y\n    y\na\nc\n\na\n"
+            ),
+            Triple(
+                "c\n{\n{\n{\n}\na\na\nc\na\nb\n}\nc\n    y\n",
+                "c\nfoo\nc\n{\n{\n{\n{\n}\na\na\nb\n}\nc\n    y\n",
+                "c\n{\n{\n    y\n{\n}\na\na\nc\na\nb\n}\nc\n    y\n"
+            )
+        )
+        for ((base, ours, theirs) in cleanCases) {
+            val result = assertMatchesGit(
+                base.encodeToByteArray(),
+                ours.encodeToByteArray(),
+                theirs.encodeToByteArray(),
+                mergeFileStyle = true
+            )
+            assertFalse(result.conflicts, result.merged.decodeToString())
+            assertEquals(0, result.conflictCount)
+        }
+
+        val conflictCases = listOf(
+            // An extra blank line used to appear inside the ours side.
+            Triple(
+                "\n\n{\n    y\na\n  x\n}\n}\nb\n  x\n",
+                "\n\nb\n  x\n",
+                "}\nb\n\n{\n}\nc\n  x\n"
+            ),
+            // Conflict boundaries moved by one repeated line.
+            Triple(
+                "foo\n    y\n\n}\n{\n{\nb\nc\n  x\nfoo\n{\nb\n",
+                "foo\n    y\n\n}\n{\nb\n{\nb\nc\n  x\nfoo\n{\nfoo\n    y\nb\n",
+                "foo\n    y\n\n}\nb\n{\nb\nc\n  x\n  x\nfoo\n{\nb\n"
+            ),
+            Triple(
+                "foo\nfoo\na\nb\n\n  x\nc\n{\nb\n",
+                "{\nb\n}\na\na\na\na\nfoo\n",
+                "{\na\nb\n}\n"
+            )
+        )
+        for ((base, ours, theirs) in conflictCases) {
+            val result = assertMatchesGit(
+                base.encodeToByteArray(),
+                ours.encodeToByteArray(),
+                theirs.encodeToByteArray(),
+                mergeFileStyle = true
+            )
+            assertTrue(result.conflicts, result.merged.decodeToString())
+            assertEquals(1, result.conflictCount)
+        }
+    }
+
+    /**
+     * `git merge` uses the same change compaction for its content merge, but
+     * its default histogram algorithm can differ from Myers. These cases are
+     * ones where both algorithms agree, so kGit's Myers-based merge must
+     * reproduce the real `git merge` result byte-for-byte.
+     */
+    @Test
+    fun mergeResultsMatchGitMergeCli() {
+        requireGit()
+        val cases = listOf(
+            Triple(
+                "}\nfoo\nb\nfoo\n  x\n}\n}\n    y\n",
+                "}\nfoo\nb\nfoo\n}\n}\n    y\n",
+                "}\n  x\n  x\nfoo\n  x\n}\n    y\n}\n    y\n"
+            ),
+            Triple(
+                "foo\nb\n  x\n\n    y\n    y\n\nc\n\na\n",
+                "foo\nb\n    y\n\nc\n\na\nfoo\n",
+                "{\nb\n  x\n\n    y\n    y\na\nc\n\na\n"
+            ),
+            Triple(
+                "a\n{\n}\n}\n  x\nb\n  x\nfoo\n\n\n\na\nfoo\n",
+                "a\n{\n}\n}\n  x\nb\n  x\n\nfoo\n\n\n\na\nfoo\nfoo\n",
+                "a\n{\n}\n}\n  x\nb\n  x\nfoo\n\n\n\na\n{\nfoo\n"
+            ),
+            Triple(
+                "foo\n    y\n\n}\n{\n{\nb\nc\n  x\nfoo\n{\nb\n",
+                "foo\n    y\n\n}\n{\nb\n{\nb\nc\n  x\nfoo\n{\nfoo\n    y\nb\n",
+                "foo\n    y\n\n}\nb\n{\nb\nc\n  x\n  x\nfoo\n{\nb\n"
+            )
+        )
+        for ((base, ours, theirs) in cases) {
+            withTempDirectory { root ->
+                initRepository(root)
+                write(root, FILE_NAME, base)
+                commitAll(root, "base")
+                git(root, "checkout", "-q", "-b", "side")
+                write(root, FILE_NAME, theirs)
+                commitAll(root, "theirs")
+                git(root, "checkout", "-q", "main")
+                write(root, FILE_NAME, ours)
+                commitAll(root, "ours")
+
+                val merge = runGit(root, "merge", "--no-edit", "side")
+                assertTrue(
+                    merge.exitCode == 0 || merge.exitCode == 1,
+                    "git merge failed with ${merge.exitCode}: ${merge.stderr}"
+                )
+                val expected = Files.readAllBytes(root.resolve(FILE_NAME))
+                val actual = ThreeWayMerge().merge(
+                    base.encodeToByteArray(),
+                    ours.encodeToByteArray(),
+                    theirs.encodeToByteArray(),
+                    oursLabel = "HEAD",
+                    theirsLabel = "side",
+                    mergeFileStyle = true
+                )
+                assertContentEquals(expected, actual.merged, actual.merged.decodeToString())
+                assertEquals(merge.exitCode != 0, actual.conflicts)
+            }
+        }
+    }
+
+    @Test
+    fun randomRepeatedLineMergesMatchGitMergeFile() {
+        requireGit()
+        val random = Random(0x6d65726765)
+        val alphabet = listOf("", "a", "b", "c", "  x", "}", "{", "foo", "    y")
+        fun randomLine(): String = alphabet[random.nextInt(alphabet.size)]
+        fun mutate(source: List<String>): List<String> {
+            val result = source.toMutableList()
+            repeat(random.nextInt(1, 4)) {
+                when (random.nextInt(3)) {
+                    0 -> result.add(random.nextInt(result.size + 1), randomLine())
+                    1 -> if (result.isNotEmpty()) {
+                        val start = random.nextInt(result.size)
+                        val end = minOf(result.size, start + random.nextInt(1, 4))
+                        repeat(end - start) { result.removeAt(start) }
+                    }
+                    else -> if (result.isNotEmpty()) {
+                        val start = random.nextInt(result.size)
+                        val end = minOf(result.size, start + random.nextInt(1, 4))
+                        repeat(end - start) { result.removeAt(start) }
+                        repeat(random.nextInt(1, 4)) { result.add(start, randomLine()) }
+                    }
+                }
+            }
+            return result
+        }
+
+        repeat(150) { caseIndex ->
+            val baseLines = List(random.nextInt(0, 16)) { randomLine() }
+            val base = baseLines.joinToString("") { "$it\n" }
+            val ours = mutate(baseLines).joinToString("") { "$it\n" }
+            val theirs = mutate(baseLines).joinToString("") { "$it\n" }
+            withTempDirectory { directory ->
+                val expected = mergeFile(
+                    directory,
+                    base.encodeToByteArray(),
+                    ours.encodeToByteArray(),
+                    theirs.encodeToByteArray()
+                )
+                val actual = ThreeWayMerge().merge(
+                    base.encodeToByteArray(),
+                    ours.encodeToByteArray(),
+                    theirs.encodeToByteArray(),
+                    oursLabel = "HEAD",
+                    theirsLabel = "side",
+                    mergeFileStyle = true
+                )
+                assertContentEquals(
+                    expected.stdout,
+                    actual.merged,
+                    "case $caseIndex\nbase=${base.replace("\n", "\\n")}\n" +
+                        "ours=${ours.replace("\n", "\\n")}\n" +
+                        "theirs=${theirs.replace("\n", "\\n")}\n" +
+                        actual.merged.decodeToString()
+                )
+                assertEquals(expected.exitCode, actual.conflictCount, expected.stderr)
+            }
+        }
+    }
+
     @Test
     fun mergeFileStyleSimplificationMatchesGitMergeFile() {
         requireGit()
@@ -123,6 +321,56 @@ class ThreeWayMergeInteropTest {
             "t1\na\nb\nt2\n".encodeToByteArray(),
             mergeFileStyle = true
         )
+    }
+
+    private fun initRepository(directory: Path) {
+        Files.createDirectories(directory)
+        git(directory, "init", "-q", "-b", "main")
+        git(directory, "config", "user.name", "Alice")
+        git(directory, "config", "user.email", "alice@example.com")
+    }
+
+    private fun write(directory: Path, name: String, text: String) {
+        Files.writeString(directory.resolve(name), text)
+    }
+
+    private fun commitAll(directory: Path, message: String) {
+        git(directory, "add", "-A")
+        git(directory, "-c", "commit.gpgsign=false", "commit", "-q", "-m", message)
+    }
+
+    private fun git(directory: Path, vararg args: String) {
+        val result = runGit(directory, *args)
+        check(result.exitCode == 0) {
+            "git ${args.joinToString(" ")} failed with ${result.exitCode}: ${result.stderr}"
+        }
+    }
+
+    private fun runGit(directory: Path, vararg args: String): GitResult {
+        val builder = ProcessBuilder(listOf("git", "-c", "core.autocrlf=false") + args)
+        builder.directory(directory.toFile())
+        builder.environment().apply {
+            remove("GIT_DIR")
+            remove("GIT_WORK_TREE")
+            remove("GIT_INDEX_FILE")
+            remove("GIT_OBJECT_DIRECTORY")
+            remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+            isolatedEnvironment()
+        }
+        val process = builder.start()
+        process.outputStream.close()
+        val stdout = process.inputStream.readBytes()
+        val stderr = process.errorStream.readBytes().decodeToString()
+        return GitResult(process.waitFor(), stdout, stderr)
+    }
+
+    private fun MutableMap<String, String>.isolatedEnvironment() {
+        put("GIT_CONFIG_NOSYSTEM", "1")
+        put("GIT_CONFIG_GLOBAL", "/dev/null")
+        put("GIT_CONFIG_SYSTEM", "/dev/null")
+        put("GIT_ATTR_NOSYSTEM", "1")
+        put("GIT_TERMINAL_PROMPT", "0")
+        put("GIT_PAGER", "cat")
     }
 
     private fun requireGit() {
@@ -150,10 +398,6 @@ class ThreeWayMergeInteropTest {
     }
 
     private companion object {
-        val emptyGlobalConfig: Path =
-            Files.createTempFile("kgit-empty-gitconfig", ".conf").also {
-                Files.writeString(it, "")
-                it.toFile().deleteOnExit()
-            }
+        const val FILE_NAME = "f.txt"
     }
 }

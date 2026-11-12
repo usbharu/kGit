@@ -135,336 +135,909 @@ class EditList(edits: List<Edit>) {
 }
 
 /**
- * A line-oriented Myers diff.
+ * A line-oriented diff that follows Git's xdiff.
  *
- * Common prefixes and suffixes are trimmed first. The remaining edit graph is
- * explored with the forward Myers algorithm, keeping one frontier snapshot per
- * edit distance for backtracking. To bound memory on pathological inputs (for
- * example two 10,000-line files with no common line), the trace is capped and a
- * stable delete-all/insert-all script is used once that budget is exceeded.
- * Ordinary edits remain minimal Myers scripts.
+ * The pipeline mirrors Git: common prefixes and suffixes are trimmed, lines
+ * that cannot match the other file are marked changed up front, the remaining
+ * candidates are searched with Git's divide-and-conquer Myers split, and the
+ * resulting change groups are compacted. [compactChanges] ports
+ * `xdl_change_compact()`: it slides each change group across the repeated
+ * lines that surround it, optionally applying Git's indent heuristic. This is
+ * what makes kGit's line placement (and therefore its hunks and merges) agree
+ * with Git's xdiff.
+ *
+ * @param indentHeuristic match `git diff` (which enables the indent heuristic
+ *   by default). Merges pass `false`, matching `git merge-file` and the merge
+ *   machinery, which do not enable it.
  */
-class MyersDiff {
+class MyersDiff(
+    private val indentHeuristic: Boolean = true
+) {
     /** Returns the edit script transforming [oldLines] into [newLines]. */
     fun diff(oldLines: List<RawLine>, newLines: List<RawLine>): EditList {
-        val result = ArrayList<Edit>()
-        var prefix = 0
-        val commonLimit = minOf(oldLines.size, newLines.size)
-        while (prefix < commonLimit && oldLines[prefix] == newLines[prefix]) prefix++
-        if (prefix == oldLines.size && prefix == newLines.size) {
-            if (prefix > 0) result.add(equal(0, prefix, 0))
-            return EditList(result)
+        val script = rawDiff(oldLines, newLines)
+        if (script.edits.isEmpty() || script.isEmpty()) return script
+        return compactChanges(script, oldLines, newLines)
+    }
+
+    /**
+     * Port of Git's line diff pipeline: classify records, mark lines that have
+     * no match in the other file as changed, trim the common prefix/suffix,
+     * and run the divide-and-conquer Myers search over the remaining
+     * candidates. [diff] compacts the resulting change groups afterwards.
+     */
+    private fun rawDiff(oldLines: List<RawLine>, newLines: List<RawLine>): EditList {
+        val oldChanged = BooleanArray(oldLines.size)
+        val newChanged = BooleanArray(newLines.size)
+        if (oldLines.isEmpty()) {
+            for (index in newLines.indices) newChanged[index] = true
+            return buildScript(oldChanged, newChanged)
+        }
+        if (newLines.isEmpty()) {
+            for (index in oldLines.indices) oldChanged[index] = true
+            return buildScript(oldChanged, newChanged)
         }
 
+        val oldCounts = countLines(oldLines)
+        val newCounts = countLines(newLines)
+
+        // xdl_trim_ends(): common prefix and suffix stay unchanged and are not
+        // part of the record cleanup window.
+        val commonLimit = minOf(oldLines.size, newLines.size)
+        var dstart = 0
+        while (dstart < commonLimit && oldLines[dstart] == newLines[dstart]) dstart++
         var suffix = 0
-        while (suffix < commonLimit - prefix &&
+        while (suffix < commonLimit - dstart &&
             oldLines[oldLines.size - 1 - suffix] == newLines[newLines.size - 1 - suffix]
         ) {
             suffix++
         }
+        val oldDend = oldLines.size - suffix - 1
+        val newDend = newLines.size - suffix - 1
 
-        val oldEnd = oldLines.size - suffix
-        val newEnd = newLines.size - suffix
-        if (prefix > 0) result.add(equal(0, prefix, 0))
+        val oldRefs = cleanupRecords(oldLines, newCounts, dstart, oldDend, oldChanged)
+        val newRefs = cleanupRecords(newLines, oldCounts, dstart, newDend, newChanged)
 
-        val middleOld = oldLines.subList(prefix, oldEnd)
-        val middleNew = newLines.subList(prefix, newEnd)
-        if (middleOld.isEmpty()) {
-            if (middleNew.isNotEmpty()) {
-                addEdit(result, EditType.INSERT, prefix, prefix, prefix, prefix + middleNew.size)
-            }
-        } else if (middleNew.isEmpty()) {
-            addEdit(
-                result, EditType.DELETE,
-                prefix, prefix + middleOld.size,
-                prefix, prefix
+        if (oldRefs.isNotEmpty() && newRefs.isNotEmpty()) {
+            val ndiags = oldRefs.size + newRefs.size + 3
+            val env = XdlEnv(
+                oldLines = oldLines,
+                oldRefs = oldRefs,
+                newLines = newLines,
+                newRefs = newRefs,
+                oldChanged = oldChanged,
+                newChanged = newChanged,
+                forward = IntArray(ndiags),
+                backward = IntArray(ndiags),
+                offset = newRefs.size + 1,
+                maxCost = maxOf(bogosqrt(ndiags), XDL_MAX_COST_MIN)
             )
+            xdlRecsCmp(env, 0, oldRefs.size, 0, newRefs.size, needMinimal = false)
         } else {
-            val middle = myers(middleOld, middleNew)
-            var oldIndex = prefix
-            var newIndex = prefix
-            for (edit in middle) {
-                addEdit(
-                    result,
-                    edit.type,
-                    oldIndex,
-                    oldIndex + edit.oldLength,
-                    newIndex,
-                    newIndex + edit.newLength
-                )
-                oldIndex += edit.oldLength
-                newIndex += edit.newLength
+            for (reference in oldRefs) oldChanged[reference] = true
+            for (reference in newRefs) newChanged[reference] = true
+        }
+
+        return buildScript(oldChanged, newChanged)
+    }
+
+    /** Git's integer square root approximation from `xdl_bogosqrt()`. */
+    private fun bogosqrt(value: Int): Int {
+        var result = 1
+        var remaining = value
+        while (remaining > 0) {
+            remaining = remaining shr 2
+            result = result shl 1
+        }
+        return result
+    }
+
+    private fun countLines(lines: List<RawLine>): HashMap<RawLine, Int> {
+        val counts = HashMap<RawLine, Int>(lines.size * 2)
+        for (line in lines) {
+            counts[line] = (counts[line] ?: 0) + 1
+        }
+        return counts
+    }
+
+    /**
+     * Port of `xdl_cleanup_records()`: discard lines that cannot match the
+     * other file, keep lines with few matches, and investigate lines that
+     * match too often. Discarded lines are changed; the returned array holds
+     * the original indices of the records that still take part in Myers.
+     */
+    private fun cleanupRecords(
+        lines: List<RawLine>,
+        otherCounts: Map<RawLine, Int>,
+        start: Int,
+        endInclusive: Int,
+        changed: BooleanArray
+    ): IntArray {
+        val length = endInclusive - start + 1
+        if (length <= 0) return IntArray(0)
+
+        val matchLimit = minOf(bogosqrt(lines.size), XDL_MAX_EQLIMIT)
+        val action = ByteArray(length)
+        for (index in 0 until length) {
+            val count = otherCounts[lines[start + index]] ?: 0
+            action[index] = when {
+                count == 0 -> ACTION_DISCARD
+                count < matchLimit -> ACTION_KEEP
+                else -> ACTION_INVESTIGATE
             }
         }
 
-        if (suffix > 0) {
-            addEdit(
-                result,
-                EditType.EQUAL,
-                oldEnd,
-                oldLines.size,
-                newEnd,
-                newLines.size
-            )
+        val references = IntArray(length)
+        var count = 0
+        for (index in 0 until length) {
+            var resolved = action[index]
+            if (resolved == ACTION_INVESTIGATE) {
+                resolved = if (cleanMultimatch(action, index, length)) {
+                    ACTION_DISCARD
+                } else {
+                    ACTION_KEEP
+                }
+            }
+            if (resolved == ACTION_KEEP) {
+                references[count++] = start + index
+            } else {
+                changed[start + index] = true
+            }
         }
-        return EditList(result)
+        return references.copyOf(count)
+    }
+
+    /**
+     * Port of `xdl_clean_mmatch()`: a line with many matches is still discarded
+     * when it sits inside a run of unmatched lines.
+     */
+    private fun cleanMultimatch(action: ByteArray, index: Int, length: Int): Boolean {
+        var windowStart = 0
+        var windowEnd = length - 1
+        if (index - windowStart > XDL_SIMSCAN_WINDOW) {
+            windowStart = index - XDL_SIMSCAN_WINDOW
+        }
+        if (windowEnd - index > XDL_SIMSCAN_WINDOW) {
+            windowEnd = index + XDL_SIMSCAN_WINDOW
+        }
+
+        var discardedBefore = 0
+        var investigatedBefore = 1
+        var distance = 1
+        while (index - distance >= windowStart) {
+            when (action[index - distance]) {
+                ACTION_DISCARD -> discardedBefore++
+                ACTION_INVESTIGATE -> investigatedBefore++
+                else -> break
+            }
+            distance++
+        }
+        if (discardedBefore == 0) return false
+
+        var discardedAfter = 0
+        var investigatedAfter = 1
+        distance = 1
+        while (index + distance <= windowEnd) {
+            when (action[index + distance]) {
+                ACTION_DISCARD -> discardedAfter++
+                ACTION_INVESTIGATE -> investigatedAfter++
+                else -> break
+            }
+            distance++
+        }
+        if (discardedAfter == 0) return false
+
+        discardedAfter += discardedBefore
+        investigatedAfter += investigatedBefore
+        return investigatedAfter * XDL_KPDIS_RUN < (investigatedAfter + discardedAfter)
+    }
+
+    /** Candidate records and Myers state for one xdl_split()/xdl_recs_cmp() run. */
+    private class XdlEnv(
+        val oldLines: List<RawLine>,
+        val oldRefs: IntArray,
+        val newLines: List<RawLine>,
+        val newRefs: IntArray,
+        val oldChanged: BooleanArray,
+        val newChanged: BooleanArray,
+        val forward: IntArray,
+        val backward: IntArray,
+        val offset: Int,
+        val maxCost: Int
+    ) {
+        fun matches(oldIndex: Int, newIndex: Int): Boolean =
+            oldLines[oldRefs[oldIndex]] == newLines[newRefs[newIndex]]
+    }
+
+    private class Split(
+        val i1: Int,
+        val i2: Int,
+        val minLo: Boolean,
+        val minHi: Boolean
+    )
+
+    /** Port of `xdl_recs_cmp()`, using an explicit stack instead of recursion. */
+    private fun xdlRecsCmp(
+        env: XdlEnv,
+        off1: Int,
+        lim1: Int,
+        off2: Int,
+        lim2: Int,
+        needMinimal: Boolean
+    ) {
+        val stack = ArrayDeque<IntArray>()
+        stack.addLast(intArrayOf(off1, lim1, off2, lim2, if (needMinimal) 1 else 0))
+        while (stack.isNotEmpty()) {
+            val box = stack.removeLast()
+            var start1 = box[0]
+            var end1 = box[1]
+            var start2 = box[2]
+            var end2 = box[3]
+            val minimal = box[4] != 0
+
+            while (start1 < end1 && start2 < end2 && env.matches(start1, start2)) {
+                start1++
+                start2++
+            }
+            while (start1 < end1 && start2 < end2 && env.matches(end1 - 1, end2 - 1)) {
+                end1--
+                end2--
+            }
+
+            if (start1 == end1) {
+                for (index in start2 until end2) {
+                    env.newChanged[env.newRefs[index]] = true
+                }
+            } else if (start2 == end2) {
+                for (index in start1 until end1) {
+                    env.oldChanged[env.oldRefs[index]] = true
+                }
+            } else {
+                val split = xdlSplit(env, start1, end1, start2, end2, minimal)
+                stack.addLast(
+                    intArrayOf(
+                        split.i1,
+                        end1,
+                        split.i2,
+                        end2,
+                        if (split.minHi) 1 else 0
+                    )
+                )
+                stack.addLast(
+                    intArrayOf(
+                        start1,
+                        split.i1,
+                        start2,
+                        split.i2,
+                        if (split.minLo) 1 else 0
+                    )
+                )
+            }
+        }
+    }
+
+    /** Port of `xdl_split()` from Git's xdiff. */
+    private fun xdlSplit(
+        env: XdlEnv,
+        off1: Int,
+        lim1: Int,
+        off2: Int,
+        lim2: Int,
+        needMinimal: Boolean
+    ): Split {
+        val dmin = off1 - lim2
+        val dmax = lim1 - off2
+        val fmid = off1 - off2
+        val bmid = lim1 - lim2
+        val odd = (fmid - bmid) and 1
+        var fmin = fmid
+        var fmax = fmid
+        var bmin = bmid
+        var bmax = bmid
+        val forward = env.forward
+        val backward = env.backward
+        val offset = env.offset
+
+        forward[offset + fmid] = off1
+        backward[offset + bmid] = lim1
+
+        var ec = 1
+        while (true) {
+            var gotSnake = false
+
+            if (fmin > dmin) {
+                fmin--
+                forward[offset + fmin - 1] = -1
+            } else {
+                fmin++
+            }
+            if (fmax < dmax) {
+                fmax++
+                forward[offset + fmax + 1] = -1
+            } else {
+                fmax--
+            }
+
+            var d = fmax
+            while (d >= fmin) {
+                val i1 = if (forward[offset + d - 1] >= forward[offset + d + 1]) {
+                    forward[offset + d - 1] + 1
+                } else {
+                    forward[offset + d + 1]
+                }
+                val previous = i1
+                var x = i1
+                var y = x - d
+                while (x < lim1 && y < lim2 && env.matches(x, y)) {
+                    x++
+                    y++
+                }
+                if (x - previous > XDL_SNAKE_CNT) gotSnake = true
+                forward[offset + d] = x
+                if (odd != 0 && bmin <= d && d <= bmax &&
+                    backward[offset + d] <= x
+                ) {
+                    return Split(x, y, minLo = true, minHi = true)
+                }
+                d -= 2
+            }
+
+            if (bmin > dmin) {
+                bmin--
+                backward[offset + bmin - 1] = XDL_LINE_MAX
+            } else {
+                bmin++
+            }
+            if (bmax < dmax) {
+                bmax++
+                backward[offset + bmax + 1] = XDL_LINE_MAX
+            } else {
+                bmax--
+            }
+
+            d = bmax
+            while (d >= bmin) {
+                val i1 = if (backward[offset + d - 1] < backward[offset + d + 1]) {
+                    backward[offset + d - 1]
+                } else {
+                    backward[offset + d + 1] - 1
+                }
+                val previous = i1
+                var x = i1
+                var y = x - d
+                while (x > off1 && y > off2 && env.matches(x - 1, y - 1)) {
+                    x--
+                    y--
+                }
+                if (previous - x > XDL_SNAKE_CNT) gotSnake = true
+                backward[offset + d] = x
+                if (odd == 0 && fmin <= d && d <= fmax &&
+                    x <= forward[offset + d]
+                ) {
+                    return Split(x, y, minLo = true, minHi = true)
+                }
+                d -= 2
+            }
+
+            if (!needMinimal) {
+                if (gotSnake && ec > XDL_HEUR_MIN_COST) {
+                    var best = 0
+                    var bestI1 = 0
+                    var bestI2 = 0
+                    d = fmax
+                    while (d >= fmin) {
+                        val distance = if (d > fmid) d - fmid else fmid - d
+                        val i1 = forward[offset + d]
+                        val i2 = i1 - d
+                        val value = (i1 - off1) + (i2 - off2) - distance
+                        if (value > XDL_K_HEUR * ec && value > best &&
+                            off1 + XDL_SNAKE_CNT <= i1 && i1 < lim1 &&
+                            off2 + XDL_SNAKE_CNT <= i2 && i2 < lim2
+                        ) {
+                            var k = 1
+                            while (env.matches(i1 - k, i2 - k)) {
+                                if (k == XDL_SNAKE_CNT) {
+                                    best = value
+                                    bestI1 = i1
+                                    bestI2 = i2
+                                    break
+                                }
+                                k++
+                            }
+                        }
+                        d -= 2
+                    }
+                    if (best > 0) {
+                        return Split(bestI1, bestI2, minLo = true, minHi = false)
+                    }
+
+                    best = 0
+                    d = bmax
+                    while (d >= bmin) {
+                        val distance = if (d > bmid) d - bmid else bmid - d
+                        val i1 = backward[offset + d]
+                        val i2 = i1 - d
+                        val value = (lim1 - i1) + (lim2 - i2) - distance
+                        if (value > XDL_K_HEUR * ec && value > best &&
+                            off1 < i1 && i1 <= lim1 - XDL_SNAKE_CNT &&
+                            off2 < i2 && i2 <= lim2 - XDL_SNAKE_CNT
+                        ) {
+                            var k = 0
+                            while (env.matches(i1 + k, i2 + k)) {
+                                if (k == XDL_SNAKE_CNT - 1) {
+                                    best = value
+                                    bestI1 = i1
+                                    bestI2 = i2
+                                    break
+                                }
+                                k++
+                            }
+                        }
+                        d -= 2
+                    }
+                    if (best > 0) {
+                        return Split(bestI1, bestI2, minLo = false, minHi = true)
+                    }
+                }
+
+                if (ec >= env.maxCost) {
+                    var bestValue = -1
+                    var bestI1 = -1
+                    d = fmax
+                    while (d >= fmin) {
+                        var i1 = minOf(forward[offset + d], lim1)
+                        var i2 = i1 - d
+                        if (lim2 < i2) {
+                            i1 = lim2 + d
+                            i2 = lim2
+                        }
+                        if (bestValue < i1 + i2) {
+                            bestValue = i1 + i2
+                            bestI1 = i1
+                        }
+                        d -= 2
+                    }
+
+                    var bestBackValue = XDL_LINE_MAX
+                    var bestBackI1 = XDL_LINE_MAX
+                    d = bmax
+                    while (d >= bmin) {
+                        var i1 = maxOf(off1, backward[offset + d])
+                        var i2 = i1 - d
+                        if (i2 < off2) {
+                            i1 = off2 + d
+                            i2 = off2
+                        }
+                        if (i1 + i2 < bestBackValue) {
+                            bestBackValue = i1 + i2
+                            bestBackI1 = i1
+                        }
+                        d -= 2
+                    }
+
+                    return if ((lim1 + lim2) - bestBackValue < bestValue - (off1 + off2)) {
+                        Split(bestI1, bestValue - bestI1, minLo = true, minHi = false)
+                    } else {
+                        Split(
+                            bestBackI1,
+                            bestBackValue - bestBackI1,
+                            minLo = false,
+                            minHi = true
+                        )
+                    }
+                }
+            }
+
+            ec++
+        }
     }
 
     /** Convenience overload over raw byte streams. */
     fun diff(oldData: ByteArray, newData: ByteArray): EditList =
         diff(RawLine.split(oldData), RawLine.split(newData))
 
-    private fun myers(oldLines: List<RawLine>, newLines: List<RawLine>): List<Edit> {
-        val n = oldLines.size
-        val m = newLines.size
-        if (n == 0 && m == 0) return emptyList()
-        if (n == 0) {
-            return listOf(Edit(EditType.INSERT, 0, 0, 0, m))
-        }
-        if (m == 0) {
-            return listOf(Edit(EditType.DELETE, 0, n, 0, 0))
-        }
-
-        val max = n + m
-        val offset = max
-        val frontier = IntArray(2 * max + 1)
-        for (index in frontier.indices) frontier[index] = -1
-        frontier[offset + 1] = 0
-
-        val trace = ArrayList<IntArray>()
-        var traceInts = 0L
-        var foundDistance = -1
-
-        for (distance in 0..max) {
-            var k = -distance
-            while (k <= distance) {
-                val frontierIndex = offset + k
-                val x = if (k == -distance ||
-                    (k != distance && frontier[frontierIndex - 1] < frontier[frontierIndex + 1])
-                ) {
-                    frontier[frontierIndex + 1]
-                } else {
-                    frontier[frontierIndex - 1] + 1
+    /**
+     * Port of Git's `xdl_change_compact()` from `xdiff/xdiffi.c`.
+     *
+     * A change group can slide while its first line equals the line after the
+     * group (down) or its last line equals the line before it (up). Git slides
+     * each group as far up and then as far down as possible, prefers to line it
+     * up with a change in the other file, and otherwise uses the indent
+     * heuristic (when enabled) to choose an aesthetically better position.
+     */
+    private fun compactChanges(
+        script: EditList,
+        oldLines: List<RawLine>,
+        newLines: List<RawLine>
+    ): EditList {
+        val oldChanged = BooleanArray(oldLines.size)
+        val newChanged = BooleanArray(newLines.size)
+        for (edit in script.edits) {
+            when (edit.type) {
+                EditType.EQUAL -> Unit
+                EditType.DELETE -> for (index in edit.oldStart until edit.oldEnd) {
+                    oldChanged[index] = true
                 }
-                var xx = x
-                var yy = xx - k
-                while (xx < n && yy < m && xx >= 0 && yy >= 0 &&
-                    oldLines[xx] == newLines[yy]
-                ) {
-                    xx++
-                    yy++
+                EditType.INSERT -> for (index in edit.newStart until edit.newEnd) {
+                    newChanged[index] = true
                 }
-                frontier[frontierIndex] = xx
-                if (xx >= n && yy >= m) {
-                    foundDistance = distance
-                    break
-                }
-                k += 2
             }
-
-            // Snapshot only the diagonals that are reachable at this distance.
-            val snapshot = IntArray(2 * distance + 1)
-            for (index in snapshot.indices) {
-                snapshot[index] = frontier[offset - distance + index]
-            }
-            trace.add(snapshot)
-            traceInts += snapshot.size
-            if (foundDistance >= 0 || traceInts > MAX_TRACE_INTS) break
         }
 
-        if (foundDistance < 0) {
-            // The trace budget was exceeded before the search finished. A
-            // replace-the-middle script is stable and still linear in input size.
-            return listOf(
-                Edit(EditType.DELETE, 0, n, 0, 0),
-                Edit(EditType.INSERT, n, n, 0, m)
-            )
-        }
-
-        return backtrack(n, m, foundDistance, trace)
+        // Git compacts the old side first, then the new side, against the
+        // already-compacted flags of the other side.
+        compact(oldChanged, oldLines, newChanged, newLines)
+        compact(newChanged, newLines, oldChanged, oldLines)
+        return buildScript(oldChanged, newChanged)
     }
 
-    private fun backtrack(
-        n: Int,
-        m: Int,
-        distance: Int,
-        trace: List<IntArray>
-    ): List<Edit> {
-        val reversed = ArrayList<EditType>()
-        var x = n
-        var y = m
-        var d = distance
-        while (d > 0) {
-            val previous = trace[d - 1]
-            val k = x - y
-            val previousK: Int
-            val previousX: Int
-            if (k == -d || (k != d && value(previous, d - 1, k - 1) <
-                    value(previous, d - 1, k + 1))
-            ) {
-                previousK = k + 1
-                previousX = value(previous, d - 1, previousK)
-            } else {
-                previousK = k - 1
-                previousX = value(previous, d - 1, previousK)
+    private class Group(var start: Int, var end: Int)
+
+    private fun groupInit(changed: BooleanArray): Group {
+        var end = 0
+        while (end < changed.size && changed[end]) end++
+        return Group(0, end)
+    }
+
+    private fun groupNext(changed: BooleanArray, group: Group): Boolean {
+        if (group.end == changed.size) return false
+        group.start = group.end + 1
+        group.end = group.start
+        while (group.end < changed.size && changed[group.end]) group.end++
+        return true
+    }
+
+    private fun groupPrevious(changed: BooleanArray, group: Group): Boolean {
+        if (group.start == 0) return false
+        group.end = group.start - 1
+        group.start = group.end
+        while (group.start > 0 && changed[group.start - 1]) group.start--
+        return true
+    }
+
+    private fun groupSlideDown(
+        lines: List<RawLine>,
+        changed: BooleanArray,
+        group: Group
+    ): Boolean {
+        if (group.end < lines.size && lines[group.start] == lines[group.end]) {
+            changed[group.start++] = false
+            changed[group.end++] = true
+            while (group.end < changed.size && changed[group.end]) group.end++
+            return true
+        }
+        return false
+    }
+
+    private fun groupSlideUp(
+        lines: List<RawLine>,
+        changed: BooleanArray,
+        group: Group
+    ): Boolean {
+        if (group.start > 0 && lines[group.start - 1] == lines[group.end - 1]) {
+            changed[--group.start] = true
+            changed[--group.end] = false
+            while (group.start > 0 && changed[group.start - 1]) group.start--
+            return true
+        }
+        return false
+    }
+
+    private fun compact(
+        changed: BooleanArray,
+        lines: List<RawLine>,
+        otherChanged: BooleanArray,
+        otherLines: List<RawLine>
+    ) {
+        val group = groupInit(changed)
+        val other = groupInit(otherChanged)
+
+        while (true) {
+            if (group.end != group.start) {
+                var groupsize: Int
+                var earliestEnd: Int
+                var endMatchingOther: Int
+                do {
+                    groupsize = group.end - group.start
+                    endMatchingOther = -1
+
+                    // Shift the group backward as much as possible.
+                    while (groupSlideUp(lines, changed, group)) {
+                        check(groupPrevious(otherChanged, other)) {
+                            "group sync broken sliding up"
+                        }
+                    }
+                    earliestEnd = group.end
+                    if (other.end > other.start) endMatchingOther = group.end
+
+                    // Now shift it forward as far as possible.
+                    while (true) {
+                        if (!groupSlideDown(lines, changed, group)) break
+                        check(groupNext(otherChanged, other)) {
+                            "group sync broken sliding down"
+                        }
+                        if (other.end > other.start) endMatchingOther = group.end
+                    }
+                } while (groupsize != group.end - group.start)
+
+                if (group.end == earliestEnd) {
+                    // No shifting was possible.
+                } else if (endMatchingOther != -1) {
+                    // Line the group up with the last change group from the
+                    // other file that it can align with.
+                    while (other.end == other.start) {
+                        check(groupSlideUp(lines, changed, group)) {
+                            "matching group disappeared"
+                        }
+                        check(groupPrevious(otherChanged, other)) {
+                            "group sync broken sliding to match"
+                        }
+                    }
+                } else if (indentHeuristic) {
+                    var shift = earliestEnd
+                    if (group.end - groupsize - 1 > shift) {
+                        shift = group.end - groupsize - 1
+                    }
+                    if (group.end - INDENT_HEURISTIC_MAX_SLIDING > shift) {
+                        shift = group.end - INDENT_HEURISTIC_MAX_SLIDING
+                    }
+                    var bestShift = -1
+                    var bestScore = SplitScore()
+                    while (shift <= group.end) {
+                        val score = SplitScore()
+                        addSplitScore(measureSplit(lines, shift), score)
+                        addSplitScore(measureSplit(lines, shift - groupsize), score)
+                        if (bestShift == -1 || compareScores(score, bestScore) <= 0) {
+                            bestScore = score
+                            bestShift = shift
+                        }
+                        shift++
+                    }
+
+                    while (group.end > bestShift) {
+                        check(groupSlideUp(lines, changed, group)) {
+                            "best shift unreached"
+                        }
+                        check(groupPrevious(otherChanged, other)) {
+                            "group sync broken sliding to blank line"
+                        }
+                    }
+                }
             }
-            val previousY = previousX - previousK
-            while (x > previousX && y > previousY) {
-                reversed.add(EditType.EQUAL)
-                x--
-                y--
+
+            if (!groupNext(changed, group)) break
+            check(groupNext(otherChanged, other)) {
+                "group sync broken moving to next group"
             }
-            if (x == previousX) {
-                reversed.add(EditType.INSERT)
-                y--
-            } else {
-                reversed.add(EditType.DELETE)
-                x--
-            }
-            d--
         }
 
-        // Remaining lines are the common diagonal found at distance zero.
-        while (x > 0 && y > 0) {
-            reversed.add(EditType.EQUAL)
-            x--
-            y--
+        check(!groupNext(otherChanged, other)) {
+            "group sync broken at end of file"
         }
-        while (x > 0) {
-            reversed.add(EditType.DELETE)
-            x--
+    }
+
+    private class SplitMeasurement {
+        var endOfFile = false
+        var indent = 0
+        var preBlank = 0
+        var preIndent = -1
+        var postBlank = 0
+        var postIndent = -1
+    }
+
+    private class SplitScore(
+        var effectiveIndent: Int = 0,
+        var penalty: Int = 0
+    )
+
+    /** Mirrors Git's `get_indent()`: tabs advance to the next eight columns. */
+    private fun getIndent(line: RawLine): Int {
+        var result = 0
+        for (byte in line.content) {
+            val value = byte.toInt() and 0xFF
+            if (!isSpace(value)) return result
+            if (value == ' '.code) {
+                result += 1
+            } else if (value == '\t'.code) {
+                result += 8 - result % 8
+            }
+            if (result >= MAX_INDENT) return MAX_INDENT
         }
-        while (y > 0) {
-            reversed.add(EditType.INSERT)
-            y--
+        // The line contains only whitespace.
+        return -1
+    }
+
+    private fun isSpace(value: Int): Boolean =
+        value == ' '.code || value == '\t'.code || value == '\n'.code ||
+            value == '\r'.code || value == 0x0B || value == 0x0C
+
+    private fun measureSplit(lines: List<RawLine>, split: Int): SplitMeasurement {
+        val measurement = SplitMeasurement()
+        if (split >= lines.size) {
+            measurement.endOfFile = true
+            measurement.indent = -1
+        } else {
+            measurement.endOfFile = false
+            measurement.indent = getIndent(lines[split])
         }
 
-        val edits = ArrayList<Edit>()
-        var oldIndex = 0
-        var newIndex = 0
-        var runStart = 0
-        while (runStart < reversed.size) {
-            val type = reversed[reversed.size - 1 - runStart]
-            var runEnd = runStart + 1
-            while (runEnd < reversed.size &&
-                reversed[reversed.size - 1 - runEnd] == type
-            ) {
-                runEnd++
+        measurement.preBlank = 0
+        measurement.preIndent = -1
+        var index = split - 1
+        while (index >= 0) {
+            measurement.preIndent = getIndent(lines[index])
+            if (measurement.preIndent != -1) break
+            measurement.preBlank += 1
+            if (measurement.preBlank == MAX_BLANKS) {
+                measurement.preIndent = 0
+                break
             }
-            val oldLength = when (type) {
-                EditType.EQUAL, EditType.DELETE -> runEnd - runStart
-                EditType.INSERT -> 0
-            }
-            val newLength = when (type) {
-                EditType.EQUAL, EditType.INSERT -> runEnd - runStart
-                EditType.DELETE -> 0
-            }
-            edits.add(
-                Edit(
-                    type,
-                    oldIndex,
-                    oldIndex + oldLength,
-                    newIndex,
-                    newIndex + newLength
-                )
-            )
-            oldIndex += oldLength
-            newIndex += newLength
-            runStart = runEnd
+            index--
         }
-        return normalizeReplaceOrder(edits)
+
+        measurement.postBlank = 0
+        measurement.postIndent = -1
+        index = split + 1
+        while (index < lines.size) {
+            measurement.postIndent = getIndent(lines[index])
+            if (measurement.postIndent != -1) break
+            measurement.postBlank += 1
+            if (measurement.postBlank == MAX_BLANKS) {
+                measurement.postIndent = 0
+                break
+            }
+            index++
+        }
+        return measurement
+    }
+
+    /** Mirrors Git's `score_add_split()`. */
+    private fun addSplitScore(measurement: SplitMeasurement, score: SplitScore) {
+        if (measurement.preIndent == -1 && measurement.preBlank == 0) {
+            score.penalty += START_OF_FILE_PENALTY
+        }
+        if (measurement.endOfFile) score.penalty += END_OF_FILE_PENALTY
+
+        val postBlank = if (measurement.indent == -1) 1 + measurement.postBlank else 0
+        val totalBlank = measurement.preBlank + postBlank
+        score.penalty += TOTAL_BLANK_WEIGHT * totalBlank
+        score.penalty += POST_BLANK_WEIGHT * postBlank
+
+        val indent = if (measurement.indent != -1) {
+            measurement.indent
+        } else {
+            measurement.postIndent
+        }
+        val anyBlanks = totalBlank != 0
+        score.effectiveIndent += indent
+
+        if (indent == -1) {
+            // No additional adjustments.
+        } else if (measurement.preIndent == -1) {
+            // No additional adjustments.
+        } else if (indent > measurement.preIndent) {
+            score.penalty += if (anyBlanks) {
+                RELATIVE_INDENT_WITH_BLANK_PENALTY
+            } else {
+                RELATIVE_INDENT_PENALTY
+            }
+        } else if (indent == measurement.preIndent) {
+            // Same indentation as the previous line.
+        } else if (measurement.postIndent != -1 && measurement.postIndent > indent) {
+            score.penalty += if (anyBlanks) {
+                RELATIVE_OUTDENT_WITH_BLANK_PENALTY
+            } else {
+                RELATIVE_OUTDENT_PENALTY
+            }
+        } else {
+            score.penalty += if (anyBlanks) {
+                RELATIVE_DEDENT_WITH_BLANK_PENALTY
+            } else {
+                RELATIVE_DEDENT_PENALTY
+            }
+        }
+    }
+
+    /** Mirrors Git's `score_cmp()`: negative when [first] is preferred. */
+    private fun compareScores(first: SplitScore, second: SplitScore): Int {
+        val indentComparison =
+            (if (first.effectiveIndent > second.effectiveIndent) 1 else 0) -
+                (if (first.effectiveIndent < second.effectiveIndent) 1 else 0)
+        return INDENT_WEIGHT * indentComparison + (first.penalty - second.penalty)
     }
 
     /**
-     * Myers backtracking can reconstruct a replacement as insert-then-delete.
-     * Git (and conventional unified diffs) prints deletions before insertions
-     * at the same location, so swap those adjacent runs.
+     * Rebuilds an edit list from Git's changed flags, in the same order as
+     * `xdl_build_script()`. A change touching both files is emitted as a delete
+     * followed by an insert, which is how unified diffs print replacements.
      */
-    private fun normalizeReplaceOrder(edits: List<Edit>): List<Edit> {
-        if (edits.size < 2) return edits
-        val result = ArrayList<Edit>(edits.size)
-        var index = 0
-        while (index < edits.size) {
-            val first = edits[index]
-            val second = edits.getOrNull(index + 1)
-            if (second != null &&
-                first.type == EditType.INSERT &&
-                second.type == EditType.DELETE &&
-                first.oldStart == second.oldStart &&
-                first.newEnd == second.newStart
+    private fun buildScript(
+        oldChanged: BooleanArray,
+        newChanged: BooleanArray
+    ): EditList {
+        val edits = ArrayList<Edit>()
+        var oldIndex = 0
+        var newIndex = 0
+        var equalStartOld = 0
+        var equalStartNew = 0
+        while (oldIndex < oldChanged.size || newIndex < newChanged.size) {
+            if (oldIndex < oldChanged.size && newIndex < newChanged.size &&
+                !oldChanged[oldIndex] && !newChanged[newIndex]
             ) {
-                result.add(
-                    Edit(
-                        EditType.DELETE,
-                        second.oldStart,
-                        second.oldEnd,
-                        first.newStart,
-                        first.newStart
-                    )
-                )
-                result.add(
-                    Edit(
-                        EditType.INSERT,
-                        second.oldEnd,
-                        second.oldEnd,
-                        first.newStart,
-                        first.newEnd
-                    )
-                )
-                index += 2
-            } else {
-                result.add(first)
-                index++
+                oldIndex++
+                newIndex++
+                continue
             }
+
+            if (oldIndex > equalStartOld) {
+                edits.add(
+                    Edit(
+                        EditType.EQUAL,
+                        equalStartOld,
+                        oldIndex,
+                        equalStartNew,
+                        equalStartNew + (oldIndex - equalStartOld)
+                    )
+                )
+            }
+
+            val changeOldStart = oldIndex
+            val changeNewStart = newIndex
+            while (oldIndex < oldChanged.size && oldChanged[oldIndex]) oldIndex++
+            while (newIndex < newChanged.size && newChanged[newIndex]) newIndex++
+            if (oldIndex > changeOldStart) {
+                edits.add(Edit(EditType.DELETE, changeOldStart, oldIndex, changeNewStart, changeNewStart))
+            }
+            if (newIndex > changeNewStart) {
+                edits.add(Edit(EditType.INSERT, oldIndex, oldIndex, changeNewStart, newIndex))
+            }
+            equalStartOld = oldIndex
+            equalStartNew = newIndex
         }
-        return result
-    }
 
-    /** Looks up diagonal [k] in a snapshot that belongs to distance [distance]. */
-    private fun value(snapshot: IntArray, distance: Int, k: Int): Int {
-        val index = k + distance
-        if (index < 0 || index >= snapshot.size) {
-            return -1
-        }
-        return snapshot[index]
-    }
-
-    private fun equal(oldStart: Int, oldEnd: Int, newStart: Int): Edit =
-        Edit(EditType.EQUAL, oldStart, oldEnd, newStart, newStart + (oldEnd - oldStart))
-
-    private fun addEdit(
-        target: MutableList<Edit>,
-        type: EditType,
-        oldStart: Int,
-        oldEnd: Int,
-        newStart: Int,
-        newEnd: Int
-    ) {
-        if (oldStart == oldEnd && newStart == newEnd) return
-        val previous = target.lastOrNull()
-        if (previous != null &&
-            previous.type == type &&
-            previous.oldEnd == oldStart &&
-            previous.newEnd == newStart
-        ) {
-            target[target.lastIndex] = Edit(
-                type,
-                previous.oldStart,
-                oldEnd,
-                previous.newStart,
-                newEnd
+        if (oldIndex > equalStartOld) {
+            edits.add(
+                Edit(
+                    EditType.EQUAL,
+                    equalStartOld,
+                    oldIndex,
+                    equalStartNew,
+                    equalStartNew + (oldIndex - equalStartOld)
+                )
             )
-        } else {
-            target.add(Edit(type, oldStart, oldEnd, newStart, newEnd))
         }
+        return EditList(edits)
     }
 
     private companion object {
-        /**
-         * Roughly 16 MiB of Int storage. A trace this large allows a few
-         * thousand differences before the linear fallback takes over, which is
-         * far beyond the representative diffs this implementation targets.
-         */
-        const val MAX_TRACE_INTS: Long = 4_000_000L
+        // Record cleanup and Myers values from Git's xdiff.
+        const val XDL_MAX_EQLIMIT = 1024
+        const val XDL_SIMSCAN_WINDOW = 100
+        const val XDL_KPDIS_RUN = 4
+        const val XDL_MAX_COST_MIN = 256
+        const val XDL_HEUR_MIN_COST = 256
+        const val XDL_SNAKE_CNT = 20
+        const val XDL_K_HEUR = 4
+        const val XDL_LINE_MAX = Int.MAX_VALUE
+
+        const val ACTION_DISCARD: Byte = 0
+        const val ACTION_KEEP: Byte = 1
+        const val ACTION_INVESTIGATE: Byte = 2
+
+        // Indent heuristic values from Git's xdiff/xdiffi.c.
+        const val MAX_INDENT = 200
+        const val MAX_BLANKS = 20
+        const val START_OF_FILE_PENALTY = 1
+        const val END_OF_FILE_PENALTY = 21
+        const val TOTAL_BLANK_WEIGHT = -30
+        const val POST_BLANK_WEIGHT = 6
+        const val RELATIVE_INDENT_PENALTY = -4
+        const val RELATIVE_INDENT_WITH_BLANK_PENALTY = 10
+        const val RELATIVE_OUTDENT_PENALTY = 24
+        const val RELATIVE_OUTDENT_WITH_BLANK_PENALTY = 17
+        const val RELATIVE_DEDENT_PENALTY = 23
+        const val RELATIVE_DEDENT_WITH_BLANK_PENALTY = 17
+        const val INDENT_WEIGHT = 60
+        const val INDENT_HEURISTIC_MAX_SLIDING = 100
     }
 }
