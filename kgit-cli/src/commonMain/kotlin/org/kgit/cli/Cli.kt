@@ -53,6 +53,7 @@ import org.kgit.core.repo.Ref
 import org.kgit.core.repo.RefChange
 import org.kgit.core.repo.RefDatabase
 import org.kgit.core.repo.ReflogEntry
+import org.kgit.core.repo.ReflogWriter
 import org.kgit.core.repo.Repository
 import org.kgit.core.repo.ResetMode
 import org.kgit.core.repo.ResetService
@@ -273,7 +274,9 @@ object Cli {
                 "tag" -> commandTag(rest, workDir, gitDirOption, out, err, host)
                 "gc" -> commandGc(rest, workDir, gitDirOption, out, host)
                 "count-objects" -> commandCountObjects(rest, workDir, gitDirOption, out, host)
-                "verify-pack" -> commandVerifyPack(rest, workDir, out, err, host)
+                "verify-pack" -> commandVerifyPack(
+                    rest, workDir, gitDirOption, out, err, host
+                )
                 "clone" -> commandClone(rest, workDir, out, err, host)
                 "help" -> commandHelp(rest, out, err)
                 else -> {
@@ -561,6 +564,12 @@ object Cli {
         var showGitDir = false
         var showTopLevel = false
         var isInsideWorkTree = false
+        var showPrefix = false
+        var showCdup = false
+        var isInsideGitDir = false
+        var isBareRepository = false
+        var showCommonDir = false
+        var showAbsoluteGitDir = false
         var abbrevRef = false
         var shortLength: Int? = null
         val revisions = mutableListOf<String>()
@@ -583,6 +592,12 @@ object Cli {
                 argument == "--git-dir" -> showGitDir = true
                 argument == "--show-toplevel" -> showTopLevel = true
                 argument == "--is-inside-work-tree" -> isInsideWorkTree = true
+                argument == "--show-prefix" -> showPrefix = true
+                argument == "--show-cdup" -> showCdup = true
+                argument == "--is-inside-git-dir" -> isInsideGitDir = true
+                argument == "--is-bare-repository" -> isBareRepository = true
+                argument == "--git-common-dir" -> showCommonDir = true
+                argument == "--absolute-git-dir" -> showAbsoluteGitDir = true
                 argument == "--abbrev-ref" -> abbrevRef = true
                 argument == "-h" || argument == "--help" ->
                     throw HelpRequested("rev-parse")
@@ -601,8 +616,14 @@ object Cli {
         }
 
         val repository = openRepository(host, workDir, gitDirOption)
+        val gitDirPath = host.gitDirPath(repository)
+        val workTreeRoot = host.workTreePath(repository)
+        val insideGitDir = host.pathStartsWith(workDir, gitDirPath)
+        val insideWorkTree = workTreeRoot != null &&
+            host.pathStartsWith(workDir, workTreeRoot) &&
+            !insideGitDir
+
         if (showGitDir) {
-            val gitDirPath = host.gitDirPath(repository)
             val parent = host.parentPath(gitDirPath)
             val output = when {
                 host.isSamePath(workDir, gitDirPath) -> "."
@@ -614,24 +635,54 @@ object Cli {
             out.line(output)
         }
         if (showTopLevel) {
-            val workTree = host.workTreePath(repository)
-                ?: throw CliFailure("this operation must be run in a work tree")
-            if (host.pathStartsWith(workDir, host.gitDirPath(repository))) {
+            if (workTreeRoot == null || insideGitDir) {
                 throw CliFailure("this operation must be run in a work tree")
             }
-            out.line(workTree)
+            out.line(workTreeRoot)
         }
         if (isInsideWorkTree) {
-            val workTreeRoot = host.workTreePath(repository)
-            val gitDirRoot = host.gitDirPath(repository)
-            val inside = workTreeRoot != null &&
-                host.pathStartsWith(workDir, workTreeRoot) &&
-                !host.pathStartsWith(workDir, gitDirRoot)
-            out.line(if (inside) "true" else "false")
+            out.line(if (insideWorkTree) "true" else "false")
+        }
+        if (showPrefix) {
+            val prefix = if (insideWorkTree) {
+                host.relativePath(workTreeRoot!!, workDir)
+            } else {
+                ""
+            }
+            out.line(if (prefix.isEmpty()) "" else "$prefix/")
+        }
+        if (showCdup && insideWorkTree) {
+            val prefix = host.relativePath(workTreeRoot!!, workDir)
+            val depth = prefix.split('/').count { it.isNotEmpty() }
+            out.line("../".repeat(depth))
+        }
+        if (isInsideGitDir) {
+            out.line(if (insideGitDir) "true" else "false")
+        }
+        if (isBareRepository) {
+            out.line(if (repository.isBare) "true" else "false")
+        }
+        if (showCommonDir) {
+            // Linked worktrees are not supported, so the common directory is
+            // always the repository's Git directory. Git prints it relative to
+            // the current directory and uses "." for the directory itself.
+            out.line(
+                if (host.isSamePath(workDir, gitDirPath)) {
+                    "."
+                } else {
+                    host.relativePath(workDir, gitDirPath)
+                }
+            )
+        }
+        if (showAbsoluteGitDir) {
+            out.line(gitDirPath)
         }
 
         if (revisions.isEmpty()) {
-            if (!showGitDir && !showTopLevel && !isInsideWorkTree) {
+            val showedSomething = showGitDir || showTopLevel || isInsideWorkTree ||
+                showPrefix || showCdup || isInsideGitDir || isBareRepository ||
+                showCommonDir || showAbsoluteGitDir
+            if (!showedSomething) {
                 return usageFailure("rev-parse")
             }
             return 0
@@ -3018,10 +3069,10 @@ object Cli {
         }
         if (move) {
             if (delete || list) {
-                throw CliFailure("options '-m' and '-d'/'-l' cannot be used together")
+                return usageFailure("branch", exitCode = 129)
             }
             if (positional.isEmpty() || positional.size > 2) {
-                throw CliFailure("branch name required for rename", exitCode = 129)
+                throw CliFailure("branch name required", exitCode = 128)
             }
             val oldName = if (positional.size == 2) positional[0] else null
             val newName = positional.last()
@@ -3035,9 +3086,9 @@ object Cli {
             return 0
         }
         if (delete) {
-            if (list) throw CliFailure("options '-d' and '--list' cannot be used together")
+            if (list) return usageFailure("branch", exitCode = 129)
             if (positional.isEmpty()) {
-                throw CliFailure("branch name required for deletion", exitCode = 129)
+                throw CliFailure("branch name required", exitCode = 128)
             }
             var failed = false
             for (name in positional) {
@@ -3442,7 +3493,11 @@ object Cli {
                                     remainder
                                 } else {
                                     args.getOrNull(index + 1)
-                                        ?: throw CliFailure("option -$flag requires a value")
+                                        ?: throw CliFailure(
+                                            "option -$flag requires a value",
+                                            exitCode = 129,
+                                            prefix = "error"
+                                        )
                                 }
                                 if (remainder.isEmpty()) index++
                                 messageParts.add(
@@ -3470,9 +3525,20 @@ object Cli {
         val repository = openRepository(host, workDir, gitDirOption)
         val service = TagService(repository)
         if (delete) {
-            if (list) throw CliFailure("options '-d' and '-l' cannot be used together")
+            if (list) {
+                throw CliFailure(
+                    "options '-d' and '-l' cannot be used together",
+                    exitCode = 129,
+                    prefix = "error"
+                )
+            }
+            // Git treats `git tag -d` with no names as a successful no-op, but
+            // rejects tags options that only apply to creation or listing.
             if (positional.isEmpty()) {
-                throw CliFailure("tag name required for deletion", exitCode = 129)
+                if (annotate || force || messageParts.isNotEmpty()) {
+                    return usageFailure("tag", exitCode = 129)
+                }
+                return 0
             }
             var failed = false
             for (name in positional) {
@@ -3537,11 +3603,17 @@ object Cli {
             }
         } else {
             try {
-                service.createLightweight(name, target, force)
+                service.createLightweight(
+                    name,
+                    target,
+                    force,
+                    ident = reflogIdentity(host, repository)
+                )
             } catch (exception: TagAlreadyExistsException) {
                 throw CliFailure(exception.message ?: "tag already exists")
             }
         }
+        for (warning in result.warnings) err.line("warning: $warning")
         if (result.forced) {
             val previous = result.previousId
             if (previous != null) {
@@ -3645,6 +3717,7 @@ object Cli {
     private fun commandVerifyPack(
         args: List<String>,
         workDir: String,
+        gitDirOption: String?,
         out: Output,
         err: Output,
         host: CliHost
@@ -3681,6 +3754,15 @@ object Cli {
             return usageFailure("verify-pack")
         }
 
+        // Git applies the enclosing repository's configuration to verify-pack.
+        // Outside a repository (verify-pack can be run anywhere) the primitive
+        // defaults still apply.
+        val limits = try {
+            openRepository(host, workDir, gitDirOption).limits
+        } catch (_: RepositoryNotFoundException) {
+            null
+        }
+
         var failed = false
         for (requested in indexArguments) {
             var path = resolvePath(host, workDir, requested)
@@ -3711,7 +3793,11 @@ object Cli {
                 continue
             }
             try {
-                val result = VerifyPackService(store).verify(fileName)
+                val result = if (limits != null) {
+                    VerifyPackService(store, limits).verify(fileName)
+                } else {
+                    VerifyPackService(store).verify(fileName)
+                }
                 when {
                     summaryOnly -> out.text(
                         VerifyPackService.render(result, verbose = false, summaryOnly = true)
@@ -4072,7 +4158,11 @@ object Cli {
     }
 
     private fun requiredOptionValue(args: List<String>, index: Int, option: String): String =
-        args.getOrNull(index + 1) ?: throw CliFailure("option $option requires a value")
+        args.getOrNull(index + 1) ?: throw CliFailure(
+            "option $option requires a value",
+            exitCode = 129,
+            prefix = "error"
+        )
 
     private fun parseCount(value: String): Int {
         val count = value.toIntOrNull()
@@ -4529,23 +4619,8 @@ object Cli {
      * ref namespaces; `always` logs every ref, and `false` disables new entries.
      * Deleting a ref removes its reflog regardless of this setting.
      */
-    private fun reflogEnabled(repository: Repository, refName: String): Boolean {
-        val configured = repository.config
-            .getString("core", null, "logallrefupdates")
-            ?.trim()
-            ?.lowercase()
-        val standard = refName == "HEAD" ||
-            refName.startsWith("refs/heads/") ||
-            refName.startsWith("refs/remotes/") ||
-            refName.startsWith("refs/notes/")
-        return when (configured) {
-            null -> repository.workTree != null && standard
-            "always" -> true
-            "true", "yes", "on", "1" -> standard
-            "false", "no", "off", "0" -> false
-            else -> repository.workTree != null && standard
-        }
-    }
+    private fun reflogEnabled(repository: Repository, refName: String): Boolean =
+        ReflogWriter(repository.gitDir, repository.config).shouldLog(refName)
 
     /**
      * Git's `show-ref` pattern rule: a pattern matches a ref when it is the
@@ -4712,8 +4787,10 @@ object Cli {
             "Object inspection",
             "Resolve revisions and inspect repository paths",
             "usage: kgit rev-parse [--verify] [-q|--quiet] [--short[=<n>]] " +
-                "[--git-dir] [--show-toplevel] [--is-inside-work-tree] " +
-                "[--abbrev-ref] [--] <args>"
+                "[--git-dir] [--absolute-git-dir] [--git-common-dir] " +
+                "[--show-toplevel] [--show-prefix] [--show-cdup] " +
+                "[--is-inside-work-tree] [--is-inside-git-dir] " +
+                "[--is-bare-repository] [--abbrev-ref] [--] <args>"
         ),
         "update-ref" to CommandSpec(
             "Object inspection",

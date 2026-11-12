@@ -10,6 +10,7 @@ import org.kgit.core.objects.PersonIdent
 import org.kgit.core.objects.Tag
 import org.kgit.core.objects.Tree
 import org.kgit.core.objects.TreeEntry
+import org.kgit.core.repo.ReflogWriter
 import org.kgit.core.repo.Repository
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -105,6 +106,57 @@ class RevisionParserTest {
             fixture.parser.resolve("HEAD~9")
         }
         assertTrue("parent" in tooManyFirstParents.message!!)
+    }
+
+    @Test
+    fun resolvesNumericReflogSelectorsAndTheirSuffixes() {
+        val fixture = Fixture()
+        val writer = ReflogWriter(fixture.gitStore, fixture.repository.config)
+        val ident = PersonIdent("A", "a@example.com", 900, 0)
+        writer.append("HEAD", ObjectId.ZERO, fixture.first, ident, "one")
+        writer.append("HEAD", fixture.first, fixture.second, ident, "two")
+        writer.append("HEAD", fixture.second, fixture.head, ident, "three")
+        writer.append("refs/heads/main", ObjectId.ZERO, fixture.second, ident, "one")
+        writer.append("refs/heads/main", fixture.second, fixture.head, ident, "two")
+
+        assertEquals(fixture.head, fixture.parser.resolve("HEAD@{0}"))
+        assertEquals(fixture.second, fixture.parser.resolve("HEAD@{1}"))
+        assertEquals(fixture.first, fixture.parser.resolve("HEAD@{2}"))
+        assertEquals(fixture.head, fixture.parser.resolve("@{0}"))
+        assertEquals(fixture.head, fixture.parser.resolve("main@{0}"))
+        assertEquals(fixture.second, fixture.parser.resolve("main@{1}"))
+        assertEquals(fixture.first, fixture.parser.resolve("HEAD@{1}~1"))
+        assertEquals(fixture.head, fixture.parser.resolve("main@{0}^{commit}"))
+
+        val tooOld = assertFailsWith<IllegalArgumentException> {
+            fixture.parser.resolve("HEAD@{3}")
+        }
+        assertTrue("only has 3 entries" in tooOld.message!!, tooOld.message)
+
+        fixture.repository.refDatabase.update("refs/heads/nolog", fixture.head)
+        val missingLog = assertFailsWith<IllegalArgumentException> {
+            fixture.parser.resolve("nolog@{0}")
+        }
+        assertTrue("unknown revision" in missingLog.message!!, missingLog.message)
+    }
+
+    @Test
+    fun resolvesUpstreamSelectorAndRejectsMissingLogs() {
+        val fixture = Fixture()
+        fixture.repository.config.setString("branch", "main", "remote", ".")
+        fixture.repository.config.setString("branch", "main", "merge", "refs/heads/main")
+        assertEquals(fixture.head, fixture.parser.resolve("main@{upstream}"))
+        assertEquals(fixture.head, fixture.parser.resolve("main@{u}"))
+        assertEquals(fixture.head, fixture.parser.resolve("HEAD@{upstream}"))
+
+        val noLog = assertFailsWith<IllegalArgumentException> {
+            fixture.parser.resolve("refs/heads/missing@{0}")
+        }
+        assertTrue("unknown revision" in noLog.message!!, noLog.message)
+        val badSelector = assertFailsWith<IllegalArgumentException> {
+            fixture.parser.resolve("HEAD@{now}")
+        }
+        assertTrue("unknown revision" in badSelector.message!!, badSelector.message)
     }
 
     @Test

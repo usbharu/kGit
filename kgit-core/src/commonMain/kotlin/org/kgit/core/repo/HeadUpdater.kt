@@ -179,7 +179,7 @@ class HeadUpdater(private val repository: Repository) {
         val state = state()
         if (expected != null) verifyAgainst(expected, state)
         val expectedOld = expected?.headId ?: state.headId ?: ObjectId.ZERO
-        val reflog = ReflogWriter(repository.gitDir)
+        val reflog = ReflogWriter(repository.gitDir, repository.config)
         val warnings = ArrayList<String>()
 
         when (val ref = state.ref) {

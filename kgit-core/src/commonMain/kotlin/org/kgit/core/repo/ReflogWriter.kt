@@ -19,7 +19,52 @@ import org.kgit.core.objects.PersonIdent
  * (used by [CommitService] to avoid advancing a ref when a reflog cannot be
  * locked). [append] is the simple one-entry convenience operation.
  */
-class ReflogWriter(private val gitDir: FileStore) {
+class ReflogWriter(
+    private val gitDir: FileStore,
+    /**
+     * Configuration consulted for [shouldLog]. When `null`, the repository's
+     * own `config` file is read so every caller gets Git's
+     * `core.logAllRefUpdates` behaviour without having to thread a
+     * [Repository] through.
+     */
+    private val config: GitConfig? = null
+) {
+    private val effectiveConfig: GitConfig by lazy {
+        config ?: GitConfig.load(gitDir, CONFIG, missingOk = true)
+    }
+
+    /**
+     * Returns whether Git would append a reflog entry for [refName].
+     *
+     * `core.logAllRefUpdates` follows Git's three-way rule:
+     *
+     * - `false` suppresses every new entry;
+     * - `true` (the default in a repository with a work tree) logs `HEAD`,
+     *   `refs/heads/`, `refs/remotes/` and `refs/notes/`;
+     * - `always` additionally logs refs such as `refs/tags/`.
+     *
+     * A bare repository defaults to `false`, matching Git. Deleting a ref still
+     * removes its existing reflog independently of this setting.
+     */
+    fun shouldLog(refName: String): Boolean {
+        if (refName != "HEAD" && !refName.startsWith("refs/")) return false
+        val standard = refName == "HEAD" ||
+            refName.startsWith("refs/heads/") ||
+            refName.startsWith("refs/remotes/") ||
+            refName.startsWith("refs/notes/")
+        val setting = effectiveConfig
+            .getString("core", null, "logallrefupdates")
+            ?.trim()
+            ?.lowercase()
+        if (setting == "always") return true
+        val enabled = if (setting == null) {
+            effectiveConfig.getBoolean("core", null, "bare") != true
+        } else {
+            effectiveConfig.getBoolean("core", null, "logallrefupdates") == true
+        }
+        return enabled && standard
+    }
+
     /** Appends one reflog entry for [refName] (`HEAD` or a full ref name). */
     fun append(
         refName: String,
@@ -41,8 +86,15 @@ class ReflogWriter(private val gitDir: FileStore) {
     /**
      * Locks the reflog for [refName] and returns a transaction. The caller must
      * call [ReflogTransaction.commit] or [ReflogTransaction.abort].
+     *
+     * When [shouldLog] is false the returned transaction is disabled: it takes
+     * no lock and publishes nothing.
      */
     fun open(refName: String): ReflogTransaction {
+        validateRefName(refName)
+        if (!shouldLog(refName)) {
+            return ReflogTransaction(null, null, ByteArray(0))
+        }
         val logPath = pathFor(refName)
         val lockPath = "$logPath.lock"
         if (!gitDir.createNew(lockPath, ByteArray(0))) {
@@ -76,10 +128,11 @@ class ReflogWriter(private val gitDir: FileStore) {
 
     /** A locked reflog whose new content is published atomically on [commit]. */
     inner class ReflogTransaction internal constructor(
-        private val logPath: String,
-        private val lockPath: String,
+        private val logPath: String?,
+        private val lockPath: String?,
         existing: ByteArray
     ) {
+        private val enabled = logPath != null && lockPath != null
         private var content = existing.copyOf()
         private var finished = false
         private var staged = false
@@ -92,6 +145,7 @@ class ReflogWriter(private val gitDir: FileStore) {
             message: String
         ) {
             check(!finished) { "reflog transaction is already finished" }
+            if (!enabled) return
             staged = false
             val line = buildString {
                 append(oldId.name())
@@ -117,16 +171,20 @@ class ReflogWriter(private val gitDir: FileStore) {
          */
         fun prepare() {
             check(!finished) { "reflog transaction is already finished" }
-            if (staged) return
-            gitDir.write(lockPath, content)
+            if (!enabled || staged) return
+            gitDir.write(lockPath!!, content)
             staged = true
         }
 
         /** Publishes the pending content with an atomic rename. */
         fun commit() {
             if (finished) return
+            if (!enabled) {
+                finished = true
+                return
+            }
             prepare()
-            gitDir.move(lockPath, logPath)
+            gitDir.move(lockPath!!, logPath!!)
             finished = true
         }
 
@@ -134,8 +192,9 @@ class ReflogWriter(private val gitDir: FileStore) {
         fun abort() {
             if (finished) return
             finished = true
+            if (!enabled) return
             try {
-                if (gitDir.isFile(lockPath)) gitDir.delete(lockPath)
+                if (gitDir.isFile(lockPath!!)) gitDir.delete(lockPath)
             } catch (_: Exception) {
                 // Best effort cleanup; the caller's original failure is more useful.
             }
@@ -145,11 +204,17 @@ class ReflogWriter(private val gitDir: FileStore) {
             message.replace('\n', ' ').replace('\r', ' ').trim()
     }
 
+    private fun validateRefName(refName: String) {
+        if (refName == "HEAD" || refName.startsWith("refs/")) return
+        throw IllegalArgumentException("invalid reflog ref name: $refName")
+    }
+
     private fun pathFor(refName: String): String {
         if (refName == "HEAD") return "logs/HEAD"
-        if (!refName.startsWith("refs/")) {
-            throw IllegalArgumentException("invalid reflog ref name: $refName")
-        }
         return "logs/$refName"
+    }
+
+    private companion object {
+        const val CONFIG = "config"
     }
 }

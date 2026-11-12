@@ -7,6 +7,7 @@ import org.kgit.core.objects.Commit
 import org.kgit.core.objects.Tag
 import org.kgit.core.objects.Tree
 import org.kgit.core.repo.Ref
+import org.kgit.core.repo.ReflogWriter
 import org.kgit.core.repo.Repository
 import org.kgit.core.repo.SymbolicRef
 
@@ -36,8 +37,10 @@ data class RevisionRange(
  * - `HEAD` / `@` and ref names using Git's DWIM precedence
  *   (`name`, `refs/name`, `refs/tags/name`, `refs/heads/name`,
  *   `refs/remotes/name`, `refs/remotes/name/HEAD`);
+ * - reflog selectors `<ref>@{<n>}` such as `HEAD@{0}` and `main@{1}`, plus
+ *   `@{upstream}`/`@{u}`;
  * - the suffix chain `^`, `^0`, `^n`, `~`, `~n`, `^{}`, `^{commit}`,
- *   `^{tree}`, `^{tag}`, `^{object}` and `:path`.
+ *   `^{tree}`, `^{tag}`, `^{blob}`, `^{object}` and `:path`.
  *
  * Errors are reported as [IllegalArgumentException] with a message naming the
  * revision or object involved. Missing objects surface as
@@ -257,6 +260,9 @@ class RevisionParser(private val repository: Repository) {
 
     private fun resolveBase(spec: String): ObjectId {
         if (spec == "@") return resolveHead(spec)
+        reflogSelector(spec)?.let { (refToken, selector) ->
+            return resolveReflog(spec, refToken, selector)
+        }
 
         ObjectId.fromHexOrNull(spec)?.let { return it }
 
@@ -295,6 +301,107 @@ class RevisionParser(private val repository: Repository) {
             "unknown revision: $spec (HEAD is not resolvable)"
         )
 
+    /**
+     * Splits `<ref>@{<selector>}`. The selector is kept as text so numeric and
+     * `upstream` forms can report distinct errors.
+     */
+    private fun reflogSelector(spec: String): Pair<String, String>? {
+        val marker = spec.lastIndexOf("@{")
+        if (marker < 0 || !spec.endsWith("}")) return null
+        val selector = spec.substring(marker + 2, spec.length - 1)
+        if ('{' in selector || '}' in selector) return null
+        return spec.substring(0, marker) to selector
+    }
+
+    private fun resolveReflog(spec: String, refToken: String, selector: String): ObjectId {
+        if (selector == "upstream" || selector == "u") {
+            return resolveUpstream(spec, refToken)
+        }
+        val number = selector.toIntOrNull()
+        if (number == null || number < 0) {
+            throw IllegalArgumentException(
+                "ambiguous argument '$spec': unknown revision or path not in the working tree."
+            )
+        }
+        val refName = reflogRefName(spec, refToken)
+        val text = ReflogWriter(repository.gitDir, repository.config).read(refName)
+            ?: throw IllegalArgumentException(
+                "ambiguous argument '$spec': unknown revision or path not in the working tree."
+            )
+        val entries = text.lineSequence()
+            .map { it.trimEnd('\r') }
+            .filter { it.isNotEmpty() }
+            .mapNotNull(::reflogNewId)
+            .toList()
+        val display = if (refToken.isEmpty() || refToken == "@") "HEAD" else refToken
+        if (entries.isEmpty()) {
+            throw IllegalArgumentException("log for '$display' is empty")
+        }
+        val index = entries.size - 1 - number
+        if (index < 0) {
+            throw IllegalArgumentException(
+                "log for '$display' only has ${entries.size} entries"
+            )
+        }
+        return entries[index]
+    }
+
+    /**
+     * Resolves `@{upstream}`/`@{u}` to the configured upstream branch tip.
+     * Only local branches (and a symbolic `HEAD`) have an upstream.
+     */
+    private fun resolveUpstream(spec: String, refToken: String): ObjectId {
+        val resolved = reflogRefName(spec, refToken)
+        val branchRef = if (resolved == "HEAD") {
+            (refs.get("HEAD") as? SymbolicRef)?.target ?: throw IllegalArgumentException(
+                "ambiguous argument '$spec': HEAD is not on a branch"
+            )
+        } else {
+            resolved
+        }
+        if (!branchRef.startsWith("refs/heads/")) {
+            throw IllegalArgumentException(
+                "ambiguous argument '$spec': no upstream configured for '$branchRef'"
+            )
+        }
+        val branch = branchRef.removePrefix("refs/heads/")
+        val remote = repository.config.getString("branch", branch, "remote")
+        val merge = repository.config.getString("branch", branch, "merge")
+        if (remote == null || merge == null) {
+            throw IllegalArgumentException(
+                "ambiguous argument '$spec': no upstream configured for branch '$branch'"
+            )
+        }
+        val upstreamRef = if (remote == ".") {
+            merge
+        } else {
+            "refs/remotes/$remote/" + merge.removePrefix("refs/heads/")
+        }
+        return refs.resolve(upstreamRef) ?: throw IllegalArgumentException(
+            "ambiguous argument '$spec': upstream ref '$upstreamRef' does not exist"
+        )
+    }
+
+    /** Returns the full ref name for the ref before `@{...}`. */
+    private fun reflogRefName(spec: String, refToken: String): String {
+        val normalized = if (refToken.isEmpty() || refToken == "@") "HEAD" else refToken
+        if (normalized == "HEAD") return "HEAD"
+        for (candidate in refCandidates(normalized)) {
+            if (refs.get(candidate) != null) return candidate
+        }
+        throw IllegalArgumentException(
+            "ambiguous argument '$spec': unknown revision or path not in the working tree."
+        )
+    }
+
+    /** Extracts the new object id from one canonical reflog line. */
+    private fun reflogNewId(line: String): ObjectId? {
+        if (line.length < 82 || line[40] != ' ') return null
+        val newEnd = 41 + ObjectId.HEX_CHARS
+        if (line.length < newEnd + 1 || line[newEnd] != ' ') return null
+        return ObjectId.fromHexOrNull(line.substring(41, newEnd))
+    }
+
     private fun refCandidates(spec: String): List<String> {
         val result = mutableListOf(spec)
         if (!spec.startsWith("refs/")) {
@@ -331,6 +438,15 @@ class RevisionParser(private val repository: Repository) {
                     ObjectType.TAG -> id
                     else -> throw IllegalArgumentException(
                         "$spec is a ${type.label}, not a tag"
+                    )
+                }
+            }
+            "blob" -> {
+                val peeled = peelTags(id)
+                when (val type = readType(peeled)) {
+                    ObjectType.BLOB -> peeled
+                    else -> throw IllegalArgumentException(
+                        "$spec is a ${type.label}, not a blob"
                     )
                 }
             }
