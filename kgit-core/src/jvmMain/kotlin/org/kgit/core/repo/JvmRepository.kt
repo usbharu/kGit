@@ -282,6 +282,7 @@ object JvmRepository {
         }
         repository.homeDirectory = host.homeDirectory
         repository.xdgConfigHome = host.xdgConfigHome
+        repository.isWindows = host.isWindows
         repository.config.xdgConfigHome = host.xdgConfigHome
         return repository
     }

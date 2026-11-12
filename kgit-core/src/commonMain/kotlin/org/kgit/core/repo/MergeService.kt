@@ -14,6 +14,7 @@ import org.kgit.core.objects.TreeFlattener
 import org.kgit.core.objects.TreeItem
 import org.kgit.core.revwalk.MergeBase
 import org.kgit.core.revwalk.RevisionParser
+import org.kgit.core.worktree.GitAttributes
 import org.kgit.core.worktree.IndexBuilder
 import org.kgit.core.worktree.RemoveRefusedException
 import org.kgit.core.worktree.StatusService
@@ -140,6 +141,11 @@ class MergeService(private val repository: Repository) {
     private val parser = RevisionParser(repository)
     private val contentMerge = ThreeWayMerge()
     private val commitBuilder = CommitBuilder(objects)
+    private val attributes = GitAttributes(
+        workTree,
+        repository.config,
+        repository.isWindows
+    )
 
     /**
      * Merges [target] into the current branch.
@@ -615,7 +621,8 @@ class MergeService(private val repository: Repository) {
                             workTree,
                             item.path,
                             item.mode,
-                            writeData.getValue(key)
+                            writeData.getValue(key),
+                            attributes
                         )
                     }
                     publish(newIndex)
@@ -1684,7 +1691,7 @@ class MergeService(private val repository: Repository) {
         val orderedWorks = plan.works.entries.sortedWith(compareBy(PATH_ORDER) { it.key })
         for ((key, work) in orderedWorks) {
             prepareWritePath(work.path)
-            WorktreeFiles.writeFile(workTree, work.path, work.mode, work.data)
+            WorktreeFiles.writeFile(workTree, work.path, work.mode, work.data, attributes)
             val item = plan.stageZeroItems[key]
             if (item != null && !item.mode.isGitlink) {
                 stageZero[key] = WorktreeFiles.indexEntry(

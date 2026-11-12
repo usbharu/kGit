@@ -9,6 +9,7 @@ import org.kgit.core.index.DirCacheBuilder
 import org.kgit.core.index.DirCacheEntry
 import org.kgit.core.objects.Commit
 import org.kgit.core.objects.FileMode
+import org.kgit.core.objects.GitObjectCodec
 import org.kgit.core.objects.TreeFlattener
 import org.kgit.core.repo.Repository
 
@@ -40,6 +41,11 @@ class IndexOperations(private val repository: Repository) {
         repository.homeDirectory
     )
     private val workingTree = WorkingTree(workTree, ignoreRules)
+    private val attributes = GitAttributes(
+        workTree,
+        repository.config,
+        repository.isWindows
+    )
     private val fileModeTrusted: Boolean =
         repository.config.getBoolean("core", null, "filemode") ?: true
 
@@ -502,7 +508,10 @@ class IndexOperations(private val repository: Repository) {
     }
 
     private fun entryFor(file: WorkTreeFile, old: DirCacheEntry?): DirCacheEntry {
-        val content = workingTree.readContent(file)
+        val raw = workingTree.readContent(file)
+        // Only regular files go through the clean filter; symlink targets are
+        // stored verbatim as blob content.
+        val content = if (file.mode.isSymlink) raw else attributes.clean(file.path, raw)
         val objectId = repository.objectDatabase.insert(ObjectType.BLOB, content)
         return DirCacheEntry(
             path = file.path,
@@ -549,7 +558,24 @@ class IndexOperations(private val repository: Repository) {
         ) {
             return false
         }
-        return workingTree.contentEquals(entry)
+        if (symbolicLink) return workingTree.contentEquals(entry)
+        return cleanedContentMatches(entry)
+    }
+
+    /**
+     * Hashes the working-tree file after the clean filter so a CRLF checkout is
+     * considered identical to its LF index entry.
+     */
+    private fun cleanedContentMatches(entry: DirCacheEntry): Boolean {
+        val content = try {
+            workTree.read(entry.path)
+        } catch (_: NoSuchFileException) {
+            return false
+        } catch (_: Exception) {
+            return false
+        }
+        val cleaned = attributes.clean(entry.path, content)
+        return GitObjectCodec.hashObject(ObjectType.BLOB, cleaned) == entry.objectId
     }
 
     /**

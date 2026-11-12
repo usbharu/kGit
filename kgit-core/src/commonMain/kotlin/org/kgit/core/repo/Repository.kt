@@ -106,6 +106,16 @@ class Repository private constructor(
     var xdgConfigHome: String? = null
 
     /**
+     * True when the host platform is Windows.
+     *
+     * Platform factories (for example `JvmRepository`) set this from the host
+     * OS so `core.eol=native` can choose CRLF. Pure in-memory repositories and
+     * hosts that do not expose platform information leave it `false`, making
+     * LF the native line ending.
+     */
+    var isWindows: Boolean = false
+
+    /**
      * The repository configuration, loaded during [open] and [init].
      *
      * When [open] receives external configurations, this object reads them as

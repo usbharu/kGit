@@ -1,0 +1,220 @@
+package org.kgit.core.worktree
+
+import org.kgit.core.fs.MemoryFileStore
+import org.kgit.core.repo.GitConfig
+import kotlin.test.Test
+import kotlin.test.assertContentEquals
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
+
+class GitAttributesTest {
+    private val store = MemoryFileStore()
+
+    private fun write(path: String, text: String) {
+        store.write(path, text.encodeToByteArray())
+    }
+
+    private fun attributes(
+        configure: GitConfig.() -> Unit = {}
+    ): GitAttributes {
+        val config = GitConfig()
+        config.configure()
+        return GitAttributes(store, config)
+    }
+
+    private fun assertConverted(
+        attributes: GitAttributes,
+        path: String,
+        eol: LineEnding,
+        text: Boolean = true
+    ) {
+        val resolved = attributes.attributesFor(path, "line\n".encodeToByteArray())
+        assertEquals(text, resolved.isText, "isText for $path")
+        assertEquals(if (text) eol else null, resolved.eol, "eol for $path")
+    }
+
+    @Test
+    fun laterPatternsAndDeeperAttributeFilesOverrideEarlierOnes() {
+        write(
+            ".gitattributes",
+            """
+            *.txt text eol=crlf
+            root.txt text eol=lf
+            !keep.md text eol=crlf
+            # a comment is ignored
+            *.log text eol=lf
+            """.trimIndent()
+        )
+        write(
+            "sub/.gitattributes",
+            """
+            *.txt text eol=lf
+            special.txt text eol=crlf
+            *.log -text
+            """.trimIndent()
+        )
+        val attributes = attributes()
+
+        // The root pattern has no slash, so it also matches below sub/.
+        assertConverted(attributes, "root.txt", LineEnding.LF)
+        assertConverted(attributes, "sub/root.txt", LineEnding.LF)
+        // Last matching line in the root file wins.
+        assertConverted(attributes, "other/deep/x.txt", LineEnding.CRLF)
+        // The deeper file overrides the root for its directory.
+        assertConverted(attributes, "sub/a.txt", LineEnding.LF)
+        assertConverted(attributes, "sub/deep/a.txt", LineEnding.LF)
+        // A later line in the deeper file overrides its own earlier pattern.
+        assertConverted(attributes, "sub/special.txt", LineEnding.CRLF)
+        // A deeper -text overrides a shallower text attribute.
+        assertConverted(attributes, "sub/x.log", LineEnding.LF, text = false)
+        assertConverted(attributes, "x.log", LineEnding.LF)
+        // Negative patterns are forbidden in attributes files and are ignored.
+        assertFalse(attributes.attributesFor("keep.md").isText)
+    }
+
+    @Test
+    fun binaryMinusTextAndAutoDetectionSkipConversion() {
+        write(
+            ".gitattributes",
+            """
+            *.bin binary
+            *.raw -text
+            *.auto text=auto
+            *.text text
+            """.trimIndent()
+        )
+        val attributes = attributes()
+        val crlf = "a\r\nb\r\n".encodeToByteArray()
+        val lf = "a\nb\n".encodeToByteArray()
+
+        assertContentEquals(crlf, attributes.clean("x.bin", crlf))
+        assertContentEquals(crlf, attributes.clean("x.raw", crlf))
+        assertContentEquals(lf, attributes.clean("x.auto", crlf))
+        assertContentEquals(lf, attributes.clean("x.text", crlf))
+
+        val binary = byteArrayOf('a'.code.toByte(), 0, '\r'.code.toByte(), '\n'.code.toByte())
+        assertContentEquals(binary, attributes.clean("x.auto", binary))
+        assertContentEquals(binary, attributes.smudge("x.auto", binary))
+
+        assertFalse(attributes.attributesFor("x.bin", crlf).isText)
+        assertFalse(attributes.attributesFor("x.raw", crlf).isText)
+        assertTrue(attributes.attributesFor("x.auto", crlf).isText)
+        assertFalse(attributes.attributesFor("x.auto", binary).isText)
+        // The binary macro also implies -diff even without NUL bytes.
+        assertTrue(attributes.isDiffDisabled("x.bin"))
+        assertFalse(attributes.isDiffDisabled("x.text"))
+
+        // eol=crlf enables conversion on its own, even with autocrlf=false.
+        write("eol/.gitattributes", "*.dat eol=crlf\n")
+        val eolAttributes = attributes()
+        assertContentEquals("a\r\nb\r\n".encodeToByteArray(), eolAttributes.smudge("eol/x.dat", lf))
+        assertContentEquals(lf, eolAttributes.clean("eol/x.dat", crlf))
+        // -text wins over an eol attribute regardless of order.
+        write("eol/.gitattributes", "*.dat eol=crlf -text\n")
+        val minusTextAttributes = attributes()
+        assertContentEquals(lf, minusTextAttributes.smudge("eol/x.dat", lf))
+    }
+
+    @Test
+    fun autocrlfAndCoreEolFollowGitPrecedence() {
+        val crlf = "a\r\nb\r\n".encodeToByteArray()
+        val lf = "a\nb\n".encodeToByteArray()
+
+        val trueConfig = GitConfig().apply {
+            setString("core", null, "autocrlf", "true")
+        }
+        val trueAttributes = GitAttributes(store, trueConfig)
+        assertContentEquals(lf, trueAttributes.clean("f.txt", crlf))
+        assertContentEquals(crlf, trueAttributes.smudge("f.txt", lf))
+        assertContentEquals(
+            "a\r\nb\r\n".encodeToByteArray(),
+            trueAttributes.smudge("f.txt", "a\r\nb\n".encodeToByteArray())
+        )
+        // NUL bytes mark the content as binary when text comes from autocrlf.
+        val binary = byteArrayOf('a'.code.toByte(), 0, '\r'.code.toByte(), '\n'.code.toByte())
+        assertContentEquals(binary, trueAttributes.clean("b.bin", binary))
+
+        val inputConfig = GitConfig().apply {
+            setString("core", null, "autocrlf", "input")
+        }
+        val inputAttributes = GitAttributes(store, inputConfig)
+        assertContentEquals(lf, inputAttributes.clean("f.txt", crlf))
+        assertContentEquals(lf, inputAttributes.smudge("f.txt", lf))
+
+        val falseConfig = GitConfig().apply {
+            setString("core", null, "autocrlf", "false")
+        }
+        val falseAttributes = GitAttributes(store, falseConfig)
+        assertContentEquals(crlf, falseAttributes.clean("f.txt", crlf))
+        assertContentEquals(lf, falseAttributes.smudge("f.txt", lf))
+
+        // core.eol does not override autocrlf=true for explicitly text paths.
+        trueConfig.setString("core", null, "eol", "lf")
+        write(".gitattributes", "*.txt text\n")
+        assertContentEquals(crlf, GitAttributes(store, trueConfig).smudge("a.txt", lf))
+
+        // core.eol applies to explicitly text paths when autocrlf is false.
+        store.write(".gitattributes", "*.txt text\n".encodeToByteArray())
+        falseConfig.setString("core", null, "eol", "crlf")
+        val coreEolAttributes = GitAttributes(store, falseConfig)
+        assertContentEquals(crlf, coreEolAttributes.smudge("a.txt", lf))
+        assertContentEquals(lf, coreEolAttributes.clean("a.txt", crlf))
+
+        // The platform default is used when core.eol is unset.
+        val windows = GitAttributes(store, GitConfig(), isWindows = true)
+        assertContentEquals(crlf, windows.smudge("a.txt", lf))
+    }
+
+    @Test
+    fun patternsSupportDirectoryGlobsClassesAndDoubleStars() {
+        write(
+            ".gitattributes",
+            """
+            dir/*.txt text eol=crlf
+            docs/**/*.md text eol=crlf
+            file?[0-9].dat text eol=crlf
+            literal[.]txt text eol=crlf
+            /anchored.txt text eol=crlf
+            star/a**b.txt text eol=crlf
+            directory-only/ text eol=crlf
+            """.trimIndent()
+        )
+        val attributes = attributes()
+
+        assertConverted(attributes, "dir/a.txt", LineEnding.CRLF)
+        // A single * does not cross a directory boundary.
+        assertConverted(attributes, "dir/deep/a.txt", LineEnding.LF, text = false)
+        assertConverted(attributes, "docs/a.md", LineEnding.CRLF)
+        assertConverted(attributes, "docs/x/y/a.md", LineEnding.CRLF)
+        assertConverted(attributes, "file12.dat", LineEnding.CRLF)
+        assertConverted(attributes, "file1A.dat", LineEnding.LF, text = false)
+        assertConverted(attributes, "literal.txt", LineEnding.CRLF)
+        // A leading slash anchors the pattern at the attributes file's directory.
+        assertConverted(attributes, "anchored.txt", LineEnding.CRLF)
+        assertConverted(attributes, "sub/anchored.txt", LineEnding.LF, text = false)
+        // Non-special consecutive asterisks behave like a single `*`.
+        assertConverted(attributes, "star/axxb.txt", LineEnding.CRLF)
+        assertConverted(attributes, "star/a/x/b.txt", LineEnding.LF, text = false)
+        // Git documents trailing-slash patterns as pointless in attributes
+        // files; they never match files below the directory.
+        assertConverted(
+            attributes,
+            "directory-only/x.txt",
+            LineEnding.LF,
+            text = false
+        )
+    }
+
+    @Test
+    fun attributesFileItselfIsSubjectToConversion() {
+        write(".gitattributes", "* text eol=crlf\n")
+        val attributes = attributes()
+        val lf = "*.css text\n".encodeToByteArray()
+        val crlf = "*.css text\r\n".encodeToByteArray()
+
+        assertTrue(attributes.attributesFor(".gitattributes", crlf).isText)
+        assertContentEquals(lf, attributes.clean(".gitattributes", crlf))
+        assertContentEquals(crlf, attributes.smudge(".gitattributes", lf))
+    }
+}
