@@ -9,6 +9,7 @@ import org.kgit.core.objects.GitObjectCodec
 import org.kgit.core.objects.TreeFlattener
 import org.kgit.core.objects.TreeItem
 import org.kgit.core.repo.Repository
+import org.kgit.core.worktree.GitAttributes
 import org.kgit.core.worktree.Pathspec
 
 /** The kind of change represented by a [DiffEntry]. */
@@ -73,6 +74,9 @@ class DiffEntry(
 class DiffService(private val repository: Repository) {
     private val objects = repository.objectDatabase
     private val workTree = repository.workTree
+    private val attributes = workTree?.let {
+        GitAttributes(it, repository.config, repository.isWindows)
+    }
 
     /** Compares two flattened trees; `null` denotes the empty tree. */
     fun treeToTree(
@@ -463,7 +467,10 @@ class DiffService(private val repository: Repository) {
             oldId != newId || oldMode != newMode -> DiffStatus.MODIFIED
             else -> return
         }
-        val binary = (oldData != null && containsNul(oldData)) ||
+        val forcedBinary = attributes
+            ?.isDiffDisabled(pathBytes.decodeToString()) == true
+        val binary = forcedBinary ||
+            (oldData != null && containsNul(oldData)) ||
             (newData != null && containsNul(newData)) ||
             (oldData == null && oldMode?.isGitlink == true) ||
             (newData == null && newMode?.isGitlink == true)
@@ -532,7 +539,7 @@ class DiffService(private val repository: Repository) {
         }
         if (store.isDirectory(path)) return null
         val symbolicLink = store.isSymbolicLink(path)
-        val data = try {
+        val raw = try {
             if (symbolicLink) {
                 store.readSymbolicLink(path).encodeToByteArray()
             } else {
@@ -543,6 +550,9 @@ class DiffService(private val repository: Repository) {
         } catch (_: IllegalArgumentException) {
             return null
         }
+        // Git compares and renders the cleaned (LF) form of a text file, so a
+        // CRLF checkout with no content change is not a diff.
+        val data = if (symbolicLink) raw else attributes?.clean(path, raw) ?: raw
         var mode = when {
             symbolicLink -> FileMode.SYMLINK
             store.isExecutable(path) -> FileMode.EXECUTABLE_FILE

@@ -132,6 +132,11 @@ class StatusService(private val repository: Repository) {
             repository.homeDirectory
         )
     )
+    private val attributes = GitAttributes(
+        workTree,
+        repository.config,
+        repository.isWindows
+    )
 
     /** Computes status with Git's default untracked-files mode. */
     fun compute(): Status = compute(UntrackedFilesMode.NORMAL)
@@ -315,7 +320,11 @@ class StatusService(private val repository: Repository) {
             // Git reports it as modified rather than failing status.
             return 'M'
         }
-        val id = GitObjectCodec.hashObject(ObjectType.BLOB, content)
+        // Status compares the cleaned blob content, not the raw checkout form.
+        val id = GitObjectCodec.hashObject(
+            ObjectType.BLOB,
+            attributes.clean(path, content)
+        )
         if (id != entry.objectId) return 'M'
         val executable = try {
             workTree.isExecutable(path)

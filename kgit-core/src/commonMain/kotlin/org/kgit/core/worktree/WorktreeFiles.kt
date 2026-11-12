@@ -51,8 +51,25 @@ object WorktreeFiles {
      * Any existing file or symbolic link at [path] is replaced. A directory is
      * never removed here; callers resolve directory collisions explicitly so an
      * accidental untracked-file loss cannot happen in a helper.
+     *
+     * [data] is blob content. When [attributes] is supplied, regular files are
+     * smudged (`LF` to `CRLF` for text paths) before writing; symlinks and
+     * gitlinks are never converted.
      */
-    fun writeFile(workTree: FileStore, path: String, mode: FileMode, data: ByteArray) {
+    fun writeFile(
+        workTree: FileStore,
+        path: String,
+        mode: FileMode,
+        data: ByteArray,
+        attributes: GitAttributes? = null
+    ) {
+        val content = if (attributes != null &&
+            (mode.isRegularFile || mode.isExecutableFile)
+        ) {
+            attributes.smudge(path, data)
+        } else {
+            data
+        }
         when {
             mode.isSymlink -> {
                 if (workTree.exists(path) && !workTree.isDirectory(path)) {
@@ -62,11 +79,11 @@ object WorktreeFiles {
             }
             mode.isExecutableFile -> {
                 if (workTree.isSymbolicLink(path)) workTree.delete(path)
-                workTree.write(path, data, executable = true)
+                workTree.write(path, content, executable = true)
             }
             mode.isRegularFile -> {
                 if (workTree.isSymbolicLink(path)) workTree.delete(path)
-                workTree.write(path, data, executable = false)
+                workTree.write(path, content, executable = false)
             }
             else -> throw IllegalArgumentException(
                 "cannot write mode $mode entry to the working tree: $path"

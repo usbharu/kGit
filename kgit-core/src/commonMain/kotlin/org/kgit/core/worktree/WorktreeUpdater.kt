@@ -8,6 +8,7 @@ import org.kgit.core.index.DirCache
 import org.kgit.core.index.DirCacheEntry
 import org.kgit.core.objects.Commit
 import org.kgit.core.objects.FileMode
+import org.kgit.core.objects.GitObjectCodec
 import org.kgit.core.objects.Tag
 import org.kgit.core.objects.TreeFlattener
 import org.kgit.core.objects.TreeItem
@@ -88,6 +89,11 @@ class WorktreeUpdater(private val repository: Repository) {
         repository.homeDirectory
     )
     private val workingTree = WorkingTree(workTree, ignoreRules)
+    private val attributes = GitAttributes(
+        workTree,
+        repository.config,
+        repository.isWindows
+    )
     private val fileModeTrusted: Boolean =
         repository.config.getBoolean("core", null, "filemode") ?: true
 
@@ -243,6 +249,10 @@ class WorktreeUpdater(private val repository: Repository) {
             "checkout target"
         )
         val target = targetItems.associateBy { it.path }
+        // Checkout applies the target tree's attributes to the files it writes.
+        // The target's .gitattributes may not exist in the working tree yet
+        // (clone) or may differ from the current branch.
+        val writeAttributes = attributesForTree(targetItems)
 
         val affected = LinkedHashSet(affectedPaths(baseline, current, target, policy.force))
         if (policy.force) {
@@ -305,7 +315,8 @@ class WorktreeUpdater(private val repository: Repository) {
             writes = writes,
             warnings = warnings,
             carriedOverLocalChanges = carried,
-            mutationRoots = mutationRoots
+            mutationRoots = mutationRoots,
+            attributes = writeAttributes
         )
     }
 
@@ -352,7 +363,7 @@ class WorktreeUpdater(private val repository: Repository) {
             prepareWritePath(item.path, plan.policy.force)
             val data = write.data
                 ?: throw IllegalStateException("missing preloaded blob for ${item.path}")
-            WorktreeFiles.writeFile(workTree, item.path, item.mode, data)
+            WorktreeFiles.writeFile(workTree, item.path, item.mode, data, plan.attributes)
             val mtime = workTree.lastModified(item.path)
             val size = workTree.size(item.path)
             writtenEntries[item.path] = WorktreeFiles.indexEntry(item, mtime, size)
@@ -459,6 +470,11 @@ class WorktreeUpdater(private val repository: Repository) {
         val sourceItems = source?.let {
             TreeFlattener(objects).flatten(resolveTree(it)).associateBy { item -> item.path }
         }
+        val writeAttributes = if (sourceItems != null) {
+            attributesForTree(sourceItems.values, fallbackToWorkTree = true)
+        } else {
+            attributesForIndex(currentIndex)
+        }
         WorktreePathValidator.validate(
             currentIndex.entries.map { it.pathBytes } +
                 sourceItems?.values?.map { it.pathBytes }.orEmpty(),
@@ -516,7 +532,7 @@ class WorktreeUpdater(private val repository: Repository) {
                 }
             }
         }
-        return RestorePlan(actions, mutationRoots, selected.size)
+        return RestorePlan(actions, mutationRoots, selected.size, writeAttributes)
     }
 
     private fun applyRestore(currentIndex: DirCache, plan: RestorePlan): DirCache {
@@ -547,7 +563,13 @@ class WorktreeUpdater(private val repository: Repository) {
                     prepareWritePath(path, force = false, explicit = true)
                     val data = action.data
                         ?: throw IllegalStateException("missing preloaded blob for $path")
-                    WorktreeFiles.writeFile(workTree, path, target.mode, data)
+                    WorktreeFiles.writeFile(
+                        workTree,
+                        path,
+                        target.mode,
+                        data,
+                        plan.attributes
+                    )
                     replacement[path] = WorktreeFiles.indexEntry(
                         target,
                         workTree.lastModified(path),
@@ -578,6 +600,57 @@ class WorktreeUpdater(private val repository: Repository) {
     }
 
     /**
+     * Builds attribute rules from the tree being checked out. Attribute files
+     * are read from the target blobs, so checkout and clone do not depend on a
+     * previous working-tree checkout.
+     */
+    private fun attributesForTree(
+        items: Collection<TreeItem>,
+        fallbackToWorkTree: Boolean = false
+    ): GitAttributes =
+        attributesFrom(
+            items.mapNotNull { item ->
+                if (!isAttributeFile(item.path) || item.mode.isGitlink || item.mode.isSymlink) {
+                    null
+                } else {
+                    val raw = objects.readRaw(item.id)
+                    if (raw.type == ObjectType.BLOB) item.path to raw.data else null
+                }
+            },
+            fallbackToWorkTree
+        )
+
+    private fun attributesForIndex(index: DirCache): GitAttributes =
+        attributesFrom(
+            index.entries.mapNotNull { entry ->
+                if (entry.stage != 0 || !isAttributeFile(entry.path) ||
+                    entry.mode.isGitlink || entry.mode.isSymlink
+                ) {
+                    null
+                } else {
+                    val raw = objects.readRaw(entry.objectId)
+                    if (raw.type == ObjectType.BLOB) entry.path to raw.data else null
+                }
+            },
+            fallbackToWorkTree = true
+        )
+
+    private fun attributesFrom(
+        entries: List<Pair<String, ByteArray>>,
+        fallbackToWorkTree: Boolean
+    ): GitAttributes =
+        GitAttributes(
+            workTree,
+            repository.config,
+            repository.isWindows,
+            entries.toMap(),
+            fallbackToWorkTree
+        )
+
+    private fun isAttributeFile(path: String): Boolean =
+        path == ATTRIBUTES_FILE || path.endsWith("/$ATTRIBUTES_FILE")
+
+    /**
      * Compares the working-tree object with an index entry by content and mode.
      *
      * Unlike [WorkingTree.isUpToDate] this deliberately ignores the cached size
@@ -596,7 +669,24 @@ class WorktreeUpdater(private val repository: Repository) {
         ) {
             return false
         }
-        return workingTree.contentEquals(entry)
+        if (symbolicLink) return workingTree.contentEquals(entry)
+        return cleanedContentMatches(entry)
+    }
+
+    /**
+     * Hashes the working-tree file after the clean filter so a CRLF checkout is
+     * not mistaken for a local modification.
+     */
+    private fun cleanedContentMatches(entry: DirCacheEntry): Boolean {
+        val content = try {
+            workTree.read(entry.path)
+        } catch (_: NoSuchFileException) {
+            return false
+        } catch (_: Exception) {
+            return false
+        }
+        val cleaned = attributes.clean(entry.path, content)
+        return GitObjectCodec.hashObject(ObjectType.BLOB, cleaned) == entry.objectId
     }
 
     /**
@@ -945,7 +1035,8 @@ class WorktreeUpdater(private val repository: Repository) {
         val writes: List<PlannedWrite>,
         val warnings: MutableList<String>,
         val carriedOverLocalChanges: List<String>,
-        val mutationRoots: Set<String>
+        val mutationRoots: Set<String>,
+        val attributes: GitAttributes
     ) {
         lateinit var result: WorktreeUpdateResult
     }
@@ -958,10 +1049,13 @@ class WorktreeUpdater(private val repository: Repository) {
     private class RestorePlan(
         val actions: Map<String, RestoreAction>,
         val mutationRoots: Set<String>,
-        val count: Int
+        val count: Int,
+        val attributes: GitAttributes
     )
 
     private companion object {
+        const val ATTRIBUTES_FILE = ".gitattributes"
+
         val PATH_COMPARATOR = Comparator<String> { left, right ->
             val a = left.encodeToByteArray()
             val b = right.encodeToByteArray()
