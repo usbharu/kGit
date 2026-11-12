@@ -122,6 +122,7 @@ class StatusService(private val repository: Repository) {
     private val objects = repository.objectDatabase
     private val workTree = repository.workTree
         ?: throw IllegalStateException("this operation must be run in a work tree")
+    private val ignoreCase: Boolean = repository.ignoreCase
     private val workingTree = WorkingTree(
         workTree,
         IgnoreRules(
@@ -129,8 +130,10 @@ class StatusService(private val repository: Repository) {
             workTree,
             repository.config,
             repository.externalFileReader,
-            repository.homeDirectory
-        )
+            repository.homeDirectory,
+            ignoreCase = repository.ignoreCase
+        ),
+        ignoreCase = repository.ignoreCase
     )
     private val attributes = GitAttributes(
         workTree,
@@ -188,10 +191,13 @@ class StatusService(private val repository: Repository) {
         // intent-to-add entries. Otherwise a conflicted file would also be
         // reported as untracked because it has no stage-0 entry.
         val indexPaths = index.entries.mapTo(LinkedHashSet()) { it.path }
+        val gitlinks = index.entries
+            .filter { it.mode.isGitlink }
+            .mapTo(LinkedHashSet()) { it.path }
         val untracked = if (untrackedFiles == UntrackedFilesMode.NO) {
             emptyList()
         } else {
-            untrackedStatus(indexPaths, untrackedFiles)
+            untrackedStatus(indexPaths, gitlinks, untrackedFiles)
         }
         return Status(branch, changed, untracked)
     }
@@ -233,27 +239,56 @@ class StatusService(private val repository: Repository) {
         stageZero: Map<String, DirCacheEntry>,
         conflicts: Set<String>
     ): Map<String, Char> {
+        if (!ignoreCase) {
+            val result = LinkedHashMap<String, Char>()
+            val paths = LinkedHashSet<String>()
+            paths.addAll(headItems.keys)
+            paths.addAll(stageZero.keys)
+            for (path in paths) {
+                if (path in conflicts) continue
+                val head = headItems[path]
+                val indexEntry = stageZero[path]
+                compareStagedEntry(path, head, indexEntry, result)
+            }
+            return result
+        }
+
+        // HEAD and the index may spell the same path differently when a
+        // case-only rename was recorded by another tool. Pair them by casefold
+        // and always report the index spelling.
+        val headByFold = foldByPath(headItems.values) { it.path }
+        val indexByFold = foldByPath(stageZero.values) { it.path }
+        val foldedConflicts = conflicts.mapTo(HashSet()) { foldPath(it) }
         val result = LinkedHashMap<String, Char>()
-        val paths = LinkedHashSet<String>()
-        paths.addAll(headItems.keys)
-        paths.addAll(stageZero.keys)
-        for (path in paths) {
-            if (path in conflicts) continue
-            val head = headItems[path]
-            val indexEntry = stageZero[path]
-            when {
-                // Intent-to-add entries are deliberately not staged content.
-                indexEntry?.intentToAdd == true -> Unit
-                head == null && indexEntry != null -> result[path] = 'A'
-                head != null && indexEntry == null -> result[path] = 'D'
-                head != null && indexEntry != null -> {
-                    compare(head.mode, head.id, indexEntry.mode, indexEntry.objectId)?.let {
-                        result[path] = it
-                    }
+        val keys = LinkedHashSet<String>()
+        keys.addAll(headByFold.keys)
+        keys.addAll(indexByFold.keys)
+        for (key in keys) {
+            if (key in foldedConflicts) continue
+            val head = headByFold[key]
+            val indexEntry = indexByFold[key]
+            compareStagedEntry(indexEntry?.path ?: head!!.path, head, indexEntry, result)
+        }
+        return result
+    }
+
+    private fun compareStagedEntry(
+        path: String,
+        head: TreeItem?,
+        indexEntry: DirCacheEntry?,
+        result: MutableMap<String, Char>
+    ) {
+        when {
+            // Intent-to-add entries are deliberately not staged content.
+            indexEntry?.intentToAdd == true -> Unit
+            head == null && indexEntry != null -> result[path] = 'A'
+            head != null && indexEntry == null -> result[path] = 'D'
+            head != null && indexEntry != null -> {
+                compare(head.mode, head.id, indexEntry.mode, indexEntry.objectId)?.let {
+                    result[path] = it
                 }
             }
         }
-        return result
     }
 
     private fun unstagedStatus(
@@ -261,14 +296,20 @@ class StatusService(private val repository: Repository) {
         conflicts: Set<String>,
         fileModeTrusted: Boolean
     ): Map<String, Char> {
+        val foldedConflicts = if (ignoreCase) {
+            conflicts.mapTo(HashSet()) { foldPath(it) }
+        } else {
+            conflicts
+        }
         val result = LinkedHashMap<String, Char>()
         for ((path, entry) in stageZero) {
-            if (path in conflicts) continue
+            if (foldPath(path) in foldedConflicts) continue
             // Git trusts the index for both sparse (skip-worktree) and
             // assume-unchanged entries, so neither reports an unstaged edit.
             if (entry.skipWorktree || entry.assumeValid) continue
             if (entry.intentToAdd) {
-                result[path] = if (workTree.exists(path) && !workTree.isDirectory(path)) {
+                val existing = workingTree.resolvePath(path)
+                result[path] = if (existing != null && !workTree.isDirectory(existing)) {
                     'A'
                 } else {
                     'D'
@@ -282,21 +323,23 @@ class StatusService(private val repository: Repository) {
 
     private fun workTreeCode(entry: DirCacheEntry, fileModeTrusted: Boolean): Char? {
         val path = entry.path
-        if (!workTree.exists(path)) return 'D'
+        // The worktree may spell the path differently on a case-insensitive
+        // filesystem, or a simulated one (MemoryFileStore with core.ignorecase).
+        val actual = workingTree.resolvePath(path) ?: return 'D'
         if (entry.mode.isGitlink) {
             return when {
-                workTree.isDirectory(path) -> null
+                workTree.isDirectory(actual) -> null
                 else -> 'T'
             }
         }
-        if (workTree.isDirectory(path)) return 'D'
+        if (workTree.isDirectory(actual)) return 'D'
 
-        val symbolicLink = workTree.isSymbolicLink(path)
+        val symbolicLink = workTree.isSymbolicLink(actual)
         if (entry.mode.isSymlink != symbolicLink) return 'T'
 
         if (symbolicLink) {
             val target = try {
-                workTree.readSymbolicLinkBytes(path)
+                workTree.readSymbolicLinkBytes(actual)
             } catch (_: NoSuchFileException) {
                 return 'D'
             } catch (_: Exception) {
@@ -309,10 +352,10 @@ class StatusService(private val repository: Repository) {
         // Git reports a tracked FIFO/socket/device as modified without reading
         // it; reading would block forever. An entry whose metadata cannot be
         // inspected is reported the same way.
-        if (!workTree.isRegularFile(path)) return 'M'
+        if (!workTree.isRegularFile(actual)) return 'M'
 
         val content = try {
-            workTree.read(path)
+            workTree.read(actual)
         } catch (_: NoSuchFileException) {
             return 'D'
         } catch (_: Exception) {
@@ -321,13 +364,14 @@ class StatusService(private val repository: Repository) {
             return 'M'
         }
         // Status compares the cleaned blob content, not the raw checkout form.
+        // Attributes are keyed by the index spelling, which is what Git reports.
         val id = GitObjectCodec.hashObject(
             ObjectType.BLOB,
             attributes.clean(path, content)
         )
         if (id != entry.objectId) return 'M'
         val executable = try {
-            workTree.isExecutable(path)
+            workTree.isExecutable(actual)
         } catch (_: Exception) {
             return 'M'
         }
@@ -339,9 +383,12 @@ class StatusService(private val repository: Repository) {
 
     private fun untrackedStatus(
         indexPaths: Set<String>,
+        indexGitlinks: Set<String>,
         mode: UntrackedFilesMode
     ): List<StatusEntry> {
-        val tracked = indexPaths.toHashSet()
+        // Casefold the index paths once; foldPath is the identity when
+        // core.ignorecase is off, so the same code preserves exact matching.
+        val tracked = indexPaths.mapTo(HashSet()) { foldPath(it) }
         val trackedDirectories = HashSet<String>()
         for (path in tracked) {
             var slash = path.indexOf('/')
@@ -351,15 +398,22 @@ class StatusService(private val repository: Repository) {
             }
         }
 
+        // A gitlink is a directory owned by another repository. Neither the
+        // gitlink path nor anything below it may be reported as an untracked
+        // file; `git status -uall` stays silent for submodule contents.
+        val gitlinks = indexGitlinks.mapTo(HashSet()) { foldPath(it) }
+
         val files = workingTree.walk(listOf("."), includeIgnored = false)
         val paths = LinkedHashSet<String>()
         for (file in files) {
-            if (file.path in tracked) continue
+            val folded = foldPath(file.path)
+            if (folded in tracked) continue
+            if (gitlinks.any { folded == it || folded.startsWith("$it/") }) continue
             if (mode == UntrackedFilesMode.ALL) {
                 paths.add(file.path)
                 continue
             }
-            if (hasTrackedFileAncestor(file.path, tracked)) continue
+            if (hasTrackedFileAncestor(folded, tracked)) continue
             paths.add(collapseUntracked(file.path, trackedDirectories))
         }
         return paths.map { StatusEntry(it, '?', '?') }.sortedWith(PATH_ORDER)
@@ -379,9 +433,24 @@ class StatusService(private val repository: Repository) {
         var prefix = ""
         for (index in 0 until components.size - 1) {
             prefix = if (prefix.isEmpty()) components[index] else "$prefix/${components[index]}"
-            if (prefix !in trackedDirectories) return "$prefix/"
+            if (foldPath(prefix) !in trackedDirectories) return "$prefix/"
         }
         return path
+    }
+
+    private fun foldPath(path: String): String =
+        if (ignoreCase) path.lowercase() else path
+
+    private fun <V> foldByPath(
+        values: Collection<V>,
+        path: (V) -> String
+    ): Map<String, V> {
+        val result = LinkedHashMap<String, V>()
+        for (value in values) {
+            val key = foldPath(path(value))
+            if (!result.containsKey(key)) result[key] = value
+        }
+        return result
     }
 
     private fun conflictCodes(entries: List<DirCacheEntry>): Pair<Char, Char> {

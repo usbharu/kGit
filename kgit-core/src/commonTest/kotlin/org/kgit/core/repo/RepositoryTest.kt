@@ -182,9 +182,10 @@ class RepositoryTest {
     @Test
     fun explicitCaseSettingsAreWrittenDuringInit() {
         val gitDir = MemoryFileStore()
-        Repository.init(
+        val workTree = MemoryFileStore()
+        val repository = Repository.init(
             gitDir,
-            MemoryFileStore(),
+            workTree,
             ignoreCase = true,
             precomposeUnicode = true
         )
@@ -192,6 +193,16 @@ class RepositoryTest {
         val config = GitConfig.load(gitDir, "config")
         assertEquals(true, config.getBoolean("core", null, "ignorecase"))
         assertEquals(true, config.getBoolean("core", null, "precomposeunicode"))
+        assertEquals(true, repository.ignoreCase)
+
+        val reopened = Repository.open(gitDir, workTree)
+        assertEquals(true, reopened.ignoreCase)
+    }
+
+    @Test
+    fun ignoreCaseDefaultsToFalseWhenNotConfigured() {
+        val repository = Repository.init(MemoryFileStore(), MemoryFileStore())
+        assertEquals(false, repository.ignoreCase)
     }
 
     @Test

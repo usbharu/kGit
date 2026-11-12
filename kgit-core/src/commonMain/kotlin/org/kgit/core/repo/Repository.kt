@@ -25,6 +25,17 @@ class Repository private constructor(
     val limits: RepositoryLimits,
     initialConfig: GitConfig
 ) {
+    /**
+     * True when paths are compared case-insensitively (`core.ignorecase`).
+     *
+     * Git sets this on case-insensitive filesystems (macOS, Windows). kGit
+     * honours the configured value instead of probing the filesystem again, so
+     * a repository that explicitly sets `core.ignorecase=false` keeps
+     * case-sensitive path handling even on a case-insensitive volume.
+     */
+    val ignoreCase: Boolean
+        get() = config.getBoolean("core", null, "ignorecase") ?: false
+
     /** The loose and packed object database. */
     val objectDatabase: ObjectDatabase = ObjectDatabase(
         gitDir = gitDir,
@@ -338,7 +349,9 @@ class Repository private constructor(
          * a read-only or unusual filesystem never prevents initialization.
          */
         private fun probeCaseSettings(gitDir: FileStore): Pair<Boolean, Boolean> {
-            var caseFile = "kgit-init-case-probe"
+            // The name must contain upper-case letters; a lower-case-only probe
+            // makes `exists(lowercase())` true on every filesystem.
+            var caseFile = "kgit-init-case-probe-A"
             var unicodeFile = "kgit-init-unicode-probe-e\u0301"
             var attempt = 0
             while (attempt < 20 && (
@@ -349,7 +362,7 @@ class Repository private constructor(
                 )
             ) {
                 attempt++
-                caseFile = "kgit-init-case-probe-$attempt"
+                caseFile = "kgit-init-case-probe-$attempt-A"
                 unicodeFile = "kgit-init-unicode-probe-$attempt-e\u0301"
             }
             if (attempt >= 20) return false to false

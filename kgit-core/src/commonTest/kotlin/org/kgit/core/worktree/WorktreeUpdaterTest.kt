@@ -670,4 +670,64 @@ class WorktreeUpdaterTest {
             fixture.indexEntry("f")!!.objectId
         )
     }
+
+    @Test
+    fun ignoreCaseCheckoutRenamesACaseOnlyPathWithoutDuplicatingTheIndex() {
+        val fixture = WorktreeFixture(ignoreCase = true)
+        val base = fixture.tree(listOf(TestFile.text("File.txt", "one\n")))
+        val baseCommit = fixture.commit(base, message = "base")
+        fixture.initialise(baseCommit, base)
+
+        val target = fixture.tree(listOf(TestFile.text("file.txt", "two\n")))
+        val result = WorktreeUpdater(fixture.repository).updateToTree(target)
+
+        assertEquals(1, result.updated)
+        // The old spelling is deleted rather than overwritten in place, so the
+        // worktree and index both end up with the target spelling.
+        assertFalse(fixture.exists("File.txt"))
+        assertEquals("two\n", fixture.read("file.txt"))
+        assertEquals(
+            listOf("file.txt"),
+            fixture.repository.indexFile.read().entries.map { it.path }
+        )
+        assertEquals(target, TreeBuilder(fixture.objects).writeTree(fixture.repository.indexFile.read()))
+    }
+
+    @Test
+    fun ignoreCaseCheckoutRenamesAPathEvenWhenTheContentIsIdentical() {
+        val fixture = WorktreeFixture(ignoreCase = true)
+        val base = fixture.tree(listOf(TestFile.text("File.txt", "same\n")))
+        val baseCommit = fixture.commit(base, message = "base")
+        fixture.initialise(baseCommit, base)
+
+        val target = fixture.tree(listOf(TestFile.text("file.txt", "same\n")))
+        WorktreeUpdater(fixture.repository).updateToTree(target)
+
+        assertFalse(fixture.exists("File.txt"))
+        assertEquals("same\n", fixture.read("file.txt"))
+        assertEquals(
+            listOf("file.txt"),
+            fixture.repository.indexFile.read().entries.map { it.path }
+        )
+    }
+
+    @Test
+    fun ignoreCaseCheckoutRefusesToOverwriteLocalChangesOnACaseOnlyRename() {
+        val fixture = WorktreeFixture(ignoreCase = true)
+        val base = fixture.tree(listOf(TestFile.text("File.txt", "one\n")))
+        val baseCommit = fixture.commit(base, message = "base")
+        fixture.initialise(baseCommit, base)
+        fixture.workTree.write("File.txt", "local\n".encodeToByteArray())
+
+        val target = fixture.tree(listOf(TestFile.text("file.txt", "two\n")))
+        val failure = assertFailsWith<WorktreeConflictException> {
+            WorktreeUpdater(fixture.repository).updateToTree(target)
+        }
+        assertTrue(failure.message!!.contains("File.txt"), failure.message)
+        assertEquals("local\n", fixture.read("File.txt"))
+        assertEquals(
+            listOf("File.txt"),
+            fixture.repository.indexFile.read().entries.map { it.path }
+        )
+    }
 }

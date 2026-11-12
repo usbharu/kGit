@@ -38,7 +38,13 @@ class IgnoreRules(
     private val config: GitConfig? = null,
     private val externalFileReader: ((String) -> ByteArray?)? = null,
     private val homeDirectory: String? = null,
-    private val xdgConfigHome: String? = null
+    private val xdgConfigHome: String? = null,
+    /**
+     * Matches patterns and path prefixes case-insensitively like
+     * `core.ignorecase=true`. The default keeps Git's normal case-sensitive
+     * behaviour.
+     */
+    private val ignoreCase: Boolean = false
 ) {
     private val directoryRules = mutableMapOf<String, List<IgnoreRule>>()
     private var excludeRules: List<IgnoreRule>? = null
@@ -188,9 +194,36 @@ class IgnoreRules(
 
     private fun rulesForDirectory(directory: String): List<IgnoreRule> =
         directoryRules.getOrPut(directory) {
-            val path = if (directory.isEmpty()) ".gitignore" else "$directory/.gitignore"
+            // With core.ignorecase the caller may spell a directory differently
+            // from its on-disk name (for example an index entry kept as
+            // `Dir/file` while the worktree has `dir/file`). Read the pattern
+            // file through the real spelling so it is not silently missed on a
+            // store without case-insensitive lookup.
+            val actual = if (ignoreCase) resolveDirectory(directory) else directory
+            val path = if (actual.isEmpty()) ".gitignore" else "$actual/.gitignore"
             loadPatternFile(workTree, path, directory)
         }
+
+    /** Resolves [directory] to its worktree spelling, or returns it unchanged. */
+    private fun resolveDirectory(directory: String): String {
+        if (directory.isEmpty() || workTree.isDirectory(directory)) return directory
+        var current = ""
+        for (component in directory.split('/')) {
+            if (component.isEmpty()) continue
+            val children = try {
+                workTree.list(current)
+            } catch (_: NoSuchFileException) {
+                return directory
+            } catch (_: Exception) {
+                return directory
+            }
+            val match = children.firstOrNull {
+                it.isDirectory && it.name.equals(component, ignoreCase = true)
+            } ?: return directory
+            current = if (current.isEmpty()) match.name else "$current/${match.name}"
+        }
+        return current
+    }
 
     private fun loadPatternFile(store: FileStore, path: String, base: String): List<IgnoreRule> {
         // isFile is deliberately NOFOLLOW: a symlinked .gitignore is not read.
@@ -236,11 +269,15 @@ class IgnoreRules(
         val basenameOnly = !leadingSlash && !hasSlash
         val regexSource = translatePattern(line)
         val regex = try {
-            Regex("^$regexSource$")
+            if (ignoreCase) {
+                Regex("^$regexSource$", RegexOption.IGNORE_CASE)
+            } else {
+                Regex("^$regexSource$")
+            }
         } catch (_: IllegalArgumentException) {
             return null
         }
-        return IgnoreRule(base, negated, directoryOnly, basenameOnly, regex)
+        return IgnoreRule(base, negated, directoryOnly, basenameOnly, regex, ignoreCase)
     }
 
     private fun trimTrailingSpaces(line: String): String {
@@ -390,14 +427,22 @@ class IgnoreRules(
         val negated: Boolean,
         val directoryOnly: Boolean,
         val basenameOnly: Boolean,
-        val regex: Regex
+        val regex: Regex,
+        val ignoreCase: Boolean
     ) {
         fun matches(path: String, isDirectory: Boolean): Boolean {
             if (directoryOnly && !isDirectory) return false
             val relative = if (base.isEmpty()) {
                 path
             } else {
-                if (!path.startsWith("$base/")) return false
+                // The base comes from the path being tested, but the rule may
+                // have been loaded through a differently spelled directory.
+                val prefix = if (ignoreCase) {
+                    path.take(base.length + 1).equals("$base/", ignoreCase = true)
+                } else {
+                    path.startsWith("$base/")
+                }
+                if (!prefix) return false
                 path.substring(base.length + 1)
             }
             if (relative.isEmpty()) return false
