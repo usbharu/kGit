@@ -19,6 +19,46 @@ class MyersDiffTest {
     }
 
     @Test
+    fun changeCompactionSlidesRepeatedInsertionToGitsPosition() {
+        val old = RawLine.lines("a", "b")
+        val new = RawLine.lines("b", "a", "b", "b")
+
+        val edits = diff.diff(old, new)
+        assertEquals(
+            listOf(
+                Edit(EditType.INSERT, 0, 0, 0, 1),
+                Edit(EditType.EQUAL, 0, 2, 1, 3),
+                Edit(EditType.INSERT, 2, 2, 3, 4)
+            ),
+            edits.edits
+        )
+        assertEquals(new, apply(old, new, edits))
+    }
+
+    @Test
+    fun indentHeuristicChoosesGitsPreferredBlankLineSplit() {
+        val old = RawLine.lines("1", "2", "a", "", "b", "3", "4")
+        val new = RawLine.lines("1", "2", "a", "", "b", "a", "", "b", "3", "4")
+
+        assertEquals(
+            listOf(
+                Edit(EditType.EQUAL, 0, 4, 0, 4),
+                Edit(EditType.INSERT, 4, 4, 4, 7),
+                Edit(EditType.EQUAL, 4, 7, 7, 10)
+            ),
+            diff.diff(old, new).edits
+        )
+        assertEquals(
+            listOf(
+                Edit(EditType.EQUAL, 0, 5, 0, 5),
+                Edit(EditType.INSERT, 5, 5, 5, 8),
+                Edit(EditType.EQUAL, 5, 7, 8, 10)
+            ),
+            MyersDiff(indentHeuristic = false).diff(old, new).edits
+        )
+    }
+
+    @Test
     fun handlesEmptyPrefixInsertDeleteAndReplace() {
         val empty = emptyList<RawLine>()
         val lines = RawLine.lines("a", "b")
@@ -96,7 +136,7 @@ class MyersDiffTest {
     }
 
     @Test
-    fun largeEntirelyDifferentFilesUseTheBoundedFallback() {
+    fun largeEntirelyDifferentFilesStillRoundTrip() {
         val old = (0 until 10_000).map { RawLine("old $it".encodeToByteArray(), true) }
         val new = (0 until 10_000).map { RawLine("new $it".encodeToByteArray(), true) }
         val edits = diff.diff(old, new)

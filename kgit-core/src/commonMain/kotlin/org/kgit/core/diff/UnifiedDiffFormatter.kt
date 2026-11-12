@@ -11,7 +11,9 @@ data class UnifiedDiffOptions(
     val nameOnly: Boolean = false,
     val nameStatus: Boolean = false,
     val stat: Boolean = false,
-    val quotePaths: Boolean = true
+    val quotePaths: Boolean = true,
+    /** Match `git diff`'s default indent heuristic; `--no-indent-heuristic` turns it off. */
+    val indentHeuristic: Boolean = true
 ) {
     init {
         require(contextLines >= 0) { "contextLines must not be negative: $contextLines" }
@@ -385,7 +387,7 @@ class UnifiedDiffFormatter(
         val newLines = newData?.takeIf { it.isNotEmpty() }?.let { RawLine.split(it) }
             ?: emptyList()
         if (oldLines.isEmpty() && newLines.isEmpty()) return
-        val edits = MyersDiff().diff(oldLines, newLines)
+        val edits = MyersDiff(options.indentHeuristic).diff(oldLines, newLines)
         if (edits.isEmpty()) return
 
         writeFileHeader(builder, "--- ", "a/", pathBytes, oldMode)

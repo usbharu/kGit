@@ -147,8 +147,15 @@ object ThreeWayMerge {
         var chg2: Int
     )
 
+    /**
+     * Merge diffs run with the same options as Git's merge machinery: Myers
+     * without the indent heuristic (`git merge-file` passes no diff flags).
+     * Change compaction is still applied, exactly as `xdl_merge()` does.
+     */
+    private val lineDiff = MyersDiff(indentHeuristic = false)
+
     private fun hunks(base: List<RawLine>, side: List<RawLine>): List<Hunk> {
-        val edits = MyersDiff().diff(base, side).edits
+        val edits = lineDiff.diff(base, side).edits
         val result = ArrayList<Hunk>()
         var index = 0
         while (index < edits.size) {
@@ -337,7 +344,7 @@ object ThreeWayMerge {
             val theirChunkStart = record.i2
             val ourChunk = ourLines.subList(record.i1, record.i1 + record.chg1)
             val theirChunk = theirLines.subList(record.i2, record.i2 + record.chg2)
-            val edits = MyersDiff().diff(ourChunk, theirChunk).edits
+            val edits = lineDiff.diff(ourChunk, theirChunk).edits
             val parts = hunksFromEdits(ourChunk, theirChunk, edits)
             if (parts.isEmpty()) {
                 // The postimages are identical; keeping one copy is safe and
