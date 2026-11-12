@@ -166,6 +166,18 @@ class PathspecTest {
     }
 
     @Test
+    fun wildcardPathspecsUseByteOrientedGitClasses() {
+        assertTrue(Pathspec.compile("f[[:digit:]]").matches("f1"))
+        assertFalse(Pathspec.compile("f[[:digit:]]").matches("fa"))
+        assertTrue(Pathspec.compile("f[a&&b]").matches("f&"))
+        assertFalse(Pathspec.compile("f[a&&b]").matches("fc"))
+
+        // Git matches pathspec wildcards against bytes too.
+        assertFalse(Pathspec.compile("?").matches("é"))
+        assertTrue(Pathspec.compile("??").matches("é"))
+    }
+
+    @Test
     fun wildcardPathspecsDoNotSelectAncestorDirectories() {
         // `*` crosses `/`, so a file name that ends in .txt still matches, but
         // a directory component named `d.txt` must not select unrelated files

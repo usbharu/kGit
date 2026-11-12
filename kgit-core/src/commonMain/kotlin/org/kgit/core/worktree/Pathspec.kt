@@ -1,5 +1,8 @@
 package org.kgit.core.worktree
 
+import org.kgit.core.util.CompiledPattern
+import org.kgit.core.util.WildMatch
+
 /**
  * Git-style pathspec matching shared by `add`, `rm`, `ls-files` and working-tree
  * walking.
@@ -15,9 +18,10 @@ package org.kgit.core.worktree
  * - a wildcard pathspec also matches the literal path spelled by the pattern
  *   after removing escapes, so `[ab]/file` selects `[ab]/file`, `a/file` and
  *   `b/file`, while `a\*b` selects only `a*b`;
- * - `*` matches any sequence of characters, including `/`;
- * - `?` matches exactly one character (Git's pathspec `?` also crosses `/`);
- * - `[...]` is a character class, with `!`/`^` negation and ranges;
+ * - `*` matches any sequence of bytes, including `/`;
+ * - `?` matches exactly one byte (Git's pathspec `?` also crosses `/`);
+ * - `[...]` is a byte-oriented character class, with `!`/`^` negation,
+ *   ranges and POSIX classes such as `[:digit:]`;
  * - `**` behaves like `*` (it matches across directory separators);
  * - `\` escapes the next metacharacter;
  * - when a directory-only wildcard matches a directory prefix, the whole
@@ -34,7 +38,7 @@ package org.kgit.core.worktree
 class Pathspec private constructor(
     val pattern: String,
     private val literal: String,
-    private val regex: Regex?,
+    private val wildcard: CompiledPattern?,
     /** True when the pathspec ended in `/` and selects directory contents only. */
     val directoryOnly: Boolean
 ) {
@@ -47,7 +51,7 @@ class Pathspec private constructor(
         if (directoryOnly && pattern.endsWith("/")) pattern.dropLast(1) else pattern
 
     /** True when this pathspec contains an unescaped wildcard. */
-    val hasWildcard: Boolean get() = regex != null
+    val hasWildcard: Boolean get() = wildcard != null
 
     /** True when this pathspec selects every path (`.`). */
     val matchesEverything: Boolean get() = pattern == "."
@@ -68,7 +72,7 @@ class Pathspec private constructor(
             // the pattern; they select descendants of a matching directory.
             if (matchesDirectory(path, matchText)) return true
             if (literal.isNotEmpty() && matchesDirectory(path, literal)) return true
-            val compiled = regex ?: return false
+            val compiled = wildcard ?: return false
             var slash = path.indexOf('/')
             while (slash >= 0) {
                 if (compiled.matches(path.substring(0, slash))) return true
@@ -82,7 +86,7 @@ class Pathspec private constructor(
         // file containing a backslash, while `back\\slash.txt` names it too.
         if (matchesLiteralOrSubtree(path, matchText)) return true
         if (literal.isNotEmpty() && matchesLiteralOrSubtree(path, literal)) return true
-        return regex?.matches(path) ?: false
+        return wildcard?.matches(path) ?: false
     }
 
     private fun matchesLiteralOrSubtree(path: String, text: String): Boolean {
@@ -190,59 +194,11 @@ class Pathspec private constructor(
             body: String,
             directoryOnly: Boolean
         ): Pathspec {
-            val regexText = StringBuilder("^")
-            var magic = false
-            var index = 0
-            while (index < body.length) {
-                when (val character = body[index]) {
-                    '\\' -> {
-                        if (index + 1 < body.length) {
-                            appendRegexLiteral(regexText, body[index + 1])
-                            index += 2
-                        } else {
-                            appendRegexLiteral(regexText, '\\')
-                            index++
-                        }
-                    }
-                    '*' -> {
-                        magic = true
-                        regexText.append(".*")
-                        index++
-                        while (index < body.length && body[index] == '*') index++
-                    }
-                    '?' -> {
-                        magic = true
-                        regexText.append('.')
-                        index++
-                    }
-                    '[' -> {
-                        val translated = translateCharacterClass(body, index)
-                        if (translated == null) {
-                            appendRegexLiteral(regexText, '[')
-                            index++
-                        } else {
-                            magic = true
-                            regexText.append(translated.first)
-                            index = translated.second
-                        }
-                    }
-                    else -> {
-                        appendRegexLiteral(regexText, character)
-                        index++
-                    }
-                }
-            }
-            regexText.append('$')
+            val wildcard = WildMatch.compile(body, pathname = false)
             val literal = unescapeLiteral(body)
-            if (!magic) {
-                return Pathspec(pattern, literal, null, directoryOnly)
-            }
-            return try {
-                Pathspec(pattern, literal, Regex(regexText.toString()), directoryOnly)
-            } catch (_: IllegalArgumentException) {
-                // Git treats an unusable class as literal text. Falling back to
-                // a non-matching empty regex would silently hide files, so keep
-                // the whole pathspec literal in that case.
+            return if (wildcard.hasWildcard) {
+                Pathspec(pattern, literal, wildcard, directoryOnly)
+            } else {
                 Pathspec(pattern, literal, null, directoryOnly)
             }
         }
@@ -264,59 +220,7 @@ class Pathspec private constructor(
             return result.toString()
         }
 
-        private fun translateCharacterClass(pattern: String, start: Int): Pair<String, Int>? {
-            var index = start + 1
-            if (index >= pattern.length) return null
-            val result = StringBuilder("[")
-            if (pattern[index] == '!' || pattern[index] == '^') {
-                result.append('^')
-                index++
-            }
-
-            var first = true
-            var closed = false
-            while (index < pattern.length) {
-                val character = pattern[index]
-                if (character == ']' && !first) {
-                    result.append(']')
-                    index++
-                    closed = true
-                    break
-                }
-                if (character == '\\' && index + 1 < pattern.length) {
-                    appendCharacterClassChar(result, pattern[index + 1])
-                    index += 2
-                    first = false
-                    continue
-                }
-                result.append(character)
-                index++
-                first = false
-            }
-            if (!closed) return null
-            return result.toString() to index
-        }
-
-        private fun appendCharacterClassChar(result: StringBuilder, character: Char) {
-            when (character) {
-                '\\', ']', '[', '^' -> {
-                    result.append('\\')
-                    result.append(character)
-                }
-                else -> result.append(character)
-            }
-        }
-
-        private fun appendRegexLiteral(result: StringBuilder, character: Char) {
-            if (character in REGEX_SPECIAL) result.append('\\')
-            result.append(character)
-        }
-
         private fun isWindowsAbsolute(value: String): Boolean =
             value.length >= 2 && value[1] == ':' && value[0].isLetter()
-
-        private val REGEX_SPECIAL = setOf(
-            '\\', '.', '+', '*', '?', '(', ')', '[', ']', '{', '}', '^', '$', '|'
-        )
     }
 }
