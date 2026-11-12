@@ -167,6 +167,102 @@ class DiffServiceInteropTest {
         }
     }
 
+    @Test
+    fun statTruncatesLongPathsAndScalesBarsLikeGit() {
+        requireGit()
+        withTempDirectory { root ->
+            initRepository(root)
+            write(
+                root,
+                "a/very/long/directory/name/that/goes/on/abcdefghijklmnopqrstuvwxyz.txt",
+                "one\n"
+            )
+            write(root, "another.txt", "one\n")
+            write(root, "short.txt", "one\n")
+            Files.write(
+                root.resolve("binary.dat"),
+                byteArrayOf('b'.code.toByte(), 0, 'x'.code.toByte())
+            )
+            commitAll(root, "base")
+
+            write(
+                root,
+                "a/very/long/directory/name/that/goes/on/abcdefghijklmnopqrstuvwxyz.txt",
+                (1..7).joinToString("\n") + "\n"
+            )
+            write(root, "another.txt", "one\ntwo\n")
+            write(root, "short.txt", (1..500).joinToString("\n") + "\n")
+            Files.write(
+                root.resolve("binary.dat"),
+                byteArrayOf('b'.code.toByte(), 0, 'y'.code.toByte())
+            )
+            git(root, "add", "-A")
+
+            val expected = runGit(root, "diff", "--cached", "--stat", "--no-color").stdout
+            val repository = JvmRepository.open(root)
+            val actual = UnifiedDiffFormatter(UnifiedDiffOptions(stat = true))
+                .format(DiffService(repository).headToIndex())
+
+            assertContentEquals(expected, actual, actual.decodeToString())
+            val text = actual.decodeToString()
+            // The long path must be truncated rather than dropping every graph.
+            assertTrue(".../that/goes/on/abcdefghijklmnopqrstuvwxyz.txt" in text, text)
+            // both sides of another.txt's change stay visible after scaling
+            assertTrue(" +-\n" in text, text)
+        }
+    }
+
+    @Test
+    fun statUnmergedRowsAndFileCountsMatchGit() {
+        requireGit()
+        withTempDirectory { root ->
+            initRepository(root)
+            write(root, "only.txt", "base\n")
+            write(root, "third.txt", "base\n")
+            commitAll(root, "base")
+            git(root, "checkout", "-q", "-b", "side")
+            write(root, "only.txt", "side\n")
+            commitAll(root, "side")
+            git(root, "checkout", "-q", "main")
+            write(root, "only.txt", "main\n")
+            commitAll(root, "main")
+            assertEquals(1, runGit(root, "merge", "side").exitCode)
+
+            val repository = JvmRepository.open(root)
+            val formatter = UnifiedDiffFormatter(UnifiedDiffOptions(stat = true))
+            val onlyUnmerged = formatter.format(DiffService(repository).headToIndex())
+            assertContentEquals(
+                runGit(root, "diff", "--cached", "--stat", "--no-color").stdout,
+                onlyUnmerged,
+                onlyUnmerged.decodeToString()
+            )
+            assertTrue("0 files changed" in onlyUnmerged.decodeToString())
+            val unmergedWorktree = formatter.format(DiffService(repository).indexToWorktree())
+            assertContentEquals(
+                runGit(root, "diff", "--stat", "--no-color").stdout,
+                unmergedWorktree,
+                unmergedWorktree.decodeToString()
+            )
+
+            write(root, "third.txt", "changed\n")
+            git(root, "add", "third.txt")
+            val mixed = formatter.format(DiffService(repository).headToIndex())
+            assertContentEquals(
+                runGit(root, "diff", "--cached", "--stat", "--no-color").stdout,
+                mixed,
+                mixed.decodeToString()
+            )
+            assertTrue("| Unmerged" in mixed.decodeToString(), mixed.decodeToString())
+            assertTrue("1 file changed" in mixed.decodeToString(), mixed.decodeToString())
+            val mixedWorktree = formatter.format(DiffService(repository).indexToWorktree())
+            assertContentEquals(
+                runGit(root, "diff", "--stat", "--no-color").stdout,
+                mixedWorktree,
+                mixedWorktree.decodeToString()
+            )
+        }
+    }
+
     private fun initRepository(directory: Path) {
         Files.createDirectories(directory)
         git(directory, "init", "-q", "-b", "main")

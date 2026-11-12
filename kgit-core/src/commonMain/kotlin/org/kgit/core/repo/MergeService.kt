@@ -9,6 +9,7 @@ import org.kgit.core.index.DirCacheEntry
 import org.kgit.core.objects.Commit
 import org.kgit.core.objects.FileMode
 import org.kgit.core.objects.PersonIdent
+import org.kgit.core.objects.Tag
 import org.kgit.core.objects.TreeFlattener
 import org.kgit.core.objects.TreeItem
 import org.kgit.core.revwalk.MergeBase
@@ -240,23 +241,35 @@ class MergeService(private val repository: Repository) {
         // does; staging anything is still refused.
         ensureClean(changedPaths(ourItems, theirItems))
 
+        // Renames are folded into the ordinary per-path merge before anything
+        // is classified. The plan removes renamed source paths and presents
+        // each destination as base/ours/theirs entries at the new path.
+        // Ambiguous rename combinations are rejected here, before any index,
+        // worktree or state change.
+        val renamePlan = planRenames(baseItems, ourItems, theirItems, label)
+
         val autoMerging = ArrayList<String>()
         val warnings = ArrayList<String>()
         val keys = LinkedHashSet<PathKey>()
-        keys.addAll(baseItems.keys)
-        keys.addAll(ourItems.keys)
-        keys.addAll(theirItems.keys)
+        keys.addAll(renamePlan.base.keys)
+        keys.addAll(renamePlan.ours.keys)
+        keys.addAll(renamePlan.theirs.keys)
         val sortedKeys = keys.sortedWith(PATH_ORDER)
         val outcomes = LinkedHashMap<PathKey, Outcome>()
         for (key in sortedKeys) {
             outcomes[key] = classify(
                 key,
-                baseItems[key],
-                ourItems[key],
-                theirItems[key],
+                renamePlan.base[key],
+                renamePlan.ours[key],
+                renamePlan.theirs[key],
                 label,
                 autoMerging
             )
+        }
+        // Renamed sources disappear from the result tree exactly like an
+        // ordinary deletion, so keep an explicit outcome for each one.
+        for (source in renamePlan.deletedSources) {
+            outcomes[source] = Outcome.Delete
         }
 
         checkPathConflicts(outcomes)
@@ -273,7 +286,7 @@ class MergeService(private val repository: Repository) {
         }
         if (conflicts.isNotEmpty()) {
             preflightWrites(outcomes, ourItems)
-            val messageBytes = messageWithConflicts(message, targetCommitId, conflicts)
+            val messageBytes = messageWithConflicts(message, targetCommitId, conflicts, targetArg)
             val guard = headUpdater.beginGuard(headSnapshot)
             val stateTransaction = try {
                 state.beginTransaction()
@@ -348,7 +361,7 @@ class MergeService(private val repository: Repository) {
         }
         val mergedIndex = DirCache(entries)
         val mergedTree = TreeBuilder(objects).writeTree(mergedIndex)
-        val messageBytes = normalizeMergeMessage(message, targetCommitId)
+        val messageBytes = normalizeMergeMessage(message, targetCommitId, targetArg)
         val parents = listOf(previousHead, targetCommitId)
         val failOnEmptyMessage = commit && emptyMessageRequested
 
@@ -479,13 +492,16 @@ class MergeService(private val repository: Repository) {
         if (!state.isMergeInProgress()) {
             throw IllegalStateException("There is no merge to abort (MERGE_HEAD missing).")
         }
-        val orig = state.origHead()
-            ?: throw IllegalStateException("ORIG_HEAD is missing; cannot abort the merge")
         val headUpdater = HeadUpdater(repository)
         val headSnapshot = headUpdater.state()
         val currentHead = headSnapshot.headId
             ?: throw IllegalStateException("cannot abort: HEAD does not point to a commit")
-        if (currentHead != orig) {
+        // Git's `merge --abort` still succeeds when ORIG_HEAD was removed: it
+        // falls back to HEAD, cleans the merge state and leaves the worktree at
+        // HEAD. Only an ORIG_HEAD that names a different commit is an error.
+        val storedOrig = state.origHead()
+        val orig = storedOrig ?: currentHead
+        if (orig != currentHead) {
             throw IllegalStateException(
                 "Cannot abort the merge: HEAD moved to ${currentHead.name()} since the " +
                     "merge started (ORIG_HEAD is ${orig.name()})."
@@ -564,6 +580,7 @@ class MergeService(private val repository: Repository) {
         }
         val warnings = ArrayList<String>()
         try {
+            if (storedOrig == null) stateTransaction.writeOrigHead(currentHead)
             stateTransaction.clearMergeFiles()
             val newIndex = IndexBuilder.fromTree(objects, origCommit.tree)
             repository.indexFile.updateTransaction { _, publish ->
@@ -844,6 +861,347 @@ class MergeService(private val repository: Repository) {
             if (!same(first[key], second[key])) result.add(key)
         }
         return result
+    }
+
+    /**
+     * Detects renames on both sides and rewrites the merge inputs so that a
+     * renamed path is merged at its destination.
+     *
+     * The transformation is only safe for unambiguous shapes:
+     * - a rename on one side plus modify/unchanged on the other,
+     * - both sides renaming the same source to the same destination.
+     *
+     * Everything else (rename/rename to different paths, two sources renamed to
+     * one destination, rename/delete, rename/add) is refused before any merge
+     * result is applied. Git would leave conflict stages; refusing is the
+     * conservative choice because kGit does not record rename conflicts.
+     */
+    private fun planRenames(
+        baseItems: Map<PathKey, TreeItem>,
+        ourItems: Map<PathKey, TreeItem>,
+        theirItems: Map<PathKey, TreeItem>,
+        theirsLabel: String
+    ): RenamePlan {
+        val ourRenames = detectRenames(baseItems, ourItems)
+        val theirRenames = detectRenames(baseItems, theirItems)
+        if (ourRenames.isEmpty() && theirRenames.isEmpty()) {
+            return RenamePlan(baseItems, ourItems, theirItems, emptySet())
+        }
+
+        val theirBySource = theirRenames.associateBy { it.source }
+        val ourByDestination = ourRenames.associateBy { it.destination }
+        val theirByDestination = theirRenames.associateBy { it.destination }
+        val destinations = LinkedHashMap<PathKey, RenameDestination>()
+        val deletedSources = LinkedHashSet<PathKey>()
+        val handledTheirSources = HashSet<PathKey>()
+
+        fun addDestination(
+            key: PathKey,
+            base: TreeItem,
+            ours: TreeItem,
+            theirs: TreeItem
+        ) {
+            val previous = destinations[key]
+            if (previous != null) {
+                refuseRename(
+                    "multiple merge inputs would produce the same path '${key.path}'"
+                )
+            }
+            destinations[key] = RenameDestination(
+                repath(base, key),
+                repath(ours, key),
+                repath(theirs, key)
+            )
+        }
+
+        for (rename in ourRenames.sortedWith(compareBy(PATH_ORDER) { it.source })) {
+            val source = rename.source
+            val destination = rename.destination
+            val theirSameSource = theirBySource[source]
+            if (theirSameSource != null) {
+                if (theirSameSource.destination != destination) {
+                    refuseRename(
+                        "rename/rename conflict: '${source.path}' was renamed to " +
+                            "'${destination.path}' in HEAD and to " +
+                            "'${theirSameSource.destination.path}' in $theirsLabel"
+                    )
+                }
+                handledTheirSources.add(source)
+                addDestination(
+                    destination,
+                    baseItems.getValue(source),
+                    ourItems.getValue(destination),
+                    theirItems.getValue(destination)
+                )
+                deletedSources.add(source)
+                continue
+            }
+            if (theirItems[source] == null) {
+                refuseRename(
+                    "rename/delete conflict: '${source.path}' was renamed to " +
+                        "'${destination.path}' in HEAD but deleted in $theirsLabel"
+                )
+            }
+            val theirDestinationRename = theirByDestination[destination]
+            if (theirDestinationRename != null && theirDestinationRename.source != source) {
+                refuseRename(
+                    "rename/rename conflict: '${source.path}' in HEAD and " +
+                        "'${theirDestinationRename.source.path}' in $theirsLabel " +
+                        "were both renamed to '${destination.path}'"
+                )
+            }
+            if (theirItems[destination] != null) {
+                refuseRename(
+                    "rename/add conflict: '${source.path}' was renamed to " +
+                        "'${destination.path}' in HEAD but $theirsLabel has a " +
+                        "different file at '${destination.path}'"
+                )
+            }
+            addDestination(
+                destination,
+                baseItems.getValue(source),
+                ourItems.getValue(destination),
+                theirItems.getValue(source)
+            )
+            deletedSources.add(source)
+        }
+
+        for (rename in theirRenames.sortedWith(compareBy(PATH_ORDER) { it.source })) {
+            if (rename.source in handledTheirSources) continue
+            val source = rename.source
+            val destination = rename.destination
+            if (ourItems[source] == null) {
+                refuseRename(
+                    "rename/delete conflict: '${source.path}' was deleted in HEAD " +
+                        "but renamed to '${destination.path}' in $theirsLabel"
+                )
+            }
+            val ourDestinationRename = ourByDestination[destination]
+            if (ourDestinationRename != null && ourDestinationRename.source != source) {
+                refuseRename(
+                    "rename/rename conflict: '${ourDestinationRename.source.path}' in " +
+                        "HEAD and '${source.path}' in $theirsLabel were both renamed " +
+                        "to '${destination.path}'"
+                )
+            }
+            if (ourItems[destination] != null) {
+                refuseRename(
+                    "rename/add conflict: '${source.path}' was renamed to " +
+                        "'${destination.path}' in $theirsLabel but HEAD has a " +
+                        "different file at '${destination.path}'"
+                )
+            }
+            addDestination(
+                destination,
+                baseItems.getValue(source),
+                ourItems.getValue(source),
+                theirItems.getValue(destination)
+            )
+            deletedSources.add(source)
+        }
+
+        val base = LinkedHashMap(baseItems)
+        val ours = LinkedHashMap(ourItems)
+        val theirs = LinkedHashMap(theirItems)
+        for (source in deletedSources) {
+            base.remove(source)
+            ours.remove(source)
+            theirs.remove(source)
+        }
+        for ((destination, entries) in destinations) {
+            base[destination] = entries.base
+            ours[destination] = entries.ours
+            theirs[destination] = entries.theirs
+        }
+        return RenamePlan(base, ours, theirs, deletedSources)
+    }
+
+    /**
+     * Finds exact-content renames, then falls back to line/byte similarity for
+     * text files. Additions that exist only on this side and deletions from the
+     * base are paired greedily, matching Git's 50% rename threshold closely
+     * enough for merge safety.
+     */
+    private fun detectRenames(
+        base: Map<PathKey, TreeItem>,
+        side: Map<PathKey, TreeItem>
+    ): List<Rename> {
+        val deleted = base.keys.filter { it !in side }.sortedWith(PATH_ORDER)
+        if (deleted.isEmpty()) return emptyList()
+        val added = side.keys.filter { it !in base }.sortedWith(PATH_ORDER)
+        if (added.isEmpty()) return emptyList()
+
+        val additionsByKey = LinkedHashMap<RenameKey, MutableList<PathKey>>()
+        for (destination in added) {
+            val item = side.getValue(destination)
+            additionsByKey.getOrPut(RenameKey(item.id, kind(item.mode))) { ArrayList() }
+                .add(destination)
+        }
+
+        val result = ArrayList<Rename>()
+        val usedDestinations = HashSet<PathKey>()
+        val unmatchedSources = ArrayList<PathKey>()
+        for (source in deleted) {
+            val sourceItem = base.getValue(source)
+            if (sourceItem.mode.isGitlink) {
+                unmatchedSources.add(source)
+                continue
+            }
+            val candidates = additionsByKey[RenameKey(sourceItem.id, kind(sourceItem.mode))]
+            val destination = candidates?.firstOrNull { it !in usedDestinations }
+            if (destination == null) {
+                unmatchedSources.add(source)
+            } else {
+                usedDestinations.add(destination)
+                result.add(
+                    Rename(source, destination)
+                )
+            }
+        }
+
+        val remaining = added.filter { it !in usedDestinations }
+        if (unmatchedSources.isNotEmpty() && remaining.isNotEmpty()) {
+            val candidates = ArrayList<SimilarityCandidate>()
+            val destinationData = HashMap<PathKey, ByteArray>()
+            for (source in unmatchedSources) {
+                val sourceItem = base.getValue(source)
+                if (kind(sourceItem.mode) != KIND_REGULAR) continue
+                val sourceData = readBlob(sourceItem.id)
+                if (containsNul(sourceData)) continue
+                for (destination in remaining) {
+                    val destinationItem = side.getValue(destination)
+                    if (kind(destinationItem.mode) != KIND_REGULAR) continue
+                    val data = destinationData.getOrPut(destination) {
+                        readBlob(destinationItem.id)
+                    }
+                    if (containsNul(data)) continue
+                    val score = similarityScore(sourceData, data)
+                    if (score >= RENAME_SIMILARITY_PERCENT) {
+                        candidates.add(SimilarityCandidate(source, destination, score))
+                    }
+                }
+            }
+            candidates.sortWith(
+                compareByDescending<SimilarityCandidate> { it.score }
+                    .thenComparator { left, right -> PATH_ORDER.compare(left.source, right.source) }
+                    .thenComparator { left, right ->
+                        PATH_ORDER.compare(left.destination, right.destination)
+                    }
+            )
+            val usedSources = HashSet<PathKey>()
+            for (candidate in candidates) {
+                if (candidate.source in usedSources || candidate.destination in usedDestinations) {
+                    continue
+                }
+                usedSources.add(candidate.source)
+                usedDestinations.add(candidate.destination)
+                result.add(
+                    Rename(
+                        candidate.source,
+                        candidate.destination
+                    )
+                )
+            }
+        }
+        return result
+    }
+
+    /** Copies a tree entry to the path that the merge result will use. */
+    private fun repath(item: TreeItem, key: PathKey): TreeItem =
+        TreeItem(key.path, item.mode, item.id, key.bytes)
+
+    private fun refuseRename(detail: String): Nothing = throw MergeRefusedException(
+        "fatal: $detail\n" +
+            "kGit refuses to continue because applying this rename combination " +
+            "could silently overwrite, duplicate or lose files."
+    )
+
+    /**
+     * Byte-level similarity with line granularity. Common prefix/suffix bytes are
+     * also counted, so small edits inside one long line still cross Git's 50%
+     * threshold.
+     */
+    private fun similarityScore(old: ByteArray, new: ByteArray): Int {
+        if (old.isEmpty() || new.isEmpty()) {
+            return if (old.isEmpty() && new.isEmpty()) 100 else 0
+        }
+        val oldLines = lineCounts(old)
+        val newLines = lineCounts(new)
+        var common = 0L
+        for ((line, count) in oldLines) {
+            val other = newLines[line] ?: continue
+            common += line.bytes.size.toLong() * minOf(count, other)
+        }
+        var prefix = 0
+        while (prefix < old.size && prefix < new.size && old[prefix] == new[prefix]) {
+            prefix++
+        }
+        var suffix = 0
+        while (suffix < old.size - prefix && suffix < new.size - prefix &&
+            old[old.size - 1 - suffix] == new[new.size - 1 - suffix]
+        ) {
+            suffix++
+        }
+        common = maxOf(common, (prefix + suffix).toLong())
+        val maxSize = maxOf(old.size, new.size).toLong()
+        return ((common * 100) / maxSize).toInt().coerceAtMost(100)
+    }
+
+    private fun lineCounts(data: ByteArray): Map<LineKey, Int> {
+        val result = HashMap<LineKey, Int>()
+        var start = 0
+        while (start < data.size) {
+            var end = start
+            while (end < data.size && data[end] != '\n'.code.toByte()) end++
+            if (end < data.size) end++
+            val key = LineKey(data.copyOfRange(start, end))
+            result[key] = (result[key] ?: 0) + 1
+            start = end
+        }
+        return result
+    }
+
+    private fun containsNul(data: ByteArray): Boolean {
+        val limit = minOf(data.size, 8000)
+        for (index in 0 until limit) {
+            if (data[index] == 0.toByte()) return true
+        }
+        return false
+    }
+
+    private class Rename(
+        val source: PathKey,
+        val destination: PathKey
+    )
+
+    private class RenamePlan(
+        val base: Map<PathKey, TreeItem>,
+        val ours: Map<PathKey, TreeItem>,
+        val theirs: Map<PathKey, TreeItem>,
+        val deletedSources: Set<PathKey>
+    )
+
+    private class RenameDestination(
+        val base: TreeItem,
+        val ours: TreeItem,
+        val theirs: TreeItem
+    )
+
+    private class SimilarityCandidate(
+        val source: PathKey,
+        val destination: PathKey,
+        val score: Int
+    )
+
+    private data class RenameKey(val id: ObjectId, val kind: Int)
+
+    private class LineKey(bytes: ByteArray) {
+        val bytes: ByteArray = bytes.copyOf()
+
+        override fun equals(other: Any?): Boolean =
+            other is LineKey && bytes.contentEquals(other.bytes)
+
+        override fun hashCode(): Int = bytes.contentHashCode()
     }
 
     private fun classify(
@@ -1416,23 +1774,115 @@ class MergeService(private val repository: Repository) {
         return raw.data
     }
 
-    private fun normalizeMergeMessage(message: String?, target: ObjectId): ByteArray {
+    private fun normalizeMergeMessage(
+        message: String?,
+        target: ObjectId,
+        targetArg: String?
+    ): ByteArray {
         val text = when {
-            message == null -> "Merge commit '${abbreviate(target)}'"
+            message == null -> defaultMergeMessage(targetArg, target)
             // An explicit blank message is preserved as an empty message; the
             // commit path refuses it instead of silently substituting default.
             message.isBlank() -> ""
-            else -> message.trimEnd('\r', '\n')
+            else -> {
+                val trimmed = message.trimEnd('\r', '\n')
+                // The CLI historically supplies its own default text. When the
+                // caller did not override it, replace that exact legacy text
+                // with the full Git-compatible message (tag body, remote name).
+                val legacy = targetArg?.let { legacyDefaultMessage(it) }
+                if (legacy != null && trimmed == legacy) {
+                    defaultMergeMessage(targetArg, target)
+                } else {
+                    trimmed
+                }
+            }
         }
         return (text + "\n").encodeToByteArray()
+    }
+
+    /**
+     * Builds Git's `fmt-merge-msg` default. Annotated tags contribute their
+     * message body, and remote-tracking refs are named as such; a bare object
+     * id still falls back to `Merge commit '<abbrev>'`.
+     */
+    private fun defaultMergeMessage(targetArg: String?, target: ObjectId): String {
+        val spec = targetArg
+        if (spec != null) {
+            val refName = resolveRefName(spec)
+            if (refName != null) {
+                when {
+                    refName.startsWith("refs/heads/") -> {
+                        val name = refDisplayName(spec, refName, "refs/heads/")
+                        return "Merge branch '$name'"
+                    }
+                    refName.startsWith("refs/remotes/") -> {
+                        val name = refDisplayName(spec, refName, "refs/remotes/")
+                        return "Merge remote-tracking branch '$name'"
+                    }
+                    refName.startsWith("refs/tags/") -> {
+                        val name = refDisplayName(spec, refName, "refs/tags/")
+                        val tagMessage = annotatedTagMessage(refName)
+                        return if (tagMessage.isEmpty()) {
+                            "Merge tag '$name'"
+                        } else {
+                            "Merge tag '$name'\n\n$tagMessage"
+                        }
+                    }
+                }
+            }
+        }
+        return "Merge commit '${spec ?: abbreviate(target)}'"
+    }
+
+    /** The default text older kGit versions wrote for [spec]. */
+    private fun legacyDefaultMessage(spec: String): String {
+        val refName = resolveRefName(spec)
+        if (refName != null) {
+            if (refName.startsWith("refs/heads/")) {
+                return "Merge branch '${refDisplayName(spec, refName, "refs/heads/")}'"
+            }
+            if (refName.startsWith("refs/tags/")) {
+                return "Merge tag '${refDisplayName(spec, refName, "refs/tags/")}'"
+            }
+        }
+        return "Merge commit '$spec'"
+    }
+
+    private fun resolveRefName(spec: String): String? =
+        try {
+            parser.resolveRefName(spec)
+        } catch (_: IllegalArgumentException) {
+            null
+        }
+
+    private fun refDisplayName(spec: String, refName: String, prefix: String): String =
+        if (spec.startsWith(prefix)) spec else refName.removePrefix(prefix)
+
+    /**
+     * Returns the normalized body of the annotated tag at [refName], or an
+     * empty string for lightweight tags and empty messages. Git's commit
+     * cleanup collapses trailing blank lines, so only the final newline is
+     * supplied by the caller.
+     */
+    private fun annotatedTagMessage(refName: String): String {
+        val tagId = repository.refDatabase.resolve(refName) ?: return ""
+        val raw = try {
+            objects.readRaw(tagId)
+        } catch (_: Throwable) {
+            return ""
+        }
+        if (raw.type != ObjectType.TAG) return ""
+        val message = Tag.parse(raw.data).messageBytes.decodeToString().trimEnd('\r', '\n')
+        return if (message.isBlank()) "" else message
     }
 
     private fun messageWithConflicts(
         message: String?,
         target: ObjectId,
-        conflicts: List<MergeConflict>
+        conflicts: List<MergeConflict>,
+        targetArg: String?
     ): ByteArray {
-        val base = normalizeMergeMessage(message, target)
+        val base = normalizeMergeMessage(message, target, targetArg)
         val text = base.decodeToString().trimEnd('\r', '\n')
         return buildString {
             append(text)
@@ -1516,6 +1966,9 @@ class MergeService(private val repository: Repository) {
         const val KIND_REGULAR = 0
         const val KIND_SYMLINK = 1
         const val KIND_GITLINK = 2
+
+        /** Git's default `-M` similarity threshold, in percent. */
+        const val RENAME_SIMILARITY_PERCENT = 50
 
         val DEFAULT_IDENT = PersonIdent("kGit", "kgit@localhost", 0, 0)
 
