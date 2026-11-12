@@ -59,6 +59,8 @@ data class RepositoryLocation(
  *
  * - a directory containing `.git` (directory or `gitdir:` file) is a working
  *   tree;
+ * - a `.git` file whose `gitdir:` target is not a valid Git directory is an
+ *   error; discovery never falls back to a parent repository in that case;
  * - a bare Git directory is recognized by `HEAD`, `objects` and `refs`;
  * - discovery walks towards the filesystem root;
  * - a `.git` directory found while walking is also treated as a working tree
@@ -87,9 +89,16 @@ object RepositoryLocator {
                 }
             } else if (dotGit.isRegularFile()) {
                 val gitDir = readGitDirFile(directory)
-                if (isGitDir(gitDir)) {
-                    return RepositoryLocation(gitDir, directory)
+                if (!isGitDir(gitDir)) {
+                    // A .git file is an explicit pointer to the Git directory.
+                    // A broken pointer is an error, not permission to keep
+                    // searching and operate on some parent repository.
+                    throw RepositoryNotFoundException(
+                        "${dotGit.value} does not point to a valid repository " +
+                            "(gitdir: ${gitDir.value})"
+                    )
                 }
+                return RepositoryLocation(gitDir, directory)
             }
 
             if (directory.isDirectory() && isGitDir(directory)) {
@@ -148,19 +157,19 @@ object RepositoryLocator {
         val text = try {
             dotGit.readText()
         } catch (exception: Exception) {
-            throw RepositoryNotFoundException(workTree.value)
+            throw RepositoryNotFoundException("${dotGit.value}: unable to read gitfile")
         }
         val line = text.lineSequence().firstOrNull()?.trim()
-            ?: throw RepositoryNotFoundException(workTree.value)
+            ?: throw RepositoryNotFoundException("${dotGit.value} is empty")
         if (!line.startsWith("gitdir:")) {
             throw RepositoryNotFoundException(
-                "${workTree.value}/.git does not contain a gitdir line"
+                "${dotGit.value} does not contain a gitdir line"
             )
         }
         val value = line.substring("gitdir:".length).trim()
         if (value.isEmpty()) {
             throw RepositoryNotFoundException(
-                "${workTree.value}/.git has an empty gitdir value"
+                "${dotGit.value} has an empty gitdir value"
             )
         }
         return workTree.resolve(value).normalize()

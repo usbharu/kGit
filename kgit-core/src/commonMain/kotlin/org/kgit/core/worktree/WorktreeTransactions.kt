@@ -4,8 +4,8 @@ import org.kgit.core.fs.FileStore
 import org.kgit.core.fs.FileStorePaths
 
 /**
- * Thrown before a worktree operation when a tree/index path cannot be
- * represented on the platform filesystem.
+ * Thrown before a worktree operation when a tree/index path is invalid for Git
+ * or cannot be represented on the platform filesystem.
  */
 class UnrepresentablePathException(message: String) : RuntimeException(message)
 
@@ -17,6 +17,11 @@ class UnrepresentablePathException(message: String) : RuntimeException(message)
  * bytes. Distinct byte sequences that decode to the same replacement-character
  * string would otherwise collapse into one worktree operation, so they are
  * rejected as well.
+ *
+ * Paths are also checked against Git's `verify_path` rules. A tree entry named
+ * `.git` (including case, trailing-dot/space, HFS-ignorable and NTFS 8.3
+ * variants) would otherwise escape the work tree and overwrite the repository
+ * itself, so such paths are refused before any file is written or deleted.
  */
 object WorktreePathValidator {
     fun validate(paths: Iterable<ByteArray>, context: String) {
@@ -41,6 +46,7 @@ object WorktreePathValidator {
                         "string-based worktree API"
                 )
             }
+            validateGitPath(decoded, context)
             val previous: ByteArray? = seen[decoded]
             if (previous == null) {
                 seen[decoded] = pathBytes.copyOf()
@@ -52,6 +58,76 @@ object WorktreePathValidator {
             }
         }
     }
+
+    /**
+     * Validates already-decoded paths. Used by [WorktreeTransactions.capture]
+     * as a last line of defence for callers that build mutation roots straight
+     * from tree paths (merge conflict publication and merge abort).
+     */
+    internal fun validateText(paths: Iterable<String>, context: String) {
+        for (path in paths) {
+            if (path.isEmpty()) {
+                throw UnrepresentablePathException("$context contains an empty path")
+            }
+            if ('\u0000' in path) {
+                throw UnrepresentablePathException("$context contains a path with a NUL byte")
+            }
+            validateGitPath(path, context)
+        }
+    }
+
+    /**
+     * Reproduces the parts of Git's `verify_path` that matter for a worktree
+     * rooted at the repository directory. Both `/` and `\` are treated as
+     * separators because [FileStorePaths] normalizes backslashes to `/`.
+     */
+    private fun validateGitPath(path: String, context: String) {
+        if (path.length >= 2 && isAsciiLetter(path[0]) && path[1] == ':') {
+            throw UnrepresentablePathException(
+                "$context contains an absolute path '$path'"
+            )
+        }
+        for (component in path.split('/', '\\')) {
+            when {
+                component.isEmpty() -> throw UnrepresentablePathException(
+                    "$context contains a path with an empty component: '$path'"
+                )
+                component == "." || component == ".." -> throw UnrepresentablePathException(
+                    "$context contains an invalid path component '$component' in '$path'"
+                )
+                isGitDirectoryComponent(component) -> throw UnrepresentablePathException(
+                    "$context contains a path that would write into .git: '$path'"
+                )
+            }
+        }
+    }
+
+    /**
+     * Returns true for `.git` and the spellings that name the same file on
+     * case-insensitive, HFS+ or NTFS filesystems. `.gitignore` and similar
+     * names are deliberately allowed.
+     */
+    private fun isGitDirectoryComponent(component: String): Boolean {
+        val filtered = buildString(component.length) {
+            for (character in component) {
+                if (!isHfsIgnorable(character)) append(character)
+            }
+        }
+        val normalized = filtered.lowercase().trimEnd('.', ' ')
+        return normalized == ".git" || normalized == "git~1"
+    }
+
+    /** HFS+ ignores these code points when comparing file names. */
+    private fun isHfsIgnorable(character: Char): Boolean {
+        val code = character.code
+        return code in 0x200C..0x200F ||
+            code in 0x202A..0x202E ||
+            code in 0x206A..0x206F ||
+            (code in 0xF000..0xF0FF && code != 0xF000 && code != 0xF001 && code != 0xF002)
+    }
+
+    private fun isAsciiLetter(character: Char): Boolean =
+        character in 'a'..'z' || character in 'A'..'Z'
 
     private fun hex(bytes: ByteArray): String = buildString {
         for (byte in bytes) {
@@ -76,12 +152,17 @@ internal sealed interface WorktreeSnapshot {
  * Snapshotting is deliberately read-only. [capture] recurses into directories
  * that will be replaced or deleted, so a failed write after a recursive delete
  * can still restore every file and symlink that existed before the operation.
+ *
+ * Callers must validate every path that can reach [capture] with
+ * [WorktreePathValidator] first. In particular, a root named `.git` must be
+ * rejected before it is snapshotted or mutated.
  */
 internal object WorktreeTransactions {
     fun capture(
         workTree: FileStore,
         roots: Collection<String>
     ): Map<String, WorktreeSnapshot> {
+        WorktreePathValidator.validateText(roots, "worktree snapshot")
         val result = LinkedHashMap<String, WorktreeSnapshot>()
         for (root in roots) {
             capturePath(workTree, root, result)

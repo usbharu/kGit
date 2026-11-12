@@ -8,6 +8,8 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class CheckoutServiceTest {
@@ -172,6 +174,46 @@ class CheckoutServiceTest {
         assertEquals(
             fixture.base.objects.insert(ObjectType.BLOB, "shared\n".encodeToByteArray()),
             fixture.base.indexEntry("shared.txt")!!.objectId
+        )
+    }
+
+    @Test
+    fun unbornHeadCheckoutKeepsStagedPathsAbsentFromTheTarget() {
+        val fixture = WorktreeFixture()
+        val otherTree = fixture.tree(listOf(TestFile.text("a.txt", "a\n")))
+        val otherCommit = fixture.commit(otherTree, message = "other")
+        fixture.setBranch("other", otherCommit)
+        fixture.workTree.write("extra.txt", "staged\n".encodeToByteArray())
+        IndexOperations(fixture.repository).add(listOf("extra.txt"))
+        assertNull(fixture.headId())
+        assertNotNull(fixture.indexEntry("extra.txt"))
+
+        CheckoutService(fixture.repository).checkoutBranch("other", ident = fixture.ident)
+
+        assertEquals(otherCommit, fixture.headId())
+        assertEquals("a\n", fixture.read("a.txt"))
+        assertEquals("staged\n", fixture.read("extra.txt"))
+        assertNotNull(fixture.indexEntry("extra.txt"))
+    }
+
+    @Test
+    fun unbornHeadCheckoutRefusesWhenTheTargetCollidesWithAStagedPath() {
+        val fixture = WorktreeFixture()
+        val otherTree = fixture.tree(listOf(TestFile.text("a.txt", "other\n")))
+        val otherCommit = fixture.commit(otherTree, message = "other")
+        fixture.setBranch("other", otherCommit)
+        fixture.workTree.write("a.txt", "staged\n".encodeToByteArray())
+        IndexOperations(fixture.repository).add(listOf("a.txt"))
+
+        val refused = assertFailsWith<WorktreeConflictException> {
+            CheckoutService(fixture.repository).checkoutBranch("other", ident = fixture.ident)
+        }
+        assertTrue(refused.message!!.contains("a.txt"))
+        assertNull(fixture.headId())
+        assertEquals("staged\n", fixture.read("a.txt"))
+        assertEquals(
+            fixture.objects.insert(ObjectType.BLOB, "staged\n".encodeToByteArray()),
+            fixture.indexEntry("a.txt")!!.objectId
         )
     }
 
