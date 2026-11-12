@@ -5,6 +5,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 /**
  * The common locator is not wired into the JVM host yet, but Phase 2 hosts will
@@ -127,6 +128,49 @@ class RepositoryLocatorTest {
         )
 
         val location = RepositoryLocator.locate(fs.path("/work/.git"))
+
+        assertEquals("/work/.git", location.gitDir.value)
+        assertEquals("/work", location.workTree?.value)
+    }
+
+    @Test
+    fun brokenGitDirFileDoesNotFallBackToTheParentRepository() {
+        val fs = FakeFs(
+            directories = setOf(
+                "/work",
+                "/work/sub",
+                "/work/.git",
+                "/work/.git/objects",
+                "/work/.git/refs"
+            ),
+            files = mapOf(
+                "/work/.git/HEAD" to "ref: refs/heads/main\n",
+                "/work/sub/.git" to "gitdir: ../missing.git\n"
+            )
+        )
+
+        val failure = assertFailsWith<RepositoryNotFoundException> {
+            RepositoryLocator.locate(fs.path("/work/sub"))
+        }
+
+        assertTrue(failure.message!!.contains("/work/sub/.git"), failure.message)
+    }
+
+    @Test
+    fun aGitDirectoryThatIsNotAGitDirStillAllowsParentDiscovery() {
+        val fs = FakeFs(
+            directories = setOf(
+                "/work",
+                "/work/sub",
+                "/work/sub/.git",
+                "/work/.git",
+                "/work/.git/objects",
+                "/work/.git/refs"
+            ),
+            files = mapOf("/work/.git/HEAD" to "ref: refs/heads/main\n")
+        )
+
+        val location = RepositoryLocator.locate(fs.path("/work/sub"))
 
         assertEquals("/work/.git", location.gitDir.value)
         assertEquals("/work", location.workTree?.value)

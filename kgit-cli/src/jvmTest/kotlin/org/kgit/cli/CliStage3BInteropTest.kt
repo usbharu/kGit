@@ -253,15 +253,22 @@ class CliStage3BInteropTest {
             assertEquals(1, missing.exitCode)
             assertTrue(missing.stderr.contains("did not match any file(s)"), missing.stderr)
 
-            // Revisions: a path deleted in the target commit disappears from the
-            // worktree and index.
+            // Revisions: a path that exists only in the current commit is not
+            // in the source tree. Git rejects the pathspec and leaves the
+            // committed file in place instead of treating it as a deletion.
             Files.writeString(repo.resolve("keep.txt"), "keep\n")
             commitAll(repo, "add keep")
             val added = gitOk(repo, "rev-parse", "HEAD").trim()
-            kgOk(repo, "checkout", initial, "--", "keep.txt")
-            assertFalse(Files.exists(repo.resolve("keep.txt")))
+            val absentFromSource = kg(repo, "checkout", initial, "--", "keep.txt")
+            assertEquals(1, absentFromSource.exitCode, absentFromSource.stderr)
             assertTrue(
-                gitRun(repo, "ls-files", "--error-unmatch", "keep.txt").exitCode != 0
+                absentFromSource.stderr.contains("did not match any file(s)"),
+                absentFromSource.stderr
+            )
+            assertEquals("keep\n", Files.readString(repo.resolve("keep.txt")))
+            assertEquals(
+                0,
+                gitRun(repo, "ls-files", "--error-unmatch", "keep.txt").exitCode
             )
             assertEquals(added, gitOk(repo, "rev-parse", "HEAD").trim())
             assertNotEquals(added, initial)

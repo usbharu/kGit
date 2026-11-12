@@ -68,7 +68,10 @@ class WorktreeUpdateException(message: String, cause: Throwable) : RuntimeExcept
  * - untracked files are preserved unless the target needs their path, in which
  *   case checkout refuses (or overwrites them with `force`);
  * - with `force`, every target path is restored and every tracked path absent
- *   from the target is removed, matching `checkout -f` and `reset --hard`.
+ *   from the target is removed, matching `checkout -f` and `reset --hard`;
+ * - every path in the target, index and HEAD baseline is checked against Git's
+ *   `verify_path` rules before anything is written or deleted, so a malicious
+ *   tree cannot write into `.git`.
  *
  * The index is published through [Repository.indexFile] so the lock protocol is
  * respected and readers never observe a partially written index.
@@ -232,12 +235,14 @@ class WorktreeUpdater(private val repository: Repository) {
 
         val current = stageZero(currentIndex)
         val targetItems = TreeFlattener(objects).flatten(targetTree)
+        val baseline = baselineItems()
         WorktreePathValidator.validate(
-            targetItems.map { it.pathBytes } + current.values.map { it.pathBytes },
+            targetItems.map { it.pathBytes } +
+                currentIndex.entries.map { it.pathBytes } +
+                baseline.values.map { it.pathBytes },
             "checkout target"
         )
         val target = targetItems.associateBy { it.path }
-        val baseline = baselineItems(current)
 
         val affected = LinkedHashSet(affectedPaths(baseline, current, target, policy.force))
         if (policy.force) {
@@ -394,9 +399,11 @@ class WorktreeUpdater(private val repository: Repository) {
      * Restores selected paths from the index ([source] is null) or from a
      * commit/tree into both the working tree and the index.
      *
-     * A pathspec that matches a tracked path but has no entry in the source tree
-     * removes that path, which is the behaviour of `checkout <tree> -- path`
-     * when the source no longer contains it. Unrelated paths are never touched.
+     * A pathspec selects only paths present in [source] (or in the stage-0
+     * index when [source] is null). Index paths that are absent from the source
+     * are not selected and are never deleted, matching Git:
+     * `checkout HEAD -- <new-file>` fails with a pathspec error and leaves the
+     * staged file alone. Unrelated paths are never touched.
      *
      * @return the number of paths examined and acted on.
      * @throws PathspecNotMatchedException when a pathspec selects no path at all.
@@ -447,25 +454,29 @@ class WorktreeUpdater(private val repository: Repository) {
         val compiled = normalized.map { Pathspec.compile(it) }
         val current = stageZero(currentIndex)
         val sourceItems = source?.let {
-            val items = TreeFlattener(objects).flatten(resolveTree(it))
-            WorktreePathValidator.validate(items.map { item -> item.pathBytes }, "checkout source")
-            items.associateBy { item -> item.path }
+            TreeFlattener(objects).flatten(resolveTree(it)).associateBy { item -> item.path }
         }
+        WorktreePathValidator.validate(
+            currentIndex.entries.map { it.pathBytes } +
+                sourceItems?.values?.map { it.pathBytes }.orEmpty(),
+            "path checkout"
+        )
 
-        val candidates = LinkedHashSet<String>()
-        candidates.addAll(current.keys)
-        sourceItems?.keys?.let { candidates.addAll(it) }
+        // When a source tree is given, only its paths are candidates. The index
+        // may contain staged additions and deletions that do not exist in the
+        // source; Git reports a pathspec mismatch for those instead of
+        // deleting them from the index and working tree.
+        val candidates: Collection<String> = if (sourceItems == null) {
+            current.keys
+        } else {
+            sourceItems.keys
+        }
         val selected = LinkedHashSet<String>()
         for (spec in compiled) {
             val matches = candidates.filter { spec.matches(it) }
             if (matches.isEmpty()) throw PathspecNotMatchedException(spec.pattern)
             selected.addAll(matches)
         }
-        WorktreePathValidator.validate(
-            selected.map { it.encodeToByteArray() } +
-                currentIndex.entries.filter { it.path in selected }.map { it.pathBytes },
-            "path checkout"
-        )
 
         val actions = LinkedHashMap<String, RestoreAction>()
         for (path in selected.sortedWith(PATH_COMPARATOR)) {
@@ -542,12 +553,16 @@ class WorktreeUpdater(private val repository: Repository) {
             }
         }
 
-        val newEntries = LinkedHashMap<String, DirCacheEntry>()
+        // Keep every untouched entry, including all conflict stages. Keying
+        // only by path would collapse stages 1/2/3 of an unselected file into
+        // a single entry. Selected paths are replaced by stage-0 entries (or
+        // removed entirely when they are deleted).
+        val newEntries = ArrayList<DirCacheEntry>(currentIndex.entries.size + replacement.size)
         for (entry in currentIndex.entries) {
-            if (entry.path !in plan.actions) newEntries[entry.path] = entry
+            if (entry.path !in plan.actions) newEntries.add(entry)
         }
-        for ((path, entry) in replacement) newEntries[path] = entry
-        return DirCache(newEntries.values.toList(), currentIndex.version, emptyList())
+        newEntries.addAll(replacement.values)
+        return DirCache(newEntries, currentIndex.version, emptyList())
     }
 
     private fun stageZero(index: DirCache): Map<String, DirCacheEntry> {
@@ -580,9 +595,15 @@ class WorktreeUpdater(private val repository: Repository) {
         return workingTree.contentEquals(entry)
     }
 
-    private fun baselineItems(current: Map<String, DirCacheEntry>): Map<String, SnapshotEntry> {
-        val head = repository.headCommitId()
-            ?: return current.mapValues { SnapshotEntry(it.value.mode, it.value.objectId) }
+    /**
+     * Returns the HEAD tree used as the checkout baseline.
+     *
+     * An unborn HEAD has no baseline. The index must not stand in for it: a
+     * staged addition that the target branch does not contain is local work and
+     * has to survive the checkout.
+     */
+    private fun baselineItems(): Map<String, SnapshotEntry> {
+        val head = repository.headCommitId() ?: return emptyMap()
         val raw = objects.readRaw(head)
         if (raw.type != ObjectType.COMMIT) {
             throw IllegalStateException(
@@ -591,7 +612,7 @@ class WorktreeUpdater(private val repository: Repository) {
         }
         val tree = Commit.parse(raw.data).tree
         return TreeFlattener(objects).flatten(tree).associate {
-            it.path to SnapshotEntry(it.mode, it.id)
+            it.path to SnapshotEntry(it.mode, it.id, it.pathBytes)
         }
     }
 
@@ -855,7 +876,11 @@ class WorktreeUpdater(private val repository: Repository) {
             left.mode == right.mode && left.id == right.id
         }
 
-    private data class SnapshotEntry(val mode: FileMode, val id: ObjectId)
+    private class SnapshotEntry(
+        val mode: FileMode,
+        val id: ObjectId,
+        val pathBytes: ByteArray
+    )
 
     private class PlannedWrite(val item: TreeItem, val data: ByteArray?)
 

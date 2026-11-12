@@ -407,14 +407,105 @@ class WorktreeUpdaterTest {
         fixture.workTree.write("extra.txt", "extra\n".encodeToByteArray())
         IndexOperations(fixture.repository).add(listOf("extra.txt"))
         assertNotNull(fixture.indexEntry("extra.txt"))
-        updater.restorePaths(listOf("extra.txt"), base)
-        assertFalse(fixture.exists("extra.txt"))
-        assertEquals(null, fixture.indexEntry("extra.txt"))
+        // The path is staged but absent from the source tree. Git rejects the
+        // pathspec rather than treating the index entry as a deletion.
+        val notInSource = assertFailsWith<PathspecNotMatchedException> {
+            updater.restorePaths(listOf("extra.txt"), base)
+        }
+        assertTrue(notInSource.message!!.contains("did not match"))
+        assertEquals("extra\n", fixture.read("extra.txt"))
+        assertNotNull(fixture.indexEntry("extra.txt"))
 
         val missing = assertFailsWith<PathspecNotMatchedException> {
             updater.restorePaths(listOf("does-not-exist"))
         }
         assertTrue(missing.message!!.contains("did not match"))
+    }
+
+    @Test
+    fun treePathCheckoutWithDotKeepsStagedPathsMissingFromTheSource() {
+        val fixture = WorktreeFixture()
+        val base = fixture.tree(
+            listOf(
+                TestFile.text("a.txt", "one\n"),
+                TestFile.text("dir/b.txt", "bee\n")
+            )
+        )
+        val baseCommit = fixture.commit(base, message = "base")
+        fixture.initialise(baseCommit, base)
+        fixture.workTree.write("staged-new.txt", "staged\n".encodeToByteArray())
+        IndexOperations(fixture.repository).add(listOf("staged-new.txt"))
+
+        val restored = WorktreeUpdater(fixture.repository)
+            .restorePaths(listOf("."), baseCommit)
+
+        assertEquals(2, restored)
+        assertEquals("staged\n", fixture.read("staged-new.txt"))
+        assertNotNull(fixture.indexEntry("staged-new.txt"))
+        assertEquals("one\n", fixture.read("a.txt"))
+    }
+
+    @Test
+    fun pathRestoreKeepsUnselectedConflictStagesAndReplacesSelectedOnes() {
+        val fixture = WorktreeFixture()
+        val base = fixture.tree(
+            listOf(
+                TestFile.text("a.txt", "one\n"),
+                TestFile.text("conflict.txt", "base\n")
+            )
+        )
+        val baseCommit = fixture.commit(base, message = "base")
+        fixture.initialise(baseCommit, base)
+        val stage1 = DirCacheEntry(
+            path = "conflict.txt",
+            objectId = fixture.objects.insert(ObjectType.BLOB, "base\n".encodeToByteArray()),
+            mode = FileMode.REGULAR_FILE,
+            stage = 1
+        )
+        val stage2 = DirCacheEntry(
+            path = "conflict.txt",
+            objectId = fixture.objects.insert(ObjectType.BLOB, "ours\n".encodeToByteArray()),
+            mode = FileMode.REGULAR_FILE,
+            stage = 2
+        )
+        val stage3 = DirCacheEntry(
+            path = "conflict.txt",
+            objectId = fixture.objects.insert(ObjectType.BLOB, "theirs\n".encodeToByteArray()),
+            mode = FileMode.REGULAR_FILE,
+            stage = 3
+        )
+        fixture.repository.indexFile.update {
+            DirCache(
+                it.entries.filter { entry -> entry.path != "conflict.txt" } +
+                    listOf(stage1, stage2, stage3)
+            )
+        }
+
+        // Restoring an unrelated path must not collapse the conflict stages.
+        WorktreeUpdater(fixture.repository).restorePaths(listOf("a.txt"), null)
+        val preserved = fixture.repository.indexFile.read().getEntries("conflict.txt")
+        assertEquals(listOf(1, 2, 3), preserved.map { it.stage })
+        assertEquals(
+            listOf(stage1.objectId, stage2.objectId, stage3.objectId),
+            preserved.map { it.objectId }
+        )
+
+        // Restoring the conflicted path itself replaces every stage with a
+        // single stage-0 entry, like `git checkout <tree> -- <path>`.
+        val resolved = fixture.tree(
+            listOf(
+                TestFile.text("a.txt", "one\n"),
+                TestFile.text("conflict.txt", "resolved\n")
+            )
+        )
+        WorktreeUpdater(fixture.repository).restorePaths(listOf("conflict.txt"), resolved)
+        val replaced = fixture.repository.indexFile.read().getEntries("conflict.txt")
+        assertEquals(listOf(0), replaced.map { it.stage })
+        assertEquals("resolved\n", fixture.read("conflict.txt"))
+        assertEquals(
+            fixture.objects.insert(ObjectType.BLOB, "resolved\n".encodeToByteArray()),
+            replaced.single().objectId
+        )
     }
 
     @Test

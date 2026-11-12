@@ -55,6 +55,9 @@ class DirCacheFile(
         try {
             if (bytes == null) {
                 if (gitDir.isFile(path)) gitDir.delete(path)
+                // No index is published, but this call still owns index.lock;
+                // leaving it behind would block every later index update.
+                if (gitDir.exists(lockPath)) gitDir.delete(lockPath)
             } else {
                 gitDir.write(lockPath, bytes)
                 gitDir.move(lockPath, path)

@@ -98,6 +98,45 @@ class JvmRepositoryTest {
     }
 
     @Test
+    fun discoverRejectsABrokenGitFileInsteadOfUsingTheParentRepository() {
+        withTempDirectory { root ->
+            val workTree = root.resolve("project")
+            JvmRepository.init(workTree)
+            val nested = workTree.resolve("sub")
+            Files.createDirectories(nested)
+            val gitFile = nested.resolve(".git")
+            Files.writeString(gitFile, "gitdir: ${root.resolve("missing.git")}\n")
+
+            val failure = assertFailsWith<RepositoryNotFoundException> {
+                JvmRepository.discover(nested)
+            }
+
+            assertEquals(
+                "not a git repository: $gitFile does not point to a valid repository " +
+                    "(gitdir: ${root.resolve("missing.git")})",
+                failure.message
+            )
+        }
+    }
+
+    @Test
+    fun discoverIgnoresANonRepositoryGitDirectoryAndFindsTheParent() {
+        withTempDirectory { root ->
+            val workTree = root.resolve("project")
+            JvmRepository.init(workTree)
+            val nested = workTree.resolve("sub")
+            Files.createDirectories(nested.resolve(".git"))
+
+            val discovered = JvmRepository.discover(nested)
+
+            assertEquals(
+                workTree.resolve(".git").toAbsolutePath().normalize(),
+                (discovered.gitDir as NioFileStore).root
+            )
+        }
+    }
+
+    @Test
     fun discoverThrowsAtFilesystemRootWhenNoRepositoryExists() {
         withTempDirectory { root ->
             val empty = root.resolve("empty/sub")

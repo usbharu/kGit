@@ -107,6 +107,23 @@ class DirCacheFileTest {
     }
 
     @Test
+    fun restoringAMissingIndexRemovesItAndReleasesTheLock() {
+        val store = MemoryFileStore()
+        store.write("index", DirCache(listOf(entry("one"))).encode())
+        val file = DirCacheFile(store)
+
+        file.restoreRaw(null)
+
+        assertFalse(store.exists("index"))
+        assertFalse(store.exists("index.lock"))
+
+        // The next writer must be able to acquire the lock normally.
+        file.update { DirCache(listOf(entry("two"))) }
+        assertEquals(listOf("two"), file.read().entries.map { it.path })
+        assertFalse(store.exists("index.lock"))
+    }
+
+    @Test
     fun encodingFailuresAlsoRemoveTheLock() {
         val store = MemoryFileStore()
         val file = DirCacheFile(store)

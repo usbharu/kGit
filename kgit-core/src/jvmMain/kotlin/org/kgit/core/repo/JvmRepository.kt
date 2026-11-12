@@ -116,7 +116,15 @@ object JvmRepository {
                 if (isGitDir(dotGit)) return openWithGitDir(dotGit, directory, limits)
             } else if (Files.isRegularFile(dotGit)) {
                 val gitDir = readGitDirFile(directory)
-                if (isGitDir(gitDir)) return openWithGitDir(gitDir, directory, limits)
+                if (!isGitDir(gitDir)) {
+                    // A .git file is an explicit pointer to the Git directory.
+                    // A broken pointer is an error, not permission to keep
+                    // searching and operate on some parent repository.
+                    throw RepositoryNotFoundException(
+                        "$dotGit does not point to a valid repository (gitdir: $gitDir)"
+                    )
+                }
+                return openWithGitDir(gitDir, directory, limits)
             }
 
             if (Files.isDirectory(directory) && isGitDir(directory)) {
@@ -168,16 +176,16 @@ object JvmRepository {
         val text = try {
             Files.readString(dotGit, StandardCharsets.UTF_8)
         } catch (exception: IOException) {
-            throw RepositoryNotFoundException(workTree.toString())
+            throw RepositoryNotFoundException("$dotGit: unable to read gitfile")
         }
         val line = text.lineSequence().firstOrNull()?.trim()
-            ?: throw RepositoryNotFoundException(workTree.toString())
+            ?: throw RepositoryNotFoundException("$dotGit is empty")
         if (!line.startsWith("gitdir:")) {
-            throw RepositoryNotFoundException("$workTree/.git does not contain a gitdir line")
+            throw RepositoryNotFoundException("$dotGit does not contain a gitdir line")
         }
         val value = line.substring("gitdir:".length).trim()
         if (value.isEmpty()) {
-            throw RepositoryNotFoundException("$workTree/.git has an empty gitdir value")
+            throw RepositoryNotFoundException("$dotGit has an empty gitdir value")
         }
         val referenced = Path.of(value)
         val resolved = if (referenced.isAbsolute) {
