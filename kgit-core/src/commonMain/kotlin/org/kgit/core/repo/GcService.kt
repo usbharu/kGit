@@ -50,6 +50,11 @@ class GcPruneNotSupportedException(message: String) : IllegalArgumentException(m
  * deleted, and unreachable loose objects are never deleted. The index and
  * working tree are not touched.
  *
+ * Alternate object directories are read for reachability, and objects that only
+ * exist there are copied into the new primary pack. Alternate directories are
+ * never written to or pruned, so a gc run cannot damage a shared source
+ * repository.
+ *
  * `--prune=now` is rejected before any repository mutation. Safe concurrent
  * pruning would require a lock honored by every ref writer during the
  * reachability walk and deletion; kGit does not provide that guarantee.
@@ -74,6 +79,13 @@ class GcService(private val repository: Repository) {
         }
 
         val warnings = ArrayList<String>()
+        if (repository.alternateObjectDirectories.isNotEmpty()) {
+            warnings.add(
+                "alternate object directories are read-only: kGit reads them but never " +
+                    "deletes or rewrites their objects; reachable objects are packed into " +
+                    "this repository"
+            )
+        }
         val before = ObjectStorageScan.scan(
             repository.gitDir,
             repository.limits.maxIndexSizeBytes

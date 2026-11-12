@@ -38,7 +38,16 @@ class NioFileStore(val root: Path) : RootedFileStore {
     private val absoluteRoot: Path = root.toAbsolutePath().normalize()
     private val realRoot: Path
 
-    override val rootPath: String get() = root.toString()
+    override val rootPath: String get() = absoluteRoot.toString()
+
+    override fun openFileStore(path: String): FileStore? = try {
+        // toRealPath resolves symbolic links and `..` in filesystem order, which
+        // is required for alternate paths such as `/a/link/../objects`.
+        val candidate = Path.of(path).toRealPath()
+        if (Files.isDirectory(candidate)) NioFileStore(candidate) else null
+    } catch (_: Exception) {
+        null
+    }
 
     init {
         if (!Files.exists(absoluteRoot)) {

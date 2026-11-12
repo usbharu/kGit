@@ -100,6 +100,13 @@ class CountObjectsTest {
         repository.objectDatabase.insert(ObjectType.BLOB, payload)
         PackBuilder().apply { addBase(ObjectType.BLOB, payload) }.build().writeTo(store, "custom")
         store.write("objects/pack/multi-pack-index", ByteArray(4))
+        val multiPackHash = "0123456789abcdef0123456789abcdef01234567"
+        for (extension in listOf("bitmap", "rev", "mtimes")) {
+            store.write(
+                "objects/pack/multi-pack-index-$multiPackHash.$extension",
+                ByteArray(4)
+            )
+        }
 
         val stats = CountObjects(repository).count()
         assertEquals(1, stats.packs)

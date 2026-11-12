@@ -4,6 +4,7 @@ import org.kgit.core.ObjectId
 import org.kgit.core.ObjectType
 import org.kgit.core.fs.FileStore
 import org.kgit.core.fs.RootedFileStore
+import org.kgit.core.repo.Repository
 import org.kgit.core.repo.RepositoryLimits
 
 /**
@@ -63,6 +64,9 @@ class VerifyPackService(
         maxDeltaDepth = limits.maxDeltaDepth,
         maxCumulativeDeltaBytes = limits.maxCumulativeDeltaBytes
     )
+
+    /** Creates a verifier for [repository]'s Git directory and configured limits. */
+    constructor(repository: Repository) : this(repository.gitDir, repository.limits)
 
     /**
      * Reads and verifies [indexPath].
@@ -154,6 +158,13 @@ class VerifyPackService(
             limits: RepositoryLimits
         ): VerifyPackResult =
             VerifyPackService(store, limits).verify(indexPath)
+
+        /** Convenience form that verifies a pack with [repository]'s limits. */
+        fun verify(
+            repository: Repository,
+            indexPath: String
+        ): VerifyPackResult =
+            VerifyPackService(repository).verify(indexPath)
 
         /**
          * Renders a [VerifyPackResult] in Git-like form.

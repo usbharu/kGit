@@ -136,8 +136,11 @@ internal object ObjectStorageScan {
 
     private fun isMultiPackIndexFile(name: String): Boolean {
         if (name == "multi-pack-index") return true
-        if (!name.startsWith("multi-pack-index-") || !name.endsWith(".bitmap")) return false
-        val hash = name.removePrefix("multi-pack-index-").removeSuffix(".bitmap")
+        if (!name.startsWith("multi-pack-index-")) return false
+        val rest = name.removePrefix("multi-pack-index-")
+        val extension = rest.substringAfterLast('.', "")
+        if (extension !in MULTI_PACK_INDEX_EXTENSIONS) return false
+        val hash = rest.substringBeforeLast('.')
         return hash.length == ObjectId.HEX_CHARS && hash.all { it in HEX }
     }
 
@@ -161,5 +164,10 @@ internal object ObjectStorageScan {
 
     private val PACK_EXTENSIONS = setOf(
         "pack", "idx", "rev", "bitmap", "keep", "mtimes", "promisor"
+    )
+
+    /** Auxiliary multi-pack-index files; none of them is a pack. */
+    private val MULTI_PACK_INDEX_EXTENSIONS = setOf(
+        "bitmap", "rev", "mtimes", "midx"
     )
 }

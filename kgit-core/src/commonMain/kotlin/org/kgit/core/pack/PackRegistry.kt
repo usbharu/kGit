@@ -7,6 +7,7 @@ import org.kgit.core.errors.NoSuchObjectException
 import org.kgit.core.errors.UnsupportedPackException
 import org.kgit.core.fs.FileStore
 import org.kgit.core.fs.withFileStoreLock
+import org.kgit.core.storage.ObjectDirectory
 import org.kgit.core.storage.RawObject
 
 /**
@@ -23,7 +24,8 @@ data class PackDiagnostic(
 )
 
 /**
- * Lazy access to every pack file under `<gitDir>/objects/pack`.
+ * Lazy access to every pack file under `<gitDir>/objects/pack` and the `pack`
+ * directories of any alternate object directories supplied by the caller.
  *
  * Any `<basename>.idx` paired with `<basename>.pack` is treated as a pack, so
  * packs copied under non-standard names are readable just as Git reads them.
@@ -52,14 +54,30 @@ data class PackDiagnostic(
  */
 class PackRegistry(
     private val gitDir: FileStore,
+    /** Additional object directories whose `pack` subdirectories are readable. */
+    private val alternateObjectDirectories: List<ObjectDirectory> = emptyList(),
     private val maxObjectSizeBytes: Int = DEFAULT_MAX_OBJECT_SIZE_BYTES,
     private val maxIndexSizeBytes: Long = PackFile.DEFAULT_MAX_INDEX_SIZE_BYTES,
     private val maxDeltaDepth: Int = PackFile.DEFAULT_MAX_DELTA_DEPTH,
     private val maxCumulativeDeltaBytes: Long = PackFile.DEFAULT_MAX_CUMULATIVE_DELTA_BYTES
 ) {
+    private val sources: List<PackSource> = buildList {
+        add(PackSource(gitDir, PACK_DIRECTORY, null))
+        for (directory in alternateObjectDirectories) {
+            add(
+                PackSource(
+                    store = directory.store,
+                    directory = directory.resolve(PACK_NAME),
+                    displayRoot = directory.hostPath
+                )
+            )
+        }
+    }
+
     private val stateLock = Any()
     private var snapshot: List<PackStamp> = emptyList()
     private var packs: List<PackFile> = emptyList()
+    private var packDisplayPaths: List<String> = emptyList()
     private var brokenPacks: List<BrokenPack> = emptyList()
 
     init {
@@ -160,7 +178,7 @@ class PackRegistry(
     /** Returns the readable pack file paths currently discovered, sorted by name. */
     fun packPaths(): List<String> {
         refreshIfNeeded()
-        return currentState().packs.map { it.packPath }
+        return currentState().packPaths
     }
 
     /** Returns diagnostics for every pack that failed to open during the last refresh. */
@@ -241,20 +259,22 @@ class PackRegistry(
                 val stamps = readStamps()
                 if (stamps == snapshot) return@withFileStoreLock
                 val loaded = ArrayList<PackFile>(stamps.size)
+                val loadedPaths = ArrayList<String>(stamps.size)
                 val failed = ArrayList<BrokenPack>()
                 var complete = true
                 for (stamp in stamps) {
                     try {
                         loaded.add(
                             PackFile.open(
-                                store = gitDir,
-                                indexPath = stamp.indexPath,
+                                store = stamp.source.store,
+                                indexPath = stamp.relativeIndexPath,
                                 maxObjectSizeBytes = maxObjectSizeBytes,
                                 maxIndexSizeBytes = maxIndexSizeBytes,
                                 maxDeltaDepth = maxDeltaDepth,
                                 maxCumulativeDeltaBytes = maxCumulativeDeltaBytes
                             )
                         )
+                        loadedPaths.add(stamp.packPath)
                     } catch (exception: NoSuchFileException) {
                         // A concurrent repack removed the pair between listing
                         // and opening. Retry the listing instead of publishing a
@@ -268,8 +288,11 @@ class PackRegistry(
                         failed.add(
                             BrokenPack(
                                 indexPath = stamp.indexPath,
-                                packPath = stamp.packName,
-                                index = parseIndexForDiagnostics(stamp.indexPath),
+                                packPath = stamp.packPath,
+                                index = parseIndexForDiagnostics(
+                                    stamp.source.store,
+                                    stamp.relativeIndexPath
+                                ),
                                 message = exception.message
                                     ?: "pack verification failed: $exception",
                                 cause = exception
@@ -280,6 +303,7 @@ class PackRegistry(
                 if (complete) {
                     snapshot = stamps
                     packs = loaded
+                    packDisplayPaths = loadedPaths
                     brokenPacks = failed
                     return@withFileStoreLock
                 }
@@ -289,6 +313,7 @@ class PackRegistry(
             // operation rescans instead of using an unverifiable one.
             snapshot = emptyList()
             packs = emptyList()
+            packDisplayPaths = emptyList()
             brokenPacks = emptyList()
         }
     }
@@ -298,59 +323,83 @@ class PackRegistry(
      * tell "not in this pack" from "this pack owns the object but cannot serve
      * it". Index parsing failures leave the table unavailable.
      */
-    private fun parseIndexForDiagnostics(indexPath: String): PackIndex? = try {
-        PackIndex.parse(gitDir.readLimited(indexPath, maxIndexSizeBytes))
+    private fun parseIndexForDiagnostics(store: FileStore, indexPath: String): PackIndex? = try {
+        PackIndex.parse(store.readLimited(indexPath, maxIndexSizeBytes))
     } catch (_: Exception) {
         null
     }
 
     private fun readStamps(): List<PackStamp> {
-        val directory = PACK_DIRECTORY
-        if (!gitDir.isDirectory(directory)) return emptyList()
-        val entries = try {
-            gitDir.list(directory)
-        } catch (_: NoSuchFileException) {
-            return emptyList()
-        }
-        val byName = entries.associateBy { it.name }
         val stamps = ArrayList<PackStamp>()
-        for (entry in entries) {
-            if (entry.isDirectory) continue
-            val name = entry.name
-            if (!name.endsWith(".idx")) continue
-            val base = name.removeSuffix(".idx")
-            if (base.isEmpty()) continue
-            val packName = "$base.pack"
-            val pack = byName[packName] ?: continue
-            if (pack.isDirectory) continue
-            stamps.add(
-                PackStamp(
-                    indexPath = "$directory/$name",
-                    indexSize = entry.size,
-                    indexModified = entry.lastModified,
-                    packName = "$directory/$packName",
-                    packSize = pack.size,
-                    packModified = pack.lastModified
+        for (source in sources) {
+            val directory = source.directory
+            if (!source.store.isDirectory(directory)) continue
+            val entries = try {
+                source.store.list(directory)
+            } catch (_: NoSuchFileException) {
+                continue
+            }
+            val byName = entries.associateBy { it.name }
+            for (entry in entries) {
+                if (entry.isDirectory) continue
+                val name = entry.name
+                if (!name.endsWith(".idx")) continue
+                val base = name.removeSuffix(".idx")
+                if (base.isEmpty()) continue
+                val packName = "$base.pack"
+                val pack = byName[packName] ?: continue
+                if (pack.isDirectory) continue
+                val relativeIndex = "$directory/$name"
+                val relativePack = "$directory/$packName"
+                stamps.add(
+                    PackStamp(
+                        source = source,
+                        relativeIndexPath = relativeIndex,
+                        indexPath = source.display(relativeIndex),
+                        indexSize = entry.size,
+                        indexModified = entry.lastModified,
+                        packPath = source.display(relativePack),
+                        packSize = pack.size,
+                        packModified = pack.lastModified
+                    )
                 )
-            )
+            }
         }
         stamps.sortBy { it.indexPath }
         return stamps
     }
 
     private fun currentState(): RegistryState =
-        withFileStoreLock(stateLock) { RegistryState(packs, brokenPacks) }
+        withFileStoreLock(stateLock) {
+            RegistryState(packs, packDisplayPaths, brokenPacks)
+        }
 
     private class RegistryState(
         val packs: List<PackFile>,
+        val packPaths: List<String>,
         val broken: List<BrokenPack>
     )
 
+    private class PackSource(
+        val store: FileStore,
+        val directory: String,
+        val displayRoot: String?
+    ) {
+        fun display(relative: String): String {
+            val root = displayRoot ?: return relative
+            if (relative.isEmpty()) return root
+            val separator = if (root.endsWith('/') || root.endsWith('\\')) "" else "/"
+            return root + separator + relative
+        }
+    }
+
     private data class PackStamp(
+        val source: PackSource,
+        val relativeIndexPath: String,
         val indexPath: String,
         val indexSize: Long,
         val indexModified: Long,
-        val packName: String,
+        val packPath: String,
         val packSize: Long,
         val packModified: Long
     )
@@ -383,6 +432,7 @@ class PackRegistry(
 
     companion object {
         private const val PACK_DIRECTORY = "objects/pack"
+        private const val PACK_NAME = "pack"
         private const val REFRESH_ATTEMPTS = 3
         private const val DEFAULT_MAX_OBJECT_SIZE_BYTES = 256 * 1024 * 1024
     }

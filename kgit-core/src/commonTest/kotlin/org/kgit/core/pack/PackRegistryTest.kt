@@ -239,6 +239,10 @@ class PackRegistryTest {
         packWithBlob(payload).writeTo(store, "custom")
         store.write("objects/pack/multi-pack-index", ByteArray(4))
         store.write("objects/pack/orphan.idx", ByteArray(4))
+        store.write("objects/pack/custom.keep", ByteArray(0))
+        store.write("objects/pack/custom.rev", ByteArray(4))
+        store.write("objects/pack/custom.bitmap", ByteArray(4))
+        store.write("objects/pack/custom.mtimes", ByteArray(4))
 
         val registry = PackRegistry(store)
         assertTrue(registry.has(id))
