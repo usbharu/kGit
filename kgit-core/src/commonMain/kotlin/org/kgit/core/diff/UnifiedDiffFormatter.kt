@@ -150,6 +150,10 @@ class UnifiedDiffFormatter(
                 continue
             }
             if (entry.status == DiffStatus.TYPE_CHANGED) {
+                // A type change is two independent half-diffs. Whether one
+                // side is binary says nothing about the other, so each side
+                // decides from its own data (binary file -> symlink keeps the
+                // symlink target hunk).
                 emitSingle(
                     builder,
                     entry.pathBytes,
@@ -158,8 +162,7 @@ class UnifiedDiffFormatter(
                     oldId = entry.oldId,
                     newId = null,
                     oldData = entry.oldData,
-                    newData = null,
-                    declaredBinary = entry.binary
+                    newData = null
                 )
                 emitSingle(
                     builder,
@@ -169,8 +172,7 @@ class UnifiedDiffFormatter(
                     oldId = null,
                     newId = entry.newId,
                     oldData = null,
-                    newData = entry.newData,
-                    declaredBinary = entry.binary
+                    newData = entry.newData
                 )
             } else {
                 emitSingle(

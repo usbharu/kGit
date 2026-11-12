@@ -102,15 +102,15 @@ class IndexOperations(private val repository: Repository) {
                 if (!covered(path, compiledSpecs)) continue
                 processed.add(path)
                 val oldEntries = index.getEntries(path)
+                // Git trusts the index for skip-worktree and assume-unchanged
+                // paths. Updating them (or turning a missing one into a
+                // deletion) would discard the reason the flag was set.
+                if (oldEntries.any { it.assumeValid || it.skipWorktree }) {
+                    for (entry in oldEntries) builder.add(entry)
+                    continue
+                }
                 val file = trackedWorkTreeFile(path)
                 if (file == null) {
-                    // Sparse-checkout entries are intentionally absent from the
-                    // working tree. `add -A`/`commit -a` must not turn that into
-                    // a staged deletion.
-                    if (oldEntries.any { it.skipWorktree }) {
-                        for (entry in oldEntries) builder.add(entry)
-                        continue
-                    }
                     if (oldEntries.isNotEmpty()) {
                         builder.remove(path)
                         affected++
@@ -192,6 +192,13 @@ class IndexOperations(private val repository: Repository) {
             // Report and remove in index order regardless of the order the
             // pathspecs were supplied, matching git's `rm 'path'` output.
             val ordered = toRemove.sortedWith(PATH_ORDER)
+            // Git refuses to remove skip-worktree entries even with -f: they
+            // are outside the sparse checkout and the user did not mean to
+            // touch them.
+            val sparse = ordered.filter { path ->
+                index.getEntries(path).any { it.skipWorktree }
+            }
+            if (sparse.isNotEmpty()) throw RemoveRefusedException(sparseReport(sparse))
             if (!force) {
                 checkRemovalSafety(index, ordered, cached)
             }
@@ -230,7 +237,9 @@ class IndexOperations(private val repository: Repository) {
             val indexDiffersFromHead = head == null ||
                 head.mode != entry.mode || head.id != entry.objectId
             val worktreeExists = workTree.exists(path)
-            val worktreeDiffersFromIndex = worktreeExists && !workingTree.isUpToDate(entry)
+            // assume-unchanged explicitly says local edits should be ignored.
+            val worktreeDiffersFromIndex = worktreeExists && !entry.assumeValid &&
+                !workingTree.isUpToDate(entry)
 
             when {
                 indexDiffersFromHead && worktreeDiffersFromIndex -> divergent.add(path)
@@ -270,6 +279,17 @@ class IndexOperations(private val repository: Repository) {
             hint = "(use --cached to keep the file, or -f to force removal)"
         )
         throw RemoveRefusedException(report.toString().trimEnd('\n'))
+    }
+
+    private fun sparseReport(paths: List<String>): String = buildString {
+        append("The following paths and/or pathspecs matched paths that exist\n")
+        append("outside of your sparse-checkout definition, so will not be\n")
+        append("updated in the index:\n")
+        for (path in paths) append(path).append('\n')
+        append("hint: If you intend to update such entries, try one of the following:\n")
+        append("hint: * Use the --sparse option.\n")
+        append("hint: * Disable or modify the sparsity rules.\n")
+        append("hint: Disable this message with \"git config set advice.updateSparsePath false\"")
     }
 
     private fun appendRemovalGroup(
@@ -363,7 +383,11 @@ class IndexOperations(private val repository: Repository) {
         return DirCacheEntry(
             path = file.path,
             objectId = objectId,
-            mode = indexMode(file.mode, old)
+            mode = indexMode(file.mode, old),
+            // Re-staging content normally clears intent-to-add, but the
+            // index-only flags are state the user set and must survive.
+            assumeValid = old?.assumeValid ?: false,
+            skipWorktree = old?.skipWorktree ?: false
         ).withStat(file.lastModifiedMillis, file.size)
     }
 

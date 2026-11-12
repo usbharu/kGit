@@ -90,8 +90,8 @@ class DiffService(private val repository: Repository) {
             val path = old?.path ?: new!!.path
             if (!matches(path, pathspecs)) continue
             val pathBytes = old?.pathBytes ?: new!!.pathBytes
-            val oldData = old?.let { blobData(it) }
-            val newData = new?.let { blobData(it) }
+            val oldData = old?.let { entryData(it) }
+            val newData = new?.let { entryData(it) }
             addEntry(
                 result,
                 pathBytes,
@@ -143,10 +143,8 @@ class DiffService(private val repository: Repository) {
             val path = old?.path ?: new!!.path
             if (!matches(path, pathspecs)) continue
             val pathBytes = old?.pathBytes ?: new!!.pathBytes
-            val oldData = old?.let { blobData(it) }
-            val newData = new?.let {
-                if (it.mode.isGitlink) null else readBlob(it.objectId)
-            }
+            val oldData = old?.let { entryData(it) }
+            val newData = new?.let { entryData(it.mode, it.objectId) }
             addEntry(
                 result,
                 pathBytes,
@@ -179,7 +177,9 @@ class DiffService(private val repository: Repository) {
                 conflictStages.getOrPut(PathKey(entry.pathBytes)) { ArrayList() }.add(entry)
                 continue
             }
-            if (entry.skipWorktree) continue
+            // Both flags tell Git to trust the index instead of the working
+            // tree, so an unstaged edit on such a path is not a diff.
+            if (entry.skipWorktree || entry.assumeValid) continue
             if (!matches(entry.path, pathspecs)) continue
 
             val intentItem = if (entry.intentToAdd) {
@@ -198,18 +198,16 @@ class DiffService(private val repository: Repository) {
             val current = readWorktree(
                 entry.path,
                 oldMode ?: entry.mode,
-                fileModeTrusted
+                fileModeTrusted,
+                oldId
             )
-            val currentId = current?.let {
-                GitObjectCodec.hashObject(ObjectType.BLOB, it.data)
-            }
-            if (current != null && current.mode == oldMode && currentId == oldId) {
+            if (current != null && current.mode == oldMode && current.id == oldId) {
                 continue
             }
             val oldData = if (entry.intentToAdd) {
-                intentItem?.let { blobData(it) }
+                intentItem?.let { entryData(it) }
             } else {
-                if (entry.mode.isGitlink) null else readBlob(entry.objectId)
+                entryData(entry.mode, entry.objectId)
             }
             if (current == null) {
                 if (oldMode != null) {
@@ -233,7 +231,7 @@ class DiffService(private val repository: Repository) {
                 oldId,
                 oldData,
                 current.mode,
-                currentId,
+                current.id,
                 current.data
             )
         }
@@ -260,43 +258,84 @@ class DiffService(private val repository: Repository) {
         commit: ObjectId,
         pathspecs: List<Pathspec> = emptyList()
     ): List<DiffEntry> {
-        val tree = commitTree(commit)
-        val oldItems = flatten(tree)
+        val oldItems = flatten(commitTree(commit))
         val index = repository.indexFile.read()
         val indexItems = LinkedHashMap<PathKey, org.kgit.core.index.DirCacheEntry>()
+        val conflictStages =
+            LinkedHashMap<PathKey, MutableList<org.kgit.core.index.DirCacheEntry>>()
         for (entry in index.entries) {
-            if (entry.stage != 0) continue
-            indexItems[PathKey(entry.pathBytes)] = entry
+            if (entry.stage == 0) {
+                indexItems[PathKey(entry.pathBytes)] = entry
+            } else {
+                conflictStages.getOrPut(PathKey(entry.pathBytes)) { ArrayList() }.add(entry)
+            }
         }
         val fileModeTrusted = repository.config.getBoolean("core", null, "filemode") ?: true
 
         val result = ArrayList<DiffEntry>()
-        for (key in unionKeys(oldItems, indexItems)) {
+        val keys = LinkedHashSet<PathKey>()
+        keys.addAll(oldItems.keys)
+        keys.addAll(indexItems.keys)
+        keys.addAll(conflictStages.keys)
+        for (key in keys) {
             val old = oldItems[key]
             val indexEntry = indexItems[key]
-            val path = old?.path ?: indexEntry!!.path
+            val stages = conflictStages[key]
+            val path = old?.path ?: indexEntry?.path ?: stages!!.first().path
             if (!matches(path, pathspecs)) continue
-            val pathBytes = old?.pathBytes ?: indexEntry!!.pathBytes
-            val current = indexEntry?.let {
-                readWorktree(it.path, old?.mode ?: it.mode, fileModeTrusted)
+            val pathBytes = old?.pathBytes
+                ?: indexEntry?.pathBytes
+                ?: stages!!.first().pathBytes
+
+            // A skip-worktree or assume-unchanged entry hides working-tree
+            // edits, but a staged change is still a difference from HEAD.
+            if (indexEntry != null && (indexEntry.skipWorktree || indexEntry.assumeValid)) {
+                if (old == null || old.mode != indexEntry.mode ||
+                    old.id != indexEntry.objectId
+                ) {
+                    addEntry(
+                        result,
+                        pathBytes,
+                        old?.mode,
+                        old?.id,
+                        old?.let { entryData(it) },
+                        indexEntry.mode,
+                        indexEntry.objectId,
+                        entryData(indexEntry.mode, indexEntry.objectId)
+                    )
+                }
+                continue
             }
-            val currentId = current?.let {
-                GitObjectCodec.hashObject(ObjectType.BLOB, it.data)
+
+            val worktreeMode = old?.mode
+                ?: indexEntry?.mode
+                ?: stages!!.first().mode
+            val fallbackId = old?.id
+                ?: indexEntry?.objectId
+                ?: stages!!.first().objectId
+            // An unmerged path has no stage 0; the worktree still holds the
+            // (possibly marker-filled) result and must be compared with HEAD.
+            // A path removed from the index without a conflict is a deletion
+            // even when an untracked file with the same name remains.
+            val current = if (indexEntry != null || stages != null) {
+                readWorktree(path, worktreeMode, fileModeTrusted, fallbackId)
+            } else {
+                null
             }
             if (old != null && current != null &&
-                old.mode == current.mode && old.id == currentId
+                old.mode == current.mode && old.id == current.id
             ) {
                 continue
             }
-            val oldData = old?.let { blobData(it) }
+            if (old == null && current == null) continue
             addEntry(
                 result,
                 pathBytes,
                 old?.mode,
                 old?.id,
-                oldData,
+                old?.let { entryData(it) },
                 current?.mode,
-                currentId,
+                current?.id,
                 current?.data
             )
         }
@@ -357,7 +396,12 @@ class DiffService(private val repository: Repository) {
         val stage2 = entries.firstOrNull { it.stage == 2 } ?: return fallback
         val stage3 = entries.firstOrNull { it.stage == 3 } ?: return fallback
         if (stage2.mode.isGitlink || stage3.mode.isGitlink) return fallback
-        val worktree = readWorktree(path, stage2.mode, fileModeTrusted) ?: return fallback
+        val worktree = readWorktree(
+            path,
+            stage2.mode,
+            fileModeTrusted,
+            stage2.objectId
+        ) ?: return fallback
         if (containsNul(worktree.data) || !hasConflictMarker(worktree.data)) return fallback
         val stage2Data = readBlob(stage2.objectId)
         val stage3Data = readBlob(stage3.objectId)
@@ -447,17 +491,18 @@ class DiffService(private val repository: Repository) {
         return result
     }
 
-    private fun blobData(item: TreeItem): ByteArray? {
-        if (item.mode.isGitlink) return null
-        val raw = objects.readRaw(item.id)
-        if (raw.type != ObjectType.BLOB) {
-            throw IllegalStateException(
-                "tree entry ${item.path} points at ${item.id.name()}, " +
-                    "which is a ${raw.type.label}, not a blob"
-            )
-        }
-        return raw.data
-    }
+    private fun entryData(item: TreeItem): ByteArray = entryData(item.mode, item.id)
+
+    private fun entryData(mode: FileMode, id: ObjectId): ByteArray =
+        if (mode.isGitlink) gitlinkText(id) else readBlob(id)
+
+    /**
+     * Git renders a gitlink as a one-line pseudo-blob, not as an object read
+     * from this repository. That keeps `--stat` textual and matches Git's
+     * `Subproject commit ...` output.
+     */
+    private fun gitlinkText(id: ObjectId): ByteArray =
+        "Subproject commit ${id.name()}\n".encodeToByteArray()
 
     private fun readBlob(id: ObjectId): ByteArray {
         val raw = objects.readRaw(id)
@@ -472,11 +517,20 @@ class DiffService(private val repository: Repository) {
     private fun readWorktree(
         path: String,
         oldMode: FileMode,
-        fileModeTrusted: Boolean
+        fileModeTrusted: Boolean,
+        fallbackGitlinkId: ObjectId? = null
     ): WorkTreeContent? {
         val store = workTree
             ?: throw IllegalStateException("this operation must be run in a work tree")
-        if (!store.exists(path) || store.isDirectory(path)) return null
+        if (!store.exists(path)) return null
+        if (oldMode.isGitlink && store.isDirectory(path)) {
+            // A submodule's content is its checked-out HEAD, not a blob in
+            // this repository's object database. An unreadable HEAD is left
+            // as the index id rather than reported as a deletion.
+            val head = submoduleHead(path) ?: fallbackGitlinkId ?: return null
+            return WorkTreeContent(FileMode.GITLINK, gitlinkText(head), head)
+        }
+        if (store.isDirectory(path)) return null
         val symbolicLink = store.isSymbolicLink(path)
         val data = try {
             if (symbolicLink) {
@@ -499,7 +553,88 @@ class DiffService(private val repository: Repository) {
         ) {
             mode = oldMode
         }
-        return WorkTreeContent(mode, data)
+        val id = GitObjectCodec.hashObject(ObjectType.BLOB, data)
+        return WorkTreeContent(mode, data, id)
+    }
+
+    /** Resolves the commit checked out in the submodule at [path], if any. */
+    private fun submoduleHead(path: String): ObjectId? {
+        val store = workTree ?: return null
+        val dotGit = "$path/.git"
+        val gitDir = when {
+            store.isDirectory(dotGit) -> dotGit
+            store.isFile(dotGit) -> {
+                val headText = readTextOrNull(dotGit) ?: return null
+                val line = headText.lineSequence().firstOrNull { it.isNotBlank() }?.trim()
+                    ?: return null
+                if (!line.startsWith("gitdir:")) return null
+                val value = line.substringAfter("gitdir:").trim()
+                if (value.isEmpty()) return null
+                resolveRelativePath(path, value) ?: return null
+            }
+            else -> return null
+        }
+        return readGitDirHead(gitDir)
+    }
+
+    private fun readGitDirHead(gitDir: String): ObjectId? {
+        val headText = readTextOrNull(joinPath(gitDir, "HEAD")) ?: return null
+        val line = headText.lineSequence().firstOrNull()?.trim().orEmpty()
+        if (line.isEmpty()) return null
+        if (!line.startsWith("ref:")) return ObjectId.fromHexOrNull(line)
+        val ref = line.substringAfter("ref:").trim()
+        if (ref.isEmpty()) return null
+        readTextOrNull(joinPath(gitDir, ref))?.let { refText ->
+            refText.lineSequence().firstOrNull()?.trim()?.let { value ->
+                ObjectId.fromHexOrNull(value)?.let { return it }
+            }
+        }
+        val packed = readTextOrNull(joinPath(gitDir, "packed-refs")) ?: return null
+        for (packedLine in packed.lineSequence()) {
+            val trimmed = packedLine.trim()
+            if (trimmed.isEmpty() || trimmed.startsWith("#") || trimmed.startsWith("^")) {
+                continue
+            }
+            val space = trimmed.indexOf(' ')
+            if (space <= 0) continue
+            if (trimmed.substring(space + 1).trim() == ref) {
+                ObjectId.fromHexOrNull(trimmed.substring(0, space))?.let { return it }
+            }
+        }
+        return null
+    }
+
+    private fun readTextOrNull(path: String): String? =
+        try {
+            workTree?.read(path)?.decodeToString()
+        } catch (_: NoSuchFileException) {
+            null
+        } catch (_: IllegalArgumentException) {
+            null
+        }
+
+    private fun joinPath(parent: String, child: String): String =
+        if (parent.isEmpty()) child else "$parent/$child"
+
+    /** Resolves a gitdir file's relative target inside the worktree store. */
+    private fun resolveRelativePath(base: String, target: String): String? {
+        val unified = target.replace('\\', '/')
+        if (unified.startsWith("/")) return null
+        val parts = ArrayList<String>()
+        for (component in base.replace('\\', '/').split('/')) {
+            if (component.isNotEmpty()) parts.add(component)
+        }
+        for (component in unified.split('/')) {
+            when (component) {
+                "", "." -> Unit
+                ".." -> {
+                    if (parts.isEmpty()) return null
+                    parts.removeAt(parts.size - 1)
+                }
+                else -> parts.add(component)
+            }
+        }
+        return parts.joinToString("/")
     }
 
     private fun commitTree(commit: ObjectId): ObjectId = readCommit(commit).tree
@@ -538,7 +673,11 @@ class DiffService(private val repository: Repository) {
         else -> 0
     }
 
-    private data class WorkTreeContent(val mode: FileMode, val data: ByteArray)
+    private data class WorkTreeContent(
+        val mode: FileMode,
+        val data: ByteArray,
+        val id: ObjectId
+    )
 
     /** Content-equality wrapper for raw path bytes. */
     private class PathKey(bytes: ByteArray) {

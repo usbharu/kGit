@@ -334,12 +334,12 @@ class CliStage3CInteropTest {
                 gitOk(repo, 0, "rev-parse", "ORIG_HEAD").trim()
             )
             assertEquals(
-                "Merge branch 'side'\n",
+                "Merge branch 'side'\n\n# Conflicts:\n#\tf.txt\n",
                 Files.readString(repo.resolve(".git/MERGE_MSG"))
             )
             assertTrue(
                 Files.readString(reference.resolve(".git/MERGE_MSG"))
-                    .startsWith("Merge branch 'side'\n")
+                    .startsWith("Merge branch 'side'\n\n# Conflicts:\n#\tf.txt\n")
             )
             assertTrue(
                 kgOk(repo, 0, "status").stdoutText().contains("You have unmerged paths.")
@@ -367,10 +367,9 @@ class CliStage3CInteropTest {
             )
             assertEquals(0, gitCommit.exitCode, gitCommit.stderr)
             assertTrue(kgitCommit.stdoutText().contains("Merge branch 'side'"), kgitCommit.stdoutText())
-            // MERGE_MSG deliberately has no Git conflict comments (the stage
-            // contract asks for message + newline), so the resolved commit id
-            // can differ from Git's. Tree, parents and repository state must
-            // still agree.
+            // MERGE_MSG carries Git's conflict comments on disk; the commit
+            // accessor strips them like Git's strip cleanup, so the recorded
+            // commit message matches. Tree, parents and state must agree.
             assertRepoStateEqual(repo, reference, compareHead = false)
             assertEquals(
                 gitOk(reference, 0, "rev-parse", "HEAD^{tree}").trim(),
@@ -450,7 +449,10 @@ class CliStage3CInteropTest {
             assertTrue(status.contains("deleted by them: deleted-by-them.txt"), status)
             assertTrue(status.contains("deleted by us:   deleted-by-us.txt"), status)
             assertEquals(
-                "Merge branch 'side'\n",
+                "Merge branch 'side'\n\n# Conflicts:\n" +
+                    "#\taddadd.txt\n" +
+                    "#\tdeleted-by-them.txt\n" +
+                    "#\tdeleted-by-us.txt\n",
                 Files.readString(repo.resolve(".git/MERGE_MSG"))
             )
             kgOk(repo, 1700001100, "merge", "--abort")

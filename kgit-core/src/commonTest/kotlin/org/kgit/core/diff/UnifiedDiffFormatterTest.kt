@@ -196,6 +196,38 @@ class UnifiedDiffFormatterTest {
     }
 
     @Test
+    fun binaryToSymlinkTypeChangeKeepsTheSymlinkHunk() {
+        val entry = entry(
+            path = "f",
+            status = DiffStatus.TYPE_CHANGED,
+            oldMode = FileMode.REGULAR_FILE,
+            newMode = FileMode.SYMLINK,
+            oldId = idA,
+            newId = idB,
+            oldData = "bin\u0000data".encodeToByteArray(),
+            newData = "target".encodeToByteArray()
+        )
+        assertEquals(
+            """
+            diff --git a/f b/f
+            deleted file mode 100644
+            index aaaaaaa..0000000
+            Binary files a/f and /dev/null differ
+            diff --git a/f b/f
+            new file mode 120000
+            index 0000000..bbbbbbb
+            --- /dev/null
+            +++ b/f
+            @@ -0,0 +1 @@
+            +target
+            \ No newline at end of file
+
+            """.trimIndent(),
+            format(entry)
+        )
+    }
+
+    @Test
     fun quotesUnicodeQuotesTabsAndAddsSpaceSeparator() {
         val unicode = entry(
             path = "日本.txt",

@@ -32,9 +32,22 @@ class MergeState(private val gitDir: FileStore) {
         return result
     }
 
-    /** Returns the raw `MERGE_MSG` bytes, or `null` when no merge is in progress. */
-    fun mergeMessage(): ByteArray? =
-        if (gitDir.isFile(MERGE_MSG)) gitDir.read(MERGE_MSG) else null
+    /**
+     * Returns `MERGE_MSG` as a commit message, or `null` when no merge is in
+     * progress.
+     *
+     * Git's `commit` cleans the file with the `strip` mode: the conflict
+     * comments it writes (`# Conflicts:` and `#\t<path>` lines) are not part
+     * of the resulting commit. The file itself keeps them for compatibility.
+     */
+    fun mergeMessage(): ByteArray? {
+        if (!gitDir.isFile(MERGE_MSG)) return null
+        val text = gitDir.read(MERGE_MSG).decodeToString()
+        return text.lineSequence()
+            .filterNot { it.startsWith("#") }
+            .joinToString("\n")
+            .encodeToByteArray()
+    }
 
     /** Returns `ORIG_HEAD` when it exists and is a valid object id. */
     fun origHead(): ObjectId? {

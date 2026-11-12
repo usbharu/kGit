@@ -393,6 +393,94 @@ class IndexOperationsTest {
     }
 
     @Test
+    fun addPreservesSkipWorktreeAndAssumeUnchangedEntriesEvenWhenContentChanges() {
+        val f = Fixture()
+        f.workTree.write("skip.txt", "one\n".encodeToByteArray())
+        f.workTree.write("assume.txt", "one\n".encodeToByteArray())
+        f.operations.add(listOf("."))
+        f.commitAll()
+
+        f.repository.indexFile.update { index ->
+            DirCache(
+                index.entries.map { entry ->
+                    when (entry.path) {
+                        "skip.txt" -> entry.withFlags(skipWorktree = true)
+                        "assume.txt" -> entry.withFlags(assumeValid = true)
+                        else -> entry
+                    }
+                },
+                version = 3
+            )
+        }
+        val before = f.index.entries.associateBy { it.path }
+        f.workTree.write("skip.txt", "changed\n".encodeToByteArray())
+        f.workTree.write("assume.txt", "changed\n".encodeToByteArray())
+
+        assertEquals(0, f.operations.add(listOf(".")))
+        assertEquals(0, f.operations.add(emptyList(), updateOnly = true))
+        assertEquals(0, f.operations.add(emptyList(), all = true))
+        assertEquals(before.getValue("skip.txt"), f.index.getEntry("skip.txt"))
+        assertEquals(before.getValue("assume.txt"), f.index.getEntry("assume.txt"))
+        assertTrue(f.index.getEntry("skip.txt")!!.skipWorktree)
+        assertTrue(f.index.getEntry("assume.txt")!!.assumeValid)
+    }
+
+    @Test
+    fun commitAllPreservesAssumeUnchangedEntriesWhoseFilesWereDeleted() {
+        val f = Fixture()
+        f.workTree.write("assume.txt", "one\n".encodeToByteArray())
+        f.operations.add(listOf("."))
+        f.commitAll()
+        f.repository.indexFile.update { index ->
+            DirCache(
+                index.entries.map { it.withFlags(assumeValid = true) },
+                version = 3
+            )
+        }
+        f.workTree.delete("assume.txt")
+
+        assertEquals(0, f.operations.add(emptyList(), updateOnly = true))
+        val entry = f.index.getEntry("assume.txt")
+        assertTrue(entry != null && entry.assumeValid)
+    }
+
+    @Test
+    fun rmRefusesSkipWorktreePathsEvenForcedButIgnoresAssumeUnchangedEdits() {
+        val skip = Fixture()
+        skip.workTree.write("skip.txt", "one\n".encodeToByteArray())
+        skip.operations.add(listOf("skip.txt"))
+        skip.commitAll()
+        skip.repository.indexFile.update { index ->
+            DirCache(
+                index.entries.map { it.withFlags(skipWorktree = true) },
+                version = 3
+            )
+        }
+        val failure = assertFailsWith<RemoveRefusedException> {
+            skip.operations.remove(listOf("skip.txt"), force = true)
+        }
+        assertTrue(failure.message!!.contains("sparse-checkout"), failure.message)
+        assertTrue(skip.workTree.exists("skip.txt"))
+        assertTrue(skip.index.getEntry("skip.txt") != null)
+
+        val assume = Fixture()
+        assume.workTree.write("assume.txt", "one\n".encodeToByteArray())
+        assume.operations.add(listOf("assume.txt"))
+        assume.commitAll()
+        assume.repository.indexFile.update { index ->
+            DirCache(
+                index.entries.map { it.withFlags(assumeValid = true) },
+                version = 3
+            )
+        }
+        assume.workTree.write("assume.txt", "local change\n".encodeToByteArray())
+
+        assertEquals(1, assume.operations.remove(listOf("assume.txt")))
+        assertFalse(assume.workTree.exists("assume.txt"))
+        assertNull(assume.index.getEntry("assume.txt"))
+    }
+
+    @Test
     fun rmRequiresRecursiveForDirectoriesAndThenRemovesEmptyParents() {
         val f = Fixture()
         f.workTree.write("dir/a.txt", "a\n".encodeToByteArray())
@@ -444,7 +532,13 @@ class IndexOperationsTest {
         assertTrue(f.index.getEntry("a.txt") != null)
     }
 
-    private fun DirCacheEntry.withSkipWorktree(): DirCacheEntry = DirCacheEntry(
+    private fun DirCacheEntry.withSkipWorktree(): DirCacheEntry =
+        withFlags(skipWorktree = true)
+
+    private fun DirCacheEntry.withFlags(
+        assumeValid: Boolean = this.assumeValid,
+        skipWorktree: Boolean = this.skipWorktree
+    ): DirCacheEntry = DirCacheEntry(
         pathBytes = pathBytes,
         objectId = objectId,
         mode = mode,
@@ -459,7 +553,7 @@ class IndexOperationsTest {
         gid = gid,
         size = size,
         assumeValid = assumeValid,
-        skipWorktree = true,
+        skipWorktree = skipWorktree,
         intentToAdd = intentToAdd
     )
 }

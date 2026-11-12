@@ -14,6 +14,7 @@ import org.kgit.core.objects.TreeItem
 import org.kgit.core.revwalk.MergeBase
 import org.kgit.core.revwalk.RevisionParser
 import org.kgit.core.worktree.IndexBuilder
+import org.kgit.core.worktree.RemoveRefusedException
 import org.kgit.core.worktree.StatusService
 import org.kgit.core.worktree.TreeBuilder
 import org.kgit.core.worktree.UntrackedFilesMode
@@ -162,6 +163,10 @@ class MergeService(private val repository: Repository) {
     ): MergeResult {
         val targetName = targetArg ?: target.name()
         val label = targetLabel ?: targetName
+        val mergeMode = if (noFf) "no-ff".encodeToByteArray() else ByteArray(0)
+        // Git treats an explicitly supplied blank message differently from no
+        // message at all: a merge commit cannot be created with it.
+        val emptyMessageRequested = message != null && message.isBlank()
         val targetCommitId = parser.peelToCommit(target, targetName)
         val targetCommit = readCommit(targetCommitId)
         val headUpdater = HeadUpdater(repository)
@@ -200,9 +205,9 @@ class MergeService(private val repository: Repository) {
             )
         }
 
-        ensureClean()
         val canFastForward = MergeBase.isAncestor(repository, previousHead, targetCommitId)
         if (canFastForward && !noFf) {
+            ensureClean(changedPaths(headCommit.tree, targetCommit.tree))
             return fastForward(
                 previousHead,
                 targetCommitId,
@@ -212,7 +217,10 @@ class MergeService(private val repository: Repository) {
                 headSnapshot
             )
         }
-        if (ffOnly) throw MergeNotFastForwardException()
+        if (ffOnly) {
+            ensureClean(changedPaths(headCommit.tree, targetCommit.tree))
+            throw MergeNotFastForwardException()
+        }
 
         val bases = MergeBase.findBest(repository, previousHead, targetCommitId)
         if (bases.isEmpty()) throw UnrelatedHistoriesException()
@@ -227,6 +235,10 @@ class MergeService(private val repository: Repository) {
         val baseItems = flatten(baseTree)
         val ourItems = flatten(headCommit.tree)
         val theirItems = flatten(targetCommit.tree)
+        // A merge only rewrites paths where the two sides differ. Unstaged
+        // edits on any other path can be carried across untouched, as Git
+        // does; staging anything is still refused.
+        ensureClean(changedPaths(ourItems, theirItems))
 
         val autoMerging = ArrayList<String>()
         val warnings = ArrayList<String>()
@@ -261,7 +273,7 @@ class MergeService(private val repository: Repository) {
         }
         if (conflicts.isNotEmpty()) {
             preflightWrites(outcomes, ourItems)
-            val messageBytes = normalizeMergeMessage(message, targetCommitId)
+            val messageBytes = messageWithConflicts(message, targetCommitId, conflicts)
             val guard = headUpdater.beginGuard(headSnapshot)
             val stateTransaction = try {
                 state.beginTransaction()
@@ -277,7 +289,8 @@ class MergeService(private val repository: Repository) {
                     stateTransaction.writeMergeState(
                         previousHead,
                         targetCommitId,
-                        messageBytes
+                        messageBytes,
+                        mergeMode
                     )
                     val plan = prepareConflictPlan(outcomes, ourItems)
                     val snapshots = WorktreeTransactions.capture(workTree, plan.mutationRoots)
@@ -337,8 +350,9 @@ class MergeService(private val repository: Repository) {
         val mergedTree = TreeBuilder(objects).writeTree(mergedIndex)
         val messageBytes = normalizeMergeMessage(message, targetCommitId)
         val parents = listOf(previousHead, targetCommitId)
+        val failOnEmptyMessage = commit && emptyMessageRequested
 
-        if (!commit) {
+        if (!commit || failOnEmptyMessage) {
             val guard = headUpdater.beginGuard(headSnapshot)
             val stateTransaction = try {
                 state.beginTransaction()
@@ -353,7 +367,8 @@ class MergeService(private val repository: Repository) {
                 stateTransaction.writeMergeState(
                     previousHead,
                     targetCommitId,
-                    messageBytes
+                    messageBytes,
+                    mergeMode
                 )
                 val update = updateWorktree(mergedTree, headSnapshot)
                 warnings.addAll(update)
@@ -363,6 +378,15 @@ class MergeService(private val repository: Repository) {
                 guard.abort()
                 val stateErrors = stateTransaction.abort()
                 throw mergeFailure("unable to publish the --no-commit merge", failure, stateErrors)
+            }
+            if (failOnEmptyMessage) {
+                // Git has already applied the merge and written the state by
+                // this point. The CLI reports RemoveRefusedException verbatim
+                // with exit status 1.
+                throw RemoveRefusedException(
+                    "error: Empty commit message.\n" +
+                        "Not committing merge; use 'git commit' to complete the merge."
+                )
             }
             return MergeResult(
                 status = MergeStatus.MERGED,
@@ -777,20 +801,49 @@ class MergeService(private val repository: Repository) {
         }
     )
 
-    private fun ensureClean() {
+    /**
+     * Rejects index state that the merge cannot preserve safely.
+     *
+     * Staged changes and unmerged entries always block. An unstaged change
+     * only blocks when the merge would update or delete that same path;
+     * unrelated edits are carried through by [WorktreeUpdater].
+     */
+    private fun ensureClean(touched: Set<PathKey>) {
         val status = StatusService(repository).compute(UntrackedFilesMode.NO)
         if (status.changed.isEmpty()) return
         if (status.unmerged.isNotEmpty()) {
             throw unmergedIndexFailure()
         }
+        val offenders = status.changed.filter { entry ->
+            entry.indexStatus != ' ' ||
+                (entry.workTreeStatus != ' ' &&
+                    PathKey(entry.pathBytes) in touched)
+        }
+        if (offenders.isEmpty()) return
         throw MergeRefusedException(
             buildString {
                 append("error: Your local changes to the following files would be overwritten by merge:\n")
-                for (entry in status.changed) append("\t").append(entry.path).append('\n')
+                for (entry in offenders) append("\t").append(entry.path).append('\n')
                 append("Please commit your changes or stash them before you merge.\n")
                 append("Aborting")
             }
         )
+    }
+
+    /** Paths whose tree entry differs between two trees. */
+    private fun changedPaths(oldTree: ObjectId, newTree: ObjectId): Set<PathKey> =
+        changedPaths(flatten(oldTree), flatten(newTree))
+
+    /** Paths whose entry differs between two flattened trees. */
+    private fun changedPaths(
+        first: Map<PathKey, TreeItem>,
+        second: Map<PathKey, TreeItem>
+    ): Set<PathKey> {
+        val result = LinkedHashSet<PathKey>()
+        for (key in unionKeys(first, second)) {
+            if (!same(first[key], second[key])) result.add(key)
+        }
+        return result
     }
 
     private fun classify(
@@ -972,7 +1025,10 @@ class MergeService(private val repository: Repository) {
             ourData,
             theirData,
             oursLabel = "HEAD",
-            theirsLabel = theirsLabel
+            theirsLabel = theirsLabel,
+            // `git merge` (tree merges included) applies the same conflict
+            // simplification as merge-file.
+            mergeFileStyle = true
         )
         if (result.binary) {
             return conflict(
@@ -1361,9 +1417,30 @@ class MergeService(private val repository: Repository) {
     }
 
     private fun normalizeMergeMessage(message: String?, target: ObjectId): ByteArray {
-        val text = message?.takeIf { it.isNotBlank() }
-            ?: "Merge commit '${abbreviate(target)}'"
-        return (text.trimEnd('\r', '\n') + "\n").encodeToByteArray()
+        val text = when {
+            message == null -> "Merge commit '${abbreviate(target)}'"
+            // An explicit blank message is preserved as an empty message; the
+            // commit path refuses it instead of silently substituting default.
+            message.isBlank() -> ""
+            else -> message.trimEnd('\r', '\n')
+        }
+        return (text + "\n").encodeToByteArray()
+    }
+
+    private fun messageWithConflicts(
+        message: String?,
+        target: ObjectId,
+        conflicts: List<MergeConflict>
+    ): ByteArray {
+        val base = normalizeMergeMessage(message, target)
+        val text = base.decodeToString().trimEnd('\r', '\n')
+        return buildString {
+            append(text)
+            append("\n\n# Conflicts:\n")
+            for (conflict in conflicts) {
+                append("#\t").append(conflict.path).append('\n')
+            }
+        }.encodeToByteArray()
     }
 
     private fun abbreviate(id: ObjectId): String {
