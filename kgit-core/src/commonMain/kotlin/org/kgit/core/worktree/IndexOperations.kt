@@ -257,7 +257,10 @@ class IndexOperations(private val repository: Repository) {
                         processedFolded.add(folded)
                         continue
                     }
-                    val displayPath = indexSpelling(file.path, compiledSpecs)
+                    val displayPath = preserveIndexDirectorySpelling(
+                        indexSpelling(file.path, compiledSpecs),
+                        index
+                    )
                     val entry = entryFor(file, index.getEntry(displayPath, 0), displayPath)
                     builder.add(entry)
                     affected++
@@ -613,6 +616,41 @@ class IndexOperations(private val repository: Repository) {
             if (foldedPath == foldedLiteral) return literal
         }
         return path
+    }
+
+    /**
+     * Reuses the spelling of an existing index directory for a new entry.
+     * With `core.ignorecase`, Git keeps `Dir/new` when `Dir/old` is already
+     * tracked, even if the command line said `dir/new`.
+     */
+    private fun preserveIndexDirectorySpelling(path: String, index: DirCache): String {
+        if (!ignoreCase) return path
+        val spellings = HashMap<String, String>()
+        for (entry in index.entries) {
+            var prefix = ""
+            val components = entry.path.split('/')
+            for (component in components.dropLast(1)) {
+                prefix = if (prefix.isEmpty()) component else "$prefix/$component"
+                spellings.putIfAbsent(foldPath(prefix), prefix)
+            }
+        }
+        if (spellings.isEmpty()) return path
+        val components = path.split('/')
+        val result = ArrayList<String>(components.size)
+        var prefix = ""
+        for ((indexPosition, component) in components.withIndex()) {
+            val candidate = if (prefix.isEmpty()) component else "$prefix/$component"
+            if (indexPosition < components.lastIndex) {
+                val existing = spellings[foldPath(candidate)]
+                result.add(
+                    if (existing != null) existing.substringAfterLast('/') else component
+                )
+                prefix = if (prefix.isEmpty()) component else "$prefix/$component"
+            } else {
+                result.add(component)
+            }
+        }
+        return result.joinToString("/")
     }
 
     private fun entryFor(

@@ -45,6 +45,31 @@ class CaseInsensitiveInteropTest {
     }
 
     @Test
+    fun newEntryReusesExistingIndexDirectorySpelling() {
+        requireGit()
+        withTempDirectory { root ->
+            assumeTrue(isCaseInsensitive(root), "requires a case-insensitive filesystem")
+            git(root, "init", "-q", "-b", "main")
+            git(root, "config", "user.name", "Alice")
+            git(root, "config", "user.email", "alice@example.com")
+            Files.createDirectories(root.resolve("Dir"))
+            Files.writeString(root.resolve("Dir/old"), "old\n")
+            git(root, "add", "Dir/old")
+            git(root, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "base")
+            Files.writeString(root.resolve("Dir/new"), "new\n")
+
+            val repository = JvmRepository.open(root)
+            IndexOperations(repository).add(listOf("dir/new"))
+            assertEquals(
+                listOf("Dir/new", "Dir/old"),
+                repository.indexFile.read().entries.map { it.path }.sorted()
+            )
+            assertEquals("Dir/new\nDir/old\n", git(root, "ls-files"))
+            assertEquals("A  Dir/new\n", git(root, "status", "--porcelain"))
+        }
+    }
+
+    @Test
     fun caseOnlyRenameStatusAddAndCheckoutMatchGit() {
         requireGit()
         withTempDirectory { root ->
