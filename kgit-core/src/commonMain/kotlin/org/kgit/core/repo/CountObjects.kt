@@ -87,7 +87,8 @@ class CountObjects(private val repository: Repository) {
             human: Boolean = false
         ): String {
             if (!verbose) {
-                val objectWord = if (stats.count == 1L) "object" else "objects"
+                // Git always spells the unit in the plural, even for one object.
+                val objectWord = "objects"
                 val sizeText = if (human) {
                     humanBytes(stats.looseBytes)
                 } else {
