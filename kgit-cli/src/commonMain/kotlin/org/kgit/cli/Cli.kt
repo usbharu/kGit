@@ -50,7 +50,9 @@ import org.kgit.core.repo.MergeRefusedException
 import org.kgit.core.repo.NothingToCommitException
 import org.kgit.core.repo.UnrelatedHistoriesException
 import org.kgit.core.repo.Ref
+import org.kgit.core.repo.RefChange
 import org.kgit.core.repo.RefDatabase
+import org.kgit.core.repo.ReflogEntry
 import org.kgit.core.repo.Repository
 import org.kgit.core.repo.ResetMode
 import org.kgit.core.repo.ResetService
@@ -248,7 +250,7 @@ object Cli {
                 "hash-object" -> commandHashObject(rest, workDir, gitDirOption, out, host)
                 "cat-file" -> commandCatFile(rest, workDir, gitDirOption, out, host)
                 "rev-parse" -> commandRevParse(rest, workDir, gitDirOption, out, err, host)
-                "update-ref" -> commandUpdateRef(rest, workDir, gitDirOption, host)
+                "update-ref" -> commandUpdateRef(rest, workDir, gitDirOption, err, host)
                 "symbolic-ref" -> commandSymbolicRef(rest, workDir, gitDirOption, out, host)
                 "show-ref" -> commandShowRef(rest, workDir, gitDirOption, out, err, host)
                 "add" -> commandAdd(rest, workDir, gitDirOption, out, host)
@@ -555,6 +557,7 @@ object Cli {
         host: CliHost
     ): Int {
         var verify = false
+        var verifyQuiet = false
         var showGitDir = false
         var showTopLevel = false
         var isInsideWorkTree = false
@@ -570,6 +573,7 @@ object Cli {
             when {
                 argument == "--" -> afterTerminator = true
                 argument == "--verify" -> verify = true
+                argument == "-q" || argument == "--quiet" -> verifyQuiet = true
                 argument == "--short" -> shortLength = 7
                 argument.startsWith("--short=") -> {
                     val value = argument.substringAfter('=')
@@ -586,8 +590,11 @@ object Cli {
                 else -> revisions.add(argument)
             }
         }
-        if (shortLength != null && shortLength !in 1..40) {
-            throw CliFailure("abbreviation length must be between 1 and 40")
+        // Git clamps --short: values below 4 produce the minimum unique
+        // abbreviation (at least 4 hex digits), and values above 40 produce the
+        // full object id. `--short=0` and negative values also mean 4.
+        if (shortLength != null) {
+            shortLength = shortLength!!.coerceIn(4, ObjectId.HEX_CHARS)
         }
         if (verify && revisions.size != 1) {
             throw CliFailure("--verify requires exactly one revision")
@@ -609,6 +616,9 @@ object Cli {
         if (showTopLevel) {
             val workTree = host.workTreePath(repository)
                 ?: throw CliFailure("this operation must be run in a work tree")
+            if (host.pathStartsWith(workDir, host.gitDirPath(repository))) {
+                throw CliFailure("this operation must be run in a work tree")
+            }
             out.line(workTree)
         }
         if (isInsideWorkTree) {
@@ -687,7 +697,14 @@ object Cli {
                 if (verify) throw CliFailure("Needed a single revision")
                 continue
             }
-            val id = parser.resolve(spec)
+            val id = try {
+                parser.resolve(spec)
+            } catch (exception: IllegalArgumentException) {
+                // `--verify --quiet` is the plumbing idiom for "does this ref
+                // exist?" and must fail with exit 1 and no output.
+                if (verify && verifyQuiet) return 1
+                throw exception
+            }
             if (shortLength != null) {
                 out.line(abbreviate(repository, id, shortLength))
             } else {
@@ -701,26 +718,36 @@ object Cli {
         args: List<String>,
         workDir: String,
         gitDirOption: String?,
+        err: Output,
         host: CliHost
     ): Int {
         var delete = false
         var noDeref = false
+        var reason: String? = null
         var afterTerminator = false
         val positional = mutableListOf<String>()
-        for (argument in args) {
+        var index = 0
+        while (index < args.size) {
+            val argument = args[index]
             if (afterTerminator) {
                 positional.add(argument)
+                index++
                 continue
             }
             when {
                 argument == "--" -> afterTerminator = true
                 argument == "-d" -> delete = true
                 argument == "--no-deref" -> noDeref = true
+                argument == "-m" -> {
+                    reason = requiredOptionValue(args, index, argument)
+                    index++
+                }
                 argument == "-h" || argument == "--help" ->
                     throw HelpRequested("update-ref")
                 argument.startsWith("-") -> unknownOption("update-ref", argument)
                 else -> positional.add(argument)
             }
+            index++
         }
         if (positional.isEmpty()) {
             return usageFailure("update-ref")
@@ -730,7 +757,8 @@ object Cli {
 
         val repository = openRepository(host, workDir, gitDirOption)
         val database = repository.refDatabase
-        val refName = if (noDeref) positional[0] else dereference(database, positional[0])
+        val requestedName = positional[0]
+        val refName = if (noDeref) requestedName else dereference(database, requestedName)
         val parser = RevisionParser(repository)
 
         if (delete) {
@@ -771,10 +799,58 @@ object Cli {
         } else {
             newId
         }
-        if (noDeref) {
-            database.writeDirect(refName, targetId, expected)
+
+        val existingRef = database.get(refName)
+        val oldId = database.resolve(refName)
+        // A symbolic ref must still be replaced by --no-deref even when it
+        // already resolves to the requested id. An unchanged ref is a no-op,
+        // but an explicit expected-old value must still be verified.
+        if (existingRef !is SymbolicRef && oldId == targetId) {
+            if (expected != null) {
+                if (noDeref) {
+                    database.writeDirect(refName, targetId, expected)
+                } else {
+                    database.update(refName, targetId, expected)
+                }
+            }
+            return 0
+        }
+
+        val ident = reflogIdentity(host, repository)
+        val message = reason.orEmpty()
+        val reflogEntries = ArrayList<ReflogEntry>()
+        if (reflogEnabled(repository, refName) &&
+            (refName == "HEAD" || refName.startsWith("refs/"))
+        ) {
+            reflogEntries.add(
+                ReflogEntry(refName, oldId ?: ObjectId.ZERO, targetId, ident, message)
+            )
+        }
+        // Updating HEAD through a symbolic ref also appends to HEAD's reflog,
+        // while a direct update of the branch it points at does not.
+        if (!noDeref && requestedName == "HEAD" && refName != "HEAD" &&
+            reflogEnabled(repository, "HEAD")
+        ) {
+            val headOld = database.resolve("HEAD") ?: ObjectId.ZERO
+            if (headOld != targetId) {
+                reflogEntries.add(
+                    ReflogEntry("HEAD", headOld, targetId, ident, message)
+                )
+            }
+        }
+
+        if (reflogEntries.isEmpty()) {
+            if (noDeref) {
+                database.writeDirect(refName, targetId, expected)
+            } else {
+                database.update(refName, targetId, expected)
+            }
         } else {
-            database.update(refName, targetId, expected)
+            val transaction = database.beginTransaction(
+                changes = listOf(RefChange.Direct(refName, targetId, expected)),
+                reflogEntries = reflogEntries
+            )
+            for (warning in transaction.publish()) err.line("warning: $warning")
         }
         return 0
     }
@@ -851,6 +927,8 @@ object Cli {
         var onlyHeads = false
         var onlyTags = false
         var verify = false
+        var dereference = false
+        var exists = false
         var quiet = false
         var hashLength: Int? = null
         var afterTerminator = false
@@ -863,18 +941,20 @@ object Cli {
             when {
                 argument == "--" -> afterTerminator = true
                 argument == "--head" -> includeHead = true
-                argument == "--heads" -> onlyHeads = true
+                argument == "--heads" || argument == "--branches" -> onlyHeads = true
                 argument == "--tags" -> onlyTags = true
                 argument == "--verify" -> verify = true
+                argument == "-d" || argument == "--dereference" -> dereference = true
+                argument == "--exists" -> exists = true
                 argument == "-q" || argument == "--quiet" -> quiet = true
                 argument == "--hash" || argument == "-s" -> hashLength = 40
                 argument.startsWith("--hash=") -> {
                     val value = argument.substringAfter('=')
-                    hashLength = value.toIntOrNull()
+                    val length = value.toIntOrNull()
                         ?: throw CliFailure("invalid hash length: $value")
-                    if (hashLength !in 1..40) {
-                        throw CliFailure("hash length must be between 1 and 40")
-                    }
+                    // Git treats 0 as the default (full id); other values are
+                    // clamped to the minimum unique abbreviation of 4.
+                    hashLength = if (length == 0) 40 else length.coerceIn(4, 40)
                 }
                 argument == "-h" || argument == "--help" ->
                     throw HelpRequested("show-ref")
@@ -885,6 +965,7 @@ object Cli {
 
         val repository = openRepository(host, workDir, gitDirOption)
         val database = repository.refDatabase
+        val parser = RevisionParser(repository)
 
         fun emit(name: String, id: ObjectId) {
             if (hashLength != null) {
@@ -892,6 +973,35 @@ object Cli {
             } else {
                 out.line("${id.name()} $name")
             }
+        }
+
+        fun emitPeeled(name: String, id: ObjectId) {
+            if (!dereference) return
+            val peeled = try {
+                parser.peelTags(id)
+            } catch (_: IllegalArgumentException) {
+                return
+            } catch (_: NoSuchObjectException) {
+                return
+            }
+            if (peeled == id) return
+            val label = "$name^{}"
+            if (hashLength != null) {
+                out.line("${peeled.name().substring(0, hashLength)} $label")
+            } else {
+                out.line("${peeled.name()} $label")
+            }
+        }
+
+        if (exists) {
+            if (patterns.size != 1) {
+                throw CliFailure("--exists requires exactly one reference")
+            }
+            if (database.get(patterns.single()) == null) {
+                err.line("error: reference does not exist")
+                return 2
+            }
+            return 0
         }
 
         if (verify) {
@@ -923,6 +1033,7 @@ object Cli {
             }
             if (id != null) {
                 emit("HEAD", id)
+                emitPeeled("HEAD", id)
                 printed++
             }
         }
@@ -943,6 +1054,7 @@ object Cli {
                 is SymbolicRef -> database.resolve(ref.name)
             } ?: continue
             emit(ref.name, id)
+            emitPeeled(ref.name, id)
             printed++
         }
         return if (printed == 0) 1 else 0
@@ -990,10 +1102,7 @@ object Cli {
         if (all && update) {
             throw CliFailure("options '-u/--update' and '-A/--all' cannot be used together")
         }
-        val repository = openRepository(host, workDir, gitDirOption)
-        if (repository.workTree == null) {
-            throw CliFailure("this operation must be run in a work tree")
-        }
+        val repository = openWorkTreeRepository(host, workDir, gitDirOption)
         if (pathspecs.isEmpty() && !all && !update) {
             // Git treats this as a successful no-op. It is not an error even in
             // an empty repository, so scripts can probe without special-casing.
@@ -1048,7 +1157,7 @@ object Cli {
             }
         }
 
-        val repository = openRepository(host, workDir, gitDirOption)
+        val repository = openWorkTreeRepository(host, workDir, gitDirOption)
         val prefix = invocationPrefix(host, workDir, repository)
         IndexOperations(repository).remove(
             pathspecs = resolvePathspecs(pathspecs, prefix),
@@ -1430,8 +1539,7 @@ object Cli {
             throw CliFailure("partial commits with a pathspec are not supported yet")
         }
 
-        val repository = openRepository(host, workDir, gitDirOption)
-        repository.workTree ?: throw CliFailure("this operation must be run in a work tree")
+        val repository = openWorkTreeRepository(host, workDir, gitDirOption)
         val mergeState = MergeState(repository.gitDir)
         val mergeInProgress = mergeState.isMergeInProgress()
         if (messageParts.isEmpty()) {
@@ -1816,7 +1924,13 @@ object Cli {
             index++
         }
 
-        val repository = openRepository(host, workDir, gitDirOption)
+        // `diff --cached` reads only the index and HEAD, so it works in a bare
+        // repository and from inside `.git`; an ordinary diff needs the worktree.
+        val repository = if (cached) {
+            openRepository(host, workDir, gitDirOption)
+        } else {
+            openWorkTreeRepository(host, workDir, gitDirOption)
+        }
         val parser = RevisionParser(repository)
         val prefix = invocationPrefix(host, workDir, repository)
         val revisionSpecs = mutableListOf<String>()
@@ -2382,7 +2496,8 @@ object Cli {
                     untrackedMode = parseUntrackedMode(argument.substringAfter('='))
                 argument == "-uno" -> untrackedMode = UntrackedFilesMode.NO
                 argument == "-unormal" -> untrackedMode = UntrackedFilesMode.NORMAL
-                argument == "-uall" -> untrackedMode = UntrackedFilesMode.ALL
+                argument == "-u" || argument == "-uall" ->
+                    untrackedMode = UntrackedFilesMode.ALL
                 argument == "-h" || argument == "--help" ->
                     throw HelpRequested("status")
                 argument.startsWith("--") -> unknownOption("status", argument)
@@ -2392,6 +2507,7 @@ object Cli {
                             's' -> format = StatusFormat.SHORT
                             'b' -> showBranch = true
                             'z' -> zeroTerminated = true
+                            'u' -> untrackedMode = UntrackedFilesMode.ALL
                             else -> unknownOption("status", "-$flag")
                         }
                     }
@@ -2407,7 +2523,7 @@ object Cli {
             throw CliFailure("status pathspecs are not supported yet")
         }
 
-        val repository = openRepository(host, workDir, gitDirOption)
+        val repository = openWorkTreeRepository(host, workDir, gitDirOption)
         val status = StatusService(repository).compute(untrackedMode)
         val quotePaths = repository.config.getBoolean("core", null, "quotepath") ?: true
         val prefix = invocationPrefix(host, workDir, repository)
@@ -2521,7 +2637,7 @@ object Cli {
             if (beforeTerminator.size > 1) {
                 throw CliFailure("too many arguments for a path checkout")
             }
-            val repository = openRepository(host, workDir, gitDirOption)
+            val repository = openWorkTreeRepository(host, workDir, gitDirOption)
             val prefix = invocationPrefix(host, workDir, repository)
             val pathspecs = resolvePathspecs(afterTerminator, prefix)
             val source = beforeTerminator.firstOrNull()?.let { spec ->
@@ -2549,10 +2665,7 @@ object Cli {
         if (beforeTerminator.size > 1) {
             throw CliFailure("too many arguments")
         }
-        val repository = openRepository(host, workDir, gitDirOption)
-        if (repository.workTree == null) {
-            throw CliFailure("this operation must be run in a work tree")
-        }
+        val repository = openWorkTreeRepository(host, workDir, gitDirOption)
         val service = CheckoutService(repository)
         val ident = reflogIdentity(host, repository)
         val newBranch = createBranch ?: resetBranch
@@ -2701,10 +2814,7 @@ object Cli {
         }
         if (positional.size > 1) throw CliFailure("too many arguments")
 
-        val repository = openRepository(host, workDir, gitDirOption)
-        if (repository.workTree == null) {
-            throw CliFailure("this operation must be run in a work tree")
-        }
+        val repository = openWorkTreeRepository(host, workDir, gitDirOption)
         val service = CheckoutService(repository)
         val ident = reflogIdentity(host, repository)
         val newBranch = createBranch ?: resetBranch
@@ -3035,7 +3145,7 @@ object Cli {
         }
         if (positional.size > 1) throw CliFailure("too many arguments")
 
-        val repository = openRepository(host, workDir, gitDirOption)
+        val repository = openWorkTreeRepository(host, workDir, gitDirOption)
         val result = try {
             ResetService(repository).reset(
                 mode = mode,
@@ -3112,7 +3222,7 @@ object Cli {
             if (targetSpec != null || noFf || ffOnly || noCommit || messageParts.isNotEmpty()) {
                 throw CliFailure("--abort cannot be combined with other merge arguments")
             }
-            val repository = openRepository(host, workDir, gitDirOption)
+            val repository = openWorkTreeRepository(host, workDir, gitDirOption)
             val result = MergeService(repository).abort(reflogIdentity(host, repository))
             for (warning in result.warnings) err.line("warning: $warning")
             return 0
@@ -3120,8 +3230,7 @@ object Cli {
 
         val spec = targetSpec
             ?: usageFailure("merge", exitCode = 129)
-        val repository = openRepository(host, workDir, gitDirOption)
-        repository.workTree ?: throw CliFailure("this operation must be run in a work tree")
+        val repository = openWorkTreeRepository(host, workDir, gitDirOption)
         val parser = RevisionParser(repository)
         val target = try {
             if (parser.isRange(spec)) {
@@ -3479,10 +3588,13 @@ object Cli {
         val result = GcService(repository).gc(aggressive)
         if (!quiet) {
             if (result.packedObjects == 0) {
-                out.line("Nothing to pack.")
+                out.line("Nothing new to pack.")
             } else {
+                val displayPath = result.packPath?.let {
+                    displayPackPath(host, workDir, repository, it)
+                } ?: ""
                 out.line(
-                    "Packed ${result.packedObjects} objects into ${result.packPath} " +
+                    "Packed ${result.packedObjects} objects into $displayPath " +
                         "(${result.packSize} bytes)."
                 )
                 out.line("Removed ${result.removedLoose} loose objects.")
@@ -3669,7 +3781,7 @@ object Cli {
         val source = host.openRepositoryAt(sourcePath)
 
         val directory = positional.getOrNull(1)
-            ?: defaultCloneDirectory(host, sourcePath)
+            ?: defaultCloneDirectory(host, sourceArgument)
         val target = resolvePath(host, workDir, directory)
         val destinationExisted = host.pathExists(target)
         if (destinationExisted) {
@@ -3711,6 +3823,7 @@ object Cli {
                 targetWorkTree = workTreeStore,
                 bare = bare,
                 sourceUrl = sourcePath.replace('\\', '/'),
+                ident = reflogIdentity(host, source),
                 ownsDestination = true
             )
             host.atomicMove(staging, target, replaceExisting = destinationExisted)
@@ -3725,9 +3838,31 @@ object Cli {
         }
     }
 
+    /**
+     * Implements Git's `guess_dir_name` for local clone sources.
+     *
+     * Trailing separators are ignored, a final `.git` component or suffix is
+     * removed, and the last remaining path component becomes the destination.
+     * `.` and `..` are returned unchanged so the normal destination checks
+     * report the same "already exists" error as Git instead of inventing a
+     * different directory name.
+     */
     private fun defaultCloneDirectory(host: CliHost, source: String): String {
-        val name = host.fileName(source)?.removeSuffix(".git").orEmpty()
-        return name.ifEmpty { "repository" }
+        var raw = source
+        while (raw.length > 1 && raw.endsWith('/')) raw = raw.dropLast(1)
+        if (raw == "." || raw == "..") return raw
+
+        var name = host.fileName(raw) ?: throw CliFailure(NO_DIRECTORY_NAME_GUESSED)
+        if (name == ".git") {
+            // A source naming the Git directory itself uses the directory that
+            // contains it: `clone ../g1/.git` produces `g1`.
+            val parent = host.parentPath(raw) ?: throw CliFailure(NO_DIRECTORY_NAME_GUESSED)
+            name = host.fileName(parent) ?: throw CliFailure(NO_DIRECTORY_NAME_GUESSED)
+        }
+        if (name == "." || name == "..") return name
+        if (name.endsWith(".git")) name = name.dropLast(".git".length)
+        if (name.isEmpty()) throw CliFailure(NO_DIRECTORY_NAME_GUESSED)
+        return name
     }
 
     private fun commitSubject(repository: Repository, id: ObjectId): String {
@@ -4387,34 +4522,66 @@ object Cli {
     private fun quotePathBytes(bytes: ByteArray, quoteHighBytes: Boolean): ByteArray =
         GitPathQuote.quote(bytes, quoteHighBytes)
 
-    private fun matchesPattern(name: String, pattern: String): Boolean {
-        if (name == pattern || name.endsWith("/$pattern")) return true
-        if ('*' in pattern || '?' in pattern) {
-            val regex = buildString {
-                append('^')
-                for (character in pattern) {
-                    when (character) {
-                        '*' -> append(".*")
-                        '?' -> append('.')
-                        '.', '\\', '+', '(', ')', '[', ']', '{', '}', '^', '$', '|' -> {
-                            append('\\')
-                            append(character)
-                        }
-                        else -> append(character)
-                    }
-                }
-                append('$')
-            }
-            return Regex(regex).matches(name)
+    /**
+     * Applies Git's `core.logAllRefUpdates` rules to an update.
+     *
+     * `true` (the default in a working repository) logs HEAD and the standard
+     * ref namespaces; `always` logs every ref, and `false` disables new entries.
+     * Deleting a ref removes its reflog regardless of this setting.
+     */
+    private fun reflogEnabled(repository: Repository, refName: String): Boolean {
+        val configured = repository.config
+            .getString("core", null, "logallrefupdates")
+            ?.trim()
+            ?.lowercase()
+        val standard = refName == "HEAD" ||
+            refName.startsWith("refs/heads/") ||
+            refName.startsWith("refs/remotes/") ||
+            refName.startsWith("refs/notes/")
+        return when (configured) {
+            null -> repository.workTree != null && standard
+            "always" -> true
+            "true", "yes", "on", "1" -> standard
+            "false", "no", "off", "0" -> false
+            else -> repository.workTree != null && standard
         }
-        return false
     }
+
+    /**
+     * Git's `show-ref` pattern rule: a pattern matches a ref when it is the
+     * full ref name or a slash-delimited suffix of it. It is not a glob, so
+     * patterns containing `*` or `?` match nothing.
+     */
+    private fun matchesPattern(name: String, pattern: String): Boolean =
+        name == pattern || name.endsWith("/$pattern")
 
     private fun openRepository(
         host: CliHost,
         workDir: String,
         gitDirOption: String?
     ): Repository = host.openRepository(workDir, gitDirOption)
+
+    /**
+     * Opens a repository for a command that reads or writes the working tree.
+     *
+     * Git refuses these commands when the current directory is inside the Git
+     * directory (`cd .git && git status`), even though the repository has a
+     * work tree, and for bare repositories. Both cases use the same message.
+     */
+    private fun openWorkTreeRepository(
+        host: CliHost,
+        workDir: String,
+        gitDirOption: String?
+    ): Repository {
+        val repository = openRepository(host, workDir, gitDirOption)
+        if (host.workTreePath(repository) == null) {
+            throw CliFailure("this operation must be run in a work tree")
+        }
+        if (host.pathStartsWith(workDir, host.gitDirPath(repository))) {
+            throw CliFailure("this operation must be run in a work tree")
+        }
+        return repository
+    }
 
     private fun resolvePath(host: CliHost, base: String, value: String): String =
         host.resolvePath(base, value)
@@ -4450,6 +4617,25 @@ object Cli {
     private fun displayPath(path: String): String {
         val text = path.replace('\\', '/')
         return if (text.endsWith("/")) text else "$text/"
+    }
+
+    /**
+     * Renders a Git-dir-relative path (such as `objects/pack/pack-x.pack`)
+     * relative to the invocation directory. From the worktree root this yields
+     * `.git/objects/pack/pack-x.pack`, which is the path the user can inspect.
+     */
+    private fun displayPackPath(
+        host: CliHost,
+        workDir: String,
+        repository: Repository,
+        packPath: String
+    ): String {
+        val absolute = host.resolvePath(host.gitDirPath(repository), packPath)
+        return try {
+            host.relativePath(workDir, absolute).replace('\\', '/')
+        } catch (_: IllegalArgumentException) {
+            absolute.replace('\\', '/')
+        }
     }
 
     private fun parseObjectType(value: String): ObjectType =
@@ -4493,6 +4679,10 @@ object Cli {
 
     private const val HELP_USAGE = "usage: kgit help [<command>]"
 
+    private const val NO_DIRECTORY_NAME_GUESSED =
+        "No directory name could be guessed.\n" +
+            "Please specify a directory on the command line"
+
     private const val PRUNE_NOT_SUPPORTED =
         "gc --prune=now is not supported: safe concurrent pruning cannot be " +
             "guaranteed, so the repository was not modified. Run gc without --prune; " +
@@ -4521,13 +4711,14 @@ object Cli {
         "rev-parse" to CommandSpec(
             "Object inspection",
             "Resolve revisions and inspect repository paths",
-            "usage: kgit rev-parse [--verify] [--short[=<n>]] [--git-dir] " +
-                "[--show-toplevel] [--is-inside-work-tree] [--abbrev-ref] [--] <args>"
+            "usage: kgit rev-parse [--verify] [-q|--quiet] [--short[=<n>]] " +
+                "[--git-dir] [--show-toplevel] [--is-inside-work-tree] " +
+                "[--abbrev-ref] [--] <args>"
         ),
         "update-ref" to CommandSpec(
             "Object inspection",
             "Create, update or delete a ref",
-            "usage: kgit update-ref [-d] [--no-deref] [--] " +
+            "usage: kgit update-ref [-d] [--no-deref] [-m <reason>] [--] " +
                 "<ref> [<newvalue> [<oldvalue>]]"
         ),
         "symbolic-ref" to CommandSpec(
@@ -4538,8 +4729,9 @@ object Cli {
         "show-ref" to CommandSpec(
             "Object inspection",
             "List refs and their object IDs",
-            "usage: kgit show-ref [--head] [--heads] [--tags] [--verify] " +
-                "[-q|--quiet] [--hash[=<n>]|-s] [--] [<ref>...]"
+            "usage: kgit show-ref [--head] [--heads|--branches] [--tags] [--verify] " +
+                "[-d|--dereference] [--exists] [-q|--quiet] [--hash[=<n>]|-s] " +
+                "[--] [<ref>...]"
         ),
         "write-tree" to CommandSpec(
             "Object inspection",
@@ -4574,7 +4766,7 @@ object Cli {
             "Working tree",
             "Show the working tree status",
             "usage: kgit status [--porcelain[=v1]] [-s|--short] [-z] [-b|--branch] " +
-                "[--untracked-files[=no|normal|all]]"
+                "[-u|--untracked-files[=no|normal|all]]"
         ),
         "commit" to CommandSpec(
             "Commit history",

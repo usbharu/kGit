@@ -403,6 +403,7 @@ class RefDatabase(private val gitDir: FileStore) {
                         "ref $name does not exist (expected ${expectedOld.name()})"
                     )
                 }
+                deleteReflog(name)
                 return
             }
             checkExpectedOld(name, existing, expectedOld)
@@ -414,9 +415,30 @@ class RefDatabase(private val gitDir: FileStore) {
             if (gitDir.isFile(name)) {
                 gitDir.delete(name)
             }
+            deleteReflog(name)
         } finally {
             if (packedLockOwned && !packedLockConsumed) removeOwnLock(PACKED_REFS_LOCK)
             removeOwnLock(lock)
+        }
+    }
+
+    /**
+     * Removes the reflog that belongs to [name], if it exists.
+     *
+     * Git deletes a ref's reflog together with the ref itself, regardless of
+     * `core.logAllRefUpdates`. A missing reflog is not an error; stale logs for
+     * already-deleted refs are removed as well.
+     */
+    private fun deleteReflog(name: String) {
+        val path = when {
+            name == "HEAD" -> "logs/HEAD"
+            name.startsWith("refs/") -> "logs/$name"
+            else -> return
+        }
+        try {
+            if (gitDir.isFile(path)) gitDir.delete(path)
+        } catch (_: NoSuchFileException) {
+            // Another writer removed it between the check and the delete.
         }
     }
 

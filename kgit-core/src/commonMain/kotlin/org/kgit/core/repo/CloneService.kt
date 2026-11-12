@@ -444,6 +444,13 @@ class CloneService(
                     ident,
                     message
                 )
+                target.writeReflog(
+                    "refs/remotes/origin/HEAD",
+                    ObjectId.ZERO,
+                    headCommit,
+                    ident,
+                    message
+                )
             }
         } catch (_: Throwable) {
             // Reflog creation is a convenience; the clone's refs and objects are
