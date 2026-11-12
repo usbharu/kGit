@@ -2,6 +2,7 @@ package org.kgit.core.worktree
 
 import org.kgit.core.ObjectType
 import org.kgit.core.fs.FileStore
+import org.kgit.core.fs.MemoryFileStore
 import org.kgit.core.objects.FileMode
 import org.kgit.core.objects.Tree
 import org.kgit.core.objects.TreeEntry
@@ -316,5 +317,53 @@ class WorktreeUpdaterFailureTest {
         assertEquals(before, repository.indexFile.read())
         assertEquals("blocking\n", fixture.read("f/block.txt"))
         assertEquals("keep\n", fixture.read("keep.txt"))
+    }
+
+    @Test
+    fun aFailedForceUpdateDoesNotDeleteAnUntouchedSpecialFile() {
+        val fixture = WorktreeFixture()
+        val base = fixture.tree(
+            listOf(
+                TestFile.text("a.txt", "a\n"),
+                TestFile.text("z.txt", "z\n")
+            )
+        )
+        val baseCommit = fixture.commit(base, message = "base")
+        fixture.initialise(baseCommit, base)
+        fixture.workTree.delete("z.txt")
+        fixture.workTree.writeSpecialFile("z.txt", MemoryFileStore.SpecialFileType.FIFO)
+        val target = fixture.tree(
+            listOf(
+                TestFile.text("a.txt", "A\n"),
+                TestFile.text("z.txt", "Z\n")
+            )
+        )
+        var failed = false
+        val workTree = FaultyStore(
+            fixture.workTree,
+            failWrite = { path ->
+                if (path == "a.txt" && !failed) {
+                    failed = true
+                    true
+                } else {
+                    false
+                }
+            }
+        )
+        val repository = Repository.open(fixture.gitStore, workTree)
+
+        val failure = assertFailsWith<WorktreeUpdateException> {
+            WorktreeUpdater(repository).updateToTree(
+                target,
+                WorktreeUpdatePolicy(force = true)
+            )
+        }
+
+        assertTrue(failure.message!!.contains("injected write failure"), failure.message)
+        assertTrue(workTree.exists("z.txt"), "the untouched FIFO was deleted by rollback")
+        assertTrue(workTree.isFile("z.txt") || !workTree.isRegularFile("z.txt"))
+        assertFalse(workTree.isRegularFile("z.txt"))
+        assertEquals("a\n", workTree.read("a.txt").decodeToString())
+        assertFalse(fixture.gitStore.exists("index.lock"))
     }
 }

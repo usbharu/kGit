@@ -257,7 +257,7 @@ class LineEndingInteropTest {
                 assertTrue(kGitEntry != null, "kGit index is missing $path")
                 assertContentEquals(
                     gitIndexBlob(gitRoot, path),
-                    repository.objectDatabase.readRaw(kGitEntry!!.objectId).data,
+                    repository.objectDatabase.readRaw(kGitEntry.objectId).data,
                     "blob for $path"
                 )
             }

@@ -166,7 +166,7 @@ class CliCloneRefEdgeInteropTest {
                     "\\tclone: from .+$"
             ).matchEntire(line)
             assertTrue(match != null, "unexpected reflog line: $line")
-            val timestamp = match!!.groupValues[1].toLong()
+            val timestamp = match.groupValues[1].toLong()
             assertTrue(
                 timestamp in before..after,
                 "reflog timestamp $timestamp not in $before..$after"

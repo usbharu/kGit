@@ -17,19 +17,23 @@ DirCache / RevWalk / Diff / Pack) を参考にしていますが、実装は Git
 
 - **オブジェクトデータベース**: loose object の読み書き、pack v2/v3 の読み込み
   (ofs-delta / ref-delta、pack 間 delta、深さ・累積展開量の上限)、idx v1/v2 の
-  読み込み、pack / idx v2 の書き出し (非 delta)
-- **refs**: loose ref、`packed-refs`、シンボリック `HEAD`、reflog の追記、
-  ロックファイルによる更新
-- **index**: dircache v2/v3 の読み書き、拡張の保持、stage エントリ、チェックサム検証
-- **作業ツリー**: `status`、`add`、`rm`、`ls-files`、`.gitignore`、実行ビットと
-  symlink の保持
+  読み込み、pack / idx v2 の書き出し (非 delta)、任意名の pack / idx、壊れた pack の
+  隔離、`objects/info/alternates`、shallow 境界
+- **refs**: loose ref、`packed-refs`、シンボリック `HEAD`、one-level / pseudo-ref、
+  reflog の追記と `core.logAllRefUpdates`、ロックファイルによる更新
+- **index**: dircache v2/v3 の読み書き、拡張の保持、stage エントリ、チェックサム検証、
+  skip-worktree / assume-unchanged、intent-to-add
+- **作業ツリー**: `status`、`add`、`rm`、`ls-files`、`.gitignore`、実行ビット・
+  symlink・gitlink の保持、`core.ignorecase`、`core.autocrlf` / `.gitattributes`、
+  FIFO / socket の安全な無視
 - **コミット履歴**: `commit`、`commit-tree`、`log`、`rev-parse`、`^` / `~n` /
-  `^{}` / `A..B` / `A...B` などのリビジョン構文、`diff` / `show`
+  `^{}` / `A..B` / `A...B` / `HEAD@{n}` などのリビジョン構文、`diff` / `show`
 - **ブランチ操作**: `branch`、`checkout`、`switch`、`reset`、`tag`
 - **マージ**: fast-forward、3-way merge、conflict marker と index stage、
-  `merge --abort`、`--no-commit`
+  `merge.conflictStyle` (merge / diff3 / zdiff3)、`merge --abort`、`--no-commit`、
+  rename の基本検出と危険ケースの fail-closed
 - **保守**: `gc`、`count-objects`、`verify-pack`
-- **clone**: ローカルファイルシステムのパスからの clone (通常 / bare)
+- **clone**: ローカルファイルシステムのパスからの clone (通常 / bare / shallow source)
 
 ## 破壊的操作の安全性
 
@@ -41,7 +45,11 @@ index ファイルを byte 単位で、作業ツリーを内容・symlink の ta
 reset で上書き・削除されるファイルや untracked ファイルが含まれます。復元にも失敗した
 場合は、元のエラーと復元エラーを合わせて報告し、成功を報告しません。
 conflict / `--no-commit` merge は `ORIG_HEAD` などの merge state を conflict の
-作業ツリー公開より先に確定します。
+作業ツリー公開より先に確定します。tree / index に `.git` コンポーネントを含む
+パスがある場合、checkout / reset / merge / clone は書き込み前に拒否します。空の
+pathspec と、ファイルに一致する末尾 `/` の pathspec も拒否します。`rm` は作業ツリー
+削除に失敗した場合に index を変更しません。skip-worktree のパスは checkout / reset で
+materialize せず、フラグを保持します。
 
 `gc` は到達可能なオブジェクトを pack し、pack 済みになった loose object だけを
 削除します。到達不能な loose object は削除しません。`gc --prune=now` は安全な
@@ -299,17 +307,28 @@ KGIT=/path/to/kgit-cli ./scripts/interop-smoke.sh
 - `CloneService` の既定 (`ownsDestination = false`) は失敗時に宛先を削除しない。
   部分的な内容が残るため、呼び出し元が後始末する必要がある
 - SHA-256 リポジトリは未対応 (SHA-1 前提)
-- index v4、split index (`link` 拡張) は未対応
-- `multi-pack-index`、`objects/info/alternates`、cruft pack は未対応
+- index v4、split index (`link` 拡張)、`status --porcelain=v2` は未対応
+- `multi-pack-index` の内容、cruft pack、`.rev` / `.bitmap` / `.keep` は未対応
+  (`objects/info/alternates` は読み込みに対応)
 - criss-cross 履歴で merge base が複数ある場合は recursive merge base を作らず、
   明示的に拒否する
 - file/directory conflict (`p` と `p/...`) は互換な index を構成できないため拒否する
-- `gitattributes` の merge driver (`merge=...`) と rename detection は未対応
+- merge の rename 検出は exact blob と類似度 50% 以上の基本対応。rename/rename、
+  rename/delete、rename/add は変更前に拒否する。diff / status の rename detection は
+  未対応
+- `gitattributes` の merge driver (`merge=...`)、`filter`、`working-tree-encoding`、
+  `core.safecrlf`、`$GIT_DIR/info/attributes` は未対応
+- `core.precomposeunicode` (NFC/NFD 正規化) は未対応
 - 非 UTF-8 の作業ツリーパスは制限付き。index / tree 内の raw bytes は保持するが、
-  作業ツリー操作では UTF-8 へ往復できない名前を拒否する
+  作業ツリー操作では UTF-8 へ往復できない名前を拒否する。raw 非 UTF-8 symlink target は
+  JVM / Wasm では保持するが、Okio (JS / Native) では制限がある
 - pack ライタは delta を作らず、pack 全体をメモリ上で組み立てる。サイズ上限は
   `kgit.*` 設定または `RepositoryLimits` で変更できる
-- コミットメッセージの対話的エディタは起動しない (`-m` / `-F` が必要)
+- shallow は読み込みと shallow source の clone に対応するが、`clone --depth` /
+  `--single-branch` で新規 shallow clone を作る機能はない
+- linked worktree (`commondir` / per-worktree ref) は未対応
+- コミットメッセージの対話的エディタは起動しない (`-m` / `-F` が必要)。
+  `commit --amend`、`status` / `commit` の pathspec、`log --graph` / `-p` は未対応
 - Wasm/Node の CLI ホストは Node.js 専用。Node の `fs` を直接呼ぶため、ブラウザや
   WASI では動作しない。実行ビットは Node の `chmod`、symlink は Node の `symlink`
   に依存し、Windows では実行ビットが常に false、symlink は権限・設定に依存する

@@ -208,12 +208,44 @@ internal object WorktreeTransactions {
         mutationRoots: Collection<String>
     ): List<String> {
         val errors = ArrayList<String>()
-        val roots = mutationRoots
-            .distinct()
-            .sortedWith(compareByDescending<String> { depth(it) })
+        val mutated = mutationRoots.distinct()
+        if (mutated.isEmpty()) return errors
+
+        fun inScope(path: String): Boolean =
+            mutated.any { path == it || path.startsWith("$it/") }
+
+        val roots = mutated.sortedWith(compareByDescending<String> { depth(it) })
         for (path in roots) {
+            val snapshot = snapshots[path]
             try {
                 if (!workTree.exists(path)) continue
+                // Directories are always cleared and rebuilt from the snapshot:
+                // a failed update may have added new entries inside one, and a
+                // mere "still a directory" check would leave them behind.
+                if (snapshot != null &&
+                    snapshot !is WorktreeSnapshot.Directory &&
+                    snapshotMatches(workTree, path, snapshot)
+                ) {
+                    continue
+                }
+                if (snapshot is WorktreeSnapshot.NonRegular) {
+                    if (isNonRegular(workTree, path)) {
+                        // The original special file was never replaced; leaving
+                        // it alone is the only faithful rollback possible.
+                        continue
+                    }
+                    errors.add(
+                        "unable to restore '$path': original entry was a " +
+                            "${snapshot.description}, which this filesystem API cannot recreate"
+                    )
+                    continue
+                }
+                if (snapshot is WorktreeSnapshot.Unreadable) {
+                    // The entry still exists but its content cannot be compared.
+                    // It was untouched if the operation did not get this far;
+                    // the caller records the path only when it mutates it.
+                    continue
+                }
                 if (workTree.isDirectory(path)) {
                     workTree.deleteRecursively(path)
                 } else {
@@ -225,11 +257,12 @@ internal object WorktreeTransactions {
             }
         }
 
-        val ordered = snapshots.entries.sortedWith(
-            compareBy<Map.Entry<String, WorktreeSnapshot>> { depth(it.key) }
-        )
+        val ordered = snapshots.entries
+            .filter { inScope(it.key) }
+            .sortedWith(compareBy<Map.Entry<String, WorktreeSnapshot>> { depth(it.key) })
         for ((path, snapshot) in ordered) {
             try {
+                if (snapshotMatches(workTree, path, snapshot)) continue
                 when (snapshot) {
                     is WorktreeSnapshot.Directory -> workTree.mkdirs(path)
                     is WorktreeSnapshot.Symlink -> {
@@ -244,14 +277,22 @@ internal object WorktreeTransactions {
                         }
                         workTree.write(path, snapshot.data, snapshot.executable)
                     }
-                    is WorktreeSnapshot.NonRegular -> errors.add(
-                        "unable to restore '$path': original entry was a " +
-                            "${snapshot.description}, which this filesystem API cannot recreate"
-                    )
-                    is WorktreeSnapshot.Unreadable -> errors.add(
-                        "unable to restore '$path': the original entry could not be read " +
-                            "(${snapshot.reason})"
-                    )
+                    is WorktreeSnapshot.NonRegular -> {
+                        if (!isNonRegular(workTree, path)) {
+                            errors.add(
+                                "unable to restore '$path': original entry was a " +
+                                    "${snapshot.description}, which this filesystem API cannot recreate"
+                            )
+                        }
+                    }
+                    is WorktreeSnapshot.Unreadable -> {
+                        if (!workTree.exists(path)) {
+                            errors.add(
+                                "unable to restore '$path': the original entry could not be read " +
+                                    "(${snapshot.reason})"
+                            )
+                        }
+                    }
                 }
             } catch (exception: Throwable) {
                 errors.add("unable to restore '$path': ${describe(exception)}")
@@ -259,6 +300,39 @@ internal object WorktreeTransactions {
         }
         return errors
     }
+
+    private fun snapshotMatches(
+        workTree: FileStore,
+        path: String,
+        snapshot: WorktreeSnapshot
+    ): Boolean = try {
+        if (!workTree.exists(path)) {
+            false
+        } else {
+            when (snapshot) {
+                is WorktreeSnapshot.Directory -> workTree.isDirectory(path)
+                is WorktreeSnapshot.Symlink ->
+                    workTree.isSymbolicLink(path) &&
+                        workTree.readSymbolicLinkBytes(path).contentEquals(snapshot.target)
+                is WorktreeSnapshot.File ->
+                    !workTree.isSymbolicLink(path) &&
+                        !workTree.isDirectory(path) &&
+                        workTree.isRegularFile(path) &&
+                        workTree.isExecutable(path) == snapshot.executable &&
+                        workTree.read(path).contentEquals(snapshot.data)
+                is WorktreeSnapshot.NonRegular -> isNonRegular(workTree, path)
+                is WorktreeSnapshot.Unreadable -> true
+            }
+        }
+    } catch (_: Throwable) {
+        false
+    }
+
+    private fun isNonRegular(workTree: FileStore, path: String): Boolean =
+        workTree.exists(path) &&
+            !workTree.isDirectory(path) &&
+            !workTree.isSymbolicLink(path) &&
+            !workTree.isRegularFile(path)
 
     private fun capturePath(
         workTree: FileStore,

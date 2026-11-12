@@ -4,6 +4,7 @@ import org.kgit.core.ObjectId
 import org.kgit.core.ObjectType
 import org.kgit.core.errors.NoSuchFileException
 import org.kgit.core.fs.FileStore
+import org.kgit.core.fs.FileStorePaths
 import org.kgit.core.index.DirCache
 import org.kgit.core.index.DirCacheEntry
 import org.kgit.core.objects.Commit
@@ -152,15 +153,16 @@ class WorktreeUpdater(private val repository: Repository) {
             val plan = prepareUpdate(currentIndex, targetTree, policy)
             snapshots = WorktreeTransactions.capture(workTree, plan.mutationRoots)
             mutationRoots = plan.mutationRoots
+            val mutatedRoots = LinkedHashSet<String>()
             try {
-                val newIndex = applyUpdate(plan)
+                val newIndex = applyUpdate(plan, mutatedRoots)
                 publish(newIndex)
                 result = plan.result
             } catch (failure: Throwable) {
                 val rollbackErrors = WorktreeTransactions.rollback(
                     workTree,
                     snapshots,
-                    plan.mutationRoots
+                    mutatedRoots
                 )
                 val indexErrors = restoreIndexIfChanged(originalIndex, indexCaptured)
                 val allErrors = rollbackErrors + indexErrors
@@ -369,7 +371,10 @@ class WorktreeUpdater(private val repository: Repository) {
         )
     }
 
-    private fun applyUpdate(plan: UpdatePlan): DirCache {
+    private fun applyUpdate(
+        plan: UpdatePlan,
+        mutatedRoots: MutableSet<String>
+    ): DirCache {
         var updated = 0
         var removed = 0
 
@@ -382,6 +387,7 @@ class WorktreeUpdater(private val repository: Repository) {
                 WorktreeFiles.deleteEmptyParents(workTree, path)
                 continue
             }
+            mutatedRoots.add(actual)
             val deleted = WorktreeFiles.deletePath(workTree, actual, recursive = false)
             when {
                 deleted -> if (!workTree.isDirectory(actual)) removed++
@@ -398,6 +404,7 @@ class WorktreeUpdater(private val repository: Repository) {
         for ((oldPath, newPath) in plan.caseRenames) {
             val actual = workingTree.resolvePath(oldPath) ?: continue
             if (actual == newPath || workTree.isDirectory(actual)) continue
+            mutatedRoots.add(actual)
             WorktreeFiles.deletePath(workTree, actual, recursive = false)
             WorktreeFiles.deleteEmptyParents(workTree, actual)
         }
@@ -415,6 +422,7 @@ class WorktreeUpdater(private val repository: Repository) {
                 val replacesTrackedBlob = plan.currentIndex.entries.any {
                     it.stage == 0 && foldPath(it.path) == folded && it.mode.isBlob
                 }
+                mutatedRoots.add(item.path)
                 ensureGitlinkDirectory(
                     item.path,
                     allowReplace = plan.policy.force || replacesTrackedBlob
@@ -430,6 +438,14 @@ class WorktreeUpdater(private val repository: Repository) {
                     intentToAdd = false
                 )
                 continue
+            }
+            mutatedRoots.add(item.path)
+            var ancestor = FileStorePaths.parent(item.path)
+            while (ancestor.isNotEmpty()) {
+                if (workTree.exists(ancestor) && !workTree.isDirectory(ancestor)) {
+                    mutatedRoots.add(ancestor)
+                }
+                ancestor = FileStorePaths.parent(ancestor)
             }
             prepareWritePath(item.path, plan.policy.force)
             val data = write.data
@@ -535,15 +551,16 @@ class WorktreeUpdater(private val repository: Repository) {
         repository.indexFile.updateTransaction { currentIndex, publish ->
             val plan = prepareRestore(currentIndex, normalized, source)
             val snapshots = WorktreeTransactions.capture(workTree, plan.mutationRoots)
+            val mutatedRoots = LinkedHashSet<String>()
             try {
-                val newIndex = applyRestore(currentIndex, plan)
+                val newIndex = applyRestore(currentIndex, plan, mutatedRoots)
                 publish(newIndex)
                 restored = plan.count
             } catch (failure: Throwable) {
                 val rollbackErrors = WorktreeTransactions.rollback(
                     workTree,
                     snapshots,
-                    plan.mutationRoots
+                    mutatedRoots
                 )
                 if (failure is WorktreeConflictException && rollbackErrors.isEmpty()) {
                     throw failure
@@ -648,7 +665,11 @@ class WorktreeUpdater(private val repository: Repository) {
         )
     }
 
-    private fun applyRestore(currentIndex: DirCache, plan: RestorePlan): DirCache {
+    private fun applyRestore(
+        currentIndex: DirCache,
+        plan: RestorePlan,
+        mutatedRoots: MutableSet<String>
+    ): DirCache {
         val previous = LinkedHashMap<String, DirCacheEntry>()
         for (entry in currentIndex.entries) {
             if (entry.stage == 0) previous[entry.path] = entry
@@ -658,6 +679,7 @@ class WorktreeUpdater(private val repository: Repository) {
             when (val action = plan.actions.getValue(path)) {
                 is RestoreAction.Delete -> {
                     if (workTree.exists(path)) {
+                        mutatedRoots.add(path)
                         val deleted = WorktreeFiles.deletePath(workTree, path)
                         if (!deleted && workTree.isDirectory(path)) {
                             throw WorktreeConflictException(
@@ -673,6 +695,7 @@ class WorktreeUpdater(private val repository: Repository) {
                     // index" contract survives the rewrite.
                     val flags = old?.assumeValid ?: false
                     if (target.mode.isGitlink) {
+                        mutatedRoots.add(path)
                         ensureGitlinkDirectory(path, allowReplace = true)
                         replacement[path] = DirCacheEntry(
                             pathBytes = target.pathBytes,
@@ -684,6 +707,7 @@ class WorktreeUpdater(private val repository: Repository) {
                         )
                         continue
                     }
+                    mutatedRoots.add(path)
                     prepareWritePath(path, force = false, explicit = true)
                     val data = action.data
                         ?: throw IllegalStateException("missing preloaded blob for $path")
@@ -819,6 +843,11 @@ class WorktreeUpdater(private val repository: Repository) {
         if (workTree.isDirectory(path)) return false
         val symbolicLink = workTree.isSymbolicLink(path)
         if (entry.mode.isSymlink != symbolicLink) return false
+        if (!symbolicLink && !workTree.isRegularFile(path)) {
+            // A tracked file replaced by a FIFO/socket/device is a local
+            // modification, not something to read: opening a FIFO can block.
+            return false
+        }
         if (!symbolicLink && fileModeTrusted &&
             entry.mode.isExecutableFile != workTree.isExecutable(path)
         ) {

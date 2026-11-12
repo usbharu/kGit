@@ -609,7 +609,7 @@ object Cli {
         // abbreviation (at least 4 hex digits), and values above 40 produce the
         // full object id. `--short=0` and negative values also mean 4.
         if (shortLength != null) {
-            shortLength = shortLength!!.coerceIn(4, ObjectId.HEX_CHARS)
+            shortLength = shortLength.coerceIn(4, ObjectId.HEX_CHARS)
         }
         if (verify && revisions.size != 1) {
             throw CliFailure("--verify requires exactly one revision")
@@ -645,14 +645,14 @@ object Cli {
         }
         if (showPrefix) {
             val prefix = if (insideWorkTree) {
-                host.relativePath(workTreeRoot!!, workDir)
+                host.relativePath(workTreeRoot, workDir)
             } else {
                 ""
             }
             out.line(if (prefix.isEmpty()) "" else "$prefix/")
         }
         if (showCdup && insideWorkTree) {
-            val prefix = host.relativePath(workTreeRoot!!, workDir)
+            val prefix = host.relativePath(workTreeRoot, workDir)
             val depth = prefix.split('/').count { it.isNotEmpty() }
             out.line("../".repeat(depth))
         }

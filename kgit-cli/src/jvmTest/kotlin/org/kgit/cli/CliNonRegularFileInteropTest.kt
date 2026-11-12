@@ -221,6 +221,36 @@ class CliNonRegularFileInteropTest {
     }
 
     @Test
+    fun checkoutOfATrackedFifoRefusesWithoutBlocking() {
+        requirePosixHost()
+        withTempDir { repo ->
+            initGitRepository(repo)
+            commitFile(repo, fileName = "tracked.txt", contents = "base\n")
+            git(repo, "checkout", "-q", "-b", "other")
+            Files.writeString(repo.resolve("tracked.txt"), "other\n")
+            git(repo, "add", "tracked.txt")
+            git(repo, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "other")
+            git(repo, "checkout", "-q", "main")
+            Files.delete(repo.resolve("tracked.txt"))
+            createFifo(repo.resolve("tracked.txt"))
+
+            val expected = runGit(repo, "checkout", "other")
+            assertEquals(1, expected.exitCode, expected.stderr)
+            val actual = assertTimeoutPreemptively<CliResult>(Duration.ofSeconds(20)) {
+                runKg(repo, "checkout", "other")
+            }
+            assertEquals(1, actual.exitCode, actual.stderr)
+            assertTrue(
+                actual.stderr.contains("local changes") ||
+                    actual.stderr.contains("would be overwritten"),
+                actual.stderr
+            )
+            assertFalse(Files.isRegularFile(repo.resolve("tracked.txt")))
+            assertNoIndexLock(repo)
+        }
+    }
+
+    @Test
     fun rawSymlinkTargetSurvivesStatusAndAdd() {
         requirePosixHost()
         withTempDir { repo ->
