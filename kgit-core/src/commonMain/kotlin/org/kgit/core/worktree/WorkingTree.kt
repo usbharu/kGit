@@ -235,7 +235,11 @@ class WorkingTree(
             // A backslash may be a literal file-name character, so both the
             // raw pattern spelling and the unescaped literal can name a path.
             literalSpellings(spec).any { literal ->
-                literal == path || literal.startsWith("$path/") || path.startsWith("$literal/")
+                val visible = foldPath(path)
+                val candidate = foldPath(literal)
+                candidate == visible ||
+                    candidate.startsWith("$visible/") ||
+                    visible.startsWith("$candidate/")
             }
         }
     }
@@ -249,7 +253,23 @@ class WorkingTree(
 
     private fun matchesAny(path: String, specs: List<Pathspec>, all: Boolean): Boolean {
         if (all) return true
-        return Pathspec.matchesAny(path, specs)
+        if (Pathspec.matchesAny(path, specs)) return true
+        if (!ignoreCase) return false
+        // Pathspec matching itself is case-sensitive; core.ignorecase extends
+        // literal path lookups to the filesystem's case-insensitive spelling.
+        return specs.any { spec ->
+            !spec.hasWildcard &&
+                spec.rawPattern == spec.literalPath &&
+                literalSpellings(spec).any { literal ->
+                val visible = foldPath(path)
+                val candidate = foldPath(literal)
+                if (spec.directoryOnly) {
+                    visible.startsWith("$candidate/")
+                } else {
+                    visible == candidate || visible.startsWith("$candidate/")
+                }
+            }
+        }
     }
 
     private companion object {

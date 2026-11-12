@@ -144,10 +144,31 @@ class IndexOperations(private val repository: Repository) {
                 }
                 // `-u` only updates paths known to the index, so an untracked
                 // path must not satisfy its pathspec.
+                val ignoreCaseLiteralMatch = ignoreCase &&
+                    !pathspec.hasWildcard &&
+                    pathspec.rawPattern == literal &&
+                    listOf(pathspec.rawPattern, literal).distinct().any { candidate ->
+                        val folded = foldPath(candidate)
+                        if (folded.isEmpty()) {
+                            false
+                        } else {
+                            fun selects(path: String): Boolean {
+                                val foldedPath = foldPath(path)
+                                return if (pathspec.directoryOnly) {
+                                    foldedPath.startsWith("$folded/")
+                                } else {
+                                    foldedPath == folded || foldedPath.startsWith("$folded/")
+                                }
+                            }
+                            workFiles.any { selects(it.path) } ||
+                                index.entries.any { selects(it.path) }
+                        }
+                    }
                 val matched = implicitAll || indexMatch ||
                     (!updateOnlyEffective && (
                         pathspec.matchesEverything ||
                             workFiles.any { matchesPathspec(it.path, spec) } ||
+                            ignoreCaseLiteralMatch ||
                             exactSpecial
                         ))
                 if (matched) matchedSpecs.add(spec)
@@ -906,7 +927,7 @@ class IndexOperations(private val repository: Repository) {
         // Literal paths (not wildcards) select an index entry whose spelling
         // differs only by case; `-u file.txt` must update `File.txt` too.
         return specs.any { spec ->
-            if (spec.hasWildcard) return@any false
+            if (spec.hasWildcard || spec.rawPattern != spec.literalPath) return@any false
             val literal = spec.literalPath
             if (literal.isEmpty()) return@any false
             val foldedPath = foldPath(path)
