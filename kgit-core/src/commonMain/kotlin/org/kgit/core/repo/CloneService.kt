@@ -54,6 +54,11 @@ class CloneDestinationNotOwnedException(
  * are read in their raw form (loose or packed) and inserted into the target as
  * loose objects, so the source may have been garbage-collected into packs.
  *
+ * When the source is shallow, the target gets a matching `<gitDir>/shallow`
+ * file for every copied boundary commit. The parents beyond that boundary are
+ * not present in the source and are not requested, so both Git and kGit can
+ * walk the cloned history and `git fsck` accepts the result.
+ *
  * A non-bare target mirrors Git's local clone layout:
  *
  * - only the source `HEAD` branch becomes a local branch (a detached source is
@@ -144,6 +149,7 @@ class CloneService(
                 }
                 target.objectDatabase.insert(raw.type, raw.data)
             }
+            copyShallowBoundaries(reachable)
 
             var copiedRefs = 0
             if (!bare) {
@@ -296,6 +302,23 @@ class CloneService(
         val tags: Map<String, ObjectId>
     )
 
+    /**
+     * Writes the target shallow boundary file.
+     *
+     * Only boundaries that were actually copied are listed. A source may keep
+     * stale entries for objects outside the cloned refs; copying those verbatim
+     * would make the target reference commits it does not contain.
+     */
+    private fun copyShallowBoundaries(reachable: Set<ObjectId>) {
+        val boundaries = source.shallowCommits
+            .filterTo(LinkedHashSet()) { it in reachable }
+        if (boundaries.isEmpty()) return
+        val text = boundaries
+            .sortedBy { it.name() }
+            .joinToString(separator = "") { "${it.name()}\n" }
+        targetGitDir.write(SHALLOW_FILE, text.encodeToByteArray())
+    }
+
     private fun readSourceRefs(): SourceRefs {
         return SourceRefs(
             heads = readRefMap("refs/heads/", "refs/heads/"),
@@ -433,6 +456,7 @@ class CloneService(
 
     companion object {
         private const val DEFAULT_BRANCH = "main"
+        private const val SHALLOW_FILE = "shallow"
 
         /** Convenience wrapper matching the service-style call shape. */
         fun clone(

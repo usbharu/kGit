@@ -126,7 +126,13 @@ object MergeBase {
             return parsed
         }
 
-        fun parents(id: ObjectId): List<ObjectId> = commit(id).parents
+        fun parents(id: ObjectId): List<ObjectId> {
+            // Shallow boundaries have no present parents. Stopping here keeps
+            // merge-base and ancestry checks from reading objects that the
+            // shallow clone never fetched.
+            if (id in repository.shallowCommits) return emptyList()
+            return commit(id).parents
+        }
 
         fun ancestors(start: ObjectId): Set<ObjectId> {
             commit(start)

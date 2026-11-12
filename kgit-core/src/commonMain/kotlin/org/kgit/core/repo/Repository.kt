@@ -32,6 +32,20 @@ class Repository private constructor(
         maxCumulativeDeltaBytes = limits.maxCumulativeDeltaBytes
     )
 
+    /**
+     * Commits recorded in `<gitDir>/shallow`, the boundary of a shallow
+     * repository.
+     *
+     * A shallow commit's parents are not present in this repository; history
+     * walks must treat the commit as a root instead of reading its parents.
+     * Missing or empty `shallow` means the repository is complete, so this is
+     * the empty set.
+     */
+    val shallowCommits: Set<ObjectId> = readShallowCommits(gitDir)
+
+    /** Returns true when [id] is one of this repository's shallow boundaries. */
+    fun isShallowBoundary(id: ObjectId): Boolean = id in shallowCommits
+
     /** Creates a pack writer that uses this repository's configured limits. */
     fun createPackWriter(
         maxObjectCount: Int = limits.maxPackObjects,
@@ -122,6 +136,43 @@ class Repository private constructor(
 
     companion object {
         private const val CONFIG = "config"
+        private const val SHALLOW = "shallow"
+
+        /**
+         * Reads the shallow boundary file.
+         *
+         * Git writes one 40-character object id per line. A trailing line break
+         * is optional, and CRLF is accepted because the file may have been
+         * produced on another platform. Anything else is a corrupt boundary and
+         * is reported with its line number rather than silently ignored: a lost
+         * boundary makes parents look present-or-missing at random.
+         */
+        private fun readShallowCommits(gitDir: FileStore): Set<ObjectId> {
+            if (!gitDir.isFile(SHALLOW)) return emptySet()
+            val text = gitDir.read(SHALLOW).decodeToString()
+            if (text.isBlank()) return emptySet()
+
+            val result = LinkedHashSet<ObjectId>()
+            val lines = text.split('\n')
+            for ((index, rawLine) in lines.withIndex()) {
+                val line = rawLine.trim()
+                if (line.isEmpty() && index == lines.lastIndex) continue
+                if (line.isEmpty()) {
+                    throw IllegalStateException(
+                        "malformed shallow file at line ${index + 1}: empty line"
+                    )
+                }
+                val id = ObjectId.fromHexOrNull(line)
+                if (id == null) {
+                    throw IllegalStateException(
+                        "malformed shallow file at line ${index + 1}: " +
+                            "expected a 40-character object id, got '$line'"
+                    )
+                }
+                result.add(id)
+            }
+            return result
+        }
 
         /**
          * Creates or reopens a repository in [gitDir].

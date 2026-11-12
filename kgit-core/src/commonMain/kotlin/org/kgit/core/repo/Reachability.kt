@@ -20,6 +20,10 @@ import org.kgit.core.objects.Tree
  * - an annotated tag reaches its target (which may be another tag);
  * - a blob reaches nothing.
  *
+ * A shallow boundary commit reaches its tree but not its parents. Those objects
+ * were never fetched, and treating them as missing would make `gc`, clone and
+ * reachability checks fail on every shallow clone.
+ *
  * Gitlink (submodule) entries are deliberately not followed: the referenced
  * commit lives in the submodule's object database, not this repository. Missing
  * objects are reported, since silently treating a broken graph as complete would
@@ -40,6 +44,7 @@ class Reachability(
     fun collect(roots: Collection<ObjectId>): Set<ObjectId> {
         val visited = LinkedHashSet<ObjectId>()
         val pending = ArrayDeque<ObjectId>()
+        val shallow = repository.shallowCommits
         for (id in roots.sortedBy { it.name() }) {
             if (id != ObjectId.ZERO) pending.addLast(id)
         }
@@ -63,7 +68,9 @@ class Reachability(
                         )
                     }
                     pending.addLast(commit.tree)
-                    for (parent in commit.parents) pending.addLast(parent)
+                    if (id !in shallow) {
+                        for (parent in commit.parents) pending.addLast(parent)
+                    }
                 }
                 ObjectType.TREE -> {
                     val tree = try {
