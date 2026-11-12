@@ -12,6 +12,7 @@ class IgnoreRulesTest {
         val config: GitConfig = GitConfig(),
         homeDirectory: String? = null,
         xdgConfigHome: String? = null,
+        ignoreCase: Boolean = false,
         val externalFileReader: ((String) -> ByteArray?)? = null
     ) {
         val gitDir = MemoryFileStore()
@@ -22,7 +23,8 @@ class IgnoreRulesTest {
             config,
             externalFileReader,
             homeDirectory,
-            xdgConfigHome
+            xdgConfigHome,
+            ignoreCase = ignoreCase
         )
 
         fun gitignore(text: String, directory: String = "") {
@@ -37,8 +39,10 @@ class IgnoreRulesTest {
         }
     }
 
-    private fun fixture(block: Fixture.() -> Unit = {}): Fixture =
-        Fixture().also(block)
+    private fun fixture(
+        ignoreCase: Boolean = false,
+        block: Fixture.() -> Unit = {}
+    ): Fixture = Fixture(ignoreCase = ignoreCase).also(block)
 
     @Test
     fun basenamePatternsMatchAtAnyDepthAndNegationWinsWhenLast() {
@@ -421,5 +425,41 @@ class IgnoreRulesTest {
         assertFailsWith<IllegalArgumentException> {
             f.rules.isIgnored("/absolute", false)
         }
+    }
+
+    @Test
+    fun ignoreCaseMatchesPatternsNegationsAndDirectoryAncestorsRegardlessOfSpelling() {
+        val f = fixture(ignoreCase = true) {
+            gitignore(
+                """
+                foo
+                build/
+                !KEEP.TXT
+                """.trimIndent()
+            )
+        }
+        assertTrue(f.rules.isIgnored("FOO", false))
+        assertTrue(f.rules.isIgnored("dir/Foo", false))
+        assertTrue(f.rules.isIgnored("BUILD/out.bin", false))
+        assertFalse(f.rules.isIgnored("keep.txt", false))
+        assertFalse(f.rules.isIgnored("other.txt", false))
+    }
+
+    @Test
+    fun ignoreCaseLoadsNestedPatternFilesThroughTheirActualDirectorySpelling() {
+        val f = fixture(ignoreCase = true) {
+            workTree.mkdirs("SubDir")
+            gitignore("*.TMP\n", directory = "SubDir")
+        }
+        assertTrue(f.rules.isIgnored("subdir/notes.tmp", false))
+        assertTrue(f.rules.isIgnored("SUBDIR/deep/NOTES.TMP", false))
+        assertFalse(f.rules.isIgnored("subdir/notes.txt", false))
+    }
+
+    @Test
+    fun withoutIgnoreCasePatternsRemainCaseSensitive() {
+        val f = fixture { gitignore("foo\n") }
+        assertTrue(f.rules.isIgnored("foo", false))
+        assertFalse(f.rules.isIgnored("FOO", false))
     }
 }

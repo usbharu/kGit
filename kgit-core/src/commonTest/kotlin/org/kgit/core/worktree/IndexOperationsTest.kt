@@ -18,10 +18,14 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class IndexOperationsTest {
-    private class Fixture {
+    private class Fixture(ignoreCase: Boolean = false) {
         val gitDir = MemoryFileStore()
         val workTree = MemoryFileStore()
-        val repository = Repository.init(gitDir, workTree)
+        val repository = Repository.init(
+            gitDir,
+            workTree,
+            ignoreCase = if (ignoreCase) true else null
+        )
         val operations = IndexOperations(repository)
         val index get() = repository.indexFile.read()
 
@@ -689,6 +693,79 @@ class IndexOperationsTest {
         assertEquals(1, IndexOperations(f.repository).remove(listOf("f.txt")))
         assertFalse(f.workTree.exists("f.txt"))
         assertNull(f.index.getEntry("f.txt"))
+    }
+
+    @Test
+    fun ignoreCaseAddAllKeepsTheIndexSpellingOfACaseOnlyRename() {
+        val f = Fixture(ignoreCase = true)
+        f.workTree.write("File.txt", "one\n".encodeToByteArray())
+        f.operations.add(listOf("."))
+        f.commitAll()
+
+        f.workTree.move("File.txt", "file.txt")
+        f.workTree.write("file.txt", "two\n".encodeToByteArray())
+        assertEquals(1, f.operations.add(emptyList(), all = true))
+
+        val index = f.index
+        assertEquals(listOf("File.txt"), index.entries.map { it.path })
+        assertContentEquals(
+            "two\n".encodeToByteArray(),
+            f.repository.objectDatabase.readRaw(index.getEntry("File.txt")!!.objectId).data
+        )
+        // The renamed worktree spelling is untouched and no untracked file is
+        // left behind because the index path still covers it case-insensitively.
+        assertTrue(f.workTree.exists("file.txt"))
+        assertEquals(emptyList(), StatusService(f.repository).compute().untracked)
+    }
+
+    @Test
+    fun ignoreCaseLiteralPathspecUpdatesTheExistingIndexEntry() {
+        val f = Fixture(ignoreCase = true)
+        f.workTree.write("File.txt", "one\n".encodeToByteArray())
+        f.operations.add(listOf("."))
+        f.commitAll()
+
+        f.workTree.move("File.txt", "file.txt")
+        f.workTree.write("file.txt", "two\n".encodeToByteArray())
+        assertEquals(1, f.operations.add(listOf("file.txt")))
+
+        assertEquals(listOf("File.txt"), f.index.entries.map { it.path })
+        assertContentEquals(
+            "two\n".encodeToByteArray(),
+            f.repository.objectDatabase.readRaw(f.index.getEntry("File.txt")!!.objectId).data
+        )
+    }
+
+    @Test
+    fun ignoreCaseUpdateOnlyLiteralPathUpdatesTheExistingIndexEntry() {
+        val f = Fixture(ignoreCase = true)
+        f.workTree.write("File.txt", "one\n".encodeToByteArray())
+        f.operations.add(listOf("."))
+        f.commitAll()
+
+        f.workTree.move("File.txt", "file.txt")
+        f.workTree.write("file.txt", "two\n".encodeToByteArray())
+        assertEquals(1, f.operations.add(listOf("file.txt"), updateOnly = true))
+
+        assertEquals(listOf("File.txt"), f.index.entries.map { it.path })
+        assertContentEquals(
+            "two\n".encodeToByteArray(),
+            f.repository.objectDatabase.readRaw(f.index.getEntry("File.txt")!!.objectId).data
+        )
+    }
+
+    @Test
+    fun withoutIgnoreCaseACaseOnlyRenameReplacesTheIndexPath() {
+        val f = Fixture()
+        f.workTree.write("File.txt", "one\n".encodeToByteArray())
+        f.operations.add(listOf("."))
+        f.commitAll()
+
+        f.workTree.move("File.txt", "file.txt")
+        f.workTree.write("file.txt", "two\n".encodeToByteArray())
+        f.operations.add(emptyList(), all = true)
+
+        assertEquals(listOf("file.txt"), f.index.entries.map { it.path })
     }
 
     private fun DirCacheEntry.withSkipWorktree(): DirCacheEntry =

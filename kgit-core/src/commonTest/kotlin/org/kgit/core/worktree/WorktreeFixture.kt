@@ -36,11 +36,15 @@ internal data class TestFile(
  * Trees and commits are built directly, so tests can create divergent history
  * without depending on the commit command's working-tree handling.
  */
-internal class WorktreeFixture {
+internal class WorktreeFixture(ignoreCase: Boolean = false) {
     private var clock = 1_700_000_000_000L
     val gitStore = MemoryFileStore { clock }
     val workTree = MemoryFileStore { clock }
-    val repository = Repository.init(gitStore, workTree)
+    val repository = Repository.init(
+        gitStore,
+        workTree,
+        ignoreCase = if (ignoreCase) true else null
+    )
     val objects = repository.objectDatabase
     val ident = PersonIdent("Alice", "alice@example.com", 1_700_000_000, 540)
 

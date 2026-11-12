@@ -27,8 +27,60 @@ data class WorkTreeFile(
  */
 class WorkingTree(
     private val workTree: FileStore,
-    private val ignore: IgnoreRules
+    private val ignore: IgnoreRules,
+    /** Honours `core.ignorecase` when resolving an index path on disk. */
+    private val ignoreCase: Boolean = false
 ) {
+    private var caseFoldIndex: Map<String, String>? = null
+
+    /**
+     * Resolves [path] to its actual worktree spelling.
+     *
+     * The exact spelling always wins. With [ignoreCase] enabled, a missing
+     * exact path falls back to the first case-insensitive match in the worktree;
+     * otherwise `null` is returned. The returned path is safe to pass back to
+     * the underlying [FileStore] even when it uses case-sensitive lookup.
+     */
+    fun resolvePath(path: String): String? {
+        if (workTree.exists(path)) return path
+        if (!ignoreCase) return null
+        return caseFoldPaths()[foldPath(path)]
+    }
+
+    /** Drops the cached case-insensitive path index after worktree changes. */
+    fun invalidatePathIndex() {
+        caseFoldIndex = null
+    }
+
+    private fun foldPath(path: String): String =
+        if (ignoreCase) path.lowercase() else path
+
+    private fun caseFoldPaths(): Map<String, String> {
+        caseFoldIndex?.let { return it }
+        val result = HashMap<String, String>()
+
+        fun visit(directory: String) {
+            val children = try {
+                workTree.list(directory)
+            } catch (_: NoSuchFileException) {
+                return
+            } catch (_: Exception) {
+                return
+            }
+            for (info in children) {
+                if (info.name == DOT_GIT) continue
+                val path = if (directory.isEmpty()) info.name else "$directory/${info.name}"
+                val key = foldPath(path)
+                if (!result.containsKey(key)) result[key] = path
+                if (info.isDirectory) visit(path)
+            }
+        }
+
+        visit("")
+        caseFoldIndex = result
+        return result
+    }
+
     /**
      * Returns matching files sorted by path.
      *
@@ -135,8 +187,7 @@ class WorkingTree(
      * mtime.
      */
     fun isUpToDate(entry: DirCacheEntry): Boolean {
-        val path = entry.path
-        if (!workTree.exists(path)) return false
+        val path = resolvePath(entry.path) ?: return false
         if (entry.mode.isGitlink) return workTree.isDirectory(path)
         if (workTree.isDirectory(path)) return false
 
@@ -153,12 +204,13 @@ class WorkingTree(
     /** Returns true when the worktree content hashes to the entry's blob id. */
     fun contentEquals(entry: DirCacheEntry): Boolean {
         if (entry.mode.isGitlink) return false
-        if (!entry.mode.isSymlink && !workTree.isRegularFile(entry.path)) return false
+        val path = resolvePath(entry.path) ?: return false
+        if (!entry.mode.isSymlink && !workTree.isRegularFile(path)) return false
         val data = try {
             if (entry.mode.isSymlink) {
-                workTree.readSymbolicLinkBytes(entry.path)
+                workTree.readSymbolicLinkBytes(path)
             } else {
-                workTree.read(entry.path)
+                workTree.read(path)
             }
         } catch (_: NoSuchFileException) {
             return false

@@ -81,14 +81,16 @@ class WorktreeUpdater(private val repository: Repository) {
     private val workTree = repository.workTree
         ?: throw IllegalStateException("this operation must be run in a work tree")
     private val objects = repository.objectDatabase
+    private val ignoreCase: Boolean = repository.ignoreCase
     private val ignoreRules = IgnoreRules(
         repository.gitDir,
         workTree,
         repository.config,
         repository.externalFileReader,
-        repository.homeDirectory
+        repository.homeDirectory,
+        ignoreCase = repository.ignoreCase
     )
-    private val workingTree = WorkingTree(workTree, ignoreRules)
+    private val workingTree = WorkingTree(workTree, ignoreRules, ignoreCase = repository.ignoreCase)
     private val attributes = GitAttributes(
         workTree,
         repository.config,
@@ -138,6 +140,7 @@ class WorktreeUpdater(private val repository: Repository) {
         targetTree: ObjectId,
         policy: WorktreeUpdatePolicy = WorktreeUpdatePolicy()
     ): WorktreeUpdateTransaction {
+        workingTree.invalidatePathIndex()
         var result: WorktreeUpdateResult? = null
         var originalIndex: ByteArray? = null
         var indexCaptured = false
@@ -254,30 +257,60 @@ class WorktreeUpdater(private val repository: Repository) {
         // (clone) or may differ from the current branch.
         val writeAttributes = attributesForTree(targetItems)
 
-        val affected = LinkedHashSet(affectedPaths(baseline, current, target, policy.force))
+        // With core.ignorecase HEAD, index and target are paired by casefolded
+        // path. The actions below still use concrete spellings so the worktree
+        // and index end up with the target's spelling.
+        val currentByFold = foldByPath(current.values) { it.path }
+        val targetByFold = foldByPath(target.values) { it.path }
+        val baselineByFold = foldByPath(baseline.values) { it.path }
+        val conflictsByFold = foldByPath(conflicts) { it.path }
+
+        val affected = LinkedHashSet(
+            affectedPaths(baselineByFold, currentByFold, targetByFold, policy.force)
+        )
         if (policy.force) {
             // Unmerged entries are not stage 0, so they are absent from
             // `current`; a forced reset must still remove their working-tree
             // files when the target has no such path.
-            affected.addAll(conflicts.map { it.path })
+            affected.addAll(conflicts.map { foldPath(it.path) })
         }
         val warnings = ArrayList<String>()
         val carried = if (policy.force) {
             emptyList()
         } else {
-            carriedOver(baseline, current, affected)
+            carriedOver(baselineByFold, current, affected)
         }
 
         if (!policy.force) {
-            checkConflicts(baseline, current, target, affected)
+            checkConflicts(baselineByFold, currentByFold, targetByFold, affected)
         }
 
         val removals = affected
-            .filter { it !in target }
+            .filter { it !in targetByFold }
+            .mapNotNull { key ->
+                currentByFold[key]?.path
+                    ?: baselineByFold[key]?.path
+                    ?: conflictsByFold[key]?.path
+            }
             .sortedWith(PATH_COMPARATOR.reversed())
         val writeItems = target.values
-            .filter { policy.force || it.path in affected }
+            .filter { policy.force || foldPath(it.path) in affected }
             .sortedWith { left, right -> PATH_COMPARATOR.compare(left.path, right.path) }
+
+        // A case-only rename needs the old spelling removed before the target
+        // spelling is written; otherwise a case-insensitive filesystem would
+        // keep the old directory entry and the index would disagree with it.
+        val caseRenames = if (ignoreCase) {
+            affected.mapNotNull { key ->
+                val targetPath = targetByFold[key]?.path ?: return@mapNotNull null
+                val oldPath = currentByFold[key]?.path
+                    ?: baselineByFold[key]?.path
+                    ?: return@mapNotNull null
+                if (oldPath == targetPath) null else oldPath to targetPath
+            }
+        } else {
+            emptyList()
+        }
 
         // Read every target blob before deleting or overwriting anything, so a
         // missing/corrupt/oversized object cannot leave a half-applied checkout.
@@ -294,6 +327,7 @@ class WorktreeUpdater(private val repository: Repository) {
 
         val mutationRoots = LinkedHashSet<String>()
         mutationRoots.addAll(removals)
+        for ((oldPath, _) in caseRenames) mutationRoots.add(oldPath)
         for (write in writes) {
             mutationRoots.add(write.item.path)
             var slash = write.item.path.indexOf('/')
@@ -313,6 +347,7 @@ class WorktreeUpdater(private val repository: Repository) {
             affected = affected,
             removals = removals,
             writes = writes,
+            caseRenames = caseRenames,
             warnings = warnings,
             carriedOverLocalChanges = carried,
             mutationRoots = mutationRoots,
@@ -328,27 +363,39 @@ class WorktreeUpdater(private val repository: Repository) {
         // sees an empty parent and a directory replacing a file sees the file
         // gone. Empty ancestors are pruned as part of each deletion.
         for (path in plan.removals) {
-            val existed = workTree.exists(path)
-            if (!existed) {
+            val actual = workingTree.resolvePath(path)
+            if (actual == null) {
                 WorktreeFiles.deleteEmptyParents(workTree, path)
                 continue
             }
-            val deleted = WorktreeFiles.deletePath(workTree, path, recursive = false)
+            val deleted = WorktreeFiles.deletePath(workTree, actual, recursive = false)
             when {
-                deleted -> if (!workTree.isDirectory(path)) removed++
-                workTree.isDirectory(path) -> plan.warnings.add(
+                deleted -> if (!workTree.isDirectory(actual)) removed++
+                workTree.isDirectory(actual) -> plan.warnings.add(
                     "unable to remove directory '$path' (not empty); leaving it in place"
                 )
                 else -> plan.warnings.add("unable to remove '$path'")
             }
         }
 
+        // Delete the old spelling of a case-only rename before writing the
+        // target spelling. Without this a case-insensitive filesystem keeps the
+        // old directory entry (and the index would contain the new path only).
+        for ((oldPath, newPath) in plan.caseRenames) {
+            val actual = workingTree.resolvePath(oldPath) ?: continue
+            if (actual == newPath || workTree.isDirectory(actual)) continue
+            WorktreeFiles.deletePath(workTree, actual, recursive = false)
+            WorktreeFiles.deleteEmptyParents(workTree, actual)
+        }
+
         val writtenEntries = LinkedHashMap<String, DirCacheEntry>()
         for (write in plan.writes) {
             val item = write.item
             if (item.mode.isGitlink) {
-                val replacesTrackedBlob =
-                    plan.currentIndex.getEntry(item.path, 0)?.mode?.isBlob == true
+                val folded = foldPath(item.path)
+                val replacesTrackedBlob = plan.currentIndex.entries.any {
+                    it.stage == 0 && foldPath(it.path) == folded && it.mode.isBlob
+                }
                 ensureGitlinkDirectory(
                     item.path,
                     allowReplace = plan.policy.force || replacesTrackedBlob
@@ -373,7 +420,7 @@ class WorktreeUpdater(private val repository: Repository) {
         val newEntries = LinkedHashMap<String, DirCacheEntry>()
         for (entry in plan.currentIndex.entries) {
             if (entry.stage != 0) continue
-            if (entry.path !in plan.affected) newEntries[entry.path] = entry
+            if (foldPath(entry.path) !in plan.affected) newEntries[entry.path] = entry
         }
         for ((path, entry) in writtenEntries) newEntries[path] = entry
         // A force update may include target paths that were skipped (gitlinks);
@@ -423,6 +470,7 @@ class WorktreeUpdater(private val repository: Repository) {
      * @throws PathspecNotMatchedException when a pathspec selects no path at all.
      */
     fun restorePaths(pathspecs: List<String>, source: ObjectId? = null): Int {
+        workingTree.invalidatePathIndex()
         val normalized = pathspecs.map { Pathspec.normalize(it) }.distinct()
         if (normalized.isEmpty()) {
             throw IllegalArgumentException("No pathspec was given. Which paths should be restored?")
@@ -599,6 +647,21 @@ class WorktreeUpdater(private val repository: Repository) {
         return result
     }
 
+    private fun foldPath(path: String): String =
+        if (ignoreCase) path.lowercase() else path
+
+    private fun <V> foldByPath(
+        values: Collection<V>,
+        path: (V) -> String
+    ): Map<String, V> {
+        val result = LinkedHashMap<String, V>()
+        for (value in values) {
+            val key = foldPath(path(value))
+            if (!result.containsKey(key)) result[key] = value
+        }
+        return result
+    }
+
     /**
      * Builds attribute rules from the tree being checked out. Attribute files
      * are read from the target blobs, so checkout and clone do not depend on a
@@ -658,8 +721,7 @@ class WorktreeUpdater(private val repository: Repository) {
      * clean file must not look modified merely because that cache is empty.
      */
     private fun worktreeMatches(entry: DirCacheEntry): Boolean {
-        val path = entry.path
-        if (!workTree.exists(path)) return false
+        val path = workingTree.resolvePath(entry.path) ?: return false
         if (entry.mode.isGitlink) return workTree.isDirectory(path)
         if (workTree.isDirectory(path)) return false
         val symbolicLink = workTree.isSymbolicLink(path)
@@ -678,8 +740,9 @@ class WorktreeUpdater(private val repository: Repository) {
      * not mistaken for a local modification.
      */
     private fun cleanedContentMatches(entry: DirCacheEntry): Boolean {
+        val path = workingTree.resolvePath(entry.path) ?: return false
         val content = try {
-            workTree.read(entry.path)
+            workTree.read(path)
         } catch (_: NoSuchFileException) {
             return false
         } catch (_: Exception) {
@@ -706,7 +769,7 @@ class WorktreeUpdater(private val repository: Repository) {
         }
         val tree = Commit.parse(raw.data).tree
         return TreeFlattener(objects).flatten(tree).associate {
-            it.path to SnapshotEntry(it.mode, it.id, it.pathBytes)
+            it.path to SnapshotEntry(it.path, it.mode, it.id, it.pathBytes)
         }
     }
 
@@ -728,7 +791,17 @@ class WorktreeUpdater(private val repository: Repository) {
         paths.addAll(baseline.keys)
         paths.addAll(target.keys)
         for (path in paths) {
-            if (!sameSnapshot(baseline[path], target[path])) result.add(path)
+            val base = baseline[path]
+            val targetItem = target[path]
+            if (!sameSnapshot(base, targetItem)) {
+                result.add(path)
+            } else if (ignoreCase && base != null && targetItem != null &&
+                base.path != targetItem.path
+            ) {
+                // A case-only rename changes the path the index must record even
+                // when the blob and mode are identical.
+                result.add(path)
+            }
         }
         return result
     }
@@ -751,8 +824,9 @@ class WorktreeUpdater(private val repository: Repository) {
             if (targetItem == null) {
                 if (entry != null) {
                     val stagedLoss = !sameSnapshot(base, entry)
-                    val localLoss = workTree.exists(path) && !worktreeMatches(entry)
-                    if (stagedLoss || localLoss) local.add(path)
+                    val exists = workingTree.resolvePath(entry.path) != null
+                    val localLoss = exists && !worktreeMatches(entry)
+                    if (stagedLoss || localLoss) local.add(entry.path)
                 }
                 continue
             }
@@ -762,26 +836,30 @@ class WorktreeUpdater(private val repository: Repository) {
                     // The path is tracked in HEAD but staged for deletion.
                     // Updating it to the target branch would silently discard
                     // that staged removal, so refuse like Git does.
-                    local.add(path)
+                    local.add(targetItem.path)
                     continue
                 }
-                val exactCollision = untrackedCollision(path, current)
+                val exactCollision = untrackedCollision(targetItem.path, current)
                 if (exactCollision != null) {
-                    if (workTree.isDirectory(exactCollision)) {
+                    val actual = workingTree.resolvePath(exactCollision)
+                    if (actual != null && workTree.isDirectory(actual)) {
                         untrackedDirectories.add(exactCollision)
                     } else {
                         untrackedFiles.add(exactCollision)
                     }
                 }
-                blockingAncestor(path, current)?.let { ancestor ->
+                blockingAncestor(targetItem.path, current)?.let { ancestor ->
                     if (ancestor !in untrackedFiles) untrackedFiles.add(ancestor)
                 }
                 continue
             }
 
             val stagedLoss = !sameSnapshot(base, entry) && !sameSnapshot(entry, targetItem)
-            val localLoss = workTree.exists(path) && !worktreeMatches(entry)
-            if (stagedLoss || localLoss) local.add(path)
+            val exists = workingTree.resolvePath(entry.path) != null
+            val localLoss = exists && !worktreeMatches(entry)
+            // Report the index spelling, as Git does, even when the target
+            // branch spells the path with different case.
+            if (stagedLoss || localLoss) local.add(entry.path)
         }
 
         if (local.isNotEmpty()) {
@@ -822,10 +900,10 @@ class WorktreeUpdater(private val repository: Repository) {
     ): List<String> {
         val result = ArrayList<String>()
         for ((path, entry) in current) {
-            if (path in affected) continue
-            val base = baseline[path]
+            if (foldPath(path) in affected) continue
+            val base = baseline[foldPath(path)]
             val staged = base == null || !sameSnapshot(base, entry)
-            val local = workTree.exists(path) && !worktreeMatches(entry)
+            val local = workingTree.resolvePath(path) != null && !worktreeMatches(entry)
             when {
                 staged && base == null -> result.add("A\t$path")
                 staged || local -> result.add("M\t$path")
@@ -844,15 +922,15 @@ class WorktreeUpdater(private val repository: Repository) {
         path: String,
         current: Map<String, DirCacheEntry>
     ): String? {
-        if (!workTree.exists(path)) return null
-        if (!workTree.isDirectory(path)) {
-            if (path !in current && ignoreRules.isIgnored(path, isDirectory = false)) {
+        val actual = workingTree.resolvePath(path) ?: return null
+        if (!workTree.isDirectory(actual)) {
+            if (foldPath(path) !in current && ignoreRules.isIgnored(path, isDirectory = false)) {
                 return null
             }
             return path
         }
-        val offending = listFilesUnder(path).firstOrNull {
-            it !in current && !ignoreRules.isIgnored(it, isDirectory = false)
+        val offending = listFilesUnder(actual).firstOrNull {
+            foldPath(it) !in current && !ignoreRules.isIgnored(it, isDirectory = false)
         }
         return if (offending != null) path else null
     }
@@ -864,9 +942,10 @@ class WorktreeUpdater(private val repository: Repository) {
         var slash = path.indexOf('/')
         while (slash >= 0) {
             val ancestor = path.substring(0, slash)
-            if (workTree.exists(ancestor) &&
-                !workTree.isDirectory(ancestor) &&
-                ancestor !in current &&
+            val actual = workingTree.resolvePath(ancestor)
+            if (actual != null &&
+                !workTree.isDirectory(actual) &&
+                foldPath(ancestor) !in current &&
                 !ignoreRules.isIgnored(ancestor, isDirectory = false)
             ) {
                 return ancestor
@@ -1019,6 +1098,7 @@ class WorktreeUpdater(private val repository: Repository) {
         }
 
     private class SnapshotEntry(
+        val path: String,
         val mode: FileMode,
         val id: ObjectId,
         val pathBytes: ByteArray
@@ -1033,6 +1113,7 @@ class WorktreeUpdater(private val repository: Repository) {
         val affected: Set<String>,
         val removals: List<String>,
         val writes: List<PlannedWrite>,
+        val caseRenames: List<Pair<String, String>>,
         val warnings: MutableList<String>,
         val carriedOverLocalChanges: List<String>,
         val mutationRoots: Set<String>,

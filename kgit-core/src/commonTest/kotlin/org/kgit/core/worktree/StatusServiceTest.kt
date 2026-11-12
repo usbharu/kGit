@@ -1,5 +1,6 @@
 package org.kgit.core.worktree
 
+import org.kgit.core.ObjectId
 import org.kgit.core.ObjectType
 import org.kgit.core.fs.MemoryFileStore
 import org.kgit.core.fs.MemoryFileStore.SpecialFileType
@@ -15,10 +16,14 @@ import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
 class StatusServiceTest {
-    private class Fixture {
+    private class Fixture(ignoreCase: Boolean = false) {
         val gitStore = MemoryFileStore()
         val workTree = MemoryFileStore()
-        val repository = Repository.init(gitStore, workTree)
+        val repository = Repository.init(
+            gitStore,
+            workTree,
+            ignoreCase = if (ignoreCase) true else null
+        )
         val author = PersonIdent("Alice", "alice@example.com", 1_700_000_000, 0)
         val committer = PersonIdent("Alice", "alice@example.com", 1_700_000_000, 0)
 
@@ -303,5 +308,84 @@ class StatusServiceTest {
         val status = fixture.status()
         assertEquals(emptyList(), status.changed)
         assertEquals(emptyList(), status.untracked)
+    }
+
+    @Test
+    fun ignoreCaseTreatsCaseOnlyRenameAsCleanAndReportsTheIndexSpelling() {
+        val fixture = Fixture(ignoreCase = true)
+        fixture.workTree.write("File.txt", "one\n".encodeToByteArray())
+        fixture.commit()
+        fixture.workTree.move("File.txt", "file.txt")
+
+        // Git compares the worktree spelling with the index spelling and sees
+        // the same content, so a case-only rename produces no status at all.
+        val clean = fixture.status()
+        assertEquals(emptyList(), clean.changed)
+        assertEquals(emptyList(), clean.untracked)
+
+        fixture.workTree.write("file.txt", "two\n".encodeToByteArray())
+        val modified = fixture.status()
+        assertEquals(
+            listOf(" M File.txt"),
+            modified.changed.map { "${it.indexStatus}${it.workTreeStatus} ${it.path}" }
+        )
+        assertEquals(emptyList(), modified.untracked)
+    }
+
+    @Test
+    fun withoutIgnoreCaseCaseOnlyRenameIsADeletionAndAnUntrackedFile() {
+        val fixture = Fixture()
+        fixture.workTree.write("File.txt", "one\n".encodeToByteArray())
+        fixture.commit()
+        fixture.workTree.move("File.txt", "file.txt")
+
+        val status = fixture.status()
+        assertEquals(
+            listOf(" D File.txt"),
+            status.changed.map { "${it.indexStatus}${it.workTreeStatus} ${it.path}" }
+        )
+        assertEquals(listOf("file.txt"), status.untracked.map { it.path })
+    }
+
+    @Test
+    fun untrackedAllDoesNotDescendIntoGitlinkDirectories() {
+        val fixture = Fixture()
+        val gitlink = DirCacheEntry(
+            path = "sub",
+            objectId = ObjectId(ByteArray(20) { 7 }),
+            mode = FileMode.GITLINK
+        )
+        fixture.repository.indexFile.update { DirCache(listOf(gitlink)) }
+        fixture.workTree.mkdirs("sub")
+        fixture.workTree.write("sub/s", "submodule file\n".encodeToByteArray())
+        fixture.workTree.write("dir/tracked-parent", "tracked\n".encodeToByteArray())
+        fixture.workTree.write("top.txt", "top\n".encodeToByteArray())
+        fixture.repository.indexFile.update {
+            DirCache(
+                listOf(
+                    gitlink,
+                    DirCacheEntry(
+                        path = "dir/tracked-parent",
+                        objectId = fixture.repository.objectDatabase.insert(
+                            ObjectType.BLOB,
+                            "tracked\n".encodeToByteArray()
+                        ),
+                        mode = FileMode.REGULAR_FILE
+                    )
+                )
+            )
+        }
+
+        // The submodule's contents belong to another repository and are never
+        // untracked files of the superproject, even with -uall.
+        val all = fixture.status(UntrackedFilesMode.ALL)
+        assertEquals(listOf("top.txt"), all.untracked.map { it.path })
+        assertEquals(
+            listOf("A  dir/tracked-parent", "A  sub"),
+            all.changed.map { "${it.indexStatus}${it.workTreeStatus} ${it.path}" }
+        )
+
+        val normal = fixture.status(UntrackedFilesMode.NORMAL)
+        assertEquals(listOf("top.txt"), normal.untracked.map { it.path })
     }
 }

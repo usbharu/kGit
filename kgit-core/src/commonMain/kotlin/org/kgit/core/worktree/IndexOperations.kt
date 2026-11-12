@@ -33,14 +33,16 @@ class RemoveRefusedException(message: String) : RuntimeException(message)
 class IndexOperations(private val repository: Repository) {
     private val workTree = repository.workTree
         ?: throw IllegalStateException("this operation must be run in a work tree")
+    private val ignoreCase: Boolean = repository.ignoreCase
     private val ignoreRules = IgnoreRules(
         repository.gitDir,
         workTree,
         repository.config,
         repository.externalFileReader,
-        repository.homeDirectory
+        repository.homeDirectory,
+        ignoreCase = repository.ignoreCase
     )
-    private val workingTree = WorkingTree(workTree, ignoreRules)
+    private val workingTree = WorkingTree(workTree, ignoreRules, ignoreCase = repository.ignoreCase)
     private val attributes = GitAttributes(
         workTree,
         repository.config,
@@ -63,6 +65,9 @@ class IndexOperations(private val repository: Repository) {
         all: Boolean = false,
         force: Boolean = false
     ): Int {
+        // The caller may have changed the worktree since the previous call on
+        // this instance; drop any case-insensitive path resolution cache.
+        workingTree.invalidatePathIndex()
         val requested = pathspecs.map { Pathspec.normalize(it) }.distinct()
         if (requested.isEmpty() && !updateOnly && !all) {
             throw IllegalArgumentException("Nothing specified, nothing added.")
@@ -101,7 +106,7 @@ class IndexOperations(private val repository: Repository) {
                 walked
             } else {
                 walked.filterNot { file ->
-                    gitlinkPrefixes.any { file.path.startsWith("$it/") }
+                    gitlinkPrefixes.any { foldPath(file.path).startsWith("${foldPath(it)}/") }
                 }
             }
             val builder = DirCacheBuilder(index.version, index.extensions)
@@ -110,14 +115,29 @@ class IndexOperations(private val repository: Repository) {
             for ((position, spec) in specs.withIndex()) {
                 val pathspec = compiledSpecs[position]
                 val literal = pathspec.literalPath
-                val indexMatch = index.entries.any { matchesPathspec(it.path, spec) }
+                // A literal path selects an index entry whose spelling differs
+                // only by case when core.ignorecase is set. Wildcards still use
+                // Git's case-sensitive pathspec matching.
+                val indexMatch = index.entries.any { matchesPathspec(it.path, spec) } ||
+                    (ignoreCase && !pathspec.hasWildcard && literal.isNotEmpty() &&
+                        index.entries.any { entry ->
+                            val foldedPath = foldPath(entry.path)
+                            val foldedLiteral = foldPath(literal)
+                            foldedPath == foldedLiteral ||
+                                foldedPath.startsWith("$foldedLiteral/")
+                        })
+                val literalPath = if (ignoreCase && literal.isNotEmpty()) {
+                    workingTree.resolvePath(literal)
+                } else {
+                    literal.takeIf { it.isNotEmpty() && workTree.exists(it) }
+                }
                 // `-u` only updates paths known to the index, so an untracked
                 // path must not satisfy its pathspec.
                 val matched = implicitAll || indexMatch ||
                     (!updateOnlyEffective && (
                         pathspec.matchesEverything ||
-                            (literal.isNotEmpty() && workTree.exists(literal) &&
-                                (!pathspec.directoryOnly || workTree.isDirectory(literal))) ||
+                            (literalPath != null &&
+                                (!pathspec.directoryOnly || workTree.isDirectory(literalPath))) ||
                             workFiles.any { matchesPathspec(it.path, spec) }
                         ))
                 if (matched) matchedSpecs.add(spec)
@@ -134,12 +154,14 @@ class IndexOperations(private val repository: Repository) {
 
             // Tracked paths are processed even when their names are ignored:
             // Git never applies ignore rules to files that are already tracked.
+            val processedFolded = HashSet<String>()
             for (path in trackedPaths) {
                 if (!covered(path, compiledSpecs)) continue
                 // Entries below a directory now represented by a gitlink are
                 // replaced (or removed by `-u`) when the gitlink is handled.
-                if (gitlinkPrefixes.any { path != it && path.startsWith("$it/") }) continue
+                if (gitlinkPrefixes.any { path != it && foldPath(path).startsWith("${foldPath(it)}/") }) continue
                 processed.add(path)
+                processedFolded.add(foldPath(path))
                 val oldEntries = index.getEntries(path)
                 // Git trusts the index for skip-worktree and assume-unchanged
                 // paths. Updating them (or turning a missing one into a
@@ -157,8 +179,9 @@ class IndexOperations(private val repository: Repository) {
                 }
                 val file = trackedWorkTreeFile(path)
                 if (file == null) {
-                    if (workTree.exists(path) && !workTree.isSymbolicLink(path) &&
-                        !workTree.isDirectory(path) && oldEntries.isNotEmpty()
+                    val existing = workingTree.resolvePath(path)
+                    if (existing != null && !workTree.isSymbolicLink(existing) &&
+                        !workTree.isDirectory(existing) && oldEntries.isNotEmpty()
                     ) {
                         // Git refuses to add a FIFO, socket or device node; a
                         // missing path, by contrast, becomes a staged removal.
@@ -173,7 +196,7 @@ class IndexOperations(private val repository: Repository) {
                     }
                     continue
                 }
-                val entry = entryFor(file, index.getEntry(path, 0))
+                val entry = entryFor(file, index.getEntry(path, 0), path)
                 builder.add(entry)
                 if (oldEntries.size != 1 || oldEntries[0] != entry) affected++
             }
@@ -181,8 +204,29 @@ class IndexOperations(private val repository: Repository) {
             if (!updateOnlyEffective) {
                 for (file in workFiles) {
                     if (file.path in processed) continue
+                    val folded = foldPath(file.path)
+                    if (folded in processedFolded) continue
                     if (!covered(file.path, compiledSpecs)) continue
-                    val entry = entryFor(file, index.getEntry(file.path, 0))
+                    // core.ignorecase: the worktree may spell an existing index
+                    // entry differently (`file.txt` vs `File.txt`). Update that
+                    // entry in place and keep its spelling instead of adding a
+                    // second, duplicate path.
+                    val existing = if (ignoreCase) indexEntryByFold(index, file.path) else null
+                    if (existing != null) {
+                        if (existing.assumeValid || existing.skipWorktree) {
+                            builder.add(existing)
+                            processed.add(existing.path)
+                            processedFolded.add(folded)
+                            continue
+                        }
+                        val entry = entryFor(file, existing, existing.path)
+                        builder.add(entry)
+                        if (existing != entry) affected++
+                        processed.add(existing.path)
+                        processedFolded.add(folded)
+                        continue
+                    }
+                    val entry = entryFor(file, index.getEntry(file.path, 0), file.path)
                     builder.add(entry)
                     affected++
                 }
@@ -237,6 +281,7 @@ class IndexOperations(private val repository: Repository) {
         recursive: Boolean = false,
         onRemoved: (String) -> Unit = {}
     ): Int {
+        workingTree.invalidatePathIndex()
         val specs = pathspecs.map { Pathspec.normalize(it) }.distinct()
         if (specs.isEmpty()) {
             throw IllegalArgumentException("No pathspec was given. Which files should I remove?")
@@ -465,9 +510,9 @@ class IndexOperations(private val repository: Repository) {
             // simply absent, so only literal paths get the explicit warning.
             if (pathspec.hasWildcard || pathspec.matchesEverything) continue
             val literal = pathspec.literalPath
-            if (!workTree.exists(literal)) continue
-            if (pathspec.directoryOnly && !workTree.isDirectory(literal)) continue
-            if (!ignoreRules.isIgnored(literal, workTree.isDirectory(literal))) continue
+            val actual = workingTree.resolvePath(literal) ?: continue
+            if (pathspec.directoryOnly && !workTree.isDirectory(actual)) continue
+            if (!ignoreRules.isIgnored(literal, workTree.isDirectory(actual))) continue
             if (index.entries.any { matchesPathspec(it.path, spec) }) continue
             ignored.add(literal)
         }
@@ -481,40 +526,48 @@ class IndexOperations(private val repository: Repository) {
     }
 
     private fun trackedWorkTreeFile(path: String): WorkTreeFile? {
-        if (workTree.isSymbolicLink(path)) {
+        // Resolve the on-disk spelling; on a case-insensitive filesystem the
+        // index path is usually valid as-is, while MemoryFileStore needs the
+        // actual `file.txt` spelling to read the entry.
+        val actual = workingTree.resolvePath(path) ?: return null
+        if (workTree.isSymbolicLink(actual)) {
             val target = try {
-                workTree.readSymbolicLink(path)
+                workTree.readSymbolicLink(actual)
             } catch (_: NoSuchFileException) {
                 return null
             }
             return WorkTreeFile(
-                path = path,
+                path = actual,
                 mode = FileMode.SYMLINK,
                 size = target.encodeToByteArray().size.toLong(),
-                lastModifiedMillis = workTree.lastModified(path)
+                lastModifiedMillis = workTree.lastModified(actual)
             )
         }
-        if (!workTree.isFile(path)) return null
+        if (!workTree.isFile(actual)) return null
         return WorkTreeFile(
-            path = path,
-            mode = if (workTree.isExecutable(path)) {
+            path = actual,
+            mode = if (workTree.isExecutable(actual)) {
                 FileMode.EXECUTABLE_FILE
             } else {
                 FileMode.REGULAR_FILE
             },
-            size = workTree.size(path),
-            lastModifiedMillis = workTree.lastModified(path)
+            size = workTree.size(actual),
+            lastModifiedMillis = workTree.lastModified(actual)
         )
     }
 
-    private fun entryFor(file: WorkTreeFile, old: DirCacheEntry?): DirCacheEntry {
+    private fun entryFor(
+        file: WorkTreeFile,
+        old: DirCacheEntry?,
+        path: String = file.path
+    ): DirCacheEntry {
         val raw = workingTree.readContent(file)
         // Only regular files go through the clean filter; symlink targets are
         // stored verbatim as blob content.
-        val content = if (file.mode.isSymlink) raw else attributes.clean(file.path, raw)
+        val content = if (file.mode.isSymlink) raw else attributes.clean(path, raw)
         val objectId = repository.objectDatabase.insert(ObjectType.BLOB, content)
         return DirCacheEntry(
-            path = file.path,
+            path = path,
             objectId = objectId,
             mode = indexMode(file.mode, old),
             // Re-staging content normally clears intent-to-add, but the
@@ -547,8 +600,7 @@ class IndexOperations(private val repository: Repository) {
      * chmod'ed.
      */
     private fun worktreeMatches(entry: DirCacheEntry): Boolean {
-        val path = entry.path
-        if (!workTree.exists(path)) return false
+        val path = workingTree.resolvePath(entry.path) ?: return false
         if (entry.mode.isGitlink) return workTree.isDirectory(path)
         if (workTree.isDirectory(path)) return false
         val symbolicLink = workTree.isSymbolicLink(path)
@@ -567,8 +619,9 @@ class IndexOperations(private val repository: Repository) {
      * considered identical to its LF index entry.
      */
     private fun cleanedContentMatches(entry: DirCacheEntry): Boolean {
+        val path = workingTree.resolvePath(entry.path) ?: return false
         val content = try {
-            workTree.read(entry.path)
+            workTree.read(path)
         } catch (_: NoSuchFileException) {
             return false
         } catch (_: Exception) {
@@ -625,11 +678,21 @@ class IndexOperations(private val repository: Repository) {
     ): Map<String, ObjectId?> {
         val candidates = LinkedHashSet<String>()
 
-        fun trackedUnder(path: String): Boolean =
-            index.entries.any { it.path == path || it.path.startsWith("$path/") }
+        fun trackedUnder(path: String): Boolean {
+            val folded = foldPath(path)
+            return index.entries.any {
+                val tracked = foldPath(it.path)
+                tracked == folded || tracked.startsWith("$folded/")
+            }
+        }
 
-        fun insideIndexGitlink(path: String): Boolean =
-            indexGitlinks.any { path == it || path.startsWith("$it/") }
+        fun insideIndexGitlink(path: String): Boolean {
+            val folded = foldPath(path)
+            return indexGitlinks.any {
+                val gitlink = foldPath(it)
+                folded == gitlink || folded.startsWith("$gitlink/")
+            }
+        }
 
         fun consider(path: String): Boolean {
             if (path.isEmpty() || insideIndexGitlink(path)) return false
@@ -657,10 +720,15 @@ class IndexOperations(private val repository: Repository) {
                 spec.matchesEverything || spec.hasWildcard -> roots.add("")
                 else -> {
                     val literal = spec.literalPath
-                    if (literal.isNotEmpty() && !insideIndexGitlink(literal) &&
-                        workTree.isDirectory(literal)
+                    val directory = if (ignoreCase && literal.isNotEmpty()) {
+                        workingTree.resolvePath(literal)
+                    } else {
+                        literal
+                    }
+                    if (directory != null && directory.isNotEmpty() &&
+                        !insideIndexGitlink(directory) && workTree.isDirectory(directory)
                     ) {
-                        roots.add(literal)
+                        roots.add(directory)
                     }
                 }
             }
@@ -697,14 +765,17 @@ class IndexOperations(private val repository: Repository) {
         workFiles: List<WorkTreeFile>,
         specs: List<Pathspec>
     ): Boolean {
+        val foldedPath = foldPath(path)
         if (specs.any {
-                it.matchesEverything || it.matches(path) || it.literalPath == path
+                it.matchesEverything || it.matches(path) ||
+                    foldPath(it.literalPath) == foldedPath
             }
         ) {
             return true
         }
         return workFiles.any {
-            it.path.startsWith("$path/") && Pathspec.matchesAny(it.path, specs)
+            foldPath(it.path).startsWith("$foldedPath/") &&
+                Pathspec.matchesAny(it.path, specs)
         }
     }
 
@@ -810,8 +881,33 @@ class IndexOperations(private val repository: Repository) {
         null
     }
 
-    private fun covered(path: String, specs: List<Pathspec>): Boolean =
-        Pathspec.matchesAny(path, specs)
+    private fun foldPath(path: String): String =
+        if (ignoreCase) path.lowercase() else path
+
+    /** Finds the stage-0 entry whose path matches [path] under `core.ignorecase`. */
+    private fun indexEntryByFold(index: DirCache, path: String): DirCacheEntry? {
+        val folded = foldPath(path)
+        return index.entries.firstOrNull { it.stage == 0 && foldPath(it.path) == folded }
+    }
+
+    private fun covered(path: String, specs: List<Pathspec>): Boolean {
+        if (Pathspec.matchesAny(path, specs)) return true
+        if (!ignoreCase) return false
+        // Literal paths (not wildcards) select an index entry whose spelling
+        // differs only by case; `-u file.txt` must update `File.txt` too.
+        return specs.any { spec ->
+            if (spec.hasWildcard) return@any false
+            val literal = spec.literalPath
+            if (literal.isEmpty()) return@any false
+            val foldedPath = foldPath(path)
+            val foldedLiteral = foldPath(literal)
+            if (spec.directoryOnly) {
+                foldedPath.startsWith("$foldedLiteral/")
+            } else {
+                foldedPath == foldedLiteral || foldedPath.startsWith("$foldedLiteral/")
+            }
+        }
+    }
 
     private fun matchesPathspec(path: String, spec: String): Boolean =
         Pathspec.compile(spec).matches(path)
