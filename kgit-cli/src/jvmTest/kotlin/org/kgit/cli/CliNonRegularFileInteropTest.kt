@@ -250,4 +250,44 @@ class CliNonRegularFileInteropTest {
             assertNoIndexLock(repo)
         }
     }
+
+    @Test
+    fun addingATrackedFifoFailsWithoutDroppingTheIndexEntry() {
+        requirePosixHost()
+        withTempDir { repo ->
+            initGitRepository(repo)
+            commitFile(repo, fileName = "pipe.txt")
+            Files.delete(repo.resolve("pipe.txt"))
+            createFifo(repo.resolve("pipe.txt"))
+
+            val before = git(repo, "ls-files", "--stage", "pipe.txt")
+            val result = runKg(repo, "add", "pipe.txt")
+            assertEquals(128, result.exitCode, result.stderr)
+            assertTrue(result.stderr.contains("can only add regular files"), result.stderr)
+            assertEquals(before, git(repo, "ls-files", "--stage", "pipe.txt"))
+            assertNoIndexLock(repo)
+        }
+    }
+
+    @Test
+    fun rawSymlinkTargetSurvivesHardReset() {
+        requirePosixHost()
+        withTempDir { repo ->
+            initGitRepository(repo)
+            val raw = byteArrayOf(0xFF.toByte(), 'x'.code.toByte())
+            NioFileStore(repo).writeSymbolicLinkBytes("link", raw)
+            git(repo, "add", "link")
+            git(repo, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "raw link")
+
+            Files.delete(repo.resolve("link"))
+            val reset = runKg(repo, "reset", "--hard")
+            assertEquals(0, reset.exitCode, reset.stderr)
+            assertContentEquals(
+                raw,
+                NioFileStore(repo).readSymbolicLinkBytes("link"),
+                "reset --hard must preserve raw link target bytes"
+            )
+            assertNoIndexLock(repo)
+        }
+    }
 }

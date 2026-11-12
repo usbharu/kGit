@@ -58,7 +58,7 @@ object WorktreeFiles {
                 if (workTree.exists(path) && !workTree.isDirectory(path)) {
                     workTree.delete(path)
                 }
-                workTree.writeSymbolicLink(path, data.decodeToString())
+                workTree.writeSymbolicLinkBytes(path, data)
             }
             mode.isExecutableFile -> {
                 if (workTree.isSymbolicLink(path)) workTree.delete(path)

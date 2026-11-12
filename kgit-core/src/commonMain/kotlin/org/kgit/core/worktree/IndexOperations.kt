@@ -151,6 +151,16 @@ class IndexOperations(private val repository: Repository) {
                 }
                 val file = trackedWorkTreeFile(path)
                 if (file == null) {
+                    if (workTree.exists(path) && !workTree.isSymbolicLink(path) &&
+                        !workTree.isDirectory(path) && oldEntries.isNotEmpty()
+                    ) {
+                        // Git refuses to add a FIFO, socket or device node; a
+                        // missing path, by contrast, becomes a staged removal.
+                        throw IllegalStateException(
+                            "error: $path: can only add regular files, " +
+                                "symbolic links or git-directories\nfatal: updating files failed"
+                        )
+                    }
                     if (oldEntries.isNotEmpty()) {
                         builder.remove(path)
                         affected++
@@ -637,6 +647,10 @@ class IndexOperations(private val repository: Repository) {
             val children = try {
                 workTree.list(directory)
             } catch (_: NoSuchFileException) {
+                return
+            } catch (_: Exception) {
+                // An unreadable directory is skipped, matching git's warning
+                // behavior. Recursing into it would abort the whole add.
                 return
             }
             for (info in children) {
