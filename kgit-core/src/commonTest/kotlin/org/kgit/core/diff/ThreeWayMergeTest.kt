@@ -177,6 +177,108 @@ class ThreeWayMergeTest {
     }
 
     @Test
+    fun diff3ShowsTheBaseSectionWithItsLabel() {
+        val result = merge.merge(
+            text("a\nb\nc\n"),
+            text("a\nMAIN\nc\n"),
+            text("a\nSIDE\nc\n"),
+            oursLabel = "HEAD",
+            theirsLabel = "side",
+            conflictStyle = ConflictStyle.DIFF3,
+            baseLabel = "abc1234"
+        )
+        assertTrue(result.conflicts)
+        assertEquals(1, result.conflictCount)
+        assertContentEquals(
+            text(
+                "a\n<<<<<<< HEAD\nMAIN\n||||||| abc1234\nb\n" +
+                    "=======\nSIDE\n>>>>>>> side\nc\n"
+            ),
+            result.merged
+        )
+    }
+
+    @Test
+    fun diff3KeepsSharedPostimageLinesInsideTheConflict() {
+        // 2-way refinement would split this into two conflicts around S2/S3;
+        // diff3 deliberately shows the original merged region against the base.
+        val result = merge.merge(
+            text("a\nb\nc\nd\ne\n"),
+            text("a\nM1\nS2\nS3\nM4\ne\n"),
+            text("a\nS1\nS2\nS3\nS4\ne\n"),
+            theirsLabel = "side",
+            conflictStyle = ConflictStyle.DIFF3,
+            baseLabel = "base"
+        )
+        assertEquals(1, result.conflictCount)
+        assertContentEquals(
+            text(
+                "a\n<<<<<<< HEAD\nM1\nS2\nS3\nM4\n||||||| base\nb\nc\nd\n" +
+                    "=======\nS1\nS2\nS3\nS4\n>>>>>>> side\ne\n"
+            ),
+            result.merged
+        )
+    }
+
+    @Test
+    fun zdiff3MovesCommonPrefixAndSuffixLinesOutsideTheConflict() {
+        val result = merge.merge(
+            text("a\nb\nc\nd\n"),
+            text("a\nPREFIX\nMAIN\nSUFFIX\nc\nd\n"),
+            text("a\nPREFIX\nSIDE\nSUFFIX\nc\nd\n"),
+            oursLabel = "HEAD",
+            theirsLabel = "side",
+            conflictStyle = ConflictStyle.ZDIFF3,
+            baseLabel = "base"
+        )
+        assertTrue(result.conflicts)
+        assertEquals(1, result.conflictCount)
+        assertContentEquals(
+            text(
+                "a\nPREFIX\n<<<<<<< HEAD\nMAIN\n||||||| base\nb\n" +
+                    "=======\nSIDE\n>>>>>>> side\nSUFFIX\nc\nd\n"
+            ),
+            result.merged
+        )
+    }
+
+    @Test
+    fun zdiff3KeepsCommonLinesBetweenDifferencesInsideTheConflict() {
+        val result = merge.merge(
+            text("a\nb\nc\nd\n"),
+            text("a\nMAIN1\nCOMMON\nMAIN2\nc\nd\n"),
+            text("a\nSIDE1\nCOMMON\nSIDE2\nc\nd\n"),
+            theirsLabel = "side",
+            conflictStyle = ConflictStyle.ZDIFF3,
+            baseLabel = "base"
+        )
+        assertEquals(1, result.conflictCount)
+        assertContentEquals(
+            text(
+                "a\n<<<<<<< HEAD\nMAIN1\nCOMMON\nMAIN2\n||||||| base\nb\n" +
+                    "=======\nSIDE1\nCOMMON\nSIDE2\n>>>>>>> side\nc\nd\n"
+            ),
+            result.merged
+        )
+    }
+
+    @Test
+    fun mergeStyleIgnoresTheBaseLabelAndKeepsTwoSidedMarkers() {
+        val result = merge.merge(
+            text("a\nb\nc\n"),
+            text("a\nMAIN\nc\n"),
+            text("a\nSIDE\nc\n"),
+            theirsLabel = "side",
+            conflictStyle = ConflictStyle.MERGE,
+            baseLabel = "unused"
+        )
+        assertContentEquals(
+            text("a\n<<<<<<< HEAD\nMAIN\n=======\nSIDE\n>>>>>>> side\nc\n"),
+            result.merged
+        )
+    }
+
+    @Test
     fun binaryInputIsNotMergedWithMarkers() {
         val ours = byteArrayOf('a'.code.toByte(), 0, 'b'.code.toByte())
         val result = merge.merge(

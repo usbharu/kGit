@@ -1,9 +1,12 @@
 package org.kgit.core.repo
 
 import org.kgit.core.ObjectId
+import org.kgit.core.diff.ConflictStyle
 import org.kgit.core.diff.ThreeWayMerge
 import org.kgit.core.index.DirCacheEntry
+import org.kgit.core.objects.Blob
 import org.kgit.core.objects.Commit
+import org.kgit.core.objects.TreeFlattener
 import org.kgit.core.revwalk.MergeBase
 import org.kgit.core.worktree.IndexOperations
 import org.kgit.core.worktree.RemoveRefusedException
@@ -205,6 +208,94 @@ class MergeServiceTest {
         assertTrue(expected.conflicts)
         assertContentEquals(expected.merged, fixture.workTree.read("f.txt"))
         assertEquals(1, expected.conflictCount)
+    }
+
+    @Test
+    fun diff3ConflictStyleUsesTheMergeBaseLabelAndBaseSection() {
+        val fixture = fixture()
+        val base = "a\nb\nc\n"
+        val ours = "a\nMAIN\nc\n"
+        val theirs = "a\nSIDE\nc\n"
+        val (baseCommit, _, sideCommit) = diverged(
+            fixture,
+            listOf(TestFile.text("f.txt", base)),
+            listOf(TestFile.text("f.txt", ours)),
+            listOf(TestFile.text("f.txt", theirs))
+        )
+        fixture.repository.config.setString("merge", null, "conflictStyle", "diff3")
+
+        val result = merge(fixture, sideCommit)
+
+        assertEquals(MergeStatus.CONFLICT, result.status)
+        val expected = ThreeWayMerge.merge(
+            base.encodeToByteArray(),
+            ours.encodeToByteArray(),
+            theirs.encodeToByteArray(),
+            oursLabel = "HEAD",
+            theirsLabel = "side",
+            mergeFileStyle = true,
+            conflictStyle = ConflictStyle.DIFF3,
+            baseLabel = baseCommit.name().substring(0, 7)
+        )
+        assertContentEquals(expected.merged, fixture.workTree.read("f.txt"))
+    }
+
+    @Test
+    fun zdiff3ConflictStyleHonorsCoreAbbrev() {
+        val fixture = fixture()
+        val base = "a\nb\nc\nd\n"
+        val ours = "a\nPREFIX\nMAIN\nSUFFIX\nc\nd\n"
+        val theirs = "a\nPREFIX\nSIDE\nSUFFIX\nc\nd\n"
+        val (baseCommit, _, sideCommit) = diverged(
+            fixture,
+            listOf(TestFile.text("f.txt", base)),
+            listOf(TestFile.text("f.txt", ours)),
+            listOf(TestFile.text("f.txt", theirs))
+        )
+        fixture.repository.config.setString("merge", null, "conflictStyle", "zdiff3")
+        fixture.repository.config.setString("core", null, "abbrev", "12")
+
+        val result = merge(fixture, sideCommit)
+
+        assertEquals(MergeStatus.CONFLICT, result.status)
+        val expected = ThreeWayMerge.merge(
+            base.encodeToByteArray(),
+            ours.encodeToByteArray(),
+            theirs.encodeToByteArray(),
+            oursLabel = "HEAD",
+            theirsLabel = "side",
+            mergeFileStyle = true,
+            conflictStyle = ConflictStyle.ZDIFF3,
+            baseLabel = baseCommit.name().substring(0, 12)
+        )
+        assertContentEquals(expected.merged, fixture.workTree.read("f.txt"))
+    }
+
+    @Test
+    fun conflictMergeWritesAutoMergeTreeAndAbortRemovesIt() {
+        val fixture = fixture()
+        val (_, _, sideCommit) = diverged(
+            fixture,
+            listOf(TestFile.text("f.txt", "a\nb\nc\n")),
+            listOf(TestFile.text("f.txt", "a\nMAIN\nc\n")),
+            listOf(TestFile.text("f.txt", "a\nSIDE\nc\n"))
+        )
+
+        val result = merge(fixture, sideCommit)
+
+        assertEquals(MergeStatus.CONFLICT, result.status)
+        val autoMerge = fixture.repository.refDatabase.resolve("AUTO_MERGE")
+        assertNotNull(autoMerge)
+        val item = TreeFlattener(fixture.objects).flatten(autoMerge).single()
+        assertEquals("f.txt", item.path)
+        assertContentEquals(
+            fixture.workTree.read("f.txt"),
+            (fixture.objects.read(item.id) as Blob).data
+        )
+
+        service(fixture).abort(fixture.ident)
+
+        assertNull(fixture.repository.refDatabase.resolve("AUTO_MERGE"))
     }
 
     @Test

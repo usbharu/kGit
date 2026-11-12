@@ -2,6 +2,7 @@ package org.kgit.core.repo
 
 import org.kgit.core.ObjectId
 import org.kgit.core.ObjectType
+import org.kgit.core.diff.ConflictStyle
 import org.kgit.core.diff.MergeResult as FileMergeResult
 import org.kgit.core.diff.ThreeWayMerge
 import org.kgit.core.index.DirCache
@@ -242,6 +243,13 @@ class MergeService(private val repository: Repository) {
         val baseItems = flatten(baseTree)
         val ourItems = flatten(headCommit.tree)
         val theirItems = flatten(targetCommit.tree)
+        val conflictStyle = resolveConflictStyle()
+        val mergeOptions = MergeOptions(
+            conflictStyle = conflictStyle,
+            // `git merge` labels the diff3 base section with the abbreviated
+            // merge-base commit id, never with a path or branch name.
+            baseLabel = abbreviate(bases.first(), abbreviationLength())
+        )
         // A merge only rewrites paths where the two sides differ. Unstaged
         // edits on any other path can be carried across untouched, as Git
         // does; staging anything is still refused.
@@ -269,6 +277,7 @@ class MergeService(private val repository: Repository) {
                 renamePlan.ours[key],
                 renamePlan.theirs[key],
                 label,
+                mergeOptions,
                 autoMerging
             )
         }
@@ -315,6 +324,11 @@ class MergeService(private val repository: Repository) {
                     val snapshots = WorktreeTransactions.capture(workTree, plan.mutationRoots)
                     try {
                         val newIndex = applyConflictPlan(plan, currentIndex)
+                        // Git records the conflicted working-tree result as a
+                        // tree in AUTO_MERGE so `checkout -m` can rebuild it.
+                        stateTransaction.writeAutoMerge(
+                            autoMergeTree(outcomes, currentIndex)
+                        )
                         publish(newIndex)
                     } catch (failure: Throwable) {
                         val rollbackErrors = WorktreeTransactions.rollback(
@@ -1217,6 +1231,7 @@ class MergeService(private val repository: Repository) {
         ours: TreeItem?,
         theirs: TreeItem?,
         theirsLabel: String,
+        mergeOptions: MergeOptions,
         autoMerging: MutableList<String>
     ): Outcome {
         if (same(ours, theirs)) return cleanOrDelete(ours)
@@ -1244,7 +1259,7 @@ class MergeService(private val repository: Repository) {
             )
         }
         if (base == null) {
-            return bothAdded(key, ours, theirs, theirsLabel, autoMerging)
+            return bothAdded(key, ours, theirs, theirsLabel, mergeOptions, autoMerging)
         }
 
         val baseKind = kind(base.mode)
@@ -1272,6 +1287,7 @@ class MergeService(private val repository: Repository) {
                                 ours,
                                 theirs,
                                 theirsLabel,
+                                mergeOptions,
                                 autoMerging
                             )
                         }
@@ -1311,6 +1327,7 @@ class MergeService(private val repository: Repository) {
                 ours,
                 theirs,
                 theirsLabel,
+                mergeOptions,
                 autoMerging
             )
             KIND_SYMLINK -> conflict(
@@ -1337,6 +1354,7 @@ class MergeService(private val repository: Repository) {
         ours: TreeItem,
         theirs: TreeItem,
         theirsLabel: String,
+        mergeOptions: MergeOptions,
         autoMerging: MutableList<String>
     ): Outcome {
         if (kind(ours.mode) == KIND_REGULAR && kind(theirs.mode) == KIND_REGULAR) {
@@ -1346,6 +1364,7 @@ class MergeService(private val repository: Repository) {
                 ours = ours,
                 theirs = theirs,
                 theirsLabel = theirsLabel,
+                mergeOptions = mergeOptions,
                 autoMerging = autoMerging,
                 conflictType = MergeConflictType.ADD_ADD
             )
@@ -1366,6 +1385,7 @@ class MergeService(private val repository: Repository) {
         ours: TreeItem,
         theirs: TreeItem,
         theirsLabel: String,
+        mergeOptions: MergeOptions,
         autoMerging: MutableList<String>,
         conflictType: MergeConflictType = MergeConflictType.CONTENT
     ): Outcome {
@@ -1393,7 +1413,9 @@ class MergeService(private val repository: Repository) {
             theirsLabel = theirsLabel,
             // `git merge` (tree merges included) applies the same conflict
             // simplification as merge-file.
-            mergeFileStyle = true
+            mergeFileStyle = true,
+            conflictStyle = mergeOptions.conflictStyle,
+            baseLabel = mergeOptions.baseLabel
         )
         if (result.binary) {
             return conflict(
@@ -1491,6 +1513,44 @@ class MergeService(private val repository: Repository) {
             index++
         }
         return -1
+    }
+
+    /**
+     * Builds the working-tree result tree that Git keeps in `AUTO_MERGE` while
+     * conflicts are unresolved. Conflicted paths are recorded with the same
+     * marker (or binary/deleted-side) content that was just written to disk,
+     * so the tree matches the working tree exactly.
+     */
+    private fun autoMergeTree(
+        outcomes: Map<PathKey, Outcome>,
+        currentIndex: DirCache
+    ): ObjectId {
+        val entries = ArrayList<DirCacheEntry>()
+        for (entry in currentIndex.entries) {
+            if (entry.stage == 0 && PathKey(entry.pathBytes) !in outcomes) {
+                entries.add(entry)
+            }
+        }
+        for ((key, outcome) in outcomes) {
+            when (outcome) {
+                is Outcome.Clean -> entries.add(stageZeroEntry(outcome.item))
+                is Outcome.Delete -> Unit
+                is Outcome.Conflict -> {
+                    val item = when (val action = outcome.action) {
+                        is WorktreeAction.Markers -> TreeItem(
+                            path = key.path,
+                            mode = action.mode,
+                            id = objects.insert(ObjectType.BLOB, action.data),
+                            pathBytes = key.bytes
+                        )
+                        is WorktreeAction.Write -> action.item
+                        is WorktreeAction.Keep -> outcome.ours
+                    }
+                    if (item != null) entries.add(stageZeroEntry(item))
+                }
+            }
+        }
+        return TreeBuilder(objects).writeTree(DirCache(entries, currentIndex.version))
     }
 
     private fun preflightWrites(
@@ -1900,14 +1960,51 @@ class MergeService(private val repository: Repository) {
         }.encodeToByteArray()
     }
 
-    private fun abbreviate(id: ObjectId): String {
-        var length = 7
+    private fun abbreviate(
+        id: ObjectId,
+        minLength: Int = ObjectId.DEFAULT_ABBREVIATION
+    ): String {
+        var length = minLength
         while (length < ObjectId.HEX_CHARS) {
             val prefix = id.name().substring(0, length)
             if (objects.resolveAbbrev(prefix).size <= 1) return prefix
             length++
         }
         return id.name()
+    }
+
+    /** Reads `merge.conflictStyle`, validating it exactly like Git does. */
+    private fun resolveConflictStyle(): ConflictStyle {
+        val value = repository.config.getString("merge", key = "conflictStyle")
+            ?: return ConflictStyle.MERGE
+        return when (value) {
+            "merge" -> ConflictStyle.MERGE
+            "diff3" -> ConflictStyle.DIFF3
+            "zdiff3" -> ConflictStyle.ZDIFF3
+            else -> throw MergeRefusedException(
+                "error: unknown style '$value' given for 'merge.conflictstyle'"
+            )
+        }
+    }
+
+    /** `core.abbrev` (default 7); `auto` keeps Git's usual small-repository length. */
+    private fun abbreviationLength(): Int {
+        val value = repository.config.getString("core", key = "abbrev")
+            ?: return ObjectId.DEFAULT_ABBREVIATION
+        return when (value) {
+            "auto" -> ObjectId.DEFAULT_ABBREVIATION
+            // Git treats these as "use the full object id".
+            "no", "false", "off" -> ObjectId.HEX_CHARS
+            else -> {
+                val length = value.toIntOrNull() ?: throw MergeRefusedException(
+                    "fatal: bad numeric config value '$value' for 'core.abbrev': invalid unit"
+                )
+                if (length < 4) {
+                    throw MergeRefusedException("error: abbrev length out of range: $length")
+                }
+                length.coerceAtMost(ObjectId.HEX_CHARS)
+            }
+        }
     }
 
     private fun same(left: TreeItem?, right: TreeItem?): Boolean =
@@ -1930,6 +2027,12 @@ class MergeService(private val repository: Repository) {
         val path: String,
         val mode: FileMode,
         val data: ByteArray
+    )
+
+    /** Conflict-related inputs shared by every path of one merge operation. */
+    private class MergeOptions(
+        val conflictStyle: ConflictStyle,
+        val baseLabel: String
     )
 
     private class ConflictPlan(

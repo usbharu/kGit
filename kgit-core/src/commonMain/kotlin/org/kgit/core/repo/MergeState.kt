@@ -8,7 +8,8 @@ import org.kgit.core.fs.FileStore
  * Reads and writes the files Git keeps while a merge is in progress.
  *
  * `MERGE_HEAD` holds one commit id per line (octopus merges may have several),
- * `MERGE_MSG` holds the message that `commit` should reuse, and `ORIG_HEAD`
+ * `MERGE_MSG` holds the message that `commit` should reuse, `AUTO_MERGE` names
+ * the conflict-marker tree while conflicts are unresolved, and `ORIG_HEAD`
  * remembers the pre-merge HEAD for `merge --abort`. Only the merge files are
  * removed when a merge concludes; `ORIG_HEAD` deliberately survives, matching
  * Git.
@@ -75,7 +76,7 @@ class MergeState(private val gitDir: FileStore) {
         gitDir.write(MERGE_HEAD, (mergeHead.name() + "\n").encodeToByteArray())
     }
 
-    /** Removes `MERGE_HEAD`, `MERGE_MSG` and the optional `MERGE_MODE`. */
+    /** Removes `MERGE_HEAD`, `MERGE_MSG`, the optional `MERGE_MODE` and `AUTO_MERGE`. */
     fun clearMergeFiles() {
         for (path in MERGE_FILES) {
             if (gitDir.isFile(path)) gitDir.delete(path)
@@ -139,6 +140,15 @@ class MergeState(private val gitDir: FileStore) {
                 gitDir.write(MERGE_MODE, mergeMode)
                 gitDir.write(MERGE_HEAD, (mergeHead.name() + "\n").encodeToByteArray())
             }
+        }
+
+        /**
+         * Records the conflict-marker result tree in `AUTO_MERGE`, which
+         * `git checkout -m` and `git merge --continue` use to rebuild the
+         * conflicted state.
+         */
+        fun writeAutoMerge(tree: ObjectId) {
+            writeOrRestore { gitDir.write(AUTO_MERGE, (tree.name() + "\n").encodeToByteArray()) }
         }
 
         /** Removes the merge markers; `ORIG_HEAD` is intentionally preserved. */
@@ -235,9 +245,10 @@ class MergeState(private val gitDir: FileStore) {
         const val MERGE_MSG = "MERGE_MSG"
         const val MERGE_MODE = "MERGE_MODE"
         const val ORIG_HEAD = "ORIG_HEAD"
+        const val AUTO_MERGE = "AUTO_MERGE"
         const val MERGE_STATE_LOCK = "MERGE_HEAD.lock"
 
-        val MERGE_FILES = listOf(MERGE_HEAD, MERGE_MSG, MERGE_MODE)
-        val SNAPSHOT_PATHS = listOf(ORIG_HEAD, MERGE_HEAD, MERGE_MSG, MERGE_MODE)
+        val MERGE_FILES = listOf(MERGE_HEAD, MERGE_MSG, MERGE_MODE, AUTO_MERGE)
+        val SNAPSHOT_PATHS = listOf(ORIG_HEAD, MERGE_HEAD, MERGE_MSG, MERGE_MODE, AUTO_MERGE)
     }
 }
