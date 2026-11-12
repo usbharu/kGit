@@ -1,5 +1,6 @@
 package org.kgit.core.worktree
 
+import org.kgit.core.errors.NoSuchFileException
 import org.kgit.core.fs.FileStore
 import org.kgit.core.fs.FileStorePaths
 
@@ -142,8 +143,25 @@ object WorktreePathValidator {
 /** A saved worktree entry used to roll back a failed update. */
 internal sealed interface WorktreeSnapshot {
     data class File(val data: ByteArray, val executable: Boolean) : WorktreeSnapshot
-    data class Symlink(val target: String) : WorktreeSnapshot
+
+    /** Raw link target bytes; decoding as text would corrupt non-UTF-8 links. */
+    data class Symlink(val target: ByteArray) : WorktreeSnapshot
+
     data object Directory : WorktreeSnapshot
+
+    /**
+     * A FIFO, socket or device node. Such entries have no readable content, so
+     * only their existence is recorded. The platform [FileStore] API cannot
+     * recreate them, and rollback reports this instead of silently dropping
+     * the original entry.
+     */
+    data class NonRegular(val description: String) : WorktreeSnapshot
+
+    /**
+     * An entry that existed but could not be read. Rollback reports the lost
+     * content explicitly rather than pretending the snapshot is complete.
+     */
+    data class Unreadable(val reason: String) : WorktreeSnapshot
 }
 
 /**
@@ -152,6 +170,8 @@ internal sealed interface WorktreeSnapshot {
  * Snapshotting is deliberately read-only. [capture] recurses into directories
  * that will be replaced or deleted, so a failed write after a recursive delete
  * can still restore every file and symlink that existed before the operation.
+ * FIFOs, sockets and device nodes are recorded without being read, and entries
+ * that cannot be read are marked so rollback can report the gap explicitly.
  *
  * Callers must validate every path that can reach [capture] with
  * [WorktreePathValidator] first. In particular, a root named `.git` must be
@@ -216,7 +236,7 @@ internal object WorktreeTransactions {
                         if (workTree.exists(path) && !workTree.isDirectory(path)) {
                             workTree.delete(path)
                         }
-                        workTree.writeSymbolicLink(path, snapshot.target)
+                        workTree.writeSymbolicLinkBytes(path, snapshot.target)
                     }
                     is WorktreeSnapshot.File -> {
                         if (workTree.exists(path) && !workTree.isDirectory(path)) {
@@ -224,6 +244,14 @@ internal object WorktreeTransactions {
                         }
                         workTree.write(path, snapshot.data, snapshot.executable)
                     }
+                    is WorktreeSnapshot.NonRegular -> errors.add(
+                        "unable to restore '$path': original entry was a " +
+                            "${snapshot.description}, which this filesystem API cannot recreate"
+                    )
+                    is WorktreeSnapshot.Unreadable -> errors.add(
+                        "unable to restore '$path': the original entry could not be read " +
+                            "(${snapshot.reason})"
+                    )
                 }
             } catch (exception: Throwable) {
                 errors.add("unable to restore '$path': ${describe(exception)}")
@@ -237,24 +265,88 @@ internal object WorktreeTransactions {
         path: String,
         result: MutableMap<String, WorktreeSnapshot>
     ) {
-        if (!workTree.exists(path)) return
-        when {
-            workTree.isDirectory(path) -> {
-                result[path] = WorktreeSnapshot.Directory
-                for (info in workTree.list(path)) {
-                    capturePath(workTree, "$path/${info.name}", result)
-                }
-            }
-            workTree.isSymbolicLink(path) -> {
-                result[path] = WorktreeSnapshot.Symlink(workTree.readSymbolicLink(path))
-            }
-            else -> {
-                result[path] = WorktreeSnapshot.File(
-                    data = workTree.read(path),
-                    executable = workTree.isExecutable(path)
-                )
-            }
+        val exists = try {
+            workTree.exists(path)
+        } catch (_: Exception) {
+            return
         }
+        if (!exists) return
+
+        val isDirectory = try {
+            workTree.isDirectory(path)
+        } catch (exception: Exception) {
+            result[path] = WorktreeSnapshot.Unreadable(describe(exception))
+            return
+        }
+        if (isDirectory) {
+            result[path] = WorktreeSnapshot.Directory
+            val children = try {
+                workTree.list(path)
+            } catch (_: NoSuchFileException) {
+                return
+            } catch (exception: Exception) {
+                // The directory exists but its entries are unreadable (for
+                // example mode 000). Record that rollback cannot restore it and
+                // continue instead of aborting the checkout.
+                result[path] = WorktreeSnapshot.Unreadable(describe(exception))
+                return
+            }
+            for (info in children) {
+                capturePath(workTree, "$path/${info.name}", result)
+            }
+            return
+        }
+
+        val symbolicLink = try {
+            workTree.isSymbolicLink(path)
+        } catch (exception: Exception) {
+            result[path] = WorktreeSnapshot.Unreadable(describe(exception))
+            return
+        }
+        if (symbolicLink) {
+            result[path] = try {
+                WorktreeSnapshot.Symlink(workTree.readSymbolicLinkBytes(path))
+            } catch (_: NoSuchFileException) {
+                return
+            } catch (exception: Exception) {
+                WorktreeSnapshot.Unreadable(describe(exception))
+            }
+            return
+        }
+
+        val regularFile = try {
+            workTree.isRegularFile(path)
+        } catch (exception: Exception) {
+            result[path] = WorktreeSnapshot.Unreadable(describe(exception))
+            return
+        }
+        if (!regularFile) {
+            // Never read a FIFO, socket or device: the read would block.
+            result[path] = WorktreeSnapshot.NonRegular(nonRegularDescription(workTree, path))
+            return
+        }
+
+        result[path] = try {
+            WorktreeSnapshot.File(
+                data = workTree.read(path),
+                executable = workTree.isExecutable(path)
+            )
+        } catch (_: NoSuchFileException) {
+            return
+        } catch (exception: Exception) {
+            WorktreeSnapshot.Unreadable(describe(exception))
+        }
+    }
+
+    private fun nonRegularDescription(workTree: FileStore, path: String): String = try {
+        when {
+            !workTree.exists(path) -> "missing entry"
+            workTree.isDirectory(path) -> "directory"
+            workTree.isSymbolicLink(path) -> "symbolic link"
+            else -> "non-regular file"
+        }
+    } catch (_: Exception) {
+        "non-regular file"
     }
 
     private fun depth(path: String): Int = path.count { it == '/' } + 1

@@ -28,10 +28,14 @@ class WorktreeUpdaterFailureTest {
         override fun exists(path: String) = delegate.exists(path)
         override fun isDirectory(path: String) = delegate.isDirectory(path)
         override fun isFile(path: String) = delegate.isFile(path)
+        override fun isRegularFile(path: String) = delegate.isRegularFile(path)
         override fun isSymbolicLink(path: String) = delegate.isSymbolicLink(path)
         override fun readSymbolicLink(path: String) = delegate.readSymbolicLink(path)
+        override fun readSymbolicLinkBytes(path: String) = delegate.readSymbolicLinkBytes(path)
         override fun writeSymbolicLink(path: String, target: String) =
             delegate.writeSymbolicLink(path, target)
+        override fun writeSymbolicLinkBytes(path: String, target: ByteArray) =
+            delegate.writeSymbolicLinkBytes(path, target)
         override fun isExecutable(path: String) = delegate.isExecutable(path)
         override fun read(path: String): ByteArray {
             if (failRead?.invoke(path) == true) throw IllegalStateException("injected read failure: $path")

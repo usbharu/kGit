@@ -16,14 +16,37 @@ import org.kgit.core.errors.FileTooLargeException
  * symbolic links, `0` for directories.
  * @property lastModified last modification time in milliseconds since the epoch.
  * @property isSymbolicLink whether the entry itself is a symbolic link.
+ * @property isRegularFile whether the entry is a regular file. FIFOs, sockets
+ * and device nodes are not regular files, and symbolic links are never
+ * reported as regular files even when their target is one.
  */
 data class FileInfo(
     val name: String,
     val isDirectory: Boolean,
     val size: Long,
     val lastModified: Long,
-    val isSymbolicLink: Boolean = false
+    val isSymbolicLink: Boolean = false,
+    val isRegularFile: Boolean = !isDirectory && !isSymbolicLink
 )
+
+/**
+ * Decodes a symbolic-link target for the text-based [FileStore.readSymbolicLink]
+ * API.
+ *
+ * Valid UTF-8 is returned unchanged. Targets that are not valid UTF-8 cannot be
+ * represented as text; they become a length-preserving placeholder (`?` once per
+ * raw byte) instead of the replacement character, which would change the
+ * encoded size. Callers that need the real target must use
+ * [FileStore.readSymbolicLinkBytes].
+ */
+fun decodeSymbolicLinkTarget(target: ByteArray): String {
+    val text = target.decodeToString()
+    return if (text.encodeToByteArray().contentEquals(target)) {
+        text
+    } else {
+        "?".repeat(target.size)
+    }
+}
 
 /**
  * A minimal, platform-neutral filesystem rooted at a fixed directory.
@@ -46,6 +69,15 @@ interface FileStore {
     fun isFile(path: String): Boolean
 
     /**
+     * Returns true when [path] is a regular file and not a symbolic link.
+     *
+     * Unlike [isFile], implementations report `false` for FIFOs, sockets and
+     * device nodes. Callers that read file content use this method to avoid
+     * blocking on a special file.
+     */
+    fun isRegularFile(path: String): Boolean = isFile(path) && !isSymbolicLink(path)
+
+    /**
      * Returns true when [path] itself is a symbolic link, without following it.
      * Missing paths return false.
      */
@@ -55,13 +87,28 @@ interface FileStore {
      * Returns the target stored in the symbolic link at [path] as text.
      *
      * The target is returned exactly as stored (relative or absolute); it is not
-     * resolved. The target is decoded as UTF-8 because Git stores link targets as
-     * raw path bytes.
+     * resolved. Git stores link targets as raw path bytes. The text API cannot
+     * represent targets that are not valid UTF-8; those are reported through
+     * [decodeSymbolicLinkTarget] as a length-preserving placeholder. Callers
+     * that must preserve every byte use [readSymbolicLinkBytes].
      *
      * @throws org.kgit.core.errors.NoSuchFileException if [path] does not exist.
      * @throws IllegalArgumentException if [path] is not a symbolic link.
      */
     fun readSymbolicLink(path: String): String
+
+    /**
+     * Returns the raw target bytes stored in the symbolic link at [path].
+     *
+     * The default implementation round-trips through the text API, which is
+     * lossy for targets that are not valid UTF-8. Backends that can preserve
+     * raw path bytes override this method.
+     *
+     * @throws org.kgit.core.errors.NoSuchFileException if [path] does not exist.
+     * @throws IllegalArgumentException if [path] is not a symbolic link.
+     */
+    fun readSymbolicLinkBytes(path: String): ByteArray =
+        readSymbolicLink(path).encodeToByteArray()
 
     /**
      * Creates or replaces a symbolic link at [path] whose stored target is
@@ -72,6 +119,21 @@ interface FileStore {
      * symbolic links.
      */
     fun writeSymbolicLink(path: String, target: String)
+
+    /**
+     * Creates or replaces a symbolic link at [path] whose stored target is the
+     * raw bytes [target].
+     *
+     * The default implementation decodes [target] as UTF-8 and delegates to
+     * [writeSymbolicLink], so it is only lossless for valid UTF-8 targets.
+     * Backends that can write raw path bytes override this method.
+     *
+     * @throws UnsupportedOperationException when the platform cannot create
+     * symbolic links.
+     */
+    fun writeSymbolicLinkBytes(path: String, target: ByteArray) {
+        writeSymbolicLink(path, target.decodeToString())
+    }
 
     /**
      * Returns true when [path] is a regular file with at least one executable

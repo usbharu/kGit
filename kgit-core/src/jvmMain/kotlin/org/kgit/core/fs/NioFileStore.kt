@@ -3,15 +3,19 @@ package org.kgit.core.fs
 import org.kgit.core.errors.FileTooLargeException
 import org.kgit.core.errors.NoSuchFileException as KgitNoSuchFileException
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.io.IOException
+import java.net.URI
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.FileAlreadyExistsException
+import java.nio.file.FileSystems
 import java.nio.file.FileVisitResult
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.Path
+import java.nio.file.Paths
 import java.nio.file.SimpleFileVisitor
 import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
@@ -55,10 +59,16 @@ class NioFileStore(val root: Path) : RootedFileStore {
     override fun isFile(path: String): Boolean =
         Files.isRegularFile(resolve(path), LinkOption.NOFOLLOW_LINKS)
 
+    override fun isRegularFile(path: String): Boolean =
+        Files.isRegularFile(resolve(path), LinkOption.NOFOLLOW_LINKS)
+
     override fun isSymbolicLink(path: String): Boolean =
         Files.isSymbolicLink(resolve(path))
 
-    override fun readSymbolicLink(path: String): String {
+    override fun readSymbolicLink(path: String): String =
+        decodeSymbolicLinkTarget(readSymbolicLinkBytes(path))
+
+    override fun readSymbolicLinkBytes(path: String): ByteArray {
         val target = resolve(path)
         if (!Files.isSymbolicLink(target)) {
             if (!Files.exists(target, LinkOption.NOFOLLOW_LINKS)) {
@@ -66,14 +76,19 @@ class NioFileStore(val root: Path) : RootedFileStore {
             }
             throw IllegalArgumentException("not a symbolic link: $path")
         }
-        return try {
-            Files.readSymbolicLink(target).toString()
+        val link = try {
+            Files.readSymbolicLink(target)
         } catch (exception: JavaNoSuchFileException) {
             throw KgitNoSuchFileException(path)
         }
+        return symbolicLinkTargetBytes(link)
     }
 
     override fun writeSymbolicLink(path: String, target: String) {
+        writeSymbolicLinkBytes(path, target.encodeToByteArray())
+    }
+
+    override fun writeSymbolicLinkBytes(path: String, target: ByteArray) {
         val link = resolve(path)
         if (link == absoluteRoot) {
             throw IllegalArgumentException("cannot create a symbolic link at the store root")
@@ -88,7 +103,7 @@ class NioFileStore(val root: Path) : RootedFileStore {
             Files.delete(link)
         }
         try {
-            Files.createSymbolicLink(link, Path.of(target))
+            Files.createSymbolicLink(link, symbolicLinkTargetPath(target))
         } catch (exception: UnsupportedOperationException) {
             throw UnsupportedOperationException(
                 "symbolic links are not supported on this filesystem: ${exception.message}",
@@ -300,7 +315,16 @@ class NioFileStore(val root: Path) : RootedFileStore {
                 }
                 val size = if (isDirectory) 0L else attributes?.size() ?: 0L
                 val modified = attributes?.lastModifiedTime()?.toMillis() ?: 0L
-                entries.add(FileInfo(name, isDirectory, size, modified, symbolicLink))
+                entries.add(
+                    FileInfo(
+                        name = name,
+                        isDirectory = isDirectory,
+                        size = size,
+                        lastModified = modified,
+                        isSymbolicLink = symbolicLink,
+                        isRegularFile = !symbolicLink && attributes?.isRegularFile == true
+                    )
+                )
             }
         }
         entries.sortBy { it.name }
@@ -424,6 +448,142 @@ class NioFileStore(val root: Path) : RootedFileStore {
         applyPermissions(target, executable)
     }
 
+    /**
+     * Recovers the raw target bytes of [link].
+     *
+     * `Path.toString()` decodes the platform path bytes with the JVM's file
+     * name charset, replacing invalid sequences. On POSIX hosts `Path.toUri()`
+     * percent-encodes the original bytes instead, so a relative link target can
+     * be recovered by removing the (equally encoded) working directory prefix.
+     */
+    private fun symbolicLinkTargetBytes(link: Path): ByteArray {
+        if (File.separatorChar != '/') return link.toString().encodeToByteArray()
+        val absoluteBytes = percentDecode(link.toUri().rawPath)
+        if (link.isAbsolute) return absoluteBytes
+        val workingDirectory = percentDecode(Path.of("").toAbsolutePath().toUri().rawPath)
+        if (absoluteBytes.size < workingDirectory.size) {
+            return link.toString().encodeToByteArray()
+        }
+        val prefix = absoluteBytes.copyOfRange(0, workingDirectory.size)
+        if (!prefix.contentEquals(workingDirectory)) {
+            return link.toString().encodeToByteArray()
+        }
+        return absoluteBytes.copyOfRange(workingDirectory.size, absoluteBytes.size)
+    }
+
+    /**
+     * Builds a [Path] whose raw target bytes are exactly [target].
+     *
+     * Valid UTF-8 targets take the normal `Path.of` route. On POSIX hosts,
+     * invalid UTF-8 components are built from a percent-encoded `file:` URI,
+     * which is the only public Java NIO API that preserves raw path bytes.
+     * Each component is resolved separately so `.` and `..` are not normalized
+     * away; the bytes stored in the link must match the Git blob exactly.
+     */
+    private fun symbolicLinkTargetPath(target: ByteArray): Path {
+        val text = target.decodeToString()
+        if (text.encodeToByteArray().contentEquals(target)) return Path.of(text)
+        if (File.separatorChar != '/') {
+            throw IllegalArgumentException(
+                "symbolic link target is not valid UTF-8 and cannot be represented " +
+                    "on this platform"
+            )
+        }
+        // A Path cannot represent empty components. Refuse rather than store a
+        // different target than the one Git asked for.
+        if (target.size > 1 && target[target.size - 1] == '/'.code.toByte()) {
+            throw IllegalArgumentException(
+                "non-UTF-8 symbolic link target with a trailing slash cannot be " +
+                    "represented exactly"
+            )
+        }
+        for (index in 1 until target.size) {
+            if (target[index] == '/'.code.toByte() &&
+                target[index - 1] == '/'.code.toByte()
+            ) {
+                throw IllegalArgumentException(
+                    "non-UTF-8 symbolic link target with an empty component cannot " +
+                        "be represented exactly"
+                )
+            }
+        }
+
+        val absolute = target.isNotEmpty() && target[0] == '/'.code.toByte()
+        var result = if (absolute) Path.of("/") else Path.of("")
+        var start = 0
+        for (index in 0..target.size) {
+            if (index == target.size || target[index] == '/'.code.toByte()) {
+                if (index > start) {
+                    val component = target.copyOfRange(start, index)
+                    result = result.resolve(rawComponent(component))
+                }
+                start = index + 1
+            }
+        }
+        return result
+    }
+
+    private fun rawComponent(component: ByteArray): Path {
+        val text = component.decodeToString()
+        if (text.encodeToByteArray().contentEquals(component) &&
+            text != "." && text != ".."
+        ) {
+            return Path.of(text)
+        }
+        val encoded = percentEncode(component)
+        return Paths.get(URI.create("file:///kgit-raw/$encoded")).fileName
+    }
+
+    private fun percentDecode(encoded: String): ByteArray {
+        val output = ByteArrayOutputStream(encoded.length)
+        var index = 0
+        while (index < encoded.length) {
+            val character = encoded[index]
+            if (character == '%' && index + 2 < encoded.length) {
+                val high = hexValue(encoded[index + 1])
+                val low = hexValue(encoded[index + 2])
+                if (high >= 0 && low >= 0) {
+                    output.write(high * 16 + low)
+                    index += 3
+                    continue
+                }
+            }
+            if (character.code <= 0x7F) {
+                output.write(character.code)
+            } else {
+                val bytes = character.toString().encodeToByteArray()
+                output.write(bytes, 0, bytes.size)
+            }
+            index++
+        }
+        return output.toByteArray()
+    }
+
+    private fun percentEncode(bytes: ByteArray): String = buildString(bytes.size * 3) {
+        for (byte in bytes) {
+            val value = byte.toInt() and 0xFF
+            if (value in 'a'.code..'z'.code ||
+                value in 'A'.code..'Z'.code ||
+                value in '0'.code..'9'.code ||
+                value == '-'.code || value == '.'.code ||
+                value == '_'.code || value == '~'.code
+            ) {
+                append(value.toChar())
+            } else {
+                append('%')
+                append(HEX[value ushr 4])
+                append(HEX[value and 0x0F])
+            }
+        }
+    }
+
+    private fun hexValue(character: Char): Int = when (character) {
+        in '0'..'9' -> character - '0'
+        in 'a'..'f' -> character - 'a' + 10
+        in 'A'..'F' -> character - 'A' + 10
+        else -> -1
+    }
+
     private fun resolve(path: String): Path {
         val canonical = FileStorePaths.normalize(path)
         if (canonical.isEmpty()) return absoluteRoot
@@ -512,5 +672,9 @@ class NioFileStore(val root: Path) : RootedFileStore {
         } catch (_: Exception) {
             // Executable bits are best effort on filesystems that lack them.
         }
+    }
+
+    private companion object {
+        const val HEX = "0123456789ABCDEF"
     }
 }

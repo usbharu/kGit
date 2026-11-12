@@ -2,9 +2,11 @@ package org.kgit.core.worktree
 
 import org.kgit.core.ObjectType
 import org.kgit.core.fs.MemoryFileStore
+import org.kgit.core.fs.MemoryFileStore.SpecialFileType
 import org.kgit.core.index.DirCache
 import org.kgit.core.index.DirCacheEntry
 import org.kgit.core.objects.FileMode
+import org.kgit.core.objects.GitObjectCodec
 import org.kgit.core.objects.PersonIdent
 import org.kgit.core.repo.CommitService
 import org.kgit.core.repo.Repository
@@ -158,6 +160,45 @@ class StatusServiceTest {
         }
 
         assertEquals(emptyList(), fixture.status(UntrackedFilesMode.NO).changed)
+    }
+
+    @Test
+    fun nonRegularEntriesAreInvisibleWhenUntrackedAndModifiedWhenTracked() {
+        val fixture = Fixture()
+        fixture.workTree.write("f", "one\n".encodeToByteArray())
+        fixture.commit()
+
+        fixture.workTree.writeSpecialFile("pipe", SpecialFileType.FIFO)
+        val untracked = fixture.status()
+        assertEquals(emptyList(), untracked.changed)
+        assertEquals(emptyList(), untracked.untracked)
+
+        fixture.workTree.writeSpecialFile("f", SpecialFileType.FIFO)
+        val tracked = fixture.status(UntrackedFilesMode.NO)
+        assertEquals(
+            " M f",
+            tracked.changed.single().let { "${it.indexStatus}${it.workTreeStatus} ${it.path}" }
+        )
+    }
+
+    @Test
+    fun rawSymbolicLinkTargetsAreStagedAndComparedByTheirExactBytes() {
+        val fixture = Fixture()
+        val raw = byteArrayOf(0xFF.toByte())
+        fixture.workTree.writeSymbolicLinkBytes("link", raw)
+        fixture.commit()
+
+        val entry = fixture.repository.indexFile.read().getEntry("link")!!
+        assertEquals(FileMode.SYMLINK, entry.mode)
+        assertEquals(GitObjectCodec.hashObject(ObjectType.BLOB, raw), entry.objectId)
+        assertEquals(emptyList(), fixture.status(UntrackedFilesMode.NO).changed)
+
+        fixture.workTree.writeSymbolicLinkBytes("link", byteArrayOf(0xFE.toByte()))
+        val status = fixture.status(UntrackedFilesMode.NO)
+        assertEquals(
+            " M link",
+            status.changed.single().let { "${it.indexStatus}${it.workTreeStatus} ${it.path}" }
+        )
     }
 
     private fun copyEntry(

@@ -291,24 +291,38 @@ class StatusService(private val repository: Repository) {
 
         if (symbolicLink) {
             val target = try {
-                workTree.readSymbolicLink(path)
+                workTree.readSymbolicLinkBytes(path)
             } catch (_: NoSuchFileException) {
                 return 'D'
+            } catch (_: Exception) {
+                return 'M'
             }
-            val id = GitObjectCodec.hashObject(ObjectType.BLOB, target.encodeToByteArray())
+            val id = GitObjectCodec.hashObject(ObjectType.BLOB, target)
             return if (id == entry.objectId) null else 'M'
         }
+
+        // Git reports a tracked FIFO/socket/device as modified without reading
+        // it; reading would block forever. An entry whose metadata cannot be
+        // inspected is reported the same way.
+        if (!workTree.isRegularFile(path)) return 'M'
 
         val content = try {
             workTree.read(path)
         } catch (_: NoSuchFileException) {
             return 'D'
+        } catch (_: Exception) {
+            // The file exists but cannot be read (for example mode 000).
+            // Git reports it as modified rather than failing status.
+            return 'M'
         }
         val id = GitObjectCodec.hashObject(ObjectType.BLOB, content)
         if (id != entry.objectId) return 'M'
-        if (fileModeTrusted &&
-            entry.mode.isExecutableFile != workTree.isExecutable(path)
-        ) {
+        val executable = try {
+            workTree.isExecutable(path)
+        } catch (_: Exception) {
+            return 'M'
+        }
+        if (fileModeTrusted && entry.mode.isExecutableFile != executable) {
             return 'M'
         }
         return null

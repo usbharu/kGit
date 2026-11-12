@@ -58,6 +58,28 @@ abstract class FileStoreContractTest {
     }
 
     @Test
+    fun isRegularFileDistinguishesFilesDirectoriesAndLinks() {
+        val store = newStore()
+        store.write("file", byteArrayOf(1))
+        store.mkdirs("dir")
+        assertTrue(store.isRegularFile("file"))
+        assertFalse(store.isRegularFile("dir"))
+        assertFalse(store.isRegularFile("missing"))
+
+        val entries = store.list("").associateBy { it.name }
+        assertTrue(entries.getValue("file").isRegularFile)
+        assertFalse(entries.getValue("dir").isRegularFile)
+
+        if (supportsSymbolicLinks()) {
+            store.writeSymbolicLink("link", "file")
+            assertFalse(store.isRegularFile("link"))
+            val link = store.list("").first { it.name == "link" }
+            assertTrue(link.isSymbolicLink)
+            assertFalse(link.isRegularFile)
+        }
+    }
+
+    @Test
     fun supportsUtf8Paths() {
         val store = newStore()
         store.write("日本語/ファイル.txt", "こんにちは\n".encodeToByteArray())

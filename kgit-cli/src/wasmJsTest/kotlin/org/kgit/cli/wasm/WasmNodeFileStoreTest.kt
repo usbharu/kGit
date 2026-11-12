@@ -4,6 +4,7 @@ import org.kgit.cli.fs.HostPath
 import org.kgit.core.errors.FileTooLargeException
 import org.kgit.core.errors.NoSuchFileException
 import kotlin.test.Test
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
@@ -33,6 +34,8 @@ class WasmNodeFileStoreTest {
             store.write("dir/hello.bin", binary)
             assertTrue(store.exists("dir/hello.bin"))
             assertTrue(store.isFile("dir/hello.bin"))
+            assertTrue(store.isRegularFile("dir/hello.bin"))
+            assertFalse(store.isRegularFile("dir"))
             assertFalse(store.isDirectory("dir/hello.bin"))
             assertFalse(store.isSymbolicLink("dir/hello.bin"))
             assertEquals(binary.toList(), store.read("dir/hello.bin").toList())
@@ -125,7 +128,16 @@ class WasmNodeFileStoreTest {
                 assertTrue(store.isSymbolicLink("link.txt"))
                 assertFalse(store.isDirectory("link.txt"))
                 assertFalse(store.isFile("link.txt"))
+                assertFalse(store.isRegularFile("link.txt"))
                 assertEquals("target.txt", store.readSymbolicLink("link.txt"))
+
+                val rawTarget = byteArrayOf(0xFF.toByte())
+                store.writeSymbolicLinkBytes("raw-link", rawTarget)
+                assertContentEquals(rawTarget, store.readSymbolicLinkBytes("raw-link"))
+                assertEquals(1L, store.size("raw-link"))
+                val rawListed = store.list("").first { it.name == "raw-link" }
+                assertTrue(rawListed.isSymbolicLink)
+                assertFalse(rawListed.isRegularFile)
                 assertEquals("target-content", store.read("link.txt").decodeToString())
                 val listed = store.list("").associateBy { it.name }
                 assertTrue(listed.getValue("link.txt").isSymbolicLink)

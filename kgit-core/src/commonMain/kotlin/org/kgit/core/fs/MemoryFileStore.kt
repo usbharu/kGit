@@ -12,6 +12,13 @@ import org.kgit.core.errors.NoSuchFileException
  * forward, or set a specific mtime with [setLastModified].
  */
 class MemoryFileStore(private var clock: () -> Long = { 0L }) : FileStore {
+    /** Non-regular entry kinds that tests can put in a [MemoryFileStore]. */
+    enum class SpecialFileType {
+        FIFO,
+        SOCKET,
+        DEVICE
+    }
+
     private sealed interface Node {
         var lastModified: Long
     }
@@ -25,7 +32,12 @@ class MemoryFileStore(private var clock: () -> Long = { 0L }) : FileStore {
     private class DirectoryNode(override var lastModified: Long) : Node
 
     private class SymlinkNode(
-        var target: String,
+        var target: ByteArray,
+        override var lastModified: Long
+    ) : Node
+
+    private class SpecialNode(
+        val type: SpecialFileType,
         override var lastModified: Long
     ) : Node
 
@@ -69,16 +81,25 @@ class MemoryFileStore(private var clock: () -> Long = { 0L }) : FileStore {
 
     override fun isFile(path: String): Boolean = nodes[canonical(path)] is FileNode
 
+    override fun isRegularFile(path: String): Boolean = nodes[canonical(path)] is FileNode
+
     override fun isSymbolicLink(path: String): Boolean = nodes[canonical(path)] is SymlinkNode
 
-    override fun readSymbolicLink(path: String): String {
+    override fun readSymbolicLink(path: String): String =
+        decodeSymbolicLinkTarget(readSymbolicLinkBytes(path))
+
+    override fun readSymbolicLinkBytes(path: String): ByteArray {
         val key = canonical(path)
         val node = nodes[key] ?: throw NoSuchFileException(key)
         if (node !is SymlinkNode) throw IllegalArgumentException("not a symbolic link: $key")
-        return node.target
+        return node.target.copyOf()
     }
 
     override fun writeSymbolicLink(path: String, target: String) {
+        writeSymbolicLinkBytes(path, target.encodeToByteArray())
+    }
+
+    override fun writeSymbolicLinkBytes(path: String, target: ByteArray) {
         val key = canonical(path)
         require(key.isNotEmpty()) { "cannot create a symbolic link at the store root" }
         val parent = FileStorePaths.parent(key)
@@ -86,7 +107,24 @@ class MemoryFileStore(private var clock: () -> Long = { 0L }) : FileStore {
         if (nodes[key] is DirectoryNode) {
             throw IllegalArgumentException("cannot replace directory with symbolic link: $key")
         }
-        nodes[key] = SymlinkNode(target, now())
+        nodes[key] = SymlinkNode(target.copyOf(), now())
+        touch(parent)
+    }
+
+    /**
+     * Adds a FIFO, socket or device node at [path]. This exists so common tests
+     * can exercise status/add/checkout behavior on entries that are not
+     * regular files.
+     */
+    fun writeSpecialFile(path: String, type: SpecialFileType) {
+        val key = canonical(path)
+        require(key.isNotEmpty()) { "cannot create a special file at the store root" }
+        val parent = FileStorePaths.parent(key)
+        ensureDirectory(parent)
+        if (nodes[key] is DirectoryNode) {
+            throw IllegalArgumentException("cannot replace directory with special file: $key")
+        }
+        nodes[key] = SpecialNode(type, now())
         touch(parent)
     }
 
@@ -172,11 +210,12 @@ class MemoryFileStore(private var clock: () -> Long = { 0L }) : FileStore {
                     isDirectory = child is DirectoryNode,
                     size = when (child) {
                         is FileNode -> child.data.size.toLong()
-                        is SymlinkNode -> child.target.encodeToByteArray().size.toLong()
-                        is DirectoryNode -> 0L
+                        is SymlinkNode -> child.target.size.toLong()
+                        is DirectoryNode, is SpecialNode -> 0L
                     },
                     lastModified = child.lastModified,
-                    isSymbolicLink = child is SymlinkNode
+                    isSymbolicLink = child is SymlinkNode,
+                    isRegularFile = child is FileNode
                 )
             )
         }
@@ -268,8 +307,8 @@ class MemoryFileStore(private var clock: () -> Long = { 0L }) : FileStore {
         val key = canonical(path)
         return when (val node = nodes[key] ?: throw NoSuchFileException(key)) {
             is FileNode -> node.data.size.toLong()
-            is SymlinkNode -> node.target.encodeToByteArray().size.toLong()
-            is DirectoryNode -> 0L
+            is SymlinkNode -> node.target.size.toLong()
+            is DirectoryNode, is SpecialNode -> 0L
         }
     }
 
@@ -303,7 +342,12 @@ class MemoryFileStore(private var clock: () -> Long = { 0L }) : FileStore {
         }
     }
 
-    private fun resolveLinkTarget(linkKey: String, target: String, displayPath: String): String {
+    private fun resolveLinkTarget(
+        linkKey: String,
+        targetBytes: ByteArray,
+        displayPath: String
+    ): String {
+        val target = targetBytes.decodeToString()
         val stack = if (target.startsWith("/") || target.startsWith("\\")) {
             mutableListOf()
         } else {
@@ -339,7 +383,7 @@ class MemoryFileStore(private var clock: () -> Long = { 0L }) : FileStore {
             when (val node = nodes[current]) {
                 null -> nodes[current] = DirectoryNode(now())
                 is DirectoryNode -> Unit
-                is FileNode, is SymlinkNode ->
+                is FileNode, is SymlinkNode, is SpecialNode ->
                     throw IllegalArgumentException("not a directory: $current")
             }
         }
