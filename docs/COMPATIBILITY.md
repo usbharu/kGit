@@ -82,15 +82,15 @@ JS / Native / Wasm の CLI コマンドロジックは JVM と同じ commonMain 
 | loose ref / packed-refs | 対応 | はい | loose が packed より優先。ロック付き更新 |
 | シンボリック `HEAD` | 対応 | はい | detached HEAD も含む |
 | one-level / pseudo-ref | 対応 | はい | `ORIG_HEAD` / `MERGE_HEAD` / `FETCH_HEAD` / `CHERRY_PICK_HEAD` / `REVERT_HEAD` / `REBASE_HEAD` / `BISECT_HEAD` / `AUTO_MERGE` などを解決・更新 |
-| reflog の追記 | 対応 | はい | commit / branch / checkout / merge / reset / tag / update-ref が追記。`core.logAllRefUpdates` の `true` / `false` / `always` を尊重。gc は書き換えない |
+| reflog の追記 | 対応 | はい | commit / branch / checkout / merge / reset / tag / update-ref が追記。`core.logAllRefUpdates` の `true` / `false` / `always` を尊重し、`false` でも既存 reflog には追記する（新規作成のみ抑止）。gc は書き換えない |
 | linked worktree (`commondir`) | 未対応 | 対象外 | `.git` ファイルの `gitdir:` は追うが per-worktree 管理は未対応 |
 | index v2 / v3 の読み書き | 対応 | はい | エントリ順、stat、stage、checksum、拡張を検証 |
 | index 拡張の保持 | 部分対応 | はい | 未知の optional 拡張は保持。TREE は更新時に破棄。v4 / split index は未対応 |
 | skip-worktree | 対応 | はい | status / diff / add / rm に加え、checkout / reset / path checkout でも materialize せず flag を保持 |
 | intent-to-add | 対応 | いいえ (単体テスト) | index flag、status、diff、tree からの除外を検証 |
 | gitlink (submodule) エントリ | 部分対応 | はい (index / diff / add / checkout) | gitlink の保持、add -u / add -A / commit -a、diff の `Subproject commit`、checkout / reset / clone の空ディレクトリ作成に対応。submodule の初期化・更新自体は未対応 |
-| `core.ignorecase` | 対応 | はい | status / add / checkout / `.gitignore` のパス照合を case-insensitive にする。`core.precomposeunicode` は未対応 |
-| `core.autocrlf` / `.gitattributes` | 部分対応 | はい | `core.autocrlf` の true / input / false、`core.eol`、`text` / `-text` / `eol=lf` / `eol=crlf` / `binary` に対応。`core.safecrlf`、`filter`、`working-tree-encoding`、ユーザー定義マクロ、`$GIT_DIR/info/attributes` は未対応 |
+| `core.ignorecase` | 対応 | はい | status / add / checkout / `.gitignore` のパス照合を case-insensitive にする。明示 pathspec の綴りを index に記録し、既存 index のディレクトリ綴りを再利用する。case 衝突する不正な index は add 時に fail-closed。`core.precomposeunicode` は未対応 |
+| `core.autocrlf` / `.gitattributes` | 部分対応 | はい | `core.autocrlf` の true / input / false、`core.eol`、`text` / `-text` / `eol=lf` / `eol=crlf` / `binary` に対応。`core.safecrlf`、`filter`、`working-tree-encoding`、ユーザー定義マクロ、`$GIT_DIR/info/attributes` は未対応。config の非 UTF-8 値は別キーを編集して save しても raw bytes を保持する |
 | 非 UTF-8 パス | 部分対応 | 一部 | index / tree は raw bytes を保持。作業ツリー操作は UTF-8 往復を要求。symlink target は JVM / Wasm では raw bytes を保持 |
 | shallow repository | 対応 | はい | `.git/shallow` の境界で RevWalk / merge-base / 到達可能性を止める。shallow source の clone は境界をコピー。`--depth` 作成は未対応 |
 | `objects/info/alternates` | 対応 | はい | loose / pack / cross-pack delta を alternates から読む。gc は alternates 先を変更せず、必要な object を primary pack にコピー |
@@ -274,6 +274,7 @@ git がある環境で実行され、git が無い環境ではスキップされ
   ユーザー定義 `[attr]` マクロ、`$GIT_DIR/info/attributes` は未対応です。
 - **大文字小文字**: `core.ignorecase` に対応します。`core.precomposeunicode` の
   NFC/NFD 正規化は未対応です。
+- **pathspec**: 末尾 `/` はリテラルなディレクトリ prefix として扱い、wildcard を展開しません。バックスラッシュは wildcard のエスケープとして処理し、通常文字の前ではリテラルなファイル名文字として扱います。`:(top)` / `:(glob)` / `:!` などの magic は未対応です。
 - **パス**: 非 UTF-8 の作業ツリーパスは制限付きです。index / tree 内の raw bytes は
   保持しますが、checkout / reset / merge は UTF-8 往復できない名前を変更前に拒否します。
   symlink target は JVM / Wasm では raw bytes を保持しますが、Okio (JS / Native) は
@@ -319,11 +320,11 @@ git がある環境で実行され、git が無い環境ではスキップされ
 
 | ターゲット | テスト数 |
 | --- | ---: |
-| core JVM | 908 |
-| core JS | 773 |
-| core WasmJs | 773 |
-| core macOS Arm64 | 773 |
-| CLI JVM | 219 |
+| core JVM | 925 |
+| core JS | 786 |
+| core WasmJs | 786 |
+| core macOS Arm64 | 786 |
+| CLI JVM | 224 |
 | CLI JS (Node.js) | 10 |
 | CLI macOS Arm64 | 10 |
 | CLI WasmJs (Node.js) | 10 |

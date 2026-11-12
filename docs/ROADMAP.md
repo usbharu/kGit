@@ -138,3 +138,36 @@ gc prune、clone ownership、ref lock の解放を修正済み。
 - `./gradlew build` (ホストで実行可能な範囲) が成功
 - README の手順通りに動く
 - 既知の制限が明記されている
+
+## Stage 6: バグハードニング
+
+状態: 完了 (2026-11-12)。core JVM 925 tests + JS/Wasm/macOS 786 tests、
+CLI JVM 224 tests + JS/Wasm/macOS 10 tests。`scripts/interop-smoke.sh` と
+`git fsck --strict` も成功。Codex CLI レビューを複数回実施し、指摘された
+pathspec の破壊的マッチ、config の生バイト保持、reflog の既存ログ追記、
+ignorecase の index 綴り、FIFO rollback などを修正済み。
+
+- [x] worktree 破壊防止: `.git` パス拒否、空/末尾 `/` pathspec、basename の
+  backslash 規則、submodule の `rm`、transactional `rm`
+- [x] git が受理する object/config: zlib stored block、corrupt loose の pack fallback、
+  空メッセージ object、`+9900` timezone、BOM/非 UTF-8 config、raw byte 保存
+- [x] refs: pseudo-ref、CAS の symbolic ref、`core.logAllRefUpdates`、
+  reflog revision、update-ref reflog
+- [x] worktree: skip-worktree / assume-unchanged、core.autocrlf / gitattributes、
+  core.ignorecase、FIFO/socket、raw symlink target、gitlink
+- [x] diff/merge: xdiff change compaction、diff3/zdiff3、rename の fail-closed、
+  `diff --exit-code`、`--stat`、unmerged/gitlink
+- [x] pack/storage: 破損 pack の隔離、任意名 pack、delta 深さ/サイズ、
+  alternates、shallow、repository format 1、tree 深さ
+- [x] CLI: clone 既定名/symlink/権限/reflog、status short、log format、
+  show、branch、終了コード
+
+残る制限は [COMPATIBILITY.md](COMPATIBILITY.md) に記載しています。特に
+diff/status の rename detection、linked worktree、SHA-256、index v4 / split index、
+`clone --depth` / `--branch`、gitattributes の filter / merge driver は未対応です。
+
+受け入れ条件:
+- `./gradlew clean :kgit-core:jvmTest :kgit-cli:jvmTest` が成功
+- JS / WasmJs / macOS Arm64 のテストと Linux x64 / MinGW x64 のコンパイルが成功
+- `scripts/interop-smoke.sh` が成功
+- Codex レビューの修正必須指摘が解消されている

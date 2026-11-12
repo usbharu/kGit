@@ -648,7 +648,8 @@ class IndexOperations(private val repository: Repository) {
             val components = entry.path.split('/')
             for (component in components.dropLast(1)) {
                 prefix = if (prefix.isEmpty()) component else "$prefix/$component"
-                spellings.putIfAbsent(foldPath(prefix), prefix)
+                val key = foldPath(prefix)
+                if (!spellings.containsKey(key)) spellings[key] = prefix
             }
         }
         if (spellings.isEmpty()) return path
