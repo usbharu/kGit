@@ -114,6 +114,15 @@ class ThreeWayMergeInteropTest {
             theirs.encodeToByteArray(),
             mergeFileStyle = true
         )
+
+        // Tree merges use the same simplification; only the short shared
+        // middle stays outside one merged conflict.
+        assertMatchesGit(
+            "c\na\nb\nf\n".encodeToByteArray(),
+            "o1\na\nb\no2\n".encodeToByteArray(),
+            "t1\na\nb\nt2\n".encodeToByteArray(),
+            mergeFileStyle = true
+        )
     }
 
     private fun requireGit() {

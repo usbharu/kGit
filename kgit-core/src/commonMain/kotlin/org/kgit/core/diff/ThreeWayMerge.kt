@@ -54,8 +54,8 @@ data class MergeResult(
  *
  * [mergeFileStyle] additionally performs Git's `merge-file` conflict
  * simplification (short runs without letters or digits between two conflicts
- * are folded into the conflict). The tree merge service uses the normal
- * `git merge` behaviour, which keeps those conflicts separate.
+ * are folded into the conflict). `git merge` applies the same simplification,
+ * so the tree merge service enables it as well.
  *
  * Binary input (a NUL byte within the first 8000 bytes of any side) is not
  * merged; the result reports [MergeResult.binary] and returns `ours`.

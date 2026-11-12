@@ -259,7 +259,9 @@ class StatusService(private val repository: Repository) {
         val result = LinkedHashMap<String, Char>()
         for ((path, entry) in stageZero) {
             if (path in conflicts) continue
-            if (entry.skipWorktree) continue
+            // Git trusts the index for both sparse (skip-worktree) and
+            // assume-unchanged entries, so neither reports an unstaged edit.
+            if (entry.skipWorktree || entry.assumeValid) continue
             if (entry.intentToAdd) {
                 result[path] = if (workTree.exists(path) && !workTree.isDirectory(path)) {
                     'A'

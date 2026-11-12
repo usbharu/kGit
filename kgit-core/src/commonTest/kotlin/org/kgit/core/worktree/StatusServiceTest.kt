@@ -136,6 +136,54 @@ class StatusServiceTest {
     }
 
     @Test
+    fun skipWorktreeAndAssumeUnchangedPathsAreNotReportedAsUnstaged() {
+        val fixture = Fixture()
+        fixture.workTree.write("skip.txt", "one\n".encodeToByteArray())
+        fixture.workTree.write("assume.txt", "one\n".encodeToByteArray())
+        fixture.commit()
+
+        fixture.workTree.write("skip.txt", "changed\n".encodeToByteArray())
+        fixture.workTree.write("assume.txt", "changed\n".encodeToByteArray())
+        fixture.repository.indexFile.update { index ->
+            DirCache(
+                index.entries.map { entry ->
+                    when (entry.path) {
+                        "skip.txt" -> copyEntry(entry, skipWorktree = true)
+                        "assume.txt" -> copyEntry(entry, assumeValid = true)
+                        else -> entry
+                    }
+                },
+                version = 3
+            )
+        }
+
+        assertEquals(emptyList(), fixture.status(UntrackedFilesMode.NO).changed)
+    }
+
+    private fun copyEntry(
+        entry: DirCacheEntry,
+        assumeValid: Boolean = entry.assumeValid,
+        skipWorktree: Boolean = entry.skipWorktree
+    ): DirCacheEntry = DirCacheEntry(
+        pathBytes = entry.pathBytes,
+        objectId = entry.objectId,
+        mode = entry.mode,
+        stage = entry.stage,
+        ctimeSeconds = entry.ctimeSeconds,
+        ctimeNanos = entry.ctimeNanos,
+        mtimeSeconds = entry.mtimeSeconds,
+        mtimeNanos = entry.mtimeNanos,
+        dev = entry.dev,
+        ino = entry.ino,
+        uid = entry.uid,
+        gid = entry.gid,
+        size = entry.size,
+        assumeValid = assumeValid,
+        skipWorktree = skipWorktree,
+        intentToAdd = entry.intentToAdd
+    )
+
+    @Test
     fun trackedFileReplacedByDirectoryIsDeletedAndItsContentsAreHiddenInNormalMode() {
         val fixture = Fixture()
         fixture.workTree.write("f", "file\n".encodeToByteArray())

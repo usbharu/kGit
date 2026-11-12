@@ -3,6 +3,8 @@ package org.kgit.core.diff
 import org.kgit.core.ObjectId
 import org.kgit.core.ObjectType
 import org.kgit.core.fs.MemoryFileStore
+import org.kgit.core.index.DirCache
+import org.kgit.core.index.DirCacheEntry
 import org.kgit.core.objects.Commit
 import org.kgit.core.objects.FileMode
 import org.kgit.core.objects.GitObjectCodec
@@ -219,6 +221,180 @@ class DiffServiceTest {
         assertEquals(listOf("a.txt"), root.map { it.path })
         assertEquals(DiffStatus.ADDED, root.single().status)
     }
+
+    @Test
+    fun commitToWorktreeUsesTheWorktreeForUnmergedPathsWithoutReportingDeletions() {
+        val fixture = Fixture()
+        fixture.workTree.write("f.txt", "a\nOURS\nc\n".encodeToByteArray())
+        fixture.workTree.write("md.txt", "ours-md\n".encodeToByteArray())
+        fixture.workTree.write("aa.txt", "ours-add\n".encodeToByteArray())
+        IndexOperations(fixture.repository).add(listOf("."))
+        val head = fixture.commit("base\n")
+
+        // Content conflict, modify/delete where ours survives unchanged,
+        // delete/modify where HEAD has no file, and an add/add conflict.
+        fixture.workTree.write(
+            "f.txt",
+            "a\n<<<<<<< HEAD\nOURS\n=======\nTHEIRS\n>>>>>>> side\nc\n"
+                .encodeToByteArray()
+        )
+        fixture.workTree.write("dm.txt", "theirs-dm\n".encodeToByteArray())
+        fixture.workTree.write(
+            "aa.txt",
+            "<<<<<<< HEAD\nours-add\n=======\ntheirs-add\n>>>>>>> side\n"
+                .encodeToByteArray()
+        )
+        val base = fixture.blob("a\nbase\nc\n")
+        val ours = fixture.blob("a\nOURS\nc\n")
+        val theirs = fixture.blob("a\nTHEIRS\nc\n")
+        val mdBase = fixture.blob("base-md\n")
+        val mdOurs = fixture.blob("ours-md\n")
+        val dmBase = fixture.blob("base-dm\n")
+        val dmTheirs = fixture.blob("theirs-dm\n")
+        val aaOurs = fixture.blob("ours-add\n")
+        val aaTheirs = fixture.blob("theirs-add\n")
+        fixture.repository.indexFile.update {
+            DirCache(
+                listOf(
+                    DirCacheEntry("aa.txt", aaOurs, FileMode.REGULAR_FILE, stage = 2),
+                    DirCacheEntry("aa.txt", aaTheirs, FileMode.REGULAR_FILE, stage = 3),
+                    DirCacheEntry("dm.txt", dmBase, FileMode.REGULAR_FILE, stage = 1),
+                    DirCacheEntry("dm.txt", dmTheirs, FileMode.REGULAR_FILE, stage = 3),
+                    DirCacheEntry("f.txt", base, FileMode.REGULAR_FILE, stage = 1),
+                    DirCacheEntry("f.txt", ours, FileMode.REGULAR_FILE, stage = 2),
+                    DirCacheEntry("f.txt", theirs, FileMode.REGULAR_FILE, stage = 3),
+                    DirCacheEntry("md.txt", mdBase, FileMode.REGULAR_FILE, stage = 1),
+                    DirCacheEntry("md.txt", mdOurs, FileMode.REGULAR_FILE, stage = 2)
+                )
+            )
+        }
+
+        val entries = DiffService(fixture.repository).commitToWorktree(head)
+        assertEquals(listOf("aa.txt", "dm.txt", "f.txt"), entries.map { it.path })
+        assertEquals(
+            listOf(DiffStatus.MODIFIED, DiffStatus.ADDED, DiffStatus.MODIFIED),
+            entries.map { it.status }
+        )
+        assertEquals("ours-add\n", entries[0].oldData!!.decodeToString())
+        assertTrue(entries[0].newData!!.decodeToString().contains("<<<<<<< HEAD"))
+        assertEquals(dmTheirs, entries[1].newId)
+        assertEquals(
+            "a\n<<<<<<< HEAD\nOURS\n=======\nTHEIRS\n>>>>>>> side\nc\n",
+            entries[2].newData!!.decodeToString()
+        )
+        assertEquals(ours, entries[2].oldId)
+    }
+
+    @Test
+    fun submoduleEntriesCompareSubprojectCommitsAndNeverReadBlobs() {
+        val fixture = Fixture()
+        val oldId = ObjectId(ByteArray(20) { 1 })
+        val newId = ObjectId(ByteArray(20) { 2 })
+        val oldTree = fixture.repository.objectDatabase.insert(
+            Tree(listOf(TreeEntry(FileMode.GITLINK, "sub", oldId)))
+        )
+        val newTree = fixture.repository.objectDatabase.insert(
+            Tree(listOf(TreeEntry(FileMode.GITLINK, "sub", newId)))
+        )
+
+        val treeEntry = DiffService(fixture.repository).treeToTree(oldTree, newTree).single()
+        assertEquals(DiffStatus.MODIFIED, treeEntry.status)
+        assertTrue(!treeEntry.binary)
+        assertEquals(
+            "Subproject commit ${oldId.name()}\n",
+            treeEntry.oldData!!.decodeToString()
+        )
+        assertEquals(
+            "Subproject commit ${newId.name()}\n",
+            treeEntry.newData!!.decodeToString()
+        )
+        val treeText = UnifiedDiffFormatter().formatToString(listOf(treeEntry))
+        assertTrue("-Subproject commit ${oldId.name()}" in treeText, treeText)
+        assertTrue("+Subproject commit ${newId.name()}" in treeText, treeText)
+        assertTrue("160000" in treeText, treeText)
+        assertTrue("Binary files" !in treeText, treeText)
+
+        fixture.repository.indexFile.update {
+            DirCache(listOf(DirCacheEntry("sub", oldId, FileMode.GITLINK)))
+        }
+        fixture.workTree.mkdirs("sub")
+        fixture.workTree.write("sub/.git/HEAD", "${newId.name()}\n".encodeToByteArray())
+        val service = DiffService(fixture.repository)
+        val worktreeEntry = service.indexToWorktree().single()
+        assertEquals(DiffStatus.MODIFIED, worktreeEntry.status)
+        assertEquals(oldId, worktreeEntry.oldId)
+        assertEquals(newId, worktreeEntry.newId)
+        assertTrue(!worktreeEntry.binary)
+        assertEquals(
+            "Subproject commit ${newId.name()}\n",
+            worktreeEntry.newData!!.decodeToString()
+        )
+        val stat = UnifiedDiffFormatter(UnifiedDiffOptions(stat = true))
+            .formatToString(listOf(worktreeEntry))
+        assertTrue("Bin " !in stat, stat)
+
+        fixture.workTree.write("sub/.git/HEAD", "${oldId.name()}\n".encodeToByteArray())
+        assertEquals(emptyList(), service.indexToWorktree())
+
+        fixture.workTree.deleteRecursively("sub")
+        val deleted = service.indexToWorktree().single()
+        assertEquals(DiffStatus.DELETED, deleted.status)
+        val deletedText = UnifiedDiffFormatter().formatToString(listOf(deleted))
+        assertTrue("deleted file mode 160000" in deletedText, deletedText)
+        assertTrue("-Subproject commit ${oldId.name()}" in deletedText, deletedText)
+        assertTrue("Binary files" !in deletedText, deletedText)
+    }
+
+    @Test
+    fun skipWorktreeAndAssumeUnchangedHideUnstagedEditsFromBothDiffModes() {
+        val fixture = Fixture()
+        fixture.workTree.write("skip.txt", "one\n".encodeToByteArray())
+        fixture.workTree.write("assume.txt", "one\n".encodeToByteArray())
+        IndexOperations(fixture.repository).add(listOf("."))
+        val head = fixture.commit("base\n")
+
+        fixture.workTree.write("skip.txt", "changed\n".encodeToByteArray())
+        fixture.workTree.write("assume.txt", "changed\n".encodeToByteArray())
+        fixture.repository.indexFile.update { index ->
+            DirCache(
+                index.entries.map { entry ->
+                    when (entry.path) {
+                        "skip.txt" -> copyEntry(entry, skipWorktree = true)
+                        "assume.txt" -> copyEntry(entry, assumeValid = true)
+                        else -> entry
+                    }
+                },
+                version = 3
+            )
+        }
+
+        val service = DiffService(fixture.repository)
+        assertEquals(emptyList(), service.indexToWorktree())
+        assertEquals(emptyList(), service.commitToWorktree(head))
+    }
+
+    private fun copyEntry(
+        entry: DirCacheEntry,
+        assumeValid: Boolean = entry.assumeValid,
+        skipWorktree: Boolean = entry.skipWorktree
+    ): DirCacheEntry = DirCacheEntry(
+        pathBytes = entry.pathBytes,
+        objectId = entry.objectId,
+        mode = entry.mode,
+        stage = entry.stage,
+        ctimeSeconds = entry.ctimeSeconds,
+        ctimeNanos = entry.ctimeNanos,
+        mtimeSeconds = entry.mtimeSeconds,
+        mtimeNanos = entry.mtimeNanos,
+        dev = entry.dev,
+        ino = entry.ino,
+        uid = entry.uid,
+        gid = entry.gid,
+        size = entry.size,
+        assumeValid = assumeValid,
+        skipWorktree = skipWorktree,
+        intentToAdd = entry.intentToAdd
+    )
 
     private inner class Fixture {
         val gitStore = MemoryFileStore()
