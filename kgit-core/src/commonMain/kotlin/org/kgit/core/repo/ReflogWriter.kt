@@ -48,6 +48,15 @@ class ReflogWriter(
      */
     fun shouldLog(refName: String): Boolean {
         if (refName != "HEAD" && !refName.startsWith("refs/")) return false
+        // Git separates "create a reflog" from "append to one that exists".
+        // core.logAllRefUpdates=false suppresses creation, but an existing
+        // reflog continues to record updates.
+        val existingLog = try {
+            gitDir.isFile(pathFor(refName))
+        } catch (_: Exception) {
+            false
+        }
+        if (existingLog) return true
         val standard = refName == "HEAD" ||
             refName.startsWith("refs/heads/") ||
             refName.startsWith("refs/remotes/") ||

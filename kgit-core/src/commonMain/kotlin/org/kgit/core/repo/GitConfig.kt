@@ -242,13 +242,15 @@ class GitConfig(private var fallbacks: List<GitConfig> = emptyList()) {
         if (digits.isEmpty() || digits.any { digitValue(it) !in 0 until radix }) {
             throw IllegalArgumentException("invalid digits")
         }
-        val magnitude = digits.toLongOrNull(radix)
+        val signed = if (negative) "-$digits" else digits
+        val value = signed.toLongOrNull(radix)
             ?: throw IllegalArgumentException("integer out of range")
-        if (magnitude > Long.MAX_VALUE / multiplier) {
+        if (value > Long.MAX_VALUE / multiplier ||
+            value < Long.MIN_VALUE / multiplier
+        ) {
             throw IllegalArgumentException("integer out of range")
         }
-        val value = magnitude * multiplier
-        return if (negative) -value else value
+        return value * multiplier
     }
 
     private fun digitValue(character: Char): Int = when (character) {
@@ -663,7 +665,9 @@ class GitConfig(private var fallbacks: List<GitConfig> = emptyList()) {
                 'b' -> '\b'
                 '\\' -> '\\'
                 '"' -> '"'
-                else -> next
+                else -> throw IllegalArgumentException(
+                    "line $lineNumber: invalid escape '\\$next' in value"
+                )
             }
             return character to (backslash + 2)
         }

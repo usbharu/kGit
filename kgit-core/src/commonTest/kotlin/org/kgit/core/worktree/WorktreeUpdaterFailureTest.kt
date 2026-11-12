@@ -361,8 +361,9 @@ class WorktreeUpdaterFailureTest {
 
         assertTrue(failure.message!!.contains("injected write failure"), failure.message)
         assertTrue(workTree.exists("z.txt"), "the untouched FIFO was deleted by rollback")
-        assertTrue(workTree.isFile("z.txt") || !workTree.isRegularFile("z.txt"))
-        assertFalse(workTree.isRegularFile("z.txt"))
+        assertFalse(workTree.isRegularFile("z.txt"), "the FIFO was replaced by a regular file")
+        assertFalse(workTree.isDirectory("z.txt"), "the FIFO was replaced by a directory")
+        assertFalse(workTree.isSymbolicLink("z.txt"), "the FIFO was replaced by a symlink")
         assertEquals("a\n", workTree.read("a.txt").decodeToString())
         assertFalse(fixture.gitStore.exists("index.lock"))
     }

@@ -125,4 +125,19 @@ class ReflogWriterTest {
         assertEquals("line one line two line three", line.substringAfter('\t'))
         assertEquals(1, writer.read("HEAD")!!.count { it == '\n' })
     }
+
+    @Test
+    fun disabledCreationStillAppendsToAnExistingLog() {
+        val gitDir = MemoryFileStore()
+        ReflogWriter(gitDir).append("refs/heads/main", old, new, ident, "first")
+        val disabled = ReflogWriter(gitDir, GitConfig().apply {
+            setString("core", null, "logallrefupdates", "false")
+        })
+
+        assertTrue(disabled.shouldLog("refs/heads/main"), "an existing reflog must keep recording")
+        disabled.append("refs/heads/main", new, old, ident, "second")
+        val lines = disabled.read("refs/heads/main")!!.lineSequence().filter { it.isNotEmpty() }.toList()
+        assertEquals(2, lines.size)
+        assertTrue(lines[1].endsWith("\tsecond"))
+    }
 }

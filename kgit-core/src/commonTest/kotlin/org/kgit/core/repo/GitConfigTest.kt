@@ -361,5 +361,26 @@ class GitConfigTest {
         assertFailsWith<IllegalArgumentException> { GitConfig.parse("[unterminated\n") }
         assertFailsWith<IllegalArgumentException> { GitConfig.parse("[core]\nkey value\n") }
         assertFailsWith<IllegalArgumentException> { GitConfig.parse("[core]\nkey = \"unterminated\n") }
+        assertFailsWith<IllegalArgumentException> { GitConfig.parse("[core]\nkey = bad\\qescape\n") }
+    }
+
+    @Test
+    fun longParsingAcceptsTheFullSignedRange() {
+        val config = GitConfig.parse(
+            "[x]\n\tmin = -9223372036854775808\n\tmax = 9223372036854775807\n"
+        )
+        assertEquals(Long.MIN_VALUE, config.getLong("x", null, "min"))
+        assertEquals(Long.MAX_VALUE, config.getLong("x", null, "max"))
+        assertFailsWith<IllegalArgumentException> {
+            GitConfig.parse("[x]\n\tover = -9223372036854775809\n")
+                .getLong("x", null, "over")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            GitConfig.parse("[x]\n\tover = 9223372036854775808\n")
+                .getLong("x", null, "over")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            GitConfig.parse("[x]\n\tover = 9007199254740992k\n").getLong("x", null, "over")
+        }
     }
 }

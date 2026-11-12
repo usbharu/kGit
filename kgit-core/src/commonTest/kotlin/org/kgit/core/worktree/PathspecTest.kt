@@ -154,13 +154,14 @@ class PathspecTest {
         assertTrue(literal.matches("f/a.txt"))
         assertTrue(literal.matches("f/deep/a.txt"))
 
-        // A wildcard directory-only pathspec selects descendants of matching
-        // directories, but never a file with the matching name itself.
+        // Git does not expand a trailing-slash wildcard against directory
+        // prefixes: `d*/` selects nothing, while `d1/` is literal.
         val wildcard = Pathspec.compile("d*/")
-        assertTrue(wildcard.matches("d1/a.txt"))
-        assertTrue(wildcard.matches("deep/x/y.txt"))
+        assertFalse(wildcard.matches("d1/a.txt"))
+        assertFalse(wildcard.matches("deep/x/y.txt"))
         assertFalse(wildcard.matches("d1"))
         assertFalse(wildcard.matches("other/d1/a.txt"))
+        assertTrue(Pathspec.compile("d1/").matches("d1/a.txt"))
         assertFalse(Pathspec.compile("d1/f/").matches("d1/f"))
         assertTrue(Pathspec.compile("d1/f/").matches("d1/f/a.txt"))
     }
@@ -191,16 +192,20 @@ class PathspecTest {
     }
 
     @Test
-    fun backslashPatternsMatchBothRawAndUnescapedLiterals() {
+    fun backslashBeforeAnOrdinaryCharacterIsLiteral() {
+        // Git keeps a backslash before an ordinary character as part of the
+        // path name; it does not unescape `\b` to `b`.
         val single = Pathspec.compile("back\\slash.txt")
         assertTrue(single.matches("back\\slash.txt"))
-        // Git also tries the pattern after removing the escape, so the same
-        // pathspec selects the file named without a backslash.
-        assertTrue(single.matches("backslash.txt"))
+        assertFalse(single.matches("backslash.txt"))
 
         val escaped = Pathspec.compile("back\\\\slash.txt")
         assertTrue(escaped.matches("back\\slash.txt"))
         assertFalse(escaped.matches("backslash.txt"))
+
+        // Escaping a metacharacter still removes the backslash.
+        assertTrue(Pathspec.compile("a\\*b").matches("a*b"))
+        assertFalse(Pathspec.compile("a\\*b").matches("a\\*b"))
     }
 
     @Test
