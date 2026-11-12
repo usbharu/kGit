@@ -43,7 +43,10 @@ data class CountObjectsStats(
 class CountObjects(private val repository: Repository) {
     /** Collects the current statistics. */
     fun count(): CountObjectsStats {
-        val snapshot = ObjectStorageScan.scan(repository.gitDir)
+        val snapshot = ObjectStorageScan.scan(
+            repository.gitDir,
+            repository.limits.maxIndexSizeBytes
+        )
         var inPack = 0L
         for (pack in snapshot.packs) inPack += pack.index.objectCount.toLong()
         var prunePackable = 0L
@@ -87,13 +90,14 @@ class CountObjects(private val repository: Repository) {
             human: Boolean = false
         ): String {
             if (!verbose) {
-                val objectWord = if (stats.count == 1L) "object" else "objects"
+                // Git always uses the plural in the short form, even for one
+                // object; only the verbose counters are singular.
                 val sizeText = if (human) {
                     humanBytes(stats.looseBytes)
                 } else {
                     "${stats.sizeKiB} kilobytes"
                 }
-                return "${stats.count} $objectWord, $sizeText\n"
+                return "${stats.count} objects, $sizeText\n"
             }
             return buildString {
                 append("count: ").append(stats.count).append('\n')

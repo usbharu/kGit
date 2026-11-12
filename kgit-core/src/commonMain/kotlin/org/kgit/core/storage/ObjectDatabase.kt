@@ -3,6 +3,7 @@ package org.kgit.core.storage
 import org.kgit.core.ObjectId
 import org.kgit.core.ObjectType
 import org.kgit.core.errors.CorruptObjectException
+import org.kgit.core.errors.CorruptPackException
 import org.kgit.core.errors.FileTooLargeException
 import org.kgit.core.errors.NoSuchFileException
 import org.kgit.core.errors.NoSuchObjectException
@@ -223,7 +224,15 @@ class ObjectDatabase(
         }
         val header = "${type.label} ${data.size}\u0000".encodeToByteArray()
         val id = ObjectId(Sha1.digest(header, data))
-        if (!has(id)) {
+        // A damaged pack must not block writes. If the object cannot be found
+        // in readable storage, writing a loose copy is always safe: Git permits
+        // the same object in several storage locations.
+        val alreadyStored = try {
+            has(id)
+        } catch (_: CorruptPackException) {
+            false
+        }
+        if (!alreadyStored) {
             val compressed = Zlib.deflate(header + data)
             gitDir.write(pathOf(id), compressed)
         }

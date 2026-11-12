@@ -1,5 +1,6 @@
 package org.kgit.cli
 
+import org.kgit.core.pack.PackIndex
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.Comparator
@@ -167,6 +168,60 @@ class CliStage4BInteropTest {
     }
 
     @Test
+    fun unrelatedDamagedPackDoesNotBreakReadsWritesOrLog() {
+        requireGit()
+        withTempDir { root ->
+            val repo = root.resolve("repo")
+            initGitRepository(repo)
+            commitFile(repo, contents = "hello\n")
+            gitOk(repo, "gc", "--prune=now")
+
+            // Build an unrelated pack from a second repository, then damage its
+            // trailer. Its index is still readable, so kGit knows which object
+            // ids only that pack could provide.
+            val other = root.resolve("other")
+            initGitRepository(other)
+            commitFile(other, contents = "only in the damaged pack\n")
+            gitOk(other, "gc", "--prune=now")
+            val otherIndex = packIndexes(other).single()
+            val otherPack = otherIndex.resolveSibling(
+                otherIndex.fileName.toString().removeSuffix(".idx") + ".pack"
+            )
+            val damagedBytes = Files.readAllBytes(otherPack)
+            damagedBytes[damagedBytes.size - 1] =
+                (damagedBytes[damagedBytes.size - 1].toInt() xor 1).toByte()
+            val damagedBase = repo.resolve(".git/objects/pack/pack-damaged")
+            Files.write(
+                damagedBase.resolveSibling("pack-damaged.pack"),
+                damagedBytes
+            )
+            Files.copy(
+                otherIndex,
+                damagedBase.resolveSibling("pack-damaged.idx")
+            )
+            val damagedObject = PackIndex.parse(
+                Files.readAllBytes(damagedBase.resolveSibling("pack-damaged.idx"))
+            ).entries.first().id
+
+            assertEquals("6", kgOk(repo, "cat-file", "-s", "HEAD:hello.txt").stdoutText().trim())
+            assertTrue("initial" in kgOk(repo, "log", "--oneline").stdoutText())
+
+            val missing = kg(repo, "cat-file", "-p", damagedObject.name())
+            assertEquals(128, missing.exitCode, missing.stderr)
+            assertTrue("damaged pack" in missing.stderr, missing.stderr)
+
+            Files.writeString(repo.resolve("after.txt"), "after\n")
+            kgOk(repo, "add", "after.txt")
+            kgOk(repo, "commit", "-m", "after the damaged pack")
+            assertEquals(
+                "after the damaged pack\n",
+                kgOk(repo, "log", "--max-count=1", "--format=%s").stdoutText()
+            )
+            assertEquals("", gitOk(repo, "status", "--porcelain"))
+        }
+    }
+
+    @Test
     fun verifyPackReadsGitDeltaPacksAndRejectsCorruption() {
         requireGit()
         withTempDir { root ->
@@ -195,6 +250,10 @@ class CliStage4BInteropTest {
             assertTrue(": ok" in verbose)
             assertTrue("non delta: " in verbose)
             assertTrue(verbose.lineSequence().count { it.isNotBlank() } >= 10)
+            assertTrue(
+                "${index.toString().removeSuffix(".idx")}.pack: ok\n" in verbose,
+                verbose
+            )
 
             val corruptDir = root.resolve("corrupt")
             Files.createDirectories(corruptDir.resolve(".git/objects/pack"))

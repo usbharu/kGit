@@ -2,6 +2,7 @@ package org.kgit.core.pack
 
 import org.junit.jupiter.api.Assumptions.assumeTrue
 import org.kgit.core.ObjectId
+import org.kgit.core.ObjectType
 import org.kgit.core.errors.CorruptPackException
 import org.kgit.core.fs.NioFileStore
 import org.kgit.core.storage.ObjectDatabase
@@ -112,6 +113,73 @@ class PackInteropTest {
                 database.resolveAbbrev(git(repo, "rev-parse", "HEAD").trim().substring(0, 8))
                     .single().name()
             )
+        }
+    }
+
+    @Test
+    fun readsPacksWithNonStandardBaseNamesThatGitAlsoReads() {
+        requireGit()
+        withTempDirectory { root ->
+            val repo = createRepositoryWithHistory(root)
+            git(repo, "gc", "--aggressive", "--prune=now")
+            val index = singleIndex(repo)
+            val pack = index.resolveSibling(
+                index.fileName.toString().removeSuffix(".idx") + ".pack"
+            )
+            val customIndex = index.resolveSibling("custom.idx")
+            val customPack = index.resolveSibling("custom.pack")
+            Files.move(index, customIndex)
+            Files.move(pack, customPack)
+
+            val head = git(repo, "rev-parse", "HEAD").trim()
+            assertTrue(git(repo, "cat-file", "-p", head).isNotEmpty())
+
+            val database = ObjectDatabase(NioFileStore(repo.resolve(".git")))
+            val id = ObjectId.fromString(head)
+            assertTrue(database.has(id))
+            assertEquals(head, database.readRaw(id).id.name())
+            assertEquals(listOf("objects/pack/custom.pack"), database.packRegistry.packPaths())
+            assertEquals(
+                head,
+                database.resolveAbbrev(head.substring(0, 8)).single().name()
+            )
+        }
+    }
+
+    @Test
+    fun unrelatedDamagedPackDoesNotBlockHealthyObjects() {
+        requireGit()
+        withTempDirectory { root ->
+            val repo = createRepositoryWithHistory(root)
+            git(repo, "gc", "--aggressive", "--prune=now")
+            val head = ObjectId.fromString(git(repo, "rev-parse", "HEAD").trim())
+
+            val damagedPayload = "only inside the damaged pack\n".encodeToByteArray()
+            val damagedId = PackTestData.objectId(ObjectType.BLOB, damagedPayload)
+            val fixture = PackBuilder().apply {
+                addBase(ObjectType.BLOB, damagedPayload)
+            }.build()
+            val damagedPack = fixture.pack.copyOf()
+            damagedPack[damagedPack.size - 1] =
+                (damagedPack[damagedPack.size - 1].toInt() xor 1).toByte()
+            val packDirectory = repo.resolve(".git/objects/pack")
+            Files.write(packDirectory.resolve("pack-damaged.pack"), damagedPack)
+            Files.write(packDirectory.resolve("pack-damaged.idx"), fixture.index)
+
+            val store = NioFileStore(repo.resolve(".git"))
+            val database = ObjectDatabase(store)
+            assertTrue(database.has(head))
+            assertEquals(head.name(), database.readRaw(head).id.name())
+            assertTrue(database.packRegistry.diagnostics().single().message.contains("checksum"))
+
+            val failure = assertFailsWith<CorruptPackException> {
+                database.readRaw(damagedId)
+            }
+            assertTrue("damaged pack" in (failure.message ?: ""), failure.message)
+
+            // Git continues to read the repository too, so the fixture models
+            // the interoperability case rather than a kGit-only state.
+            assertTrue(git(repo, "cat-file", "-p", head.name()).isNotEmpty())
         }
     }
 

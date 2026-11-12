@@ -155,11 +155,20 @@ class PackRegistryTest {
     }
 
     @Test
-    fun enforcesTheDeltaDepthLimitAcrossPacks() {
+    fun readsDeltaChainsDeeperThanFiftyByDefault() {
         val store = MemoryFileStore()
-        val deepest = writeDeltaChain(store, links = 52)
+        val (deepest, expected) = writeDeltaChain(store, links = 60)
 
         val registry = PackRegistry(store)
+        assertContentEquals(expected, registry.readRaw(deepest) { null }.data)
+    }
+
+    @Test
+    fun enforcesAnExplicitDeltaDepthLimitAcrossPacks() {
+        val store = MemoryFileStore()
+        val (deepest, _) = writeDeltaChain(store, links = 52)
+
+        val registry = PackRegistry(store, maxDeltaDepth = 50)
         val failure = assertFailsWith<CorruptPackException> {
             registry.readRaw(deepest) { null }
         }
@@ -167,9 +176,80 @@ class PackRegistryTest {
     }
 
     @Test
+    fun toleratesADamagedPackWhileReadablePacksContinueToWork() {
+        val store = MemoryFileStore()
+        val goodPayload = "good pack object\n".encodeToByteArray()
+        val goodId = PackTestData.objectId(ObjectType.BLOB, goodPayload)
+        packWithBlob(goodPayload).writeTo(store, "pack-good")
+
+        val damagedPayload = "only in the damaged pack\n".encodeToByteArray()
+        val damagedId = PackTestData.objectId(ObjectType.BLOB, damagedPayload)
+        val damaged = packWithBlob(damagedPayload)
+        val badPack = damaged.pack.copyOf()
+        badPack[badPack.size - 1] = (badPack[badPack.size - 1].toInt() xor 1).toByte()
+        store.write("objects/pack/pack-damaged.pack", badPack)
+        store.write("objects/pack/pack-damaged.idx", damaged.index)
+
+        val registry = PackRegistry(store)
+        assertTrue(registry.has(goodId))
+        assertContentEquals(goodPayload, registry.readRaw(goodId) { null }.data)
+        assertEquals(1, registry.packCount())
+        assertEquals(listOf("objects/pack/pack-good.pack"), registry.packPaths())
+
+        val diagnostic = registry.diagnostics().single()
+        assertEquals("objects/pack/pack-damaged.idx", diagnostic.indexPath)
+        assertTrue("checksum" in diagnostic.message, diagnostic.message)
+        assertEquals(listOf(damagedId), registry.resolveAbbrev(damagedId.name()))
+
+        val missing = assertFailsWith<CorruptPackException> {
+            registry.readRaw(damagedId) { null }
+        }
+        assertTrue("damaged pack" in (missing.message ?: ""), missing.message)
+        assertFailsWith<CorruptPackException> { registry.has(damagedId) }
+        assertFailsWith<CorruptPackException> { registry.strictPacks() }
+    }
+
+    @Test
+    fun toleratesADamagedPackIndexWhileReadablePacksContinueToWork() {
+        val store = MemoryFileStore()
+        val goodPayload = "good pack with damaged index neighbour\n".encodeToByteArray()
+        val goodId = PackTestData.objectId(ObjectType.BLOB, goodPayload)
+        packWithBlob(goodPayload).writeTo(store, "pack-good")
+
+        val damaged = packWithBlob("damaged index\n".encodeToByteArray())
+        store.write("objects/pack/pack-damaged.pack", damaged.pack)
+        store.write(
+            "objects/pack/pack-damaged.idx",
+            damaged.index.copyOfRange(0, damaged.index.size - 8)
+        )
+
+        val registry = PackRegistry(store)
+        assertTrue(registry.has(goodId))
+        assertContentEquals(goodPayload, registry.readRaw(goodId) { null }.data)
+        assertEquals(1, registry.packCount())
+        assertEquals(1, registry.diagnostics().size)
+        assertFailsWith<CorruptPackException> { registry.strictPacks() }
+    }
+
+    @Test
+    fun readsPacksWithArbitraryBaseNamesAndIgnoresUnpairedFiles() {
+        val store = MemoryFileStore()
+        val payload = "custom pack name\n".encodeToByteArray()
+        val id = PackTestData.objectId(ObjectType.BLOB, payload)
+        packWithBlob(payload).writeTo(store, "custom")
+        store.write("objects/pack/multi-pack-index", ByteArray(4))
+        store.write("objects/pack/orphan.idx", ByteArray(4))
+
+        val registry = PackRegistry(store)
+        assertTrue(registry.has(id))
+        assertContentEquals(payload, registry.readRaw(id) { null }.data)
+        assertEquals(listOf("objects/pack/custom.pack"), registry.packPaths())
+    }
+
+    @Test
     fun enforcesTheCumulativeInflationBudgetAcrossPacks() {
         val store = MemoryFileStore()
-        val deepest = writeDeltaChain(store, links = 4, baseSize = 64)
+        val (deepest, _) = writeDeltaChain(store, links = 4, baseSize = 64)
         val registry = PackRegistry(
             store,
             maxDeltaDepth = 50,
@@ -186,8 +266,10 @@ class PackRegistryTest {
         val store = MemoryFileStore()
         packWithBlob("index limit\n".encodeToByteArray()).writeTo(store)
         val registry = PackRegistry(store, maxIndexSizeBytes = 64)
+        assertEquals(0, registry.packCount())
+        assertEquals(1, registry.diagnostics().size)
         val failure = assertFailsWith<CorruptPackException> {
-            registry.packCount()
+            registry.strictPacks()
         }
         assertTrue("cannot read pack index" in (failure.message ?: ""), failure.message)
     }
@@ -196,7 +278,7 @@ class PackRegistryTest {
         store: MemoryFileStore,
         links: Int,
         baseSize: Int = 8
-    ): ObjectId {
+    ): Pair<ObjectId, ByteArray> {
         var payload = ByteArray(baseSize) { 'a'.code.toByte() }
         var id = PackTestData.objectId(ObjectType.BLOB, payload)
         PackBuilder().apply { addBase(ObjectType.BLOB, payload) }
@@ -211,7 +293,7 @@ class PackRegistryTest {
             payload = next
             id = nextId
         }
-        return id
+        return id to payload
     }
 
     private fun packWithBlob(payload: ByteArray): PackFixture =

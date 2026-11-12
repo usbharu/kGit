@@ -569,10 +569,23 @@ class PackFile private constructor(
                 )
             }
         }
-        if (declaredSize > maxObjectSizeBytes.toLong()) {
+        // For a delta entry the header's size is the length of the delta
+        // instruction stream, not the size of the resolved object. Git accepts
+        // streams that are slightly larger than the result because of insert
+        // opcode framing, so the object-size limit applies to the result after
+        // Delta.apply instead. The stream itself is bounded by maxEntryBytes.
+        val isDelta = typeCode == TYPE_OFS_DELTA || typeCode == TYPE_REF_DELTA
+        if (!isDelta && declaredSize > maxObjectSizeBytes.toLong()) {
             throw CorruptPackException(
                 "$packPath entry ${expectedId.name()} at offset $offset declares " +
                     "$declaredSize bytes, exceeding the limit of $maxObjectSizeBytes"
+            )
+        }
+        if (isDelta && declaredSize > maxEntryBytes) {
+            throw CorruptPackException(
+                "$packPath ${if (typeCode == TYPE_OFS_DELTA) "ofs-delta" else "ref-delta"} " +
+                    "${expectedId.name()} at offset $offset declares a $declaredSize-byte " +
+                    "delta stream, exceeding the limit of $maxEntryBytes bytes"
             )
         }
 
@@ -652,12 +665,13 @@ class PackFile private constructor(
             )
         }
         val bodyLength = bytes.size - cursor
+        val inflateLimit = if (isDelta) maxEntryBytes.toInt() else maxObjectSizeBytes
         val inflated = try {
-            Zlib.inflate(bytes, cursor, bodyLength, maxObjectSizeBytes)
+            Zlib.inflate(bytes, cursor, bodyLength, inflateLimit)
         } catch (exception: ObjectTooLargeException) {
             throw CorruptPackException(
                 "$packPath entry ${expectedId.name()} at offset $offset inflates beyond " +
-                    "the limit of $maxObjectSizeBytes bytes",
+                    "the limit of $inflateLimit bytes",
                 exception
             )
         } catch (exception: Exception) {
@@ -785,8 +799,14 @@ class PackFile private constructor(
         private const val CACHE_MAX_BYTES = 32L * 1024 * 1024
         private const val CHECKSUM_CHUNK_BYTES = 64 * 1024
 
-        /** Default upper bound for delta-chain depth, including cross-pack bases. */
-        const val DEFAULT_MAX_DELTA_DEPTH: Int = 50
+        /**
+         * Default upper bound for delta-chain depth, including cross-pack bases.
+         *
+         * Git can produce chains up to its own limit of 4095, so the reader
+         * accepts that whole range by default. The cumulative inflation budget
+         * still bounds the work performed for one resolution.
+         */
+        const val DEFAULT_MAX_DELTA_DEPTH: Int = 4095
 
         /** Default cumulative inflation budget for one object resolution (1 GiB). */
         const val DEFAULT_MAX_CUMULATIVE_DELTA_BYTES: Long = 1L shl 30

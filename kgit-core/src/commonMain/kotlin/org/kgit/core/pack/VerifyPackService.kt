@@ -3,15 +3,22 @@ package org.kgit.core.pack
 import org.kgit.core.ObjectId
 import org.kgit.core.ObjectType
 import org.kgit.core.fs.FileStore
+import org.kgit.core.fs.RootedFileStore
+import org.kgit.core.repo.RepositoryLimits
 
 /**
  * Result of verifying one pack/index pair.
  *
+ * @property indexPath path of the verified `.idx` file.
  * @property entries every object with its resolved type, size, packed size,
  * offset and delta-chain metadata, in pack-offset order.
  * @property nonDeltaCount number of entries that are not deltas.
  * @property chainLengths count of delta entries per chain length, sorted by
  * length. A chain length of 1 means a delta directly against a non-delta base.
+ * @property packPath display path of the matching `.pack`, derived from the
+ * `.idx` path supplied to [VerifyPackService.verify]. When the input was a bare
+ * file name and the store is rooted, the rooted path is shown instead of losing
+ * the location.
  */
 data class VerifyPackResult(
     val indexPath: String,
@@ -33,18 +40,35 @@ data class VerifyPackResult(
  * with [org.kgit.core.errors.CorruptPackException] rather than producing
  * plausible-looking metadata.
  *
+ * The limits normally come from [RepositoryLimits] so `verify-pack` validates a
+ * pack with the same object-size, index-size, delta-depth, and cumulative
+ * inflation budgets as normal repository reads. The primitive constructor keeps
+ * the historical `(store, maxObjectSizeBytes)` call shape.
+ *
  * The output format intentionally follows Git's `verify-pack` shape but is not
  * promised to be byte-for-byte identical.
  */
 class VerifyPackService(
     private val store: FileStore,
-    private val maxObjectSizeBytes: Int = DEFAULT_MAX_OBJECT_SIZE_BYTES
+    private val maxObjectSizeBytes: Int = DEFAULT_MAX_OBJECT_SIZE_BYTES,
+    private val maxIndexSizeBytes: Long = PackFile.DEFAULT_MAX_INDEX_SIZE_BYTES,
+    private val maxDeltaDepth: Int = PackFile.DEFAULT_MAX_DELTA_DEPTH,
+    private val maxCumulativeDeltaBytes: Long = PackFile.DEFAULT_MAX_CUMULATIVE_DELTA_BYTES
 ) {
+    /** Creates a verifier that uses exactly the repository's configured limits. */
+    constructor(store: FileStore, limits: RepositoryLimits) : this(
+        store = store,
+        maxObjectSizeBytes = limits.maxObjectSizeBytes,
+        maxIndexSizeBytes = limits.maxIndexSizeBytes,
+        maxDeltaDepth = limits.maxDeltaDepth,
+        maxCumulativeDeltaBytes = limits.maxCumulativeDeltaBytes
+    )
+
     /**
      * Reads and verifies [indexPath].
      *
      * @throws org.kgit.core.errors.CorruptPackException for malformed data,
-     * checksum/CRC failures, or an unresolved delta base.
+     * checksum/CRC failures, an exceeded limit, or an unresolved delta base.
      * @throws org.kgit.core.errors.UnsupportedPackException for unsupported
      * pack or index versions.
      */
@@ -60,7 +84,10 @@ class VerifyPackService(
         val pack = PackFile.open(
             store = store,
             indexPath = actualIndex,
-            maxObjectSizeBytes = maxObjectSizeBytes
+            maxObjectSizeBytes = maxObjectSizeBytes,
+            maxIndexSizeBytes = maxIndexSizeBytes,
+            maxDeltaDepth = maxDeltaDepth,
+            maxCumulativeDeltaBytes = maxCumulativeDeltaBytes
         )
         val entries = pack.entryInfos()
         var nonDelta = 0
@@ -75,13 +102,29 @@ class VerifyPackService(
         val sortedChains = chains.entries.sortedBy { it.key }.associate { it.key to it.value }
         return VerifyPackResult(
             indexPath = actualIndex,
-            packPath = pack.packPath,
+            packPath = displayPackPath(pack.packPath),
             packChecksum = pack.index.packChecksum,
             indexChecksum = pack.index.indexChecksum,
             entries = entries,
             nonDeltaCount = nonDelta,
             chainLengths = sortedChains
         )
+    }
+
+    /**
+     * Keeps the user-supplied location in the `: ok` line.
+     *
+     * A relative path with directories is already shown as given. Bare file
+     * names (the CLI passes the index basename after rooting the store) are
+     * joined to a [RootedFileStore]'s root so the final line does not degrade to
+     * just `pack-....pack`.
+     */
+    private fun displayPackPath(packPath: String): String {
+        if ('/' in packPath || '\\' in packPath) return packPath
+        val root = (store as? RootedFileStore)?.rootPath ?: return packPath
+        if (root.isEmpty() || root == ".") return packPath
+        val separator = if (root.endsWith('/') || root.endsWith('\\')) "" else "/"
+        return "$root$separator$packPath"
     }
 
     companion object {
@@ -91,12 +134,32 @@ class VerifyPackService(
         fun verify(
             store: FileStore,
             indexPath: String,
-            maxObjectSizeBytes: Int = DEFAULT_MAX_OBJECT_SIZE_BYTES
+            maxObjectSizeBytes: Int = DEFAULT_MAX_OBJECT_SIZE_BYTES,
+            maxIndexSizeBytes: Long = PackFile.DEFAULT_MAX_INDEX_SIZE_BYTES,
+            maxDeltaDepth: Int = PackFile.DEFAULT_MAX_DELTA_DEPTH,
+            maxCumulativeDeltaBytes: Long = PackFile.DEFAULT_MAX_CUMULATIVE_DELTA_BYTES
         ): VerifyPackResult =
-            VerifyPackService(store, maxObjectSizeBytes).verify(indexPath)
+            VerifyPackService(
+                store,
+                maxObjectSizeBytes,
+                maxIndexSizeBytes,
+                maxDeltaDepth,
+                maxCumulativeDeltaBytes
+            ).verify(indexPath)
+
+        /** Convenience form that applies a repository's configured limits. */
+        fun verify(
+            store: FileStore,
+            indexPath: String,
+            limits: RepositoryLimits
+        ): VerifyPackResult =
+            VerifyPackService(store, limits).verify(indexPath)
 
         /**
          * Renders a [VerifyPackResult] in Git-like form.
+         *
+         * An empty pack has no summary counters in Git: `-s` prints nothing and
+         * `-v` prints only the final `: ok` line.
          *
          * @param verbose include one line per object and the final `: ok` line.
          * @param summaryOnly only render the non-delta/chain-length summary.
@@ -128,7 +191,7 @@ class VerifyPackService(
                     output.append('\n')
                 }
             }
-            if (verbose || summaryOnly) {
+            if (result.entries.isNotEmpty() && (verbose || summaryOnly)) {
                 appendCount(output, "non delta", result.nonDeltaCount)
                 for ((length, count) in result.chainLengths) {
                     appendCount(output, "chain length = $length", count)
