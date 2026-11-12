@@ -20,7 +20,8 @@ class ThreeWayMergeInteropTest {
         base: ByteArray,
         ours: ByteArray,
         theirs: ByteArray,
-        label: String = "side"
+        label: String = "side",
+        style: ConflictStyle = ConflictStyle.MERGE
     ): GitResult {
         val baseFile = directory.resolve("base.txt")
         val oursFile = directory.resolve("ours.txt")
@@ -28,13 +29,23 @@ class ThreeWayMergeInteropTest {
         Files.write(baseFile, base)
         Files.write(oursFile, ours)
         Files.write(theirsFile, theirs)
-        val process = ProcessBuilder(
-            "git", "merge-file", "--no-diff3", "--stdout",
-            "-L", "HEAD", "-L", "base", "-L", label,
-            oursFile.toString(), baseFile.toString(), theirsFile.toString()
-        ).directory(directory.toFile()).apply {
-            environment().isolatedEnvironment()
-        }.start()
+        val arguments = mutableListOf("git", "merge-file")
+        when (style) {
+            ConflictStyle.MERGE -> arguments.add("--no-diff3")
+            ConflictStyle.DIFF3 -> arguments.add("--diff3")
+            ConflictStyle.ZDIFF3 -> arguments.add("--zdiff3")
+        }
+        arguments.addAll(
+            listOf(
+                "--stdout",
+                "-L", "HEAD", "-L", "base", "-L", label,
+                oursFile.toString(), baseFile.toString(), theirsFile.toString()
+            )
+        )
+        val process = ProcessBuilder(arguments)
+            .directory(directory.toFile()).apply {
+                environment().isolatedEnvironment()
+            }.start()
         val stdout = process.inputStream.readBytes()
         val stderr = process.errorStream.readBytes().decodeToString()
         return GitResult(process.waitFor(), stdout, stderr)
@@ -44,17 +55,20 @@ class ThreeWayMergeInteropTest {
         base: ByteArray,
         ours: ByteArray,
         theirs: ByteArray,
-        mergeFileStyle: Boolean = false
+        mergeFileStyle: Boolean = false,
+        conflictStyle: ConflictStyle = ConflictStyle.MERGE
     ): MergeResult {
         return withTempDirectory { directory ->
-            val expected = mergeFile(directory, base, ours, theirs)
+            val expected = mergeFile(directory, base, ours, theirs, style = conflictStyle)
             val actual = ThreeWayMerge().merge(
                 base,
                 ours,
                 theirs,
                 oursLabel = "HEAD",
                 theirsLabel = "side",
-                mergeFileStyle = mergeFileStyle
+                mergeFileStyle = mergeFileStyle,
+                conflictStyle = conflictStyle,
+                baseLabel = "base"
             )
             assertContentEquals(
                 expected.stdout,
@@ -293,6 +307,97 @@ class ThreeWayMergeInteropTest {
                         actual.merged.decodeToString()
                 )
                 assertEquals(expected.exitCode, actual.conflictCount, expected.stderr)
+
+                // diff3/zdiff3 must agree with Git on the coarse (unrefined)
+                // conflict region too, including the common-line trimming.
+                if (caseIndex % 2 == 0) {
+                    for (style in listOf(ConflictStyle.DIFF3, ConflictStyle.ZDIFF3)) {
+                        val styledExpected = mergeFile(
+                            directory,
+                            base.encodeToByteArray(),
+                            ours.encodeToByteArray(),
+                            theirs.encodeToByteArray(),
+                            style = style
+                        )
+                        val styledActual = ThreeWayMerge().merge(
+                            base.encodeToByteArray(),
+                            ours.encodeToByteArray(),
+                            theirs.encodeToByteArray(),
+                            oursLabel = "HEAD",
+                            theirsLabel = "side",
+                            mergeFileStyle = true,
+                            conflictStyle = style,
+                            baseLabel = "base"
+                        )
+                        assertContentEquals(
+                            styledExpected.stdout,
+                            styledActual.merged,
+                            "case $caseIndex style $style\nbase=${base.replace("\n", "\\n")}\n" +
+                                "ours=${ours.replace("\n", "\\n")}\n" +
+                                "theirs=${theirs.replace("\n", "\\n")}\n" +
+                                styledActual.merged.decodeToString()
+                        )
+                        assertEquals(
+                            styledExpected.exitCode,
+                            styledActual.conflictCount,
+                            styledExpected.stderr
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    fun diff3AndZdiff3ConflictMarkersMatchGitMergeFile() {
+        requireGit()
+        val cases = listOf(
+            Triple("a\nb\nc\n", "a\nMAIN\nc\n", "a\nSIDE\nc\n"),
+            // Common leading and trailing lines must move outside the conflict
+            // only for zdiff3.
+            Triple(
+                "a\nb\nc\nd\n",
+                "a\nPREFIX\nMAIN\nSUFFIX\nc\nd\n",
+                "a\nPREFIX\nSIDE\nSUFFIX\nc\nd\n"
+            ),
+            Triple(
+                "a\nb\nc\nd\n",
+                "a\nMAIN\nCOMMON\nc\nd\n",
+                "a\nSIDE\nCOMMON\nc\nd\n"
+            ),
+            // A shared middle stays inside; diff3 must not split the coarse
+            // region the way 2-way refinement does.
+            Triple(
+                "a\nb\nc\nd\ne\n",
+                "a\nM1\nS2\nS3\nM4\ne\n",
+                "a\nS1\nS2\nS3\nS4\ne\n"
+            ),
+            Triple("a\nb\nc\n", "a\nc\n", "a\nB\nc\n"),
+            Triple("", "ours\n", "theirs\n"),
+            Triple("a\nb", "a\nX", "a\nY"),
+            Triple("a\r\nb\r\nc\r\n", "a\r\nX\r\nc\r\n", "a\r\nY\r\nc\r\n"),
+            Triple(
+                "a\nb\nc\nd\ne\nf\n",
+                "a\nONE\nc\nd\ne\nTWO\nf\n",
+                "a\nUNO\nc\nd\ne\nDOS\nf\n"
+            ),
+            Triple(
+                "a\nb\n1\n2\n3\nc\n",
+                "a\nOURS1\n1\n2\n3\nOURS2\n",
+                "a\nTHEIRS1\n1\n2\n3\nTHEIRS2\n"
+            )
+        )
+        for (style in listOf(ConflictStyle.DIFF3, ConflictStyle.ZDIFF3)) {
+            for ((base, ours, theirs) in cases) {
+                // The tree merge enables merge-file simplification, but Git
+                // forces diff3/zdiff3 back to EAGER, so it must not apply.
+                assertMatchesGit(
+                    base.encodeToByteArray(),
+                    ours.encodeToByteArray(),
+                    theirs.encodeToByteArray(),
+                    mergeFileStyle = true,
+                    conflictStyle = style
+                )
             }
         }
     }

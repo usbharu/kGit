@@ -43,6 +43,20 @@ data class MergeResult(
 }
 
 /**
+ * How conflicting regions are rendered, mirroring Git's `merge.conflictStyle`.
+ *
+ * - [MERGE] is Git's classic two-sided conflict.
+ * - [DIFF3] adds the merge-base section between `|||||||` and `=======`.
+ * - [ZDIFF3] is [DIFF3] with common leading and trailing lines of the two
+ *   sides moved outside the conflict, as Git's `--zdiff3` does.
+ */
+enum class ConflictStyle {
+    MERGE,
+    DIFF3,
+    ZDIFF3
+}
+
+/**
  * A Git-compatible three-way line merge.
  *
  * The implementation follows the observable rules of Git's `text` merge
@@ -73,7 +87,9 @@ object ThreeWayMerge {
         theirs: ByteArray,
         oursLabel: String = "HEAD",
         theirsLabel: String = "theirs",
-        mergeFileStyle: Boolean = false
+        mergeFileStyle: Boolean = false,
+        conflictStyle: ConflictStyle = ConflictStyle.MERGE,
+        baseLabel: String = "base"
     ): MergeResult {
         if (isBinary(base) || isBinary(ours) || isBinary(theirs)) {
             return MergeResult(
@@ -107,8 +123,18 @@ object ThreeWayMerge {
             ourLines.size,
             theirLines.size
         )
-        refineConflicts(ourLines, theirLines, records)
-        if (mergeFileStyle) simplifyNonConflicts(ourLines, records)
+        when (conflictStyle) {
+            // diff3 and zdiff3 deliberately skip the postimage refinement:
+            // the base section only makes sense while the conflict still
+            // covers the original merged region. Git forces its merge level
+            // back to EAGER for both styles.
+            ConflictStyle.MERGE -> {
+                refineConflicts(ourLines, theirLines, records)
+                if (mergeFileStyle) simplifyNonConflicts(ourLines, records)
+            }
+            ConflictStyle.DIFF3 -> Unit
+            ConflictStyle.ZDIFF3 -> refineZdiff3Conflicts(ourLines, theirLines, records)
+        }
 
         val conflictCount = records.count { it.mode == CONFLICT }
         val merged = render(
@@ -117,7 +143,9 @@ object ThreeWayMerge {
             theirLines,
             records,
             oursLabel,
-            theirsLabel
+            theirsLabel,
+            conflictStyle,
+            baseLabel
         )
         return MergeResult(merged, conflicts = conflictCount > 0, conflictCount = conflictCount)
     }
@@ -375,6 +403,42 @@ object ThreeWayMerge {
         }
     }
 
+    /**
+     * Git's zdiff3 refinement: move lines that are common to the leading or
+     * trailing edge of both sides outside the conflict. Unlike diff3's
+     * two-sided refinement the base range is left untouched, because the base
+     * section continues to describe the whole merged region.
+     */
+    private fun refineZdiff3Conflicts(
+        ourLines: List<RawLine>,
+        theirLines: List<RawLine>,
+        records: MutableList<MergeRecord>
+    ) {
+        for (record in records) {
+            if (record.mode != CONFLICT) continue
+            var i1 = record.i1
+            var i2 = record.i2
+            var chg1 = record.chg1
+            var chg2 = record.chg2
+            while (chg1 > 0 && chg2 > 0 && ourLines[i1] == theirLines[i2]) {
+                chg1--
+                chg2--
+                i1++
+                i2++
+            }
+            while (chg1 > 0 && chg2 > 0 &&
+                ourLines[i1 + chg1 - 1] == theirLines[i2 + chg2 - 1]
+            ) {
+                chg1--
+                chg2--
+            }
+            record.i1 = i1
+            record.i2 = i2
+            record.chg1 = chg1
+            record.chg2 = chg2
+        }
+    }
+
     private fun setRecordRange(
         record: MergeRecord,
         part: Hunk,
@@ -470,7 +534,9 @@ object ThreeWayMerge {
         theirLines: List<RawLine>,
         records: List<MergeRecord>,
         oursLabel: String,
-        theirsLabel: String
+        theirsLabel: String,
+        conflictStyle: ConflictStyle,
+        baseLabel: String
     ): ByteArray {
         val out = ByteArrayBuilder(maxOf(ourLines.size * 16, 32))
         var position = 0
@@ -488,6 +554,17 @@ object ThreeWayMerge {
                         addNewline = true,
                         crlf = crlf
                     )
+                    if (conflictStyle != ConflictStyle.MERGE) {
+                        writeMarker(out, '|', baseLabel, crlf)
+                        writeLines(
+                            out,
+                            baseLines,
+                            record.i0,
+                            record.i0 + record.chg0,
+                            addNewline = true,
+                            crlf = crlf
+                        )
+                    }
                     writeMarker(out, '=', "", crlf)
                     writeLines(
                         out,
