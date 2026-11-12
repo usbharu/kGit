@@ -5,6 +5,7 @@ import org.kgit.cli.host.CliOutput
 import org.kgit.core.fs.FileStore
 import org.kgit.core.fs.NioFileStore
 import org.kgit.core.fs.RootedFileStore
+import org.kgit.core.repo.JvmHostEnvironment
 import org.kgit.core.repo.JvmRepository
 import org.kgit.core.repo.Repository
 import java.io.InputStream
@@ -34,6 +35,13 @@ class JvmCliHost(
     override val cwd: String = Path.of(cwd).toAbsolutePath().normalize().toString()
     override val stdout: CliOutput = StreamCliOutput(stdout)
     override val stderr: CliOutput = StreamCliOutput(stderr)
+
+    /**
+     * The injected environment also drives Git config discovery, so tests and
+     * embedders can point HOME/XDG_CONFIG_HOME/GIT_CONFIG_* at a temporary
+     * directory instead of the process environment.
+     */
+    private val hostEnvironment = JvmHostEnvironment(environment = env)
 
     override fun readStdin(): ByteArray = stdin.readBytes()
 
@@ -141,16 +149,16 @@ class JvmCliHost(
 
     override fun openRepository(workDir: String, gitDirOption: String?): Repository {
         val repository = if (gitDirOption != null) {
-            JvmRepository.openGitDir(Path.of(gitDirOption))
+            JvmRepository.openGitDir(Path.of(gitDirOption), host = hostEnvironment)
         } else {
-            JvmRepository.discover(Path.of(workDir))
+            JvmRepository.discover(Path.of(workDir), host = hostEnvironment)
         }
         attachRepositoryHooks(repository)
         return repository
     }
 
     override fun openRepositoryAt(path: String): Repository {
-        val repository = JvmRepository.open(Path.of(path))
+        val repository = JvmRepository.open(Path.of(path), host = hostEnvironment)
         attachRepositoryHooks(repository)
         return repository
     }
@@ -160,7 +168,12 @@ class JvmCliHost(
         bare: Boolean,
         initialBranch: String
     ): Repository {
-        val repository = JvmRepository.init(Path.of(path), bare, initialBranch)
+        val repository = JvmRepository.init(
+            Path.of(path),
+            bare,
+            initialBranch,
+            host = hostEnvironment
+        )
         attachRepositoryHooks(repository)
         return repository
     }
@@ -171,15 +184,19 @@ class JvmCliHost(
         bare: Boolean,
         initialBranch: String
     ): Repository {
-        val gitStore = NioFileStore(Path.of(gitDir))
-        val workTreeStore = if (bare) null else workTree?.let { NioFileStore(Path.of(it)) }
-        val repository = Repository.init(gitStore, workTreeStore, initialBranch)
+        val repository = JvmRepository.initWithSeparateGitDir(
+            Path.of(gitDir),
+            workTree?.let(Path::of),
+            bare,
+            initialBranch,
+            host = hostEnvironment
+        )
         attachRepositoryHooks(repository)
         return repository
     }
 
     override fun attachRepositoryHooks(repository: Repository) {
-        JvmRepository.withHostFileReader(repository)
+        JvmRepository.withHostFileReader(repository, hostEnvironment)
     }
 
     override fun gitDirPath(repository: Repository): String =

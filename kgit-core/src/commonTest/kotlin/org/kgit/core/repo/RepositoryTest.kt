@@ -152,6 +152,49 @@ class RepositoryTest {
     }
 
     @Test
+    fun externalConfigsAreReadButNeverWrittenIntoTheRepository() {
+        val gitDir = MemoryFileStore()
+        val workTree = MemoryFileStore()
+        Repository.init(gitDir, workTree)
+        val global = GitConfig().apply {
+            setString("user", null, "name", "Global Name")
+            setString("user", null, "email", "global@example.com")
+            setString("core", null, "quotepath", "false")
+        }
+
+        val repository = Repository.open(
+            gitDir,
+            workTree,
+            externalConfigs = listOf(global)
+        )
+        assertEquals("Global Name", repository.config.getString("user", null, "name"))
+        assertEquals(false, repository.config.getBoolean("core", null, "quotepath"))
+
+        repository.config.setString("user", null, "name", "Local Name")
+        repository.saveConfig()
+
+        val saved = GitConfig.load(gitDir, "config")
+        assertEquals("Local Name", saved.getString("user", null, "name"))
+        assertNull(saved.getString("user", null, "email"))
+        assertNull(saved.getString("core", null, "quotepath"))
+    }
+
+    @Test
+    fun explicitCaseSettingsAreWrittenDuringInit() {
+        val gitDir = MemoryFileStore()
+        Repository.init(
+            gitDir,
+            MemoryFileStore(),
+            ignoreCase = true,
+            precomposeUnicode = true
+        )
+
+        val config = GitConfig.load(gitDir, "config")
+        assertEquals(true, config.getBoolean("core", null, "ignorecase"))
+        assertEquals(true, config.getBoolean("core", null, "precomposeunicode"))
+    }
+
+    @Test
     fun configCanBeMutatedAndSaved() {
         val gitDir = MemoryFileStore()
         val repository = Repository.init(gitDir, MemoryFileStore())

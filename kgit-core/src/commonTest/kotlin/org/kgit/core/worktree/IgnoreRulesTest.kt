@@ -11,6 +11,7 @@ class IgnoreRulesTest {
     private class Fixture(
         val config: GitConfig = GitConfig(),
         homeDirectory: String? = null,
+        xdgConfigHome: String? = null,
         val externalFileReader: ((String) -> ByteArray?)? = null
     ) {
         val gitDir = MemoryFileStore()
@@ -20,7 +21,8 @@ class IgnoreRulesTest {
             workTree,
             config,
             externalFileReader,
-            homeDirectory
+            homeDirectory,
+            xdgConfigHome
         )
 
         fun gitignore(text: String, directory: String = "") {
@@ -353,6 +355,61 @@ class IgnoreRulesTest {
             }
         }
         assertTrue(f.rules.isIgnored("notes.bak", false))
+    }
+
+    @Test
+    fun defaultGlobalIgnoreIsReadWhenCoreExcludesFileIsUnset() {
+        val f = Fixture(
+            homeDirectory = "/home/alice",
+            externalFileReader = { path ->
+                if (path == "/home/alice/.config/git/ignore") {
+                    "*.log\n!keep.log\n".encodeToByteArray()
+                } else {
+                    null
+                }
+            }
+        )
+        assertTrue(f.rules.isIgnored("notes.log", false))
+        assertTrue(f.rules.isIgnored("sub/notes.log", false))
+        assertFalse(f.rules.isIgnored("keep.log", false))
+        assertFalse(f.rules.isIgnored("notes.txt", false))
+    }
+
+    @Test
+    fun xdgConfigHomeSelectsTheDefaultGlobalIgnore() {
+        val config = GitConfig().apply { xdgConfigHome = "/custom/xdg" }
+        val f = Fixture(
+            config,
+            homeDirectory = "/home/alice",
+            externalFileReader = { path ->
+                if (path == "/custom/xdg/git/ignore") {
+                    "*.cache\n".encodeToByteArray()
+                } else {
+                    null
+                }
+            }
+        )
+        assertTrue(f.rules.isIgnored("build.cache", false))
+        assertFalse(f.rules.isIgnored("build.log", false))
+    }
+
+    @Test
+    fun configuredExcludesFileReplacesTheDefaultGlobalIgnore() {
+        val config = GitConfig()
+        config.setString("core", null, "excludesFile", "/home/alice/.gitignore_global")
+        val f = Fixture(
+            config,
+            homeDirectory = "/home/alice",
+            externalFileReader = { path ->
+                when (path) {
+                    "/home/alice/.gitignore_global" -> "*.tmp\n".encodeToByteArray()
+                    "/home/alice/.config/git/ignore" -> "*.log\n".encodeToByteArray()
+                    else -> null
+                }
+            }
+        )
+        assertTrue(f.rules.isIgnored("notes.tmp", false))
+        assertFalse(f.rules.isIgnored("notes.log", false))
     }
 
     @Test
