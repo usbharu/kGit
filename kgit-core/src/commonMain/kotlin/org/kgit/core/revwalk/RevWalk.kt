@@ -38,13 +38,21 @@ data class RevCommit(val id: ObjectId, val commit: Commit) {
  * only to choose between simultaneously ready commits. [RevSort.REVERSE]
  * buffers the walk and returns it backwards, matching `git log --reverse`.
  *
- * Uninteresting commits and all of their ancestors are excluded. Malformed
- * objects and non-commit objects fail with a clear exception instead of being
- * silently skipped. A visited set makes the walk terminate even if a hostile
- * object reader returns a cyclic commit graph.
+ * Uninteresting commits and all of their ancestors are excluded. A commit
+ * listed in a shallow repository's boundary file is treated as a root: its
+ * parents are never read because they are not present. Malformed objects and
+ * non-commit objects fail with a clear exception instead of being silently
+ * skipped. A visited set makes the walk terminate even if a hostile object
+ * reader returns a cyclic commit graph.
  */
-class RevWalk(private val reader: ObjectReader) {
-    constructor(repository: Repository) : this(repository.objectDatabase)
+class RevWalk(
+    private val reader: ObjectReader,
+    private val shallowCommits: Set<ObjectId> = emptySet()
+) {
+    constructor(repository: Repository) : this(
+        repository.objectDatabase,
+        repository.shallowCommits
+    )
 
     private val starts = LinkedHashSet<ObjectId>()
     private val uninteresting = HashSet<ObjectId>()
@@ -89,7 +97,7 @@ class RevWalk(private val reader: ObjectReader) {
             if (!uninteresting.add(current)) continue
             val commit = readCommit(current)
             if (current == id) result = RevCommit(current, commit)
-            for (parent in commit.parents) {
+            for (parent in parentsToFollow(current, commit)) {
                 if (parent !in uninteresting) stack.addLast(parent)
             }
         }
@@ -135,7 +143,7 @@ class RevWalk(private val reader: ObjectReader) {
         while (queue.isNotEmpty()) {
             val item = queue.poll() ?: break
             if (!emitted.add(item.id)) continue
-            for (parent in parentsToFollow(item.commit)) {
+            for (parent in parentsToFollow(item.id, item.commit)) {
                 if (parent in uninteresting || parent in emitted || parent in scheduled) continue
                 scheduled.add(parent)
                 queue.add(QueuedCommit(parent, readCommit(parent), nextQueueOrder++))
@@ -177,15 +185,15 @@ class RevWalk(private val reader: ObjectReader) {
             if (id in uninteresting || !visited.add(id)) continue
             val commit = readCommit(id)
             collected[id] = commit
-            for (parent in parentsToFollow(commit)) {
+            for (parent in parentsToFollow(id, commit)) {
                 if (parent !in uninteresting && parent !in visited) stack.addLast(parent)
             }
         }
 
         val childCount = HashMap<ObjectId, Int>()
         for (id in collected.keys) childCount[id] = 0
-        for ((_, commit) in collected) {
-            for (parent in parentsToFollow(commit)) {
+        for ((id, commit) in collected) {
+            for (parent in parentsToFollow(id, commit)) {
                 if (parent in collected) {
                     childCount[parent] = (childCount[parent] ?: 0) + 1
                 }
@@ -203,7 +211,7 @@ class RevWalk(private val reader: ObjectReader) {
             val item = ready.poll() ?: break
             if (!done.add(item.id)) continue
             result.add(RevCommit(item.id, item.commit))
-            for (parent in parentsToFollow(item.commit)) {
+            for (parent in parentsToFollow(item.id, item.commit)) {
                 if (parent !in collected) continue
                 val remaining = (childCount[parent] ?: 0) - 1
                 childCount[parent] = remaining
@@ -230,12 +238,16 @@ class RevWalk(private val reader: ObjectReader) {
         return result
     }
 
-    private fun parentsToFollow(commit: Commit): List<ObjectId> =
-        if (RevSort.FIRST_PARENT in sorts) {
+    private fun parentsToFollow(id: ObjectId, commit: Commit): List<ObjectId> {
+        // A shallow boundary's parent objects were never fetched. Treat them as
+        // absent so log/range walks stop at the boundary like Git does.
+        if (id in shallowCommits) return emptyList()
+        return if (RevSort.FIRST_PARENT in sorts) {
             listOfNotNull(commit.parents.firstOrNull())
         } else {
             commit.parents
         }
+    }
 
     private fun readCommit(id: ObjectId): Commit {
         commits[id]?.let { return it }
