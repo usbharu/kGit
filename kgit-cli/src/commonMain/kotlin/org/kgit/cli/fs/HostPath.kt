@@ -14,15 +14,21 @@ package org.kgit.cli.fs
  */
 object HostPath {
     fun isAbsolute(path: String, windows: Boolean): Boolean {
-        if (path.startsWith("/") || path.startsWith("\\")) return true
-        return windows && hasDrivePrefix(path) && path.length >= 3 &&
-            (path[2] == '/' || path[2] == '\\')
+        if (path.startsWith("/")) return true
+        if (windows) {
+            if (path.startsWith("\\")) return true
+            return hasDrivePrefix(path) && path.length >= 3 &&
+                (path[2] == '/' || path[2] == '\\')
+        }
+        return false
     }
 
     /** Returns an absolute or relative path without `.`, `..`, or duplicate separators. */
     fun normalize(path: String, windows: Boolean): String {
         require('\u0000' !in path) { "path must not contain NUL" }
-        val unified = path.replace('\\', '/')
+        // On POSIX a backslash is an ordinary file-name character. Only Windows
+        // hosts treat it as a separator.
+        val unified = if (windows) path.replace('\\', '/') else path
 
         val absolute: Boolean
         val prefix: String
@@ -82,7 +88,8 @@ object HostPath {
             return normalize(value, windows)
         }
         val normalizedBase = normalize(base, windows)
-        return normalize("$normalizedBase/$value", windows)
+        val separator = if (normalizedBase.endsWith("/")) "" else "/"
+        return normalize("$normalizedBase$separator$value", windows)
     }
 
     fun parent(path: String, windows: Boolean): String? {

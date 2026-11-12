@@ -133,10 +133,12 @@ class PathspecTest {
     }
 
     @Test
-    fun emptyOrDotSelectEverythingAndUnionIsAnyMatch() {
+    fun dotSelectsEverythingButAnEmptyPathspecDoesNot() {
         assertTrue(Pathspec.compile(".").matchesEverything)
         assertTrue(Pathspec.compile(".").matches("anything/at/all"))
-        assertTrue(Pathspec.compile("").matchesEverything)
+        assertFalse(Pathspec.compile("").matchesEverything)
+        assertFalse(Pathspec.compile("").matches("anything/at/all"))
+        assertFalse(Pathspec.compile("").matches(""))
 
         val specs = listOf(Pathspec.compile("a.txt"), Pathspec.compile("b/*.txt"))
         assertTrue(Pathspec.matchesAny("a.txt", specs))
@@ -145,13 +147,64 @@ class PathspecTest {
     }
 
     @Test
+    fun trailingSlashSelectsDirectoryContentsOnly() {
+        val literal = Pathspec.compile("f/")
+        assertTrue(literal.directoryOnly)
+        assertFalse(literal.matches("f"))
+        assertTrue(literal.matches("f/a.txt"))
+        assertTrue(literal.matches("f/deep/a.txt"))
+
+        // A wildcard directory-only pathspec selects descendants of matching
+        // directories, but never a file with the matching name itself.
+        val wildcard = Pathspec.compile("d*/")
+        assertTrue(wildcard.matches("d1/a.txt"))
+        assertTrue(wildcard.matches("deep/x/y.txt"))
+        assertFalse(wildcard.matches("d1"))
+        assertFalse(wildcard.matches("other/d1/a.txt"))
+        assertFalse(Pathspec.compile("d1/f/").matches("d1/f"))
+        assertTrue(Pathspec.compile("d1/f/").matches("d1/f/a.txt"))
+    }
+
+    @Test
+    fun wildcardPathspecsDoNotSelectAncestorDirectories() {
+        // `*` crosses `/`, so a file name that ends in .txt still matches, but
+        // a directory component named `d.txt` must not select unrelated files
+        // below it.
+        val text = Pathspec.compile("*.txt")
+        assertTrue(text.matches("a.txt"))
+        assertTrue(text.matches("dir/a.txt"))
+        assertFalse(text.matches("d.txt/a.md"))
+
+        assertFalse(Pathspec.compile("sub/dee?").matches("sub/deep/a.txt"))
+    }
+
+    @Test
+    fun backslashPatternsMatchBothRawAndUnescapedLiterals() {
+        val single = Pathspec.compile("back\\slash.txt")
+        assertTrue(single.matches("back\\slash.txt"))
+        // Git also tries the pattern after removing the escape, so the same
+        // pathspec selects the file named without a backslash.
+        assertTrue(single.matches("backslash.txt"))
+
+        val escaped = Pathspec.compile("back\\\\slash.txt")
+        assertTrue(escaped.matches("back\\slash.txt"))
+        assertFalse(escaped.matches("backslash.txt"))
+    }
+
+    @Test
     fun normalizationResolvesDotDotWithoutLeavingTheRoot() {
         assertEquals("a/b", Pathspec.normalize("./a/./b"))
         assertEquals("b", Pathspec.normalize("a/../b"))
-        assertEquals("", Pathspec.normalize("."))
+        assertEquals(".", Pathspec.normalize("."))
+        assertEquals(".", Pathspec.normalize("a/.."))
+        assertEquals("", Pathspec.normalize(""))
         assertEquals("a.c", Pathspec.normalize("a.c"))
         // Escapes are pathspec syntax and must survive normalization.
         assertEquals("lit\\*.txt", Pathspec.normalize("lit\\*.txt"))
+        // A trailing slash means directory-only and must survive too.
+        assertEquals("f/", Pathspec.normalize("f/"))
+        assertEquals("f/", Pathspec.normalize("./f//"))
+        assertEquals("f/", Pathspec.normalize("a/../f/"))
 
         assertFailsWith<IllegalArgumentException> {
             Pathspec.normalize("../outside")

@@ -239,7 +239,7 @@ class CliStage2RereviewInteropTest {
             )
             val tracked = repository.indexFile.read().entries.map { it.path }.toSet()
             val actual = WorkingTree(repository.workTree!!, rules)
-                .walk(pathspecs = listOf(""), includeIgnored = false)
+                .walk(pathspecs = listOf("."), includeIgnored = false)
                 .map { it.path }
                 .filter { it !in tracked }
                 .sorted()
@@ -261,10 +261,10 @@ class CliStage2RereviewInteropTest {
             val gitRepo = root.resolve("git-repo")
             val kgitRepo = root.resolve("kgit-repo")
             val directNames = listOf("a*b", "q?.txt", "br[x].txt")
-            // FileStore normalizes backslashes as separators, so a POSIX name
-            // containing '\' cannot be addressed through the working tree yet.
-            // The index-side pathspec handling is still compared with git via
-            // `rm --cached` below.
+            // A POSIX file name may contain a literal backslash. The
+            // index-side pathspec handling is compared with git via
+            // `rm --cached` below; working-tree handling is covered by the
+            // dedicated backslash regression test.
             val backslashName = "back\\slash.txt"
             for (repo in listOf(gitRepo, kgitRepo)) {
                 initGitRepository(repo)

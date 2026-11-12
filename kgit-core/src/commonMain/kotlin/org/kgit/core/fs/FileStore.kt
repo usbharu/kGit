@@ -188,8 +188,12 @@ interface FileStore {
 object FileStorePaths {
     /**
      * Converts a caller-supplied path into the canonical relative form used by
-     * [FileStore]. Backslashes are treated as separators so the same logical
-     * repository layout works on Windows and POSIX hosts.
+     * [FileStore].
+     *
+     * Repository paths always use `/` as the separator on every host, and a
+     * backslash is an ordinary file-name character (POSIX allows it). Windows
+     * NIO and Okio both accept `/`, so backslashes are deliberately not
+     * rewritten to separators here.
      *
      * @throws IllegalArgumentException for absolute paths, NUL bytes, or any
      * path containing a `..` component.
@@ -197,10 +201,9 @@ object FileStorePaths {
     fun normalize(path: String): String {
         require('\u0000' !in path) { "path must not contain NUL: $path" }
         require(!path.startsWith("/")) { "absolute paths are not allowed: $path" }
-        require(!path.startsWith("\\")) { "absolute paths are not allowed: $path" }
+        require(!isWindowsAbsolute(path)) { "absolute paths are not allowed: $path" }
 
-        val unified = path.replace('\\', '/')
-        val components = unified.split('/')
+        val components = path.split('/')
         val canonical = ArrayList<String>(components.size)
         for (component in components) {
             when (component) {
@@ -219,6 +222,10 @@ object FileStorePaths {
 
     private fun isWindowsDrive(component: String): Boolean =
         component.length == 2 && component[1] == ':' && component[0].isLetter()
+
+    private fun isWindowsAbsolute(path: String): Boolean =
+        path.length >= 3 && path[1] == ':' && path[0].isLetter() &&
+            (path[2] == '/' || path[2] == '\\')
 
     /** Returns the parent path of a canonical path, or `""` for a root child. */
     fun parent(path: String): String = path.substringBeforeLast('/', "")

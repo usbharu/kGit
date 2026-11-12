@@ -318,6 +318,44 @@ class IgnoreRulesTest {
     }
 
     @Test
+    fun trailingWildcardsAreAcceptedWithoutIndexErrors() {
+        for ((pattern, path) in listOf(
+            "dir/*" to "dir/file",
+            "*" to "file",
+            "?*" to "ab",
+            "[*]" to "*",
+            "**" to "deep/file"
+        )) {
+            val f = fixture { gitignore("$pattern\n") }
+            assertTrue(f.rules.isIgnored(path, false), "pattern=$pattern path=$path")
+        }
+    }
+
+    @Test
+    fun utf8BomAtTheStartOfIgnoreFilesIsIgnored() {
+        val f = fixture {
+            gitignore("\uFEFF*.log\n")
+            exclude("\uFEFF*.tmp\n")
+        }
+        assertTrue(f.rules.isIgnored("a.log", false))
+        assertTrue(f.rules.isIgnored("a.tmp", false))
+    }
+
+    @Test
+    fun utf8BomAtTheStartOfExcludesFileIsIgnored() {
+        val config = GitConfig()
+        config.setString("core", null, "excludesFile", "/home/alice/.config/git/ignore")
+        val f = Fixture(config) { path ->
+            if (path == "/home/alice/.config/git/ignore") {
+                "\uFEFF*.bak\n".encodeToByteArray()
+            } else {
+                null
+            }
+        }
+        assertTrue(f.rules.isIgnored("notes.bak", false))
+    }
+
+    @Test
     fun invalidPathsAreRejectedRatherThanNormalizedOutsideTheTree() {
         val f = fixture()
         assertFailsWith<IllegalArgumentException> {

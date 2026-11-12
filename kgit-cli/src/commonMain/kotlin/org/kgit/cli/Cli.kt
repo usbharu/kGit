@@ -720,10 +720,32 @@ object Cli {
         }
 
         val newId = parser.resolve(newValue)
-        if (noDeref) {
-            database.writeDirect(refName, newId, expected)
+        if (!repository.objectDatabase.has(newId)) {
+            throw CliFailure(
+                "update_ref failed for ref '$refName': trying to write ref " +
+                    "'$refName' with nonexistent object ${newId.name()}"
+            )
+        }
+        // Branches and HEAD may only point at commits. An annotated tag is
+        // accepted by peeling it to the commit it names; Git rejects the tag
+        // object itself for a branch. Other refs, including tags, may point at
+        // any existing object.
+        val targetId = if (refName == "HEAD" || refName.startsWith("refs/heads/")) {
+            try {
+                parser.peelToCommit(newId, newValue)
+            } catch (_: IllegalArgumentException) {
+                throw CliFailure(
+                    "update_ref failed for ref '$refName': trying to write non-commit " +
+                        "object ${newId.name()} to branch '$refName'"
+                )
+            }
         } else {
-            database.update(refName, newId, expected)
+            newId
+        }
+        if (noDeref) {
+            database.writeDirect(refName, targetId, expected)
+        } else {
+            database.update(refName, targetId, expected)
         }
         return 0
     }
@@ -764,6 +786,9 @@ object Cli {
         val name = positional[0]
 
         if (delete) {
+            if (name.equals("HEAD", ignoreCase = true)) {
+                throw CliFailure("deleting '$name' is not allowed")
+            }
             val existing = database.get(name)
                 ?: throw CliFailure("ref $name does not exist")
             if (existing !is SymbolicRef) {
@@ -1134,7 +1159,7 @@ object Cli {
             )
             val tracked = index.entries.map { it.path }.toHashSet()
             val files = workingTree.walk(
-                pathspecs = listOf(""),
+                pathspecs = listOf("."),
                 includeIgnored = !excludeStandard
             )
             for (file in files) {
@@ -3321,8 +3346,9 @@ object Cli {
      * Resolves command-line pathspecs against the invocation directory.
      *
      * `..` is allowed while the result stays inside the working tree and is
-     * rejected once it would escape. Wildcards and backslash escapes are
-     * preserved for [Pathspec].
+     * rejected once it would escape. Wildcards, backslash escapes and a
+     * trailing `/` (directory-only) are preserved for [Pathspec]. An empty
+     * pathspec is rejected because Git does not treat it as "all paths".
      */
     private fun resolvePathspecs(
         pathspecs: List<String>,
@@ -3331,12 +3357,19 @@ object Cli {
 
     private fun resolvePathspec(prefix: String, value: String): String {
         if ('\u0000' in value) throw CliFailure("path must not contain NUL: $value")
-        if (value.startsWith("/") || value.startsWith("\\") ||
+        if (value.isEmpty()) {
+            throw CliFailure(
+                "empty string is not a valid pathspec. " +
+                    "please use . instead if you meant to match all paths"
+            )
+        }
+        if (value.startsWith("/") ||
             (value.length >= 2 && value[1] == ':' && value[0].isLetter())
         ) {
             throw CliFailure("absolute paths are not allowed: $value")
         }
 
+        val directoryOnly = value.endsWith("/")
         val components = ArrayList<String>()
         for (component in prefix.split('/')) {
             if (component.isNotEmpty()) components.add(component)
@@ -3367,7 +3400,8 @@ object Cli {
                 component
             }
         }
-        return resolved.ifEmpty { "." }
+        if (resolved.isEmpty()) return "."
+        return if (directoryOnly) "$resolved/" else resolved
     }
 
     /**

@@ -118,10 +118,12 @@ abstract class FileStoreContractTest {
         assertTrue(store.exists("a/b/c"))
         assertContentEquals("x".encodeToByteArray(), store.read("a/b/c"))
 
+        // A backslash is a legal file-name character on POSIX and is never
+        // rewritten to a separator by the common path layer.
         store.write("dir\\file", "y".encodeToByteArray())
-        assertTrue(store.exists("dir/file"))
+        assertTrue(store.exists("dir\\file"))
 
-        for (bad in listOf("../escape", "a/../../escape", "/absolute", "a/..", "\\absolute")) {
+        for (bad in listOf("../escape", "a/../../escape", "/absolute", "a/..")) {
             assertFailsWith<IllegalArgumentException>("expected rejection of $bad") {
                 store.write(bad, "bad".encodeToByteArray())
             }

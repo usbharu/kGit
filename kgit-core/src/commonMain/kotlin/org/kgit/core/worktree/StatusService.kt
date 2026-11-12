@@ -326,7 +326,7 @@ class StatusService(private val repository: Repository) {
             }
         }
 
-        val files = workingTree.walk(listOf(""), includeIgnored = false)
+        val files = workingTree.walk(listOf("."), includeIgnored = false)
         val paths = LinkedHashSet<String>()
         for (file in files) {
             if (file.path in tracked) continue
