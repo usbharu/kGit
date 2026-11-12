@@ -5,6 +5,7 @@ import org.kgit.core.errors.RepositoryNotFoundException
 import org.kgit.core.fs.FileStore
 import org.kgit.core.index.DirCacheFile
 import org.kgit.core.storage.ObjectDatabase
+import org.kgit.core.storage.ObjectDirectory
 
 /**
  * The entry point to a Git repository: a Git directory and an optional working
@@ -32,6 +33,20 @@ class Repository private constructor(
         maxDeltaDepth = limits.maxDeltaDepth,
         maxCumulativeDeltaBytes = limits.maxCumulativeDeltaBytes
     )
+
+    /**
+     * Alternate object directories named by `objects/info/alternates`,
+     * recursively and in precedence order.
+     *
+     * Their loose objects and packs are readable through [objectDatabase], but
+     * kGit never writes to or deletes from them.
+     */
+    val alternateObjectDirectories: List<ObjectDirectory>
+        get() = objectDatabase.alternateObjectDirectories
+
+    /** Non-fatal problems encountered while loading alternate object directories. */
+    val alternateObjectDiagnostics: List<String>
+        get() = objectDatabase.alternateDiagnostics
 
     /**
      * Commits recorded in `<gitDir>/shallow`, the boundary of a shallow

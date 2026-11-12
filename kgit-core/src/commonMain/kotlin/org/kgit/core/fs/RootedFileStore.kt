@@ -15,4 +15,15 @@ package org.kgit.core.fs
 interface RootedFileStore : FileStore {
     /** Host path of the store root, for example `/home/user/project/.git`. */
     val rootPath: String
+
+    /**
+     * Opens the existing directory at the absolute host path [path] as a
+     * [FileStore], or returns `null` when this host cannot open it.
+     *
+     * Git keeps some object data outside the repository, most notably the
+     * directories listed in `objects/info/alternates`. Implementations must not
+     * create [path]; a missing directory or a path that is a regular file is
+     * reported as `null`.
+     */
+    fun openFileStore(path: String): FileStore? = null
 }

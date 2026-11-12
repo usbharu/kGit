@@ -5,6 +5,7 @@ import org.kgit.core.errors.CorruptPackException
 import org.kgit.core.fs.FileStore
 import org.kgit.core.fs.MemoryFileStore
 import org.kgit.core.fs.RootedFileStore
+import org.kgit.core.repo.Repository
 import org.kgit.core.repo.RepositoryLimits
 import org.kgit.core.storage.ObjectDatabase
 import org.kgit.core.worktree.TestFile
@@ -177,6 +178,28 @@ class VerifyPackServiceTest {
             tinyIndex.verify("objects/pack/pack-test.idx")
         }
         assertTrue("cannot read pack index" in (indexFailure.message ?: ""), indexFailure.message)
+    }
+
+    @Test
+    fun repositoryOverloadsApplyTheConfiguredLimits() {
+        val store = MemoryFileStore()
+        val repository = Repository.init(
+            store,
+            MemoryFileStore(),
+            limits = RepositoryLimits(maxIndexSizeBytes = 16)
+        )
+        val id = repository.objectDatabase.insert(
+            ObjectType.BLOB,
+            "repository limits\n".encodeToByteArray()
+        )
+        val packed = repository.createPackWriter().write(listOf(id))
+
+        assertFailsWith<CorruptPackException> {
+            VerifyPackService(repository).verify(packed.indexPath)
+        }
+        assertFailsWith<CorruptPackException> {
+            VerifyPackService.verify(repository, packed.indexPath)
+        }
     }
 
     @Test

@@ -11,6 +11,7 @@ import okio.use
 import org.kgit.core.errors.FileTooLargeException
 import org.kgit.core.errors.NoSuchFileException
 import org.kgit.core.fs.FileInfo
+import org.kgit.core.fs.FileStore
 import org.kgit.core.fs.FileStorePaths
 import org.kgit.core.fs.RootedFileStore
 import kotlin.random.Random
@@ -36,6 +37,20 @@ class OkioFileStore(
     private val realRoot: Path
 
     override val rootPath: String = absoluteRoot.toString()
+
+    override fun openFileStore(path: String): FileStore? = try {
+        // Canonicalize through the filesystem so `..` after a symbolic link is
+        // resolved in filesystem order, not lexically.
+        val candidate = if (windows) path.replace('\\', '/') else path
+        val canonical = fileSystem.canonicalize(candidate.toPath())
+        if (fileSystem.metadataOrNull(canonical)?.isDirectory == true) {
+            OkioFileStore(fileSystem, canonical.toString())
+        } else {
+            null
+        }
+    } catch (_: Exception) {
+        null
+    }
 
     init {
         if (!fileSystem.exists(absoluteRoot)) {

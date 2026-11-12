@@ -2,6 +2,7 @@ package org.kgit.cli.wasm
 
 import org.kgit.core.errors.NoSuchFileException
 import org.kgit.core.fs.FileInfo
+import org.kgit.core.fs.FileStore
 import org.kgit.core.fs.FileStorePaths
 import org.kgit.core.fs.decodeSymbolicLinkTarget
 import org.kgit.core.fs.RootedFileStore
@@ -26,6 +27,19 @@ class WasmNodeFileStore(rootPath: String) : RootedFileStore {
         if (HostPath.isAbsolute(it, windows)) it else HostPath.resolve(nodeCwd(), it, windows)
     }
     private val realRoot: String
+
+    override fun openFileStore(path: String): FileStore? = try {
+        // stat (not lstat) and realpath follow symbolic links, matching the JVM
+        // and Okio stores.
+        val metadata = decodeNodeMetadataOrNull(path, nodeStat(path))
+        if (metadata?.isDirectory == true) {
+            WasmNodeFileStore(realpathOrSelf(path))
+        } else {
+            null
+        }
+    } catch (_: Exception) {
+        null
+    }
 
     init {
         if (rootPath.isEmpty()) throw IllegalArgumentException("file store root must not be empty")

@@ -9,6 +9,7 @@ import org.kgit.core.errors.NoSuchFileException
 import org.kgit.core.errors.NoSuchObjectException
 import org.kgit.core.errors.ObjectTooLargeException
 import org.kgit.core.fs.FileStore
+import org.kgit.core.fs.RootedFileStore
 import org.kgit.core.objects.GitObject
 import org.kgit.core.objects.GitObjectCodec
 import org.kgit.core.pack.PackFile
@@ -17,8 +18,242 @@ import org.kgit.core.util.Sha1
 import org.kgit.core.util.Zlib
 
 /**
+ * One object directory that can contain loose objects and packs.
+ *
+ * The primary directory is `objects` inside the repository's [FileStore];
+ * alternate directories are stores rooted directly at the object directory
+ * named by `objects/info/alternates`.
+ *
+ * @property store filesystem containing the object directory.
+ * @property path object directory inside [store], empty for an alternate.
+ * @property hostPath host path of the object directory, or `null` when the
+ * platform did not expose one.
+ */
+data class ObjectDirectory(
+    val store: FileStore,
+    val path: String,
+    val hostPath: String? = null
+) {
+    /** Returns [relative], which is relative to the object directory, inside [store]. */
+    internal fun resolve(relative: String): String =
+        if (path.isEmpty()) relative else "$path/$relative"
+
+    /**
+     * Returns a display path for [relative], which is relative to the object
+     * directory. The primary directory keeps its repository-relative form;
+     * an alternate is shown through its host path when one is available.
+     */
+    internal fun display(relative: String): String {
+        if (path.isNotEmpty()) return resolve(relative)
+        val root = hostPath ?: return relative
+        if (relative.isEmpty()) return root
+        val separator = if (root.endsWith('/') || root.endsWith('\\')) "" else "/"
+        return root + separator + relative
+    }
+}
+
+/**
+ * Reads `objects/info/alternates` recursively and opens every reachable
+ * alternate object directory.
+ *
+ * Entries are resolved the way Git resolves them: relative names are relative
+ * to the object directory containing the alternates file. Empty lines and
+ * lines starting with `#` are ignored. Recursion is bounded so a cycle or a
+ * chain of hostile links cannot make repository access loop forever.
+ */
+internal object AlternateObjectDirectoryResolver {
+    private const val ALTERNATES = "info/alternates"
+    private const val MAX_DEPTH = 5
+    private const val MAX_ALTERNATES_BYTES = 1024L * 1024L
+
+    data class Result(
+        val directories: List<ObjectDirectory>,
+        val diagnostics: List<String>
+    )
+
+    /** The primary object directory (`objects` inside the Git directory). */
+    fun primary(gitDir: FileStore): ObjectDirectory {
+        val root = gitDir as? RootedFileStore
+        val hostPath = root?.rootPath?.let { base ->
+            val separator = if (base.endsWith('/') || base.endsWith('\\')) "" else "/"
+            "$base${separator}objects"
+        }
+        return ObjectDirectory(gitDir, "objects", hostPath)
+    }
+
+    fun resolve(gitDir: FileStore): Result {
+        val root = gitDir as? RootedFileStore
+        val primary = primary(gitDir)
+        val windows = primary.hostPath?.let(::isWindowsHostPath) == true
+        val visited = LinkedHashSet<String>()
+        primary.hostPath?.let { path ->
+            normalizeHostPath(path, windows)?.let { visited.add(visitKey(it, windows)) }
+            // Remember the canonical spelling too, so an alternate that points
+            // back at the primary through a symlink is recognized as a cycle.
+            root?.openFileStore(path)?.let { store ->
+                (store as? RootedFileStore)?.rootPath?.let {
+                    visited.add(visitKey(it, windows))
+                }
+            }
+        }
+        val directories = ArrayList<ObjectDirectory>()
+        val diagnostics = ArrayList<String>()
+        val pending = ArrayDeque<Pair<ObjectDirectory, Int>>()
+        pending.addLast(primary to 0)
+
+        // Breadth-first so a directory first seen through a long chain is not
+        // rejected at the depth limit when a shorter path to it also exists.
+        while (pending.isNotEmpty()) {
+            val (directory, depth) = pending.removeFirst()
+            val alternatesPath = directory.resolve(ALTERNATES)
+            val text = try {
+                if (!directory.store.isFile(alternatesPath)) continue
+                directory.store.readLimited(alternatesPath, MAX_ALTERNATES_BYTES).decodeToString()
+            } catch (exception: NoSuchFileException) {
+                continue
+            } catch (exception: Exception) {
+                diagnostics.add(
+                    "cannot read ${directory.display(ALTERNATES)}: ${exception.message}"
+                )
+                continue
+            }
+
+            for ((lineIndex, rawLine) in text.lineSequence().withIndex()) {
+                val line = rawLine.removeSuffix("\r")
+                if (line.isEmpty() || line.startsWith("#")) continue
+                val location = "${directory.display(ALTERNATES)}:${lineIndex + 1}"
+                if ('\u0000' in line) {
+                    diagnostics.add("ignoring invalid alternate path at $location")
+                    continue
+                }
+                val base = directory.hostPath
+                if (base == null) {
+                    diagnostics.add(
+                        "cannot resolve the alternate path at $location: " +
+                            "the host does not expose a filesystem path"
+                    )
+                    continue
+                }
+                val resolved = resolveHostPath(base, line, windows)
+                if (resolved == null) {
+                    diagnostics.add("ignoring invalid alternate path at $location: $line")
+                    continue
+                }
+                // Track the spelling from the file as well as the store's
+                // canonical root. Duplicate literal lines are cheap to skip,
+                // while symlink aliases are recognized after opening.
+                if (!visited.add(visitKey(resolved, windows))) continue
+                if (depth >= MAX_DEPTH) {
+                    diagnostics.add(
+                        "alternate object directory at $location exceeds the maximum " +
+                            "depth of $MAX_DEPTH: $resolved"
+                    )
+                    continue
+                }
+                val store = root?.openFileStore(resolved)
+                if (store == null) {
+                    diagnostics.add(
+                        "alternate object directory is missing or unreadable: $resolved"
+                    )
+                    continue
+                }
+                val canonical = (store as? RootedFileStore)?.rootPath ?: resolved
+                if (!visited.add(visitKey(canonical, windows))) continue
+                val alternate = ObjectDirectory(store, "", canonical)
+                directories.add(alternate)
+                pending.addLast(alternate to depth + 1)
+            }
+        }
+        return Result(directories, diagnostics)
+    }
+
+    private fun resolveHostPath(base: String, entry: String, windows: Boolean): String? {
+        val normalizedEntry = if (windows) entry.replace('\\', '/') else entry
+        if ('\u0000' in normalizedEntry) return null
+        if (isAbsoluteHostPath(normalizedEntry, windows)) return normalizedEntry
+        val normalizedBase = if (windows) base.replace('\\', '/') else base
+        val separator = if (normalizedBase.endsWith('/')) "" else "/"
+        val combined = "$normalizedBase$separator$normalizedEntry"
+        // An absolute base lets the host resolve `..` with symlink semantics.
+        // A relative base has no trustworthy root, so keep the lexical check
+        // that rejects paths escaping it.
+        return if (isAbsoluteHostPath(normalizedBase, windows)) {
+            combined
+        } else {
+            normalizeHostPath(combined, windows)
+        }
+    }
+
+    private fun isAbsoluteHostPath(path: String, windows: Boolean): Boolean {
+        if (path.startsWith("/")) return true
+        if (!windows) return false
+        if (path.length >= 3 && path[0].isLetter() && path[1] == ':' &&
+            (path[2] == '/' || path[2] == '\\')
+        ) {
+            return true
+        }
+        return path.startsWith("\\\\")
+    }
+
+    private fun isWindowsHostPath(path: String): Boolean =
+        (path.length >= 3 && path[0].isLetter() && path[1] == ':' &&
+            (path[2] == '/' || path[2] == '\\')) ||
+            path.startsWith("\\\\")
+
+    private fun visitKey(path: String, windows: Boolean): String =
+        if (windows) path.lowercase() else path
+
+    private fun normalizeHostPath(path: String, windows: Boolean): String? {
+        if (path.isEmpty() || '\u0000' in path) return null
+        val text = if (windows) path.replace('\\', '/') else path
+        val unc = windows && text.startsWith("//")
+        val absolute = text.startsWith("/")
+        val drive = windows && text.length >= 2 && text[1] == ':' && text[0].isLetter()
+        val rootPrefix: String
+        val rest: String
+        when {
+            unc -> {
+                rootPrefix = "//"
+                rest = text.substring(2)
+            }
+            absolute -> {
+                rootPrefix = "/"
+                rest = text.substring(1)
+            }
+            drive -> {
+                rootPrefix = text.substring(0, 2) + "/"
+                rest = text.substring(2).removePrefix("/")
+            }
+            else -> {
+                rootPrefix = ""
+                rest = text
+            }
+        }
+        val components = ArrayList<String>()
+        for (component in rest.split('/')) {
+            when (component) {
+                "", "." -> Unit
+                ".." -> {
+                    if (components.isNotEmpty()) {
+                        components.removeAt(components.lastIndex)
+                    } else if (rootPrefix.isEmpty()) {
+                        return null
+                    }
+                }
+                else -> components.add(component)
+            }
+        }
+        return rootPrefix + components.joinToString("/")
+    }
+}
+
+/**
  * A Git object database backed by loose objects under
  * `<gitDir>/objects/xx/yyyy...` and pack files under `<gitDir>/objects/pack`.
+ *
+ * Alternate object directories named by `<gitDir>/objects/info/alternates` are
+ * read transparently: loose objects, packs, and ref-delta bases may live in any
+ * of them. Writes always go to the primary object directory.
  *
  * Reads verify the zlib stream, the header type and size, and re-hash the exact
  * stored bytes, so corruption is reported rather than silently accepted. Loose
@@ -53,9 +288,23 @@ class ObjectDatabase(
         }
     }
 
-    /** Reader for `.pack`/`.idx` pairs under `<gitDir>/objects/pack`. */
+    private val alternates: AlternateObjectDirectoryResolver.Result =
+        AlternateObjectDirectoryResolver.resolve(gitDir)
+
+    /** Every object directory consulted, primary first and alternates in order. */
+    val objectDirectories: List<ObjectDirectory> =
+        listOf(AlternateObjectDirectoryResolver.primary(gitDir)) + alternates.directories
+
+    /** Alternate object directories named by `objects/info/alternates`, recursively. */
+    val alternateObjectDirectories: List<ObjectDirectory> get() = alternates.directories
+
+    /** Non-fatal problems encountered while loading alternate object directories. */
+    val alternateDiagnostics: List<String> get() = alternates.diagnostics
+
+    /** Reader for `.pack`/`.idx` pairs under the primary and alternate object directories. */
     val packRegistry: PackRegistry = PackRegistry(
         gitDir = gitDir,
+        alternateObjectDirectories = alternates.directories,
         maxObjectSizeBytes = maxObjectSizeBytes,
         maxIndexSizeBytes = maxIndexSizeBytes,
         maxDeltaDepth = maxDeltaDepth,
@@ -73,7 +322,8 @@ class ObjectDatabase(
     )
 
     override fun has(id: ObjectId): Boolean =
-        gitDir.isFile(pathOf(id)) || packRegistry.has(id)
+        objectDirectories.any { it.store.isFile(it.resolve(looseName(id))) } ||
+            packRegistry.has(id)
 
     override fun readRaw(id: ObjectId): RawObject {
         readLooseRawOrNull(id)?.let { return it }
@@ -88,18 +338,22 @@ class ObjectDatabase(
      * place that coordinates cross-pack resolution and cycle detection.
      */
     private fun readLooseRawOrNull(id: ObjectId): RawObject? {
-        if (!gitDir.isFile(pathOf(id))) return null
-        return readLooseRaw(id)
+        for (directory in objectDirectories) {
+            val path = directory.resolve(looseName(id))
+            if (directory.store.isFile(path)) {
+                return readLooseRaw(directory.store, path, id)
+            }
+        }
+        return null
     }
 
-    private fun readLooseRaw(id: ObjectId): RawObject {
-        val path = pathOf(id)
-        if (!gitDir.isFile(path)) throw NoSuchObjectException(id)
+    private fun readLooseRaw(store: FileStore, path: String, id: ObjectId): RawObject {
+        if (!store.isFile(path)) throw NoSuchObjectException(id)
 
         // readLimited opens the file once and stops at the bound, so a file that
         // grows between a stat and a read cannot force a larger allocation.
         val compressed = try {
-            gitDir.readLimited(path, maxCompressedSizeBytes)
+            store.readLimited(path, maxCompressedSizeBytes)
         } catch (exception: NoSuchFileException) {
             throw NoSuchObjectException(id)
         } catch (exception: FileTooLargeException) {
@@ -252,24 +506,22 @@ class ObjectDatabase(
         val lower = prefix.lowercase()
         if (lower.length == ObjectId.HEX_CHARS) {
             val id = ObjectId.fromString(lower)
-            return if (gitDir.isFile(pathOf(id)) || packRegistry.has(id)) {
-                listOf(id)
-            } else {
-                emptyList()
-            }
+            return if (has(id)) listOf(id) else emptyList()
         }
 
         val matches = linkedSetOf<String>()
-        val directory = "objects/${lower.substring(0, 2)}"
-        if (gitDir.isDirectory(directory)) {
-            val rest = lower.substring(2)
-            for (info in gitDir.list(directory)) {
+        val prefixDirectory = lower.substring(0, 2)
+        val rest = lower.substring(2)
+        for (objectDirectory in objectDirectories) {
+            val directory = objectDirectory.resolve(prefixDirectory)
+            if (!objectDirectory.store.isDirectory(directory)) continue
+            for (info in objectDirectory.store.list(directory)) {
                 if (info.isDirectory) continue
                 val name = info.name
                 if (name.length != ObjectId.HEX_CHARS - 2) continue
                 if (!name.all { isHexChar(it) }) continue
                 if (!name.lowercase().startsWith(rest)) continue
-                matches.add(lower.substring(0, 2) + name.lowercase())
+                matches.add(prefixDirectory + name.lowercase())
             }
         }
         for (id in packRegistry.resolveAbbrev(lower)) {
@@ -278,10 +530,14 @@ class ObjectDatabase(
         return matches.map { ObjectId.fromString(it) }.sortedBy { it.name() }
     }
 
-    private fun pathOf(id: ObjectId): String {
+    /** Returns the object's path inside one object directory (`xx/yyyy...`). */
+    private fun looseName(id: ObjectId): String {
         val name = id.name()
-        return "objects/${name.substring(0, 2)}/${name.substring(2)}"
+        return "${name.substring(0, 2)}/${name.substring(2)}"
     }
+
+    /** Returns the primary loose path (`objects/xx/yyyy...`). */
+    private fun pathOf(id: ObjectId): String = "objects/${looseName(id)}"
 
     private fun isHexChar(character: Char): Boolean =
         character in '0'..'9' || character in 'a'..'f' || character in 'A'..'F'
