@@ -60,7 +60,8 @@ class IndexOperations(private val repository: Repository) {
         if (requested.isEmpty() && !updateOnly && !all) {
             throw IllegalArgumentException("Nothing specified, nothing added.")
         }
-        val specs = if (requested.isEmpty()) listOf("") else requested
+        val implicitAll = requested.isEmpty()
+        val specs = if (implicitAll) listOf(".") else requested
         val compiledSpecs = specs.map { Pathspec.compile(it) }
         // `all` is a superset of `update`; if both are supplied, new files are
         // included rather than silently ignored.
@@ -78,13 +79,17 @@ class IndexOperations(private val repository: Repository) {
             for ((position, spec) in specs.withIndex()) {
                 val pathspec = compiledSpecs[position]
                 val literal = pathspec.literalPath
-                if (spec.isEmpty() ||
-                    (literal.isNotEmpty() && workTree.exists(literal)) ||
-                    index.entries.any { matchesPathspec(it.path, spec) } ||
-                    workFiles.any { matchesPathspec(it.path, spec) }
-                ) {
-                    matchedSpecs.add(spec)
-                }
+                val indexMatch = index.entries.any { matchesPathspec(it.path, spec) }
+                // `-u` only updates paths known to the index, so an untracked
+                // path must not satisfy its pathspec.
+                val matched = implicitAll || indexMatch ||
+                    (!updateOnlyEffective && (
+                        pathspec.matchesEverything ||
+                            (literal.isNotEmpty() && workTree.exists(literal) &&
+                                (!pathspec.directoryOnly || workTree.isDirectory(literal))) ||
+                            workFiles.any { matchesPathspec(it.path, spec) }
+                        ))
+                if (matched) matchedSpecs.add(spec)
             }
             val unmatched = specs.firstOrNull { it !in matchedSpecs }
             if (unmatched != null) {
@@ -178,11 +183,14 @@ class IndexOperations(private val repository: Repository) {
                 if (matches.isEmpty()) {
                     throw IllegalArgumentException("pathspec '$spec' did not match any files")
                 }
-                // Compare with the unescaped literal path: `rm 'a\*b'` names a
-                // single file called `a*b`, not a directory selection.
-                val literal = pathspec.literalPath
+                // Compare with the literal path spelling: a non-wildcard
+                // pathspec removes a single file directly, while selecting
+                // anything below it needs -r. Git also accepts both the raw
+                // and unescaped spellings, so `back\slash.txt` names the
+                // POSIX file containing a backslash.
+                val directNames = setOf(pathspec.pattern, pathspec.literalPath)
                 if (!recursive && !pathspec.hasWildcard &&
-                    matches.any { it.path != literal }
+                    matches.any { it.path !in directNames }
                 ) {
                     throw IllegalArgumentException("not removing '$spec' recursively without -r")
                 }
@@ -337,6 +345,7 @@ class IndexOperations(private val repository: Repository) {
             if (pathspec.hasWildcard || pathspec.matchesEverything) continue
             val literal = pathspec.literalPath
             if (!workTree.exists(literal)) continue
+            if (pathspec.directoryOnly && !workTree.isDirectory(literal)) continue
             if (!ignoreRules.isIgnored(literal, workTree.isDirectory(literal))) continue
             if (index.entries.any { matchesPathspec(it.path, spec) }) continue
             ignored.add(literal)

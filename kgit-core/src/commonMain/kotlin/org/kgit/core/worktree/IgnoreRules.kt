@@ -127,11 +127,7 @@ class IgnoreRules(
     }
 
     private fun parsePatternBytes(bytes: ByteArray, base: String): List<IgnoreRule> {
-        val text = try {
-            bytes.decodeToString()
-        } catch (_: Exception) {
-            return emptyList()
-        }
+        val text = decodePatternFile(bytes) ?: return emptyList()
         val rules = ArrayList<IgnoreRule>()
         for (line in text.lineSequence()) {
             val rule = parseRule(base, line) ?: continue
@@ -139,6 +135,18 @@ class IgnoreRules(
         }
         return rules
     }
+
+    /**
+     * Decodes an ignore file and drops the UTF-8 byte-order mark Git ignores.
+     * The mark is only special at the start of the file; later occurrences are
+     * ordinary content.
+     */
+    private fun decodePatternFile(bytes: ByteArray): String? =
+        try {
+            bytes.decodeToString().removePrefix("\uFEFF")
+        } catch (_: Exception) {
+            null
+        }
 
     /**
      * Expands Git's `~` and `~/...` forms. Other `~user` forms are left
@@ -168,7 +176,7 @@ class IgnoreRules(
         // isFile is deliberately NOFOLLOW: a symlinked .gitignore is not read.
         if (!store.isFile(path)) return emptyList()
         val text = try {
-            store.read(path).decodeToString()
+            decodePatternFile(store.read(path)) ?: return emptyList()
         } catch (_: NoSuchFileException) {
             return emptyList()
         }
@@ -258,7 +266,7 @@ class IgnoreRules(
                     val doubleStar = index + 1 < pattern.length && pattern[index + 1] == '*'
                     val componentStart = index == 0 || pattern[index - 1] == '/'
                     val after = index + 2
-                    val componentEnd = after == pattern.length || pattern[after] == '/'
+                    val componentEnd = after >= pattern.length || pattern[after] == '/'
                     if (doubleStar && componentStart && componentEnd) {
                         if (after < pattern.length) {
                             // "**/" matches zero or more complete directories.

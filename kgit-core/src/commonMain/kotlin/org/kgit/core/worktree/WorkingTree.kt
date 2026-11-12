@@ -31,14 +31,14 @@ class WorkingTree(
     /**
      * Returns matching files sorted by path.
      *
-     * @param pathspecs empty/`.` for everything, or Git-style pathspecs
+     * @param pathspecs `.` for everything, or Git-style pathspecs
      * (literal prefixes, `*`, `?`, `[...]`, `**`, and backslash escapes).
      * Absolute paths and `..` components are rejected.
      * @param includeIgnored when true, ignore rules are not applied (used by
      * `git add -f`).
      */
     fun walk(
-        pathspecs: List<String> = listOf(""),
+        pathspecs: List<String> = listOf("."),
         includeIgnored: Boolean = false
     ): List<WorkTreeFile> {
         val specs = pathspecs.map { Pathspec.compile(Pathspec.normalize(it)) }
@@ -153,10 +153,20 @@ class WorkingTree(
         if (all) return true
         return specs.any { spec ->
             if (spec.hasWildcard) return@any true
-            val literal = spec.literalPath
-            literal == path || literal.startsWith("$path/") || path.startsWith("$literal/")
+            // A backslash may be a literal file-name character, so both the
+            // raw pattern spelling and the unescaped literal can name a path.
+            literalSpellings(spec).any { literal ->
+                literal == path || literal.startsWith("$path/") || path.startsWith("$literal/")
+            }
         }
     }
+
+    private fun literalSpellings(spec: Pathspec): List<String> =
+        if (spec.pattern == spec.literalPath) {
+            listOf(spec.literalPath)
+        } else {
+            listOf(spec.pattern, spec.literalPath)
+        }
 
     private fun matchesAny(path: String, specs: List<Pathspec>, all: Boolean): Boolean {
         if (all) return true

@@ -202,8 +202,14 @@ class CliUnitTest {
             )
             assertEquals("topic\n", runKg(directory, "symbolic-ref", "--short", "HEAD").stdoutText())
 
-            assertEquals(0, runKg(directory, "symbolic-ref", "-d", "HEAD").exitCode)
-            assertEquals(128, runKg(directory, "symbolic-ref", "HEAD").exitCode)
+            val deleteHead = runKg(directory, "symbolic-ref", "-d", "HEAD")
+            assertEquals(128, deleteHead.exitCode)
+            assertTrue(deleteHead.stderr.contains("deleting 'HEAD' is not allowed"))
+            assertTrue(Files.isRegularFile(directory.resolve(".git/HEAD")))
+            assertEquals(
+                "refs/heads/topic\n",
+                runKg(directory, "symbolic-ref", "HEAD").stdoutText()
+            )
         }
     }
 
@@ -229,7 +235,18 @@ class CliUnitTest {
         withTempDir { directory ->
             assertEquals(0, runKg(directory, "init").exitCode)
             Files.writeString(directory.resolve("hello.txt"), "hello\n")
-            val id = runKg(directory, "hash-object", "-w", "hello.txt").stdoutText().trim()
+            assertEquals(0, runKg(directory, "add", "hello.txt").exitCode)
+            val tree = runKg(directory, "write-tree").stdoutText().trim()
+            val id = runKg(
+                directory,
+                "commit-tree", tree, "-m", "initial",
+                env = mapOf(
+                    "GIT_AUTHOR_NAME" to "Alice",
+                    "GIT_AUTHOR_EMAIL" to "alice@example.com",
+                    "GIT_COMMITTER_NAME" to "Alice",
+                    "GIT_COMMITTER_EMAIL" to "alice@example.com"
+                )
+            ).stdoutText().trim()
             assertEquals(0, runKg(directory, "update-ref", "refs/heads/main", id).exitCode)
             assertEquals(
                 0,
@@ -241,7 +258,7 @@ class CliUnitTest {
                 runKg(directory, "update-ref", "--no-deref", "HEAD", id).exitCode
             )
             assertEquals(128, runKg(directory, "symbolic-ref", "HEAD").exitCode)
-            assertEquals("blob\n", runKg(directory, "cat-file", "-t", "HEAD").stdoutText())
+            assertEquals("commit\n", runKg(directory, "cat-file", "-t", "HEAD").stdoutText())
         }
     }
 

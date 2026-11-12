@@ -26,6 +26,20 @@ class HostPathTest {
     }
 
     @Test
+    fun backslashIsOnlyASeparatorOnWindows() {
+        assertEquals("back\\slash.txt", HostPath.normalize("back\\slash.txt", windows = false))
+        assertEquals("back/slash.txt", HostPath.normalize("back\\slash.txt", windows = true))
+        assertFalse(HostPath.isAbsolute("\\tmp", windows = false))
+        assertTrue(HostPath.isAbsolute("\\tmp", windows = true))
+    }
+
+    @Test
+    fun resolvingASiblingOfTheRootDoesNotCreateADoubleSlash() {
+        assertEquals("/x", HostPath.resolveSibling("/", "x", windows = false))
+        assertEquals("C:/x", HostPath.resolveSibling("C:/", "x", windows = true))
+    }
+
+    @Test
     fun parentAndFileNameHandleRoots() {
         assertEquals("/work", HostPath.parent("/work/repo", false))
         assertEquals("/", HostPath.parent("/work", false))
