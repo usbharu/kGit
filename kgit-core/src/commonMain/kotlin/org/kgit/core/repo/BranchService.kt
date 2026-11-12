@@ -32,7 +32,9 @@ data class BranchInfo(
     val refName: String,
     val objectId: ObjectId,
     val current: Boolean,
-    val remote: Boolean
+    val remote: Boolean,
+    /** For a remote-tracking symbolic ref (e.g. `origin/HEAD`), its short target. */
+    val symbolicTarget: String? = null
 )
 
 /** Observable result of creating or force-updating a branch. */
@@ -85,7 +87,18 @@ class BranchService(private val repository: Repository) {
             val short = ref.name.removePrefix("refs/remotes/")
             val display = "remotes/$short"
             if (!matches(pattern, short) && !matches(pattern, display)) continue
-            remotes.add(BranchInfo(display, ref.name, id, current = false, remote = true))
+            val target = (refs.get(ref.name) as? SymbolicRef)?.target
+                ?.removePrefix("refs/remotes/")
+            remotes.add(
+                BranchInfo(
+                    display,
+                    ref.name,
+                    id,
+                    current = false,
+                    remote = true,
+                    symbolicTarget = target
+                )
+            )
         }
         val sortedRemotes = remotes.sortedWith { left, right ->
             compareRefNames(left.name, right.name)
@@ -182,13 +195,20 @@ class BranchService(private val repository: Repository) {
                         merge.removePrefix("refs/heads/")
                 }
                 val upstream = refs.resolve(upstreamRef)
-                val mergedToUpstream = upstream != null && isAncestor(tip, upstream)
-                if (!mergedToUpstream) throw BranchNotMergedException(name)
-                if (head == null || !isAncestor(tip, head)) {
-                    warnings.add(
-                        "deleting branch '$name' that has been merged to\n" +
-                            "         '$upstreamRef', but not yet merged to HEAD"
-                    )
+                if (upstream == null) {
+                    // Git falls back to HEAD when the configured upstream ref no
+                    // longer exists (for example after pruning a remote).
+                    val merged = head != null && isAncestor(tip, head)
+                    if (!merged) throw BranchNotMergedException(name)
+                } else {
+                    val mergedToUpstream = isAncestor(tip, upstream)
+                    if (!mergedToUpstream) throw BranchNotMergedException(name)
+                    if (head == null || !isAncestor(tip, head)) {
+                        warnings.add(
+                            "deleting branch '$name' that has been merged to\n" +
+                                "         '$upstreamRef', but not yet merged to HEAD"
+                        )
+                    }
                 }
             } else {
                 val merged = head != null && isAncestor(tip, head)
@@ -204,6 +224,63 @@ class BranchService(private val repository: Repository) {
             // A stale reflog is harmless; the branch itself is gone.
         }
         return BranchDeleteResult(name, target, warnings)
+    }
+
+    /** Observable result of renaming a branch. */
+    data class BranchRenameResult(
+        val oldName: String,
+        val newName: String,
+        val objectId: ObjectId,
+        val warnings: List<String> = emptyList()
+    )
+
+    /**
+     * Renames `refs/heads/[oldName]` (or the current branch when omitted) to
+     * [newName]. A destination that is the same ref is a no-op; any other
+     * existing destination requires [force], matching `branch -m`/`-M`.
+     */
+    fun rename(
+        oldName: String?,
+        newName: String,
+        force: Boolean = false,
+        ident: PersonIdent = DEFAULT_IDENT
+    ): BranchRenameResult {
+        val source = oldName ?: repository.headBranchName()
+            ?: throw BranchNotFoundException("cannot rename the current branch")
+        val oldRef = "refs/heads/$source"
+        val newRef = "refs/heads/$newName"
+        if (!refs.isValidRefName(newRef)) {
+            throw IllegalArgumentException("'$newName' is not a valid branch name")
+        }
+        val target = refs.resolve(oldRef)
+            ?: throw BranchNotFoundException("branch '$source' not found")
+        if (oldRef == newRef) {
+            return BranchRenameResult(source, newName, target)
+        }
+        val previous = refs.resolve(newRef)
+        if (previous != null && !force) {
+            throw BranchAlreadyExistsException("a branch named '$newName' already exists")
+        }
+        val wasCurrent = repository.headBranchName() == source
+        refs.update(newRef, target, previous ?: ObjectId.ZERO)
+        refs.delete(oldRef, target)
+        if (wasCurrent) refs.setHeadSymbolic(newRef)
+        val warnings = ArrayList<String>()
+        try {
+            ReflogWriter(repository.gitDir).append(
+                newRef,
+                previous ?: ObjectId.ZERO,
+                target,
+                ident,
+                "branch: renamed refs/heads/$source to $newRef"
+            )
+        } catch (exception: Throwable) {
+            warnings.add(
+                "unable to update reflog for $newRef: " +
+                    (exception.message ?: exception::class.simpleName ?: "unknown error")
+            )
+        }
+        return BranchRenameResult(source, newName, target, warnings)
     }
 
     /** Returns true when [ancestor] is reachable from [descendant]. */

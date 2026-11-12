@@ -90,8 +90,7 @@ class CountObjects(private val repository: Repository) {
             human: Boolean = false
         ): String {
             if (!verbose) {
-                // Git always uses the plural in the short form, even for one
-                // object; only the verbose counters are singular.
+                // Git always spells the unit in the plural, even for one object.
                 val sizeText = if (human) {
                     humanBytes(stats.looseBytes)
                 } else {

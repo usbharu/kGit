@@ -63,6 +63,7 @@ import org.kgit.core.revwalk.RevisionRange
 import org.kgit.core.revwalk.RevCommit
 import org.kgit.core.revwalk.RevSort
 import org.kgit.core.revwalk.RevWalk
+import org.kgit.core.storage.RawObject
 import org.kgit.core.util.ByteArrayBuilder
 import org.kgit.core.util.GitDate
 import org.kgit.core.util.GitPathQuote
@@ -164,8 +165,24 @@ object Cli {
         host: CliHost
     ): Int {
         var workDir = initialCwd
-        var gitDirOption: String? = null
+        var gitDirValue: String? = null
         var index = 0
+
+        fun changeDirectory(value: String) {
+            if (value.isEmpty()) {
+                throw CliFailure("cannot change to '': No such file or directory")
+            }
+            val resolved = resolvePath(host, workDir, value)
+            if (!host.isDirectory(resolved)) {
+                val reason = if (host.pathExists(resolved)) {
+                    "Not a directory"
+                } else {
+                    "No such file or directory"
+                }
+                throw CliFailure("cannot change to '$value': $reason")
+            }
+            workDir = resolved
+        }
 
         while (index < args.size) {
             val argument = args[index]
@@ -173,21 +190,20 @@ object Cli {
                 argument == "-C" -> {
                     val value = args.getOrNull(index + 1)
                         ?: throw CliFailure("option -C requires a path")
-                    workDir = resolvePath(host, workDir, value)
+                    changeDirectory(value)
                     index += 2
                 }
                 argument.startsWith("-C") && argument.length > 2 -> {
-                    workDir = resolvePath(host, workDir, argument.substring(2))
+                    changeDirectory(argument.substring(2))
                     index++
                 }
                 argument == "--git-dir" -> {
-                    val value = args.getOrNull(index + 1)
+                    gitDirValue = args.getOrNull(index + 1)
                         ?: throw CliFailure("option --git-dir requires a path")
-                    gitDirOption = resolvePath(host, workDir, value)
                     index += 2
                 }
                 argument.startsWith("--git-dir=") -> {
-                    gitDirOption = resolvePath(host, workDir, argument.substringAfter('='))
+                    gitDirValue = argument.substringAfter('=')
                     index++
                 }
                 argument == "-h" || argument == "--help" -> {
@@ -211,6 +227,19 @@ object Cli {
             return 1
         }
 
+        if (gitDirValue != null && gitDirValue.isEmpty()) {
+            val command = args[index]
+            throw CliFailure(
+                if (command == "init") {
+                    "The empty string is not a valid path"
+                } else {
+                    "not a git repository: ''"
+                }
+            )
+        }
+        // Git resolves a relative --git-dir against the directory selected by
+        // the last -C, not against the directory where the option appeared.
+        val gitDirOption = gitDirValue?.let { resolvePath(host, workDir, it) }
         val command = args[index]
         val rest = args.subList(index + 1, args.size)
         return try {
@@ -600,7 +629,7 @@ object Cli {
 
         val parser = RevisionParser(repository)
         if (shortLength != null && revisions.size > 1 &&
-            revisions.none { parser.isRange(it) }
+            revisions.none { isRevisionRange(parser, it) }
         ) {
             // Git's --short implies a single-revision request unless a range is
             // part of the argument list.
@@ -612,7 +641,7 @@ object Cli {
                 out.line(parser.abbreviateRefName(spec))
                 continue
             }
-            if (parser.isRange(spec)) {
+            if (isRevisionRange(parser, spec)) {
                 val range = try {
                     parser.resolveRange(spec)
                 } catch (exception: IllegalArgumentException) {
@@ -1135,8 +1164,12 @@ object Cli {
             )
             for (entry in index.entries) {
                 if (entry.stage != 0 || !inPathspec(entry.path)) continue
-                if (!workTree.exists(entry.path) || workTree.isDirectory(entry.path)) continue
-                if (!workingTree.isUpToDate(entry)) {
+                // Git reports a tracked path missing from the worktree as
+                // modified as well as deleted; `-m -d` consequently prints it
+                // twice, exactly like the C implementation.
+                val missing = !workTree.exists(entry.path) ||
+                    (!entry.mode.isGitlink && workTree.isDirectory(entry.path))
+                if (missing || !workingTree.isUpToDate(entry)) {
                     items.add(
                         LsItem(entry.path, entry.pathBytes, entry.mode, entry.objectId, entry.stage)
                     )
@@ -1355,22 +1388,39 @@ object Cli {
                     index++
                 }
                 argument.startsWith("--author=") -> author = argument.substringAfter('=')
-                argument == "-m" -> {
-                    messageParts.add(
-                        CommitMessage.message(requiredOptionValue(args, index, argument))
-                    )
-                    index++
-                }
-                argument == "-F" -> {
-                    val name = requiredOptionValue(args, index, argument)
-                    messageParts.add(
-                        CommitMessage.fileContent(readMessageFile(host, name, workDir))
-                    )
-                    index++
-                }
                 argument == "-h" || argument == "--help" ->
                     throw HelpRequested("commit")
-                argument.startsWith("-") -> unknownOption("commit", argument)
+                argument.startsWith("--") -> unknownOption("commit", argument)
+                argument.startsWith("-") && argument.length > 1 -> {
+                    var position = 1
+                    while (position < argument.length) {
+                        when (val flag = argument[position]) {
+                            'a' -> all = true
+                            'm', 'F' -> {
+                                val remainder = argument.substring(position + 1)
+                                var value = remainder
+                                if (value.isEmpty()) {
+                                    value = args.getOrNull(index + 1)
+                                        ?: throw CliFailure("option -$flag requires a value")
+                                    index++
+                                }
+                                messageParts.add(
+                                    if (flag == 'm') {
+                                        CommitMessage.message(value)
+                                    } else {
+                                        CommitMessage.fileContent(
+                                            readMessageFile(host, value, workDir)
+                                        )
+                                    }
+                                )
+                                position = argument.length
+                                continue
+                            }
+                            else -> unknownOption("commit", "-$flag")
+                        }
+                        position++
+                    }
+                }
                 else -> pathspecs.add(argument)
             }
             index++
@@ -1446,8 +1496,16 @@ object Cli {
                 allowEmpty = allowEmpty,
                 reflogMessage = reflogMessage
             )
-        } catch (exception: NothingToCommitException) {
-            out.line(exception.message ?: "nothing to commit, working tree clean")
+        } catch (_: NothingToCommitException) {
+            val status = StatusService(repository).compute()
+            val prefix = invocationPrefix(host, workDir, repository)
+            printLongStatus(
+                out,
+                repository,
+                status,
+                repository.config.getBoolean("core", null, "quotepath") ?: true,
+                prefix.encodeToByteArray()
+            )
             return 1
         }
 
@@ -1474,32 +1532,39 @@ object Cli {
         out: Output,
         host: CliHost
     ): Int {
-        var oneline = false
+        var onelineShort = false
+        var onelineFull = false
         var firstParent = false
         var maxCount: Int? = null
         var format: String? = null
+        var formatTerminator = true
         var allRefs = false
         var afterTerminator = false
         val revisions = mutableListOf<String>()
+        val rawPathspecs = mutableListOf<String>()
         var index = 0
         while (index < args.size) {
             val argument = args[index]
             if (afterTerminator) {
-                revisions.add(argument)
+                rawPathspecs.add(argument)
                 index++
                 continue
             }
             when {
                 argument == "--" -> afterTerminator = true
-                argument == "--oneline" -> oneline = true
+                argument == "--oneline" -> onelineShort = true
                 argument == "--first-parent" -> firstParent = true
                 argument == "--all" -> allRefs = true
+                argument == "--no-patch" || argument == "-s" -> Unit
                 argument == "-n" -> {
                     maxCount = parseCount(requiredOptionValue(args, index, argument))
                     index++
                 }
                 argument.startsWith("-n") && argument.length > 2 ->
                     maxCount = parseCount(argument.substring(2))
+                argument.startsWith("-") && argument.length > 1 &&
+                    argument.substring(1).all { it.isDigit() } ->
+                    maxCount = parseCount(argument.substring(1))
                 argument == "--max-count" -> {
                     maxCount = parseCount(requiredOptionValue(args, index, argument))
                     index++
@@ -1508,12 +1573,40 @@ object Cli {
                     maxCount = parseCount(argument.substringAfter('='))
                 argument == "--format" -> {
                     format = requiredOptionValue(args, index, argument)
+                    formatTerminator = true
                     index++
                 }
-                argument.startsWith("--format=") -> format = argument.substringAfter('=')
-                argument.startsWith("--pretty=oneline") -> oneline = true
-                argument.startsWith("--pretty=format:") ->
+                argument.startsWith("--format=") -> {
+                    val value = argument.substringAfter('=')
+                    when {
+                        value == "oneline" -> onelineFull = true
+                        value.startsWith("format:") -> {
+                            format = value.substringAfter("format:")
+                            formatTerminator = false
+                        }
+                        value.startsWith("tformat:") -> {
+                            format = value.substringAfter("tformat:")
+                            formatTerminator = true
+                        }
+                        else -> {
+                            format = value
+                            formatTerminator = true
+                        }
+                    }
+                }
+                argument == "--pretty=oneline" -> onelineFull = true
+                argument.startsWith("--pretty=tformat:") -> {
+                    format = argument.substringAfter("--pretty=tformat:")
+                    formatTerminator = true
+                }
+                argument.startsWith("--pretty=format:") -> {
                     format = argument.substringAfter("--pretty=format:")
+                    formatTerminator = false
+                }
+                argument.startsWith("--pretty=") -> {
+                    format = argument.substringAfter("--pretty=")
+                    formatTerminator = true
+                }
                 argument == "-h" || argument == "--help" ->
                     throw HelpRequested("log")
                 argument.startsWith("-") -> unknownOption("log", argument)
@@ -1524,7 +1617,37 @@ object Cli {
 
         val repository = openRepository(host, workDir, gitDirOption)
         val parser = RevisionParser(repository)
-        val explicitRevision = revisions.isNotEmpty()
+        val prefix = invocationPrefix(host, workDir, repository)
+
+        // Resolve arguments that name paths rather than revisions. A missing
+        // range like `a..txt` is a path when such a file exists, matching Git's
+        // disambiguation for existing paths.
+        val revisionSpecs = mutableListOf<String>()
+        for (spec in revisions) {
+            if (isExistingPath(repository, prefix, spec)) {
+                val range = isRevisionRange(parser, spec)
+                if (!range) {
+                    try {
+                        parser.resolve(spec)
+                        revisionSpecs.add(spec)
+                    } catch (_: IllegalArgumentException) {
+                        rawPathspecs.add(spec)
+                    }
+                } else {
+                    try {
+                        parser.resolveRange(spec)
+                        revisionSpecs.add(spec)
+                    } catch (_: IllegalArgumentException) {
+                        rawPathspecs.add(spec)
+                    }
+                }
+            } else {
+                revisionSpecs.add(spec)
+            }
+        }
+        val pathspecs = compilePathspecs(resolvePathspecs(rawPathspecs, prefix))
+
+        val explicitRevision = revisionSpecs.isNotEmpty()
         if (!explicitRevision && !allRefs) {
             if (repository.headCommitId() == null) {
                 val branch = repository.headBranchName() ?: "HEAD"
@@ -1537,12 +1660,12 @@ object Cli {
         if (allRefs) {
             starts.addAll(parser.allRefCommits())
         }
-        if (revisions.isEmpty() && !allRefs) {
+        if (revisionSpecs.isEmpty() && !allRefs) {
             starts.add(resolveCommitRevision(parser, "HEAD", "HEAD"))
         }
-        for (spec in revisions) {
+        for (spec in revisionSpecs) {
             when {
-                parser.isRange(spec) -> {
+                isRevisionRange(parser, spec) -> {
                     val range = try {
                         parser.resolveRange(spec)
                     } catch (exception: IllegalArgumentException) {
@@ -1576,7 +1699,19 @@ object Cli {
                     exclusions.add(resolveCommitRevision(parser, id, spec))
                 }
                 else -> {
-                    starts.add(resolveCommitRevision(parser, spec, spec))
+                    val id = try {
+                        parser.resolve(spec)
+                    } catch (exception: IllegalArgumentException) {
+                        throw CliFailure("unknown revision: $spec (${exception.message})")
+                    }
+                    // Git treats a blob or tree revision as an empty history
+                    // instead of failing.
+                    val commit = try {
+                        parser.peelToCommit(id, spec)
+                    } catch (_: IllegalArgumentException) {
+                        continue
+                    }
+                    starts.add(commit)
                 }
             }
         }
@@ -1592,15 +1727,28 @@ object Cli {
         var previousDefaultHadMessage = false
         while (printed < limit) {
             val commit = walk.next() ?: break
+            if (pathspecs.isNotEmpty() &&
+                !commitMatchesPathspecs(repository, commit, pathspecs)
+            ) {
+                continue
+            }
             when {
                 format != null -> {
                     val text = formatCommit(repository, commit, format)
-                    out.text(text)
-                    if (!text.endsWith("\n")) out.line()
+                    if (formatTerminator) {
+                        out.text(text)
+                        out.text("\n")
+                    } else {
+                        if (printed > 0) out.text("\n")
+                        out.text(text)
+                    }
                 }
-                oneline -> out.line(
+                onelineShort -> out.line(
                     "${abbreviate(repository, commit.id, 7)} " +
-                        CommitMessage.subject(commit.commit.message)
+                        displaySubject(commit.commit.message)
+                )
+                onelineFull -> out.line(
+                    "${commit.id.name()} " + displaySubject(commit.commit.message)
                 )
                 else -> {
                     if (printed > 0 && previousDefaultHadMessage) out.line()
@@ -1676,8 +1824,21 @@ object Cli {
         for (argument in beforeTerminator) {
             if (revisionSpecs.size >= 2) {
                 pathSpecs.add(argument)
-            } else if (parser.isRange(argument)) {
-                revisionSpecs.add(argument)
+            } else if (isRevisionRange(parser, argument)) {
+                val range = try {
+                    parser.resolveRange(argument)
+                    true
+                } catch (_: IllegalArgumentException) {
+                    false
+                }
+                if (range) {
+                    revisionSpecs.add(argument)
+                } else if (isExistingPath(repository, prefix, argument)) {
+                    // `a..txt` is an ordinary file name, not a range.
+                    pathSpecs.add(argument)
+                } else {
+                    revisionSpecs.add(argument)
+                }
             } else {
                 try {
                     parser.resolve(argument)
@@ -1706,7 +1867,7 @@ object Cli {
             throw CliFailure("this operation must be run in a work tree")
         }
         if (!cached && revisionSpecs.size == 1 &&
-            !parser.isRange(revisionSpecs.single()) && repository.workTree == null
+            !isRevisionRange(parser, revisionSpecs.single()) && repository.workTree == null
         ) {
             throw CliFailure("this operation must be run in a work tree")
         }
@@ -1716,7 +1877,7 @@ object Cli {
                     0 -> service.headToIndex(pathspecs)
                     1 -> {
                         val spec = revisionSpecs.single()
-                        if (parser.isRange(spec)) {
+                        if (isRevisionRange(parser, spec)) {
                             throw CliFailure(
                                 "--cached with a revision range is not supported: $spec",
                                 exitCode = 129,
@@ -1738,7 +1899,7 @@ object Cli {
             revisionSpecs.isEmpty() -> service.indexToWorktree(pathspecs)
             revisionSpecs.size == 1 -> {
                 val spec = revisionSpecs.single()
-                if (parser.isRange(spec)) {
+                if (isRevisionRange(parser, spec)) {
                     val range = resolveDiffRange(parser, spec)
                     if (range.symmetric) {
                         val left = resolveCommitRevision(
@@ -1771,7 +1932,9 @@ object Cli {
                 }
             }
             revisionSpecs.size == 2 -> {
-                if (parser.isRange(revisionSpecs[0]) || parser.isRange(revisionSpecs[1])) {
+                if (isRevisionRange(parser, revisionSpecs[0]) ||
+                    isRevisionRange(parser, revisionSpecs[1])
+                ) {
                     throw CliFailure("a revision range cannot be combined with another revision")
                 }
                 service.commitToCommit(
@@ -1807,8 +1970,12 @@ object Cli {
         var stat = false
         var nameOnly = false
         var nameStatus = false
+        var noPatch = false
+        var onelineShort = false
+        var onelineFull = false
         var contextLines = 3
         var format: String? = null
+        var formatTerminator = true
         val revisions = mutableListOf<String>()
         val pathSpecs = mutableListOf<String>()
         var after = false
@@ -1826,6 +1993,8 @@ object Cli {
                 argument == "--name-only" -> nameOnly = true
                 argument == "--name-status" -> nameStatus = true
                 argument == "--no-color" -> Unit
+                argument == "-s" || argument == "--no-patch" -> noPatch = true
+                argument == "--oneline" -> onelineShort = true
                 argument == "-U" -> {
                     contextLines = parseContextLines(
                         requiredOptionValue(args, index, argument)
@@ -1844,9 +2013,42 @@ object Cli {
                     contextLines = parseContextLines(argument.substringAfter('='))
                 argument == "--format" -> {
                     format = requiredOptionValue(args, index, argument)
+                    formatTerminator = true
                     index++
                 }
-                argument.startsWith("--format=") -> format = argument.substringAfter('=')
+                argument.startsWith("--format=") -> {
+                    val value = argument.substringAfter('=')
+                    when {
+                        value == "oneline" -> onelineFull = true
+                        value.startsWith("format:") -> {
+                            format = value.substringAfter("format:")
+                            formatTerminator = false
+                        }
+                        value.startsWith("tformat:") -> {
+                            format = value.substringAfter("tformat:")
+                            formatTerminator = true
+                        }
+                        else -> {
+                            format = value
+                            formatTerminator = true
+                        }
+                    }
+                }
+                argument == "--pretty=oneline" -> onelineFull = true
+                argument.startsWith("--pretty=tformat:") -> {
+                    format = argument.substringAfter("--pretty=tformat:")
+                    formatTerminator = true
+                }
+                argument.startsWith("--pretty=format:") -> {
+                    format = argument.substringAfter("--pretty=format:")
+                    formatTerminator = false
+                }
+                argument.startsWith("--pretty=") -> {
+                    format = argument.substringAfter("--pretty=")
+                    formatTerminator = true
+                }
+                argument.startsWith("-") && argument.length > 1 &&
+                    argument.substring(1).all { it.isDigit() } -> Unit
                 argument == "-h" || argument == "--help" ->
                     throw HelpRequested("show")
                 argument.startsWith("-") -> unknownOption("show", argument)
@@ -1874,28 +2076,129 @@ object Cli {
 
         for ((specIndex, spec) in revisions.withIndex()) {
             if (specIndex > 0) out.line()
-            if (parser.isRange(spec)) {
+            if (isRevisionRange(parser, spec)) {
                 throw CliFailure("show requires a single revision, not a range: $spec")
             }
-            val commitId = resolveCommitRevision(parser, spec, spec)
-            val commit = Commit.parse(repository.objectDatabase.readRaw(commitId).data)
-            val entries = service.commitToParent(commitId, pathspecs)
-            val diffOutput = formatter.format(entries)
-            if (format != null) {
-                val text = formatCommit(repository, RevCommit(commitId, commit), format)
-                out.text(text)
-                // The pretty formatter always terminates its output with a
-                // newline; show adds one separator blank line when a diff or
-                // stat follows.
-                out.line()
-                if (diffOutput.isNotEmpty()) out.line()
-            } else {
-                printDefaultLogCommit(out, RevCommit(commitId, commit))
-                if (diffOutput.isNotEmpty()) out.line()
+            var objectId = try {
+                parser.resolve(spec)
+            } catch (exception: IllegalArgumentException) {
+                throw CliFailure("unknown revision: $spec (${exception.message})")
             }
-            if (diffOutput.isNotEmpty()) out.bytes(diffOutput)
+            var raw = repository.objectDatabase.readRaw(objectId)
+            while (raw.type == ObjectType.TAG) {
+                val tag = Tag.parse(raw.data)
+                val style = when {
+                    onelineShort || onelineFull -> ShowTagStyle.ONELINE
+                    format != null -> ShowTagStyle.FORMAT
+                    else -> ShowTagStyle.DEFAULT
+                }
+                printShowTagHeader(out, tag, style)
+                objectId = tag.objectId
+                raw = repository.objectDatabase.readRaw(objectId)
+            }
+
+            when (raw.type) {
+                ObjectType.COMMIT -> {
+                    val commit = Commit.parse(raw.data)
+                    val revCommit = RevCommit(objectId, commit)
+                    val merge = commit.parents.size > 1
+                    val entries = when {
+                        noPatch -> emptyList()
+                        merge && !stat -> emptyList()
+                        else -> service.commitToParent(objectId, pathspecs)
+                    }
+                    val diffOutput = if (noPatch) {
+                        ByteArray(0)
+                    } else {
+                        formatter.format(entries)
+                    }
+                    when {
+                        onelineShort || onelineFull -> {
+                            val hash = if (onelineFull) {
+                                objectId.name()
+                            } else {
+                                abbreviate(repository, objectId, 7)
+                            }
+                            out.line("$hash ${displaySubject(commit.message)}")
+                            if (!noPatch) {
+                                if (diffOutput.isNotEmpty()) {
+                                    out.bytes(diffOutput)
+                                } else if (merge && !stat) {
+                                    out.line()
+                                }
+                            }
+                        }
+                        format != null -> {
+                            val text = formatCommit(repository, revCommit, format)
+                            out.text(text)
+                            if (formatTerminator) out.text("\n")
+                            if (!noPatch) {
+                                if (diffOutput.isNotEmpty()) {
+                                    out.text("\n")
+                                    out.bytes(diffOutput)
+                                } else if (merge) {
+                                    out.text("\n")
+                                }
+                            }
+                        }
+                        else -> {
+                            printDefaultLogCommit(out, revCommit)
+                            if (!noPatch) {
+                                if (diffOutput.isNotEmpty()) {
+                                    out.line()
+                                    out.bytes(diffOutput)
+                                } else if (merge) {
+                                    out.line()
+                                }
+                            }
+                        }
+                    }
+                }
+                ObjectType.TREE -> printShowTree(out, raw, spec, quotePaths)
+                ObjectType.BLOB -> out.bytes(raw.data)
+                ObjectType.TAG -> Unit
+            }
         }
         return 0
+    }
+
+    private fun printShowTagHeader(out: Output, tag: Tag, style: ShowTagStyle) {
+        out.line("tag ${tag.tagName}")
+        if (style != ShowTagStyle.ONELINE) {
+            tag.tagger?.let { tagger ->
+                out.line("Tagger: ${tagger.name} <${tagger.email}>")
+                if (style == ShowTagStyle.DEFAULT) {
+                    out.line(
+                        "Date:   " + GitDate.formatDefault(
+                            tagger.whenSeconds,
+                            tagger.tzOffsetMinutes
+                        )
+                    )
+                }
+            }
+        }
+        out.line()
+        val message = tag.message.trimEnd('\n')
+        if (message.isNotEmpty()) {
+            for (line in message.split('\n')) out.line(line)
+        }
+        if (style == ShowTagStyle.DEFAULT) out.line()
+    }
+
+    private fun printShowTree(
+        out: Output,
+        raw: RawObject,
+        displayName: String,
+        quotePaths: Boolean
+    ) {
+        out.line("tree $displayName")
+        out.line()
+        val tree = Tree.parse(raw.data)
+        for (entry in tree.entries) {
+            out.bytes(quotePathBytes(entry.nameBytes, quotePaths))
+            if (entry.mode.isTree) out.text("/")
+            out.line()
+        }
     }
 
     private fun parseContextLines(value: String): Int {
@@ -1909,6 +2212,60 @@ object Cli {
             )
         }
         return count
+    }
+
+    /**
+     * True when [spec] is a range expression rather than revision syntax that
+     * happens to contain `..` inside a `:<path>` suffix.
+     */
+    private fun isRevisionRange(parser: RevisionParser, spec: String): Boolean {
+        if (!parser.isRange(spec)) return false
+        val range = spec.indexOf("..")
+        val colon = spec.indexOf(':')
+        return colon < 0 || colon > range
+    }
+
+    /**
+     * True when [spec] names an existing worktree, index or HEAD-tree path (or
+     * a wildcard pathspec). Used to disambiguate `a..txt` from a range.
+     */
+    private fun isExistingPath(
+        repository: Repository,
+        prefix: String,
+        spec: String
+    ): Boolean {
+        val resolved = try {
+            resolvePathspec(prefix, spec)
+        } catch (_: Exception) {
+            return false
+        }
+        if (isKnownDiffPath(repository, resolved)) return true
+        return try {
+            Pathspec.compile(Pathspec.normalize(resolved)).hasWildcard
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun commitMatchesPathspecs(
+        repository: Repository,
+        revCommit: RevCommit,
+        pathspecs: List<Pathspec>
+    ): Boolean {
+        val parentItems = revCommit.commit.parents.firstOrNull()?.let {
+            treeItemsForCommit(repository, it)
+        } ?: emptyMap()
+        val items = treeItemsForCommit(repository, revCommit.id)
+        val changed = LinkedHashSet<String>()
+        changed.addAll(parentItems.keys)
+        changed.addAll(items.keys)
+        return changed.any { path ->
+            val old = parentItems[path]
+            val new = items[path]
+            val differs = old == null || new == null ||
+                old.mode != new.mode || old.id != new.id
+            differs && Pathspec.matchesAny(path, pathspecs)
+        }
     }
 
     private fun resolveDiffRange(parser: RevisionParser, spec: String): RevisionRange {
@@ -1991,7 +2348,7 @@ object Cli {
         out: Output,
         host: CliHost
     ): Int {
-        var porcelain = false
+        var format = StatusFormat.LONG
         var zeroTerminated = false
         var showBranch = false
         var untrackedMode = UntrackedFilesMode.NORMAL
@@ -2007,19 +2364,16 @@ object Cli {
             }
             when {
                 argument == "--" -> afterTerminator = true
-                argument == "--porcelain" -> porcelain = true
+                argument == "--porcelain" -> format = StatusFormat.PORCELAIN
                 argument.startsWith("--porcelain=") -> {
                     val version = argument.substringAfter('=')
                     if (version != "v1") {
                         throw CliFailure("unsupported porcelain version: $version")
                     }
-                    porcelain = true
+                    format = StatusFormat.PORCELAIN
                 }
-                argument == "-s" || argument == "--short" -> porcelain = true
-                argument == "-z" -> {
-                    zeroTerminated = true
-                    porcelain = true
-                }
+                argument == "-s" || argument == "--short" -> format = StatusFormat.SHORT
+                argument == "-z" -> zeroTerminated = true
                 argument == "-b" || argument == "--branch" -> showBranch = true
                 // The argument is optional and this spelling (without '=')
                 // means "all", matching git.
@@ -2031,11 +2385,24 @@ object Cli {
                 argument == "-uall" -> untrackedMode = UntrackedFilesMode.ALL
                 argument == "-h" || argument == "--help" ->
                     throw HelpRequested("status")
-                argument.startsWith("-") -> unknownOption("status", argument)
+                argument.startsWith("--") -> unknownOption("status", argument)
+                argument.startsWith("-") && argument.length > 1 -> {
+                    for (flag in argument.substring(1)) {
+                        when (flag) {
+                            's' -> format = StatusFormat.SHORT
+                            'b' -> showBranch = true
+                            'z' -> zeroTerminated = true
+                            else -> unknownOption("status", "-$flag")
+                        }
+                    }
+                }
                 else -> positional++
             }
             index++
         }
+        // `-z` always uses porcelain's root-relative paths, regardless of
+        // option order.
+        if (zeroTerminated) format = StatusFormat.PORCELAIN
         if (positional > 0) {
             throw CliFailure("status pathspecs are not supported yet")
         }
@@ -2043,31 +2410,40 @@ object Cli {
         val repository = openRepository(host, workDir, gitDirOption)
         val status = StatusService(repository).compute(untrackedMode)
         val quotePaths = repository.config.getBoolean("core", null, "quotepath") ?: true
+        val prefix = invocationPrefix(host, workDir, repository)
+        val prefixBytes = prefix.encodeToByteArray()
 
-        if (porcelain) {
+        if (format != StatusFormat.LONG) {
             if (showBranch) {
                 writeStatusRecord(
                     out,
                     "## ${porcelainBranchHeader(status)}".encodeToByteArray(),
                     null,
                     zeroTerminated,
-                    quotePaths
+                    quotePaths,
+                    quoteSpaces = false
                 )
             }
             for (entry in status.entries) {
-                val prefix = "${entry.indexStatus}${entry.workTreeStatus} ".encodeToByteArray()
+                val path = if (format == StatusFormat.PORCELAIN) {
+                    entry.pathBytes
+                } else {
+                    displayStatusPathBytes(entry.pathBytes, prefixBytes)
+                }
+                val code = "${entry.indexStatus}${entry.workTreeStatus} ".encodeToByteArray()
                 writeStatusRecord(
                     out,
-                    prefix,
-                    entry.pathBytes,
+                    code,
+                    path,
                     zeroTerminated,
-                    quotePaths
+                    quotePaths,
+                    quoteSpaces = true
                 )
             }
             return 0
         }
 
-        printLongStatus(out, repository, status, quotePaths)
+        printLongStatus(out, repository, status, quotePaths, prefixBytes)
         return 0
     }
 
@@ -2097,24 +2473,36 @@ object Cli {
             }
             when {
                 argument == "--" -> after = true
-                argument == "-b" -> {
-                    createBranch = requiredOptionValue(args, index, argument)
-                    index++
-                }
-                argument.startsWith("-b") && argument.length > 2 ->
-                    createBranch = argument.substring(2)
-                argument == "-B" -> {
-                    resetBranch = requiredOptionValue(args, index, argument)
-                    index++
-                }
-                argument.startsWith("-B") && argument.length > 2 ->
-                    resetBranch = argument.substring(2)
-                argument == "-f" || argument == "--force" -> force = true
+                argument == "--force" -> force = true
                 argument == "--detach" -> detach = true
-                argument == "-q" || argument == "--quiet" -> quiet = true
+                argument == "--quiet" -> quiet = true
                 argument == "-h" || argument == "--help" ->
                     throw HelpRequested("checkout")
-                argument.startsWith("-") -> unknownOption("checkout", argument)
+                argument.startsWith("--") -> unknownOption("checkout", argument)
+                argument.startsWith("-") && argument.length > 1 -> {
+                    var position = 1
+                    while (position < argument.length) {
+                        when (val flag = argument[position]) {
+                            'f' -> force = true
+                            'q' -> quiet = true
+                            'b', 'B' -> {
+                                val remainder = argument.substring(position + 1)
+                                val value = if (remainder.isNotEmpty()) {
+                                    remainder
+                                } else {
+                                    args.getOrNull(index + 1)
+                                        ?: throw CliFailure("option -$flag requires a value")
+                                }
+                                if (remainder.isEmpty()) index++
+                                if (flag == 'b') createBranch = value else resetBranch = value
+                                position = argument.length
+                                continue
+                            }
+                            else -> unknownOption("checkout", "-$flag")
+                        }
+                        position++
+                    }
+                }
                 else -> beforeTerminator.add(argument)
             }
             index++
@@ -2268,26 +2656,42 @@ object Cli {
             }
             when {
                 argument == "--" -> after = true
-                argument == "-c" || argument == "--create" -> {
+                argument == "--create" -> {
                     createBranch = requiredOptionValue(args, index, argument)
                     index++
                 }
                 argument.startsWith("--create=") ->
                     createBranch = argument.substringAfter('=')
-                argument.startsWith("-c") && argument.length > 2 ->
-                    createBranch = argument.substring(2)
-                argument == "-C" -> {
-                    resetBranch = requiredOptionValue(args, index, argument)
-                    index++
-                }
-                argument.startsWith("-C") && argument.length > 2 ->
-                    resetBranch = argument.substring(2)
                 argument == "-f" || argument == "--force" -> force = true
                 argument == "--detach" -> detach = true
                 argument == "-q" || argument == "--quiet" -> quiet = true
                 argument == "-h" || argument == "--help" ->
                     throw HelpRequested("switch")
-                argument.startsWith("-") -> unknownOption("switch", argument)
+                argument.startsWith("--") -> unknownOption("switch", argument)
+                argument.startsWith("-") && argument.length > 1 -> {
+                    var position = 1
+                    while (position < argument.length) {
+                        when (val flag = argument[position]) {
+                            'f' -> force = true
+                            'q' -> quiet = true
+                            'c', 'C' -> {
+                                val remainder = argument.substring(position + 1)
+                                val value = if (remainder.isNotEmpty()) {
+                                    remainder
+                                } else {
+                                    args.getOrNull(index + 1)
+                                        ?: throw CliFailure("option -$flag requires a value")
+                                }
+                                if (remainder.isEmpty()) index++
+                                if (flag == 'c') createBranch = value else resetBranch = value
+                                position = argument.length
+                                continue
+                            }
+                            else -> unknownOption("switch", "-$flag")
+                        }
+                        position++
+                    }
+                }
                 else -> positional.add(argument)
             }
             index++
@@ -2403,6 +2807,9 @@ object Cli {
         var list = false
         var listPattern: String? = null
         var quiet = false
+        var showCurrent = false
+        var move = false
+        var forceMove = false
         val positional = mutableListOf<String>()
         var after = false
         var index = 0
@@ -2420,6 +2827,12 @@ object Cli {
                 argument == "--delete" -> delete = true
                 argument == "--force" -> force = true
                 argument == "--quiet" -> quiet = true
+                argument == "--show-current" -> showCurrent = true
+                argument == "--move" -> move = true
+                argument.startsWith("--move=") -> {
+                    move = true
+                    positional.add(argument.substringAfter('='))
+                }
                 argument == "--list" -> {
                     list = true
                     val next = args.getOrNull(index + 1)
@@ -2449,6 +2862,11 @@ object Cli {
                 argument == "-v" -> verbose = true
                 argument == "-f" -> force = true
                 argument == "-q" -> quiet = true
+                argument == "-m" -> move = true
+                argument == "-M" -> {
+                    move = true
+                    forceMove = true
+                }
                 argument == "-h" || argument == "--help" ->
                     throw HelpRequested("branch")
                 argument.startsWith("--") -> unknownOption("branch", argument)
@@ -2465,6 +2883,11 @@ object Cli {
                             'f' -> force = true
                             'q' -> quiet = true
                             'l' -> list = true
+                            'm' -> move = true
+                            'M' -> {
+                                move = true
+                                forceMove = true
+                            }
                             else -> unknownOption("branch", "-$flag")
                         }
                     }
@@ -2476,6 +2899,31 @@ object Cli {
 
         val repository = openRepository(host, workDir, gitDirOption)
         val service = BranchService(repository)
+        if (showCurrent) {
+            if (delete || list || move || positional.isNotEmpty()) {
+                throw CliFailure("--show-current cannot be combined with other arguments")
+            }
+            repository.headBranchName()?.let { out.line(it) }
+            return 0
+        }
+        if (move) {
+            if (delete || list) {
+                throw CliFailure("options '-m' and '-d'/'-l' cannot be used together")
+            }
+            if (positional.isEmpty() || positional.size > 2) {
+                throw CliFailure("branch name required for rename", exitCode = 129)
+            }
+            val oldName = if (positional.size == 2) positional[0] else null
+            val newName = positional.last()
+            val result = service.rename(
+                oldName,
+                newName,
+                force = forceMove,
+                ident = reflogIdentity(host, repository)
+            )
+            for (warning in result.warnings) err.line("warning: $warning")
+            return 0
+        }
         if (delete) {
             if (list) throw CliFailure("options '-d' and '--list' cannot be used together")
             if (positional.isEmpty()) {
@@ -2529,7 +2977,9 @@ object Cli {
             val width = branches.maxOfOrNull { it.name.length } ?: 0
             for (branch in branches) {
                 val mark = if (branch.current) "* " else "  "
-                if (verbose) {
+                if (branch.symbolicTarget != null) {
+                    out.line("$mark${branch.name} -> ${branch.symbolicTarget}")
+                } else if (verbose) {
                     val id = abbreviate(repository, branch.objectId, 7)
                     val subject = commitSubject(repository, branch.objectId)
                     out.line("$mark${branch.name.padEnd(width)} $id $subject")
@@ -2870,14 +3320,37 @@ object Cli {
                     throw HelpRequested("tag")
                 argument.startsWith("--") -> unknownOption("tag", argument)
                 argument.startsWith("-") && argument.length > 1 -> {
-                    for (flag in argument.substring(1)) {
-                        when (flag) {
+                    var position = 1
+                    while (position < argument.length) {
+                        when (val flag = argument[position]) {
                             'l' -> list = true
                             'd' -> delete = true
                             'a' -> annotate = true
                             'f' -> force = true
+                            'm', 'F' -> {
+                                val remainder = argument.substring(position + 1)
+                                val value = if (remainder.isNotEmpty()) {
+                                    remainder
+                                } else {
+                                    args.getOrNull(index + 1)
+                                        ?: throw CliFailure("option -$flag requires a value")
+                                }
+                                if (remainder.isEmpty()) index++
+                                messageParts.add(
+                                    if (flag == 'm') {
+                                        CommitMessage.message(value)
+                                    } else {
+                                        CommitMessage.fileContent(
+                                            readMessageFile(host, value, workDir)
+                                        )
+                                    }
+                                )
+                                position = argument.length
+                                continue
+                            }
                             else -> unknownOption("tag", "-$flag")
                         }
+                        position++
                     }
                 }
                 else -> positional.add(argument)
@@ -3033,7 +3506,7 @@ object Cli {
         for (argument in args) {
             when {
                 argument == "-v" || argument == "--verbose" -> verbose = true
-                argument == "-H" -> human = true
+                argument == "-H" || argument == "--human-readable" -> human = true
                 argument == "-h" || argument == "--help" ->
                     throw HelpRequested("count-objects")
                 argument.startsWith("--") -> unknownOption("count-objects", argument)
@@ -3562,6 +4035,24 @@ object Cli {
         }
     }
 
+    /**
+     * Git's `%s`: the first paragraph, joined with spaces, with trailing
+     * whitespace removed from each line. Leading whitespace is preserved, so a
+     * message beginning with two spaces keeps them.
+     */
+    private fun displaySubject(message: String): String {
+        val parts = ArrayList<String>()
+        for (line in message.split('\n')) {
+            val trimmed = line.trimEnd(' ', '\t', '\r')
+            if (trimmed.isEmpty()) {
+                if (parts.isNotEmpty()) break
+                continue
+            }
+            parts.add(trimmed)
+        }
+        return parts.joinToString(" ")
+    }
+
     private fun formatCommit(
         repository: Repository,
         revCommit: RevCommit,
@@ -3612,7 +4103,7 @@ object Cli {
                         'n' -> result.append('\n')
                         'H' -> result.append(revCommit.id.name())
                         'h' -> result.append(abbreviate(repository, revCommit.id, 7))
-                        's' -> result.append(CommitMessage.subject(commit.message))
+                        's' -> result.append(displaySubject(commit.message))
                         'T' -> result.append(commit.tree.name())
                         'P' -> result.append(
                             commit.parents.joinToString(" ") { it.name() }
@@ -3642,7 +4133,8 @@ object Cli {
         prefix: ByteArray,
         path: ByteArray?,
         zeroTerminated: Boolean,
-        quotePaths: Boolean
+        quotePaths: Boolean,
+        quoteSpaces: Boolean
     ) {
         if (zeroTerminated) {
             out.bytes(prefix)
@@ -3650,16 +4142,58 @@ object Cli {
             out.bytes(byteArrayOf(0))
         } else {
             out.bytes(prefix)
-            if (path != null) out.bytes(quotePathBytes(path, quotePaths))
+            if (path != null) {
+                out.bytes(
+                    if (quoteSpaces) {
+                        quoteStatusPath(path, quotePaths)
+                    } else {
+                        quotePathBytes(path, quotePaths)
+                    }
+                )
+            }
             out.line()
         }
+    }
+
+    /**
+     * Renders a status path relative to the invocation directory, keeping the
+     * trailing slash that marks a collapsed untracked directory.
+     */
+    private fun displayStatusPathBytes(pathBytes: ByteArray, prefixBytes: ByteArray): ByteArray {
+        val directory = pathBytes.isNotEmpty() && pathBytes.last() == '/'.code.toByte()
+        val base = if (directory) pathBytes.copyOfRange(0, pathBytes.size - 1) else pathBytes
+        val display = displayPathBytes(base, prefixBytes)
+        if (!directory) return display
+        val builder = ByteArrayBuilder(display.size + 1)
+        builder.write(display)
+        builder.writeByte('/'.code)
+        return builder.toByteArray()
+    }
+
+    /**
+     * Quotes a status path the way Git's short/porcelain formats do: unusual
+     * bytes according to `core.quotePath`, and spaces even when the byte-level
+     * quoting option is disabled. `-z` output is written raw before reaching
+     * this helper.
+     */
+    private fun quoteStatusPath(bytes: ByteArray, quoteHighBytes: Boolean): ByteArray {
+        val quoted = GitPathQuote.quote(bytes, quoteHighBytes)
+        if (quoted.size != bytes.size || bytes.none { it == ' '.code.toByte() }) {
+            return quoted
+        }
+        val builder = ByteArrayBuilder(bytes.size + 2)
+        builder.writeByte('"'.code)
+        builder.write(bytes)
+        builder.writeByte('"'.code)
+        return builder.toByteArray()
     }
 
     private fun printLongStatus(
         out: Output,
         repository: Repository,
         status: Status,
-        quotePaths: Boolean
+        quotePaths: Boolean,
+        prefixBytes: ByteArray = ByteArray(0)
     ) {
         val branch = status.branch
         if (branch.detached) {
@@ -3677,6 +4211,7 @@ object Cli {
         val staged = status.changed.filter { !it.isUnmerged && it.indexStatus != ' ' }
         val unstaged = status.changed.filter { !it.isUnmerged && it.workTreeStatus != ' ' }
         var printedSection = false
+        var firstContent = true
 
         val mergeInProgress = repository.gitDir.isFile("MERGE_HEAD")
         val mergePending = mergeInProgress && unmerged.isEmpty()
@@ -3689,28 +4224,49 @@ object Cli {
             out.line("  (use \"git commit\" to conclude merge)")
         }
 
+        fun line(entry: StatusEntry, label: String?) {
+            if (label != null) out.text("\t$label")
+            else out.text("\t")
+            out.bytes(
+                quotePathBytes(
+                    displayStatusPathBytes(entry.pathBytes, prefixBytes),
+                    quotePaths
+                )
+            )
+            out.line()
+        }
+
         fun section(
             title: String,
             entries: List<StatusEntry>,
+            hints: List<String>,
             label: (StatusEntry) -> String
         ) {
             if (entries.isEmpty()) return
-            out.line()
+            if (!firstContent || !branch.hasCommits) out.line()
+            firstContent = false
             out.line(title)
-            for (entry in entries) {
-                out.text("\t${label(entry)}")
-                out.bytes(quotePathBytes(entry.pathBytes, quotePaths))
-                out.line()
-            }
+            for (hint in hints) out.line(hint)
+            for (entry in entries) line(entry, label(entry))
             printedSection = true
         }
 
-        section("Changes to be committed:", staged) { stagedLabel(it.indexStatus) }
-        section("Changes not staged for commit:", unstaged) {
-            unstagedLabel(it.workTreeStatus)
-        }
+        section(
+            "Changes to be committed:",
+            staged,
+            listOf("  (use \"git restore --staged <file>...\" to unstage)")
+        ) { stagedLabel(it.indexStatus) }
+        section(
+            "Changes not staged for commit:",
+            unstaged,
+            listOf(
+                "  (use \"git add <file>...\" to update what will be committed)",
+                "  (use \"git restore <file>...\" to discard changes in working directory)"
+            )
+        ) { unstagedLabel(it.workTreeStatus) }
         if (unmerged.isNotEmpty()) {
-            out.line()
+            if (!firstContent || !branch.hasCommits) out.line()
+            firstContent = false
             out.line("Unmerged paths:")
             val hint = if (unmerged.any { 'D' in it.code }) {
                 "  (use \"git add/rm <file>...\" as appropriate to mark resolution)"
@@ -3720,25 +4276,29 @@ object Cli {
             out.line(hint)
             for (entry in unmerged) {
                 out.text("\t${unmergedLabel(entry).padEnd(17)}")
-                out.bytes(quotePathBytes(entry.pathBytes, quotePaths))
+                out.bytes(
+                    quotePathBytes(
+                        displayStatusPathBytes(entry.pathBytes, prefixBytes),
+                        quotePaths
+                    )
+                )
                 out.line()
             }
             printedSection = true
         }
         if (status.untracked.isNotEmpty()) {
-            out.line()
+            if (!firstContent || !branch.hasCommits) out.line()
+            firstContent = false
             out.line("Untracked files:")
-            for (entry in status.untracked) {
-                out.text("\t")
-                out.bytes(quotePathBytes(entry.pathBytes, quotePaths))
-                out.line()
-            }
+            out.line("  (use \"git add <file>...\" to include in what will be committed)")
+            for (entry in status.untracked) line(entry, null)
             printedSection = true
         }
 
+        if (printedSection) out.line()
         if (!printedSection) {
             if (!mergePending) {
-                out.line()
+                if (!branch.hasCommits) out.line()
                 if (branch.hasCommits) {
                     out.line("nothing to commit, working tree clean")
                 } else {
@@ -3748,8 +4308,11 @@ object Cli {
                 }
             }
         } else if (!mergePending && staged.isEmpty() && branch.hasCommits) {
-            out.line()
-            out.line("no changes added to commit (use \"git add\" and/or \"git commit -a\")")
+            if (unstaged.isNotEmpty()) {
+                out.line("no changes added to commit (use \"git add\" and/or \"git commit -a\")")
+            } else if (status.untracked.isNotEmpty()) {
+                out.line("nothing added to commit but untracked files present (use \"git add\" to track)")
+            }
         }
     }
 
@@ -4146,4 +4709,18 @@ object Cli {
 }
 
 /** Runs the common CLI against [host]. */
+/** Detail level of the `show` header for an annotated tag. */
+private enum class ShowTagStyle {
+    DEFAULT,
+    FORMAT,
+    ONELINE
+}
+
+/** Path spelling used by the three `status` output formats. */
+private enum class StatusFormat {
+    LONG,
+    SHORT,
+    PORCELAIN
+}
+
 fun runCli(args: List<String>, host: CliHost): Int = Cli.execute(args, host)

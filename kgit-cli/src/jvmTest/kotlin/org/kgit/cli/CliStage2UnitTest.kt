@@ -42,7 +42,9 @@ class CliStage2UnitTest {
             Files.delete(directory.resolve("a.txt"))
             assertEquals("a.txt\n", runKg(directory, "ls-files", "-d").stdoutText())
             assertEquals(0, runKg(directory, "ls-files", "-m").exitCode)
-            assertEquals("", runKg(directory, "ls-files", "-m").stdoutText())
+            // Git reports a deleted tracked file as modified as well as deleted.
+            assertEquals("a.txt\n", runKg(directory, "ls-files", "-m").stdoutText())
+            assertEquals("a.txt\na.txt\n", runKg(directory, "ls-files", "-m", "-d").stdoutText())
 
             val rm = runKg(directory, "rm", "a.txt")
             assertEquals(0, rm.exitCode, rm.stderr)
