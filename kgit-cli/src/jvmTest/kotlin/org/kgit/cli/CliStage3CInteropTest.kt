@@ -733,6 +733,235 @@ class CliStage3CInteropTest {
         }
     }
 
+    @Test
+    fun renameRenameRefusesInsteadOfCreatingASilentCleanMerge() {
+        withPair { repo, reference ->
+            preparePair(repo, reference) { directory ->
+                writeFile(directory, "f.txt", numberedLines(20))
+                commitAll(directory, 1700000000, "base")
+                gitOk(directory, 1700000100, "checkout", "-q", "-b", "side")
+                gitOk(directory, 1700000100, "mv", "f.txt", "side.txt")
+                writeFile(directory, "side.txt", numberedLines(20, 10 to "SIDE"))
+                commitAll(directory, 1700000100, "side rename")
+                gitOk(directory, 1700000200, "checkout", "-q", "main")
+                gitOk(directory, 1700000200, "mv", "f.txt", "main.txt")
+                writeFile(directory, "main.txt", numberedLines(20, 10 to "MAIN"))
+                commitAll(directory, 1700000200, "main rename")
+            }
+            val headBefore = gitOk(repo, 0, "rev-parse", "HEAD").trim()
+
+            val actual = kg(repo, 1700001000, "merge", "side")
+
+            assertEquals(128, actual.exitCode, actual.stderr)
+            assertTrue(actual.stderr.contains("rename/rename"), actual.stderr)
+            assertTrue(actual.stderr.contains("refuses"), actual.stderr)
+            assertEquals(headBefore, gitOk(repo, 0, "rev-parse", "HEAD").trim())
+            assertEquals("", gitOk(repo, 0, "status", "--porcelain"))
+            assertFalse(Files.exists(repo.resolve(".git/MERGE_HEAD")))
+            assertFalse(Files.exists(repo.resolve("side.txt")))
+            assertTrue(Files.exists(repo.resolve("main.txt")))
+
+            // Real Git reports the same shape as a rename/rename conflict; it
+            // must never produce a clean merge containing both destinations.
+            val expected = gitRun(reference, 1700001000, "merge", "side")
+            assertEquals(1, expected.exitCode, expected.stderr)
+            assertTrue(
+                expected.stdoutText().contains("rename/rename"),
+                expected.stdoutText()
+            )
+        }
+    }
+
+    @Test
+    fun renamePlusModifyMergesAtTheDestinationLikeGit() {
+        withPair { repo, reference ->
+            preparePair(repo, reference) { directory ->
+                writeFile(directory, "f.txt", numberedLines(20))
+                commitAll(directory, 1700000000, "base")
+                gitOk(directory, 1700000100, "checkout", "-q", "-b", "side")
+                gitOk(directory, 1700000100, "mv", "f.txt", "side.txt")
+                commitAll(directory, 1700000100, "side rename")
+                gitOk(directory, 1700000200, "checkout", "-q", "main")
+                writeFile(directory, "f.txt", numberedLines(20, 10 to "modified"))
+                commitAll(directory, 1700000200, "main modify")
+            }
+
+            val actual = kg(repo, 1700001000, "merge", "side")
+            val expected = gitRun(reference, 1700001000, "merge", "side")
+
+            assertEquals(0, actual.exitCode, actual.stderr)
+            assertEquals(0, expected.exitCode, expected.stderr)
+            assertRepoStateEqual(repo, reference)
+            assertFalse(Files.exists(repo.resolve("f.txt")))
+            assertTrue(Files.readString(repo.resolve("side.txt")).contains("modified"))
+            assertEquals(
+                gitOk(reference, 1700001000, "log", "-1", "--format=%B"),
+                gitOk(repo, 1700001000, "log", "-1", "--format=%B")
+            )
+            assertFsckClean(repo)
+        }
+    }
+
+    @Test
+    fun similarityDetectedRenamePlusModifyMergesLikeGit() {
+        withPair { repo, reference ->
+            preparePair(repo, reference) { directory ->
+                writeFile(directory, "f.txt", numberedLines(30))
+                commitAll(directory, 1700000000, "base")
+                gitOk(directory, 1700000100, "checkout", "-q", "-b", "side")
+                gitOk(directory, 1700000100, "mv", "f.txt", "side.txt")
+                writeFile(
+                    directory,
+                    "side.txt",
+                    numberedLines(30, 15 to "SIDE-15", 16 to "SIDE-16")
+                )
+                commitAll(directory, 1700000100, "side rename and edit")
+                gitOk(directory, 1700000200, "checkout", "-q", "main")
+                writeFile(directory, "f.txt", numberedLines(30, 2 to "MAIN-2"))
+                commitAll(directory, 1700000200, "main edit")
+            }
+
+            val actual = kg(repo, 1700001000, "merge", "side")
+            val expected = gitRun(reference, 1700001000, "merge", "side")
+
+            assertEquals(0, actual.exitCode, actual.stderr)
+            assertEquals(0, expected.exitCode, expected.stderr)
+            assertRepoStateEqual(repo, reference)
+            val side = Files.readString(repo.resolve("side.txt"))
+            assertTrue(side.contains("MAIN-2"), side)
+            assertTrue(side.contains("SIDE-15"), side)
+            assertTrue(side.contains("SIDE-16"), side)
+        }
+    }
+
+    @Test
+    fun renameDeleteIsRefusedWithoutLeavingMergeState() {
+        withPair { repo, reference ->
+            preparePair(repo, reference) { directory ->
+                writeFile(directory, "f.txt", numberedLines(20))
+                commitAll(directory, 1700000000, "base")
+                gitOk(directory, 1700000100, "checkout", "-q", "-b", "side")
+                gitOk(directory, 1700000100, "mv", "f.txt", "side.txt")
+                commitAll(directory, 1700000100, "side rename")
+                gitOk(directory, 1700000200, "checkout", "-q", "main")
+                gitOk(directory, 1700000200, "rm", "-q", "f.txt")
+                commitAll(directory, 1700000200, "main delete")
+            }
+            val headBefore = gitOk(repo, 0, "rev-parse", "HEAD").trim()
+
+            val actual = kg(repo, 1700001000, "merge", "side")
+
+            assertEquals(128, actual.exitCode, actual.stderr)
+            assertTrue(actual.stderr.contains("rename/delete"), actual.stderr)
+            assertEquals(headBefore, gitOk(repo, 0, "rev-parse", "HEAD").trim())
+            assertEquals("", gitOk(repo, 0, "status", "--porcelain"))
+            assertFalse(Files.exists(repo.resolve(".git/MERGE_HEAD")))
+
+            val expected = gitRun(reference, 1700001000, "merge", "side")
+            assertEquals(1, expected.exitCode, expected.stderr)
+        }
+    }
+
+    @Test
+    fun annotatedTagMergeIncludesTheTagMessageLikeGit() {
+        withPair { repo, reference ->
+            preparePair(repo, reference) { directory ->
+                writeFile(directory, "f.txt", "base\n")
+                commitAll(directory, 1700000000, "base")
+                gitOk(directory, 1700000100, "checkout", "-q", "-b", "side")
+                writeFile(directory, "f.txt", "side\n")
+                commitAll(directory, 1700000100, "side")
+                gitOk(
+                    directory,
+                    1700000100,
+                    "tag", "-a", "ann", "-m",
+                    "Tag subject\n\nTag body line 1\nTag body line 2\n\n\n"
+                )
+                gitOk(directory, 1700000200, "checkout", "-q", "main")
+                writeFile(directory, "main.txt", "main\n")
+                commitAll(directory, 1700000200, "main")
+            }
+
+            val actual = kg(repo, 1700001000, "merge", "ann")
+            val expected = gitRun(reference, 1700001000, "merge", "ann")
+
+            assertEquals(0, actual.exitCode, actual.stderr)
+            assertEquals(0, expected.exitCode, expected.stderr)
+            assertRepoStateEqual(repo, reference)
+            val message = gitOk(repo, 0, "log", "-1", "--format=%B")
+            assertEquals(gitOk(reference, 0, "log", "-1", "--format=%B"), message)
+            assertTrue(
+                message.startsWith("Merge tag 'ann'\n\nTag subject\n\nTag body line 1\n"),
+                message
+            )
+        }
+    }
+
+    @Test
+    fun remoteTrackingBranchMergeUsesTheRemoteMessageLikeGit() {
+        withPair { repo, reference ->
+            preparePair(repo, reference) { directory ->
+                writeFile(directory, "f.txt", "base\n")
+                commitAll(directory, 1700000000, "base")
+                gitOk(directory, 1700000100, "checkout", "-q", "-b", "side")
+                writeFile(directory, "f.txt", "side\n")
+                val side = commitAll(directory, 1700000100, "side")
+                gitOk(directory, 1700000100, "update-ref", "refs/remotes/origin/topic", side)
+                gitOk(directory, 1700000200, "checkout", "-q", "main")
+                writeFile(directory, "main.txt", "main\n")
+                commitAll(directory, 1700000200, "main")
+            }
+
+            val actual = kg(repo, 1700001000, "merge", "origin/topic")
+            val expected = gitRun(reference, 1700001000, "merge", "origin/topic")
+
+            assertEquals(0, actual.exitCode, actual.stderr)
+            assertEquals(0, expected.exitCode, expected.stderr)
+            assertRepoStateEqual(repo, reference)
+            assertEquals(
+                "Merge remote-tracking branch 'origin/topic'",
+                gitOk(repo, 0, "log", "-1", "--format=%s").trim()
+            )
+        }
+    }
+
+    @Test
+    fun mergeAbortWithoutOrigHeadCleansTheMergeStateLikeGit() {
+        withPair { repo, reference ->
+            preparePair(repo, reference) { directory ->
+                writeFile(directory, "f.txt", "base\n")
+                commitAll(directory, 1700000000, "base")
+                gitOk(directory, 1700000100, "checkout", "-q", "-b", "side")
+                writeFile(directory, "f.txt", "side\n")
+                commitAll(directory, 1700000100, "side")
+                gitOk(directory, 1700000200, "checkout", "-q", "main")
+                writeFile(directory, "f.txt", "main\n")
+                commitAll(directory, 1700000200, "main")
+            }
+            assertEquals(1, kg(repo, 1700001000, "merge", "side").exitCode)
+            assertEquals(1, gitRun(reference, 1700001000, "merge", "side").exitCode)
+            Files.delete(repo.resolve(".git/ORIG_HEAD"))
+            Files.delete(reference.resolve(".git/ORIG_HEAD"))
+
+            val actual = kg(repo, 1700001100, "merge", "--abort")
+            val expected = gitRun(reference, 1700001100, "merge", "--abort")
+
+            assertEquals(0, actual.exitCode, actual.stderr)
+            assertEquals(0, expected.exitCode, expected.stderr)
+            assertRepoStateEqual(repo, reference)
+            assertFalse(Files.exists(repo.resolve(".git/MERGE_HEAD")))
+            assertEquals(
+                gitOk(repo, 0, "rev-parse", "HEAD").trim(),
+                Files.readString(repo.resolve(".git/ORIG_HEAD")).trim()
+            )
+        }
+    }
+
+    private fun numberedLines(count: Int, vararg replacements: Pair<Int, String>): String {
+        val replaced = replacements.toMap()
+        return (1..count).joinToString("\n") { replaced[it] ?: it.toString() } + "\n"
+    }
+
     private fun writeFile(directory: Path, name: String, contents: String): String {
         val path = directory.resolve(name)
         Files.createDirectories(path.parent)

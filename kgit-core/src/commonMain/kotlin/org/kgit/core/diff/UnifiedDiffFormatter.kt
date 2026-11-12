@@ -65,69 +65,196 @@ class UnifiedDiffFormatter(
         return builder.toByteArray()
     }
 
+    /**
+     * Reproduces Git's default 80-column `diff --stat` layout, including the
+     * 5/8 filename / 3/8 graph split, filename truncation with `...`, linear
+     * bar scaling that keeps at least one column for a non-zero side, and
+     * `Unmerged` rows that are excluded from the file summary.
+     */
     private fun formatStat(entries: List<DiffEntry>): ByteArray {
         if (entries.isEmpty()) return ByteArray(0)
-        val rows = entries.map { StatRow(it, statCounts(it)) }
-        val pathWidth = rows.maxOf { displayWidth(quotedPath(it.entry)) }
+        val rows = ArrayList<StatRow>()
+        for (entry in entries) {
+            if (entry.unmerged) {
+                rows.add(StatRow(entry, StatCounts(0, 0, binary = false), unmergedRow = true))
+                // `git diff --stat` (worktree) also prints the normal diff
+                // between stage 2 and the marker-filled worktree file. The
+                // unmerged row itself is still excluded from the summary.
+                if (entry.combined && entry.stage2Data != null && entry.newData != null) {
+                    rows.add(
+                        StatRow(
+                            entry,
+                            statCounts(entry.stage2Data, entry.newData, binary = false)
+                        )
+                    )
+                }
+            } else {
+                rows.add(StatRow(entry, statCounts(entry)))
+            }
+        }
         val hasBinary = rows.any { it.counts.binary }
-        val maxTextCount = rows.filter { !it.counts.binary }
+        val maxChange = rows.filter { !it.counts.binary && !it.unmergedRow }
             .maxOfOrNull { it.counts.insertions + it.counts.deletions } ?: 0
-        val numberWidth = maxOf(
-            if (hasBinary) 3 else 1,
-            maxTextCount.toString().length
-        )
-        val graphWidth = maxOf(0, 74 - pathWidth - numberWidth)
+        var binWidth = 0
+        for (row in rows) {
+            if (row.unmergedRow) {
+                binWidth = maxOf(binWidth, 8)
+            } else if (row.counts.binary) {
+                val width = 14 +
+                    decimalWidth(row.entry.oldData?.size ?: 0) +
+                    decimalWidth(row.entry.newData?.size ?: 0)
+                binWidth = maxOf(binWidth, width)
+            }
+        }
+        var numberWidth = if (hasBinary) 3 else 0
+        numberWidth = maxOf(numberWidth, decimalWidth(maxChange))
+
+        var width = STAT_WIDTH
+        if (width < 16 + 6 + numberWidth) width = 16 + 6 + numberWidth
+        var graphWidth = if (maxChange + 4 > binWidth) maxChange else binWidth - 4
+        var nameWidth = rows.maxOf { displayWidth(quotedPath(it.entry)) }
+        if (nameWidth + numberWidth + 6 + graphWidth > width) {
+            if (graphWidth > width * 3 / 8 - numberWidth - 6) {
+                graphWidth = width * 3 / 8 - numberWidth - 6
+                if (graphWidth < 6) graphWidth = 6
+            }
+            if (nameWidth > width - numberWidth - 6 - graphWidth) {
+                nameWidth = width - numberWidth - 6 - graphWidth
+            } else {
+                graphWidth = width - numberWidth - 6 - nameWidth
+            }
+        }
 
         val builder = ByteArrayBuilder()
         for (row in rows) {
-            val path = quotedPath(row.entry)
+            val name = statName(row.entry, nameWidth)
             builder.writeByte(' '.code)
-            builder.write(path)
-            repeat(pathWidth - displayWidth(path)) { builder.writeByte(' '.code) }
+            builder.write(name.prefix)
+            builder.write(name.name)
+            repeat(name.padding) { builder.writeByte(' '.code) }
             builder.writeAscii(" | ")
+            if (row.unmergedRow) {
+                builder.writeAscii("Unmerged".padStart(numberWidth, ' '))
+                builder.writeByte('\n'.code)
+                continue
+            }
             if (row.counts.binary) {
-                builder.writeAscii("Bin ")
+                builder.writeAscii("Bin".padStart(numberWidth, ' '))
+                builder.writeByte(' '.code)
                 builder.writeAscii((row.entry.oldData?.size ?: 0).toString())
                 builder.writeAscii(" -> ")
                 builder.writeAscii((row.entry.newData?.size ?: 0).toString())
-                builder.writeAscii(" bytes")
-            } else {
-                val count = row.counts.insertions + row.counts.deletions
-                val number = count.toString().padStart(numberWidth, ' ')
-                builder.writeAscii(number)
-                val bars = scaleBars(
-                    row.counts.insertions,
-                    row.counts.deletions,
-                    graphWidth
+                builder.writeAscii(" bytes\n")
+                continue
+            }
+            val count = row.counts.insertions + row.counts.deletions
+            builder.writeAscii(count.toString().padStart(numberWidth, ' '))
+            if (count > 0) {
+                builder.writeByte(' '.code)
+                builder.writeAscii(
+                    scaleBars(
+                        row.counts.insertions,
+                        row.counts.deletions,
+                        graphWidth,
+                        maxChange
+                    )
                 )
-                if (bars.isNotEmpty()) {
-                    builder.writeByte(' '.code)
-                    builder.writeAscii(bars)
-                }
             }
             builder.writeByte('\n'.code)
         }
 
+        val totalFiles = rows.count { !it.unmergedRow }
         val insertions = rows.sumOf { it.counts.insertions }
         val deletions = rows.sumOf { it.counts.deletions }
         builder.writeByte(' '.code)
-        builder.writeAscii(rows.size.toString())
-        builder.writeAscii(if (rows.size == 1) " file changed" else " files changed")
-        if (insertions == 0 && deletions == 0) {
-            builder.writeAscii(", 0 insertions(+), 0 deletions(-)")
-        } else {
-            if (insertions > 0) {
-                builder.writeAscii(", $insertions ")
-                builder.writeAscii(if (insertions == 1) "insertion(+)" else "insertions(+)")
-            }
-            if (deletions > 0) {
-                builder.writeAscii(", $deletions ")
-                builder.writeAscii(if (deletions == 1) "deletion(-)" else "deletions(-)")
-            }
+        if (totalFiles == 0) {
+            builder.writeAscii("0 files changed\n")
+            return builder.toByteArray()
+        }
+        builder.writeAscii(totalFiles.toString())
+        builder.writeAscii(if (totalFiles == 1) " file changed" else " files changed")
+        if (insertions > 0 || deletions == 0) {
+            builder.writeAscii(", $insertions ")
+            builder.writeAscii(if (insertions == 1) "insertion(+)" else "insertions(+)")
+        }
+        if (deletions > 0 || insertions == 0) {
+            builder.writeAscii(", $deletions ")
+            builder.writeAscii(if (deletions == 1) "deletion(-)" else "deletions(-)")
         }
         builder.writeByte('\n'.code)
         return builder.toByteArray()
     }
+
+    /**
+     * Truncates a stat filename the way Git does: keep the tail, prefix `...`,
+     * and then start at the next path separator so the shown suffix is a whole
+     * path component when possible.
+     */
+    private fun statName(entry: DiffEntry, nameWidth: Int): StatName {
+        val bytes = quotedPath(entry)
+        val fullWidth = displayWidth(bytes)
+        if (fullWidth <= nameWidth) {
+            return StatName(ByteArray(0), bytes, nameWidth - fullWidth)
+        }
+        var available = nameWidth - 3
+        if (available < 0) available = 0
+        var start = suffixStart(bytes, available)
+        var slash = start
+        while (slash < bytes.size && bytes[slash] != '/'.code.toByte()) slash++
+        if (slash < bytes.size) start = slash
+        val name = bytes.copyOfRange(start, bytes.size)
+        val padding = available - displayWidth(name)
+        return StatName("...".encodeToByteArray(), name, if (padding < 0) 0 else padding)
+    }
+
+    /** Byte offset after dropping whole code points from the front. */
+    private fun suffixStart(bytes: ByteArray, maxWidth: Int): Int {
+        var total = 0
+        var index = 0
+        while (index < bytes.size) {
+            val codePoint = nextCodePoint(bytes, index)
+            total += codePoint.width
+            index += codePoint.length
+        }
+        var start = 0
+        while (total > maxWidth && start < bytes.size) {
+            val codePoint = nextCodePoint(bytes, start)
+            total -= codePoint.width
+            start += codePoint.length
+        }
+        return start
+    }
+
+    private fun nextCodePoint(bytes: ByteArray, index: Int): CodePoint {
+        val first = bytes[index].toInt() and 0xFF
+        if (first < 0x80) return CodePoint(1, codePointWidth(first))
+        val expected = when {
+            first and 0xE0 == 0xC0 -> 2
+            first and 0xF0 == 0xE0 -> 3
+            first and 0xF8 == 0xF0 -> 4
+            else -> return CodePoint(1, 1)
+        }
+        if (index + expected > bytes.size) return CodePoint(1, 1)
+        var codePoint = when (expected) {
+            2 -> first and 0x1F
+            3 -> first and 0x0F
+            else -> first and 0x07
+        }
+        for (offset in 1 until expected) {
+            val next = bytes[index + offset].toInt() and 0xFF
+            if (next and 0xC0 != 0x80) return CodePoint(1, 1)
+            codePoint = (codePoint shl 6) or (next and 0x3F)
+        }
+        return CodePoint(expected, codePointWidth(codePoint))
+    }
+
+    private fun codePointWidth(codePoint: Int): Int = when {
+        isZeroWidthCodePoint(codePoint) -> 0
+        isWideCodePoint(codePoint) -> 2
+        else -> 1
+    }
+
+    private fun decimalWidth(value: Int): Int = value.toString().length
 
     private fun formatUnified(entries: List<DiffEntry>): ByteArray {
         val builder = ByteArrayBuilder()
@@ -550,8 +677,17 @@ class UnifiedDiffFormatter(
 
     private fun statCounts(entry: DiffEntry): StatCounts {
         if (entry.binary) return StatCounts(0, 0, binary = true)
-        val oldLines = entry.oldData?.let { RawLine.split(it) } ?: emptyList()
-        val newLines = entry.newData?.let { RawLine.split(it) } ?: emptyList()
+        return statCounts(entry.oldData, entry.newData, binary = false)
+    }
+
+    private fun statCounts(
+        oldData: ByteArray?,
+        newData: ByteArray?,
+        binary: Boolean
+    ): StatCounts {
+        if (binary) return StatCounts(0, 0, binary = true)
+        val oldLines = oldData?.let { RawLine.split(it) } ?: emptyList()
+        val newLines = newData?.let { RawLine.split(it) } ?: emptyList()
         val edits = MyersDiff().diff(oldLines, newLines)
         var insertions = 0
         var deletions = 0
@@ -565,15 +701,39 @@ class UnifiedDiffFormatter(
         return StatCounts(insertions, deletions, binary = false)
     }
 
-    private fun scaleBars(insertions: Int, deletions: Int, graphWidth: Int): String {
-        val total = insertions + deletions
-        if (total == 0 || graphWidth <= 0) return ""
-        if (total <= graphWidth) {
-            return "+".repeat(insertions) + "-".repeat(deletions)
+    private fun scaleBars(
+        insertions: Int,
+        deletions: Int,
+        graphWidth: Int,
+        maxChange: Int
+    ): String {
+        if (insertions + deletions == 0) return ""
+        var add = insertions
+        var del = deletions
+        if (graphWidth <= maxChange) {
+            var total = scaleLinear(insertions + deletions, graphWidth, maxChange)
+            // Git always shows at least one column for each non-zero side.
+            if (total < 2 && insertions > 0 && deletions > 0) total = 2
+            if (insertions < deletions) {
+                add = scaleLinear(insertions, graphWidth, maxChange)
+                del = total - add
+            } else {
+                del = scaleLinear(deletions, graphWidth, maxChange)
+                add = total - del
+            }
         }
-        val plus = (insertions.toLong() * graphWidth / total).toInt()
-        val minus = (deletions.toLong() * graphWidth / total).toInt()
-        return "+".repeat(plus) + "-".repeat(minus)
+        // A very narrow graph can make one rounded side negative; keep the
+        // total stable instead of emitting a negative repeat count.
+        if (add < 0) add = 0
+        if (del < 0) del = 0
+        return "+".repeat(add) + "-".repeat(del)
+    }
+
+    /** Git's `scale_linear`: reserve one column per non-zero side. */
+    private fun scaleLinear(value: Int, width: Int, maxChange: Int): Int {
+        if (value <= 0) return 0
+        if (width <= 0 || maxChange <= 0) return 1
+        return 1 + (value.toLong() * (width - 1) / maxChange).toInt()
     }
 
     private fun containsNul(data: ByteArray): Boolean {
@@ -596,12 +756,7 @@ class UnifiedDiffFormatter(
         while (index < text.length) {
             val first = text[index]
             val firstCode = first.code
-            if (firstCode in 0x0300..0x036F ||
-                firstCode in 0x1AB0..0x1AFF ||
-                firstCode in 0x1DC0..0x1DFF ||
-                firstCode in 0x20D0..0x20FF ||
-                firstCode in 0xFE20..0xFE2F
-            ) {
+            if (isZeroWidthCodePoint(firstCode)) {
                 index++
                 continue
             }
@@ -620,6 +775,15 @@ class UnifiedDiffFormatter(
             index++
         }
         return width
+    }
+
+    private fun isZeroWidthCodePoint(codePoint: Int): Boolean = when {
+        codePoint in 0x0300..0x036F -> true
+        codePoint in 0x1AB0..0x1AFF -> true
+        codePoint in 0x1DC0..0x1DFF -> true
+        codePoint in 0x20D0..0x20FF -> true
+        codePoint in 0xFE20..0xFE2F -> true
+        else -> false
     }
 
     private fun isWideCodePoint(codePoint: Int): Boolean = when {
@@ -644,7 +808,19 @@ class UnifiedDiffFormatter(
         val binary: Boolean
     )
 
-    private data class StatRow(val entry: DiffEntry, val counts: StatCounts)
+    private data class StatRow(
+        val entry: DiffEntry,
+        val counts: StatCounts,
+        val unmergedRow: Boolean = false
+    )
+
+    private data class StatName(
+        val prefix: ByteArray,
+        val name: ByteArray,
+        val padding: Int
+    )
+
+    private data class CodePoint(val length: Int, val width: Int)
 
     private data class LineOp(val kind: Int)
 
@@ -652,6 +828,9 @@ class UnifiedDiffFormatter(
         const val EQUAL_OP = 0
         const val DELETE_OP = 1
         const val INSERT_OP = 2
+
+        /** Git's DEFAULT_TERM_WIDTH. */
+        const val STAT_WIDTH = 80
 
         val ENTRY_ORDER = Comparator<DiffEntry> { left, right ->
             val common = minOf(left.pathBytes.size, right.pathBytes.size)

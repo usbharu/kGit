@@ -534,4 +534,43 @@ class CliStage3BInteropTest {
             assertClean(repo)
         }
     }
+
+    @Test
+    fun mixedResetReportsTypeChangesAsTLikeGit() {
+        requireGit()
+        withTempDir { root ->
+            val repo = root.resolve("repo")
+            initGitRepository(repo)
+            Files.writeString(repo.resolve("f"), "base\n")
+            Files.writeString(repo.resolve("g"), "base\n")
+            commitAll(repo, "base")
+
+            gitOk(repo, "checkout", "-q", "-b", "side")
+            Files.delete(repo.resolve("f"))
+            Files.createSymbolicLink(repo.resolve("f"), Path.of("target"))
+            Files.delete(repo.resolve("g"))
+            Files.createDirectories(repo.resolve("g"))
+            Files.writeString(repo.resolve("g/h"), "inside\n")
+            commitAll(repo, "side")
+
+            gitOk(repo, "checkout", "-q", "main")
+            Files.writeString(repo.resolve("f"), "new\n")
+            Files.writeString(repo.resolve("g"), "newg\n")
+            commitAll(repo, "main")
+
+            val reference = root.resolve("reference")
+            gitOk(root, "clone", "-q", repo.toString(), reference.toString())
+            gitOk(reference, "checkout", "-q", "-b", "side", "origin/side")
+            gitOk(repo, "checkout", "-q", "side")
+
+            val expected = gitRun(reference, "reset", "--mixed", "main")
+            val actual = kgOk(repo, "reset", "--mixed", "main")
+
+            assertEquals(0, expected.exitCode, expected.stderr)
+            assertEquals(expected.stdoutText(), actual.stdoutText())
+            assertTrue(actual.stdoutText().contains("T\tf"), actual.stdoutText())
+            assertTrue(actual.stdoutText().contains("T\tg"), actual.stdoutText())
+            assertFalse(actual.stdoutText().contains("D\tg"), actual.stdoutText())
+        }
+    }
 }

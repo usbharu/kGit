@@ -2,11 +2,13 @@ package org.kgit.core.repo
 
 import org.kgit.core.ObjectId
 import org.kgit.core.ObjectType
+import org.kgit.core.diff.DiffService
+import org.kgit.core.diff.DiffStatus
+import org.kgit.core.fs.FileStore
 import org.kgit.core.objects.Commit
 import org.kgit.core.objects.PersonIdent
 import org.kgit.core.revwalk.RevisionParser
 import org.kgit.core.worktree.IndexBuilder
-import org.kgit.core.worktree.StatusService
 import org.kgit.core.worktree.WorktreeUpdateException
 import org.kgit.core.worktree.WorktreeUpdatePolicy
 import org.kgit.core.worktree.WorktreeUpdater
@@ -131,9 +133,7 @@ class ResetService(private val repository: Repository) {
                     repository.indexFile.update { index }
                     indexUpdated = true
                     if (repository.workTree != null) {
-                        unstaged = StatusService(repository).compute().unstaged.map {
-                            "${it.workTreeStatus}\t${it.path}"
-                        }
+                        unstaged = unstagedAfterMixedReset()
                     }
                 }
                 ResetMode.HARD -> {
@@ -218,6 +218,52 @@ class ResetService(private val repository: Repository) {
             warnings = warnings,
             message = message
         )
+    }
+
+    /**
+     * Builds `reset --mixed`'s "Unstaged changes after reset:" lines the way
+     * Git's `refresh_index --porcelain` does.
+     *
+     * A file replaced by a directory (or by a file at an ancestor path) is a
+     * type change, not a deletion, even though the index path itself cannot be
+     * stat'ed. Git reports the conflicting path prefix once as `T`.
+     */
+    private fun unstagedAfterMixedReset(): List<String> {
+        val workTree = repository.workTree ?: return emptyList()
+        val result = LinkedHashSet<String>()
+        for (entry in DiffService(repository).indexToWorktree()) {
+            var code = entry.status.letter
+            var path = entry.path
+            if (entry.status == DiffStatus.DELETED) {
+                val blockingAncestor = ancestorFile(workTree, path)
+                if (blockingAncestor != null) {
+                    code = 'T'
+                    path = blockingAncestor
+                } else if (workTree.isDirectory(path)) {
+                    code = 'T'
+                }
+            }
+            result.add("$code\t$path")
+        }
+        return result.toList()
+    }
+
+    /** The nearest ancestor of [path] that exists but is not a directory. */
+    private fun ancestorFile(
+        workTree: FileStore,
+        path: String
+    ): String? {
+        var slash = path.lastIndexOf('/')
+        while (slash > 0) {
+            val ancestor = path.substring(0, slash)
+            if ((workTree.exists(ancestor) || workTree.isSymbolicLink(ancestor)) &&
+                !workTree.isDirectory(ancestor)
+            ) {
+                return ancestor
+            }
+            slash = path.lastIndexOf('/', slash - 1)
+        }
+        return null
     }
 
     private fun restoreAfterFailedReset(
