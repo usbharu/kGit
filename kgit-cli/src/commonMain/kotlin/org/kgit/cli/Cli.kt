@@ -268,6 +268,7 @@ object Cli {
                 )
                 "commit" -> commandCommit(rest, workDir, gitDirOption, out, err, host)
                 "log" -> commandLog(rest, workDir, gitDirOption, out, host)
+                "rev-list" -> commandRevList(rest, workDir, gitDirOption, out, host)
                 "diff" -> commandDiff(rest, workDir, gitDirOption, out, host)
                 "show" -> commandShow(rest, workDir, gitDirOption, out, host)
                 "status" -> commandStatus(rest, workDir, gitDirOption, out, host)
@@ -2215,6 +2216,391 @@ object Cli {
             printed++
         }
         return 0
+    }
+
+    private fun commandRevList(
+        args: List<String>,
+        workDir: String,
+        gitDirOption: String?,
+        out: Output,
+        host: CliHost
+    ): Int {
+        var countOnly = false
+        var maxCount: Int? = null
+        var reverse = false
+        var topoOrder = false
+        var firstParent = false
+        var showParents = false
+        var objectsMode = false
+        var objectsEdge = false
+        var boundary = false
+        var abbrevRequested = false
+        var abbrevLength: Int? = null
+        var noMerges = false
+        var onlyMerges = false
+        var allRefs = false
+        var branches = false
+        var tags = false
+        var remotes = false
+        var notMode = false
+        var afterTerminator = false
+        val revisions = mutableListOf<Pair<String, Boolean>>()
+        val rawPathspecs = mutableListOf<String>()
+
+        var index = 0
+        while (index < args.size) {
+            val argument = args[index]
+            if (afterTerminator) {
+                rawPathspecs.add(argument)
+                index++
+                continue
+            }
+            when {
+                argument == "--" -> afterTerminator = true
+                argument == "--all" -> allRefs = true
+                argument == "--branches" -> branches = true
+                argument == "--tags" -> tags = true
+                argument == "--remotes" -> remotes = true
+                argument == "--count" -> countOnly = true
+                argument == "--reverse" -> reverse = true
+                argument == "--topo-order" -> topoOrder = true
+                argument == "--date-order" -> topoOrder = false
+                argument == "--first-parent" -> firstParent = true
+                argument == "--parents" -> showParents = true
+                argument == "--objects" -> objectsMode = true
+                argument == "--objects-edge" -> {
+                    objectsMode = true
+                    objectsEdge = true
+                    boundary = true
+                }
+                argument == "--boundary" -> boundary = true
+                argument == "--no-merges" -> {
+                    noMerges = true
+                    onlyMerges = false
+                }
+                argument == "--merges" -> {
+                    onlyMerges = true
+                    noMerges = false
+                }
+                argument == "--abbrev-commit" -> {
+                    abbrevRequested = true
+                    abbrevLength = null
+                }
+                argument.startsWith("--abbrev-commit=") -> {
+                    abbrevRequested = true
+                    abbrevLength = parseAbbrevLength(argument.substringAfter('='))
+                }
+                argument == "--no-abbrev-commit" -> {
+                    abbrevRequested = false
+                    abbrevLength = null
+                }
+                argument == "--not" -> notMode = !notMode
+                argument == "-n" -> {
+                    maxCount = parseCount(requiredOptionValue(args, index, argument))
+                    index++
+                }
+                argument.startsWith("-n") && argument.length > 2 ->
+                    maxCount = parseCount(argument.substring(2))
+                argument.startsWith("-") && argument.length > 1 &&
+                    argument.substring(1).all { it.isDigit() } ->
+                    maxCount = parseCount(argument.substring(1))
+                argument == "--max-count" -> {
+                    maxCount = parseCount(requiredOptionValue(args, index, argument))
+                    index++
+                }
+                argument.startsWith("--max-count=") ->
+                    maxCount = parseCount(argument.substringAfter('='))
+                argument == "-h" || argument == "--help" ->
+                    throw HelpRequested("rev-list")
+                argument.startsWith("-") -> unknownOption("rev-list", argument)
+                else -> revisions.add(argument to notMode)
+            }
+            index++
+        }
+
+        val repository = openRepository(host, workDir, gitDirOption)
+        val parser = RevisionParser(repository)
+        val prefix = invocationPrefix(host, workDir, repository)
+
+        // Resolve names that are paths rather than revisions, matching the
+        // disambiguation `log` uses for existing paths such as `a..txt`.
+        val revisionSpecs = mutableListOf<Pair<String, Boolean>>()
+        for ((spec, negated) in revisions) {
+            if (isExistingPath(repository, prefix, spec)) {
+                val isRange = isRevisionRange(parser, spec)
+                try {
+                    if (isRange) parser.resolveRange(spec) else parser.resolve(spec)
+                    revisionSpecs.add(spec to negated)
+                } catch (_: IllegalArgumentException) {
+                    rawPathspecs.add(spec)
+                }
+            } else {
+                revisionSpecs.add(spec to negated)
+            }
+        }
+        val pathspecs = compilePathspecs(resolvePathspecs(rawPathspecs, prefix))
+
+        val starts = LinkedHashSet<ObjectId>()
+        val exclusions = LinkedHashSet<ObjectId>()
+        var revisionInput = false
+        if (allRefs) {
+            starts.addAll(parser.allRefCommits())
+            revisionInput = true
+        }
+        if (branches) {
+            starts.addAll(parser.refCommits("refs/heads/"))
+            revisionInput = true
+        }
+        if (tags) {
+            starts.addAll(parser.refCommits("refs/tags/"))
+            revisionInput = true
+        }
+        if (remotes) {
+            starts.addAll(parser.refCommits("refs/remotes/"))
+            revisionInput = true
+        }
+
+        for ((spec, negated) in revisionSpecs) {
+            revisionInput = true
+            when {
+                isRevisionRange(parser, spec) -> {
+                    val range = try {
+                        parser.resolveRange(spec)
+                    } catch (exception: IllegalArgumentException) {
+                        throw CliFailure("unknown revision: $spec (${exception.message})")
+                    }
+                    if (range.symmetric) {
+                        val left = resolveCommitRevision(parser, range.fromExclusive!!, spec)
+                        val right = resolveCommitRevision(parser, range.toInclusive, spec)
+                        val bases = MergeBase.findBest(repository, left, right)
+                        if (negated) {
+                            exclusions.add(left)
+                            exclusions.add(right)
+                            starts.addAll(bases)
+                        } else {
+                            starts.add(left)
+                            starts.add(right)
+                            exclusions.addAll(bases)
+                        }
+                    } else {
+                        range.fromExclusive?.let {
+                            val from = resolveCommitRevision(parser, it, spec)
+                            if (negated) starts.add(from) else exclusions.add(from)
+                        }
+                        val to = resolveCommitRevision(parser, range.toInclusive, spec)
+                        if (negated) exclusions.add(to) else starts.add(to)
+                    }
+                }
+                spec.startsWith("^") -> {
+                    val id = try {
+                        parser.resolveExclusion(spec)
+                    } catch (exception: IllegalArgumentException) {
+                        throw CliFailure("unknown revision: $spec (${exception.message})")
+                    }
+                    val commit = resolveCommitRevision(parser, id, spec)
+                    if (negated) starts.add(commit) else exclusions.add(commit)
+                }
+                else -> {
+                    val id = try {
+                        parser.resolve(spec)
+                    } catch (exception: IllegalArgumentException) {
+                        throw CliFailure("unknown revision: $spec (${exception.message})")
+                    }
+                    val commit = try {
+                        parser.peelToCommit(id, spec)
+                    } catch (_: IllegalArgumentException) {
+                        // Git treats a blob or tree revision as an empty history.
+                        continue
+                    }
+                    if (negated) exclusions.add(commit) else starts.add(commit)
+                }
+            }
+        }
+
+        if (!revisionInput) usageFailure("rev-list", exitCode = 129)
+        if (starts.isEmpty()) {
+            if (countOnly) out.line("0")
+            return 0
+        }
+
+        val walk = RevWalk(repository)
+        val sorts = mutableListOf<RevSort>()
+        if (topoOrder) sorts.add(RevSort.TOPO) else sorts.add(RevSort.COMMIT_TIME_DESC)
+        if (firstParent) sorts.add(RevSort.FIRST_PARENT)
+        // REVERSE is applied after limiting so `--reverse -n <n>` prints the
+        // newest <n> commits in reverse, as Git does.
+        walk.sort(*sorts.toTypedArray())
+        for (start in starts) walk.markStart(start)
+        for (exclusion in exclusions) walk.markUninteresting(exclusion)
+
+        val limit = maxCount ?: Int.MAX_VALUE
+        val selected = ArrayList<RevCommit>()
+        while (selected.size < limit) {
+            val commit = walk.next() ?: break
+            val parentCount = commit.commit.parents.size
+            if (onlyMerges && parentCount < 2) continue
+            if (noMerges && parentCount > 1) continue
+            if (pathspecs.isNotEmpty() &&
+                !commitMatchesPathspecs(repository, commit, pathspecs)
+            ) {
+                continue
+            }
+            selected.add(commit)
+        }
+        if (selected.isEmpty()) {
+            if (countOnly) out.line("0")
+            return 0
+        }
+
+        val abbrev = when {
+            !abbrevRequested -> null
+            abbrevLength != null -> abbrevLength
+            else -> configuredAbbrev(repository)
+        }
+        fun formatId(id: ObjectId): String =
+            if (abbrev == null) id.name() else abbreviate(repository, id, abbrev)
+
+        val ordered = if (reverse) selected.asReversed() else selected
+        val boundaryCommits = LinkedHashSet<ObjectId>()
+        if (boundary) {
+            val uninteresting = walk.uninterestingCommits()
+            for (commit in ordered) {
+                val parents = if (firstParent) {
+                    listOfNotNull(commit.commit.parents.firstOrNull())
+                } else {
+                    commit.commit.parents
+                }
+                for (parent in parents) {
+                    if (parent in uninteresting) boundaryCommits.add(parent)
+                }
+            }
+        }
+
+        val objectLines = mutableListOf<String>()
+        if (objectsMode) {
+            val seen = HashSet<ObjectId>()
+            for (commit in ordered) {
+                collectTreeObjectLines(
+                    repository,
+                    commit.commit.tree,
+                    "",
+                    pathspecs,
+                    seen,
+                    objectLines
+                )
+            }
+        }
+
+        var lineCount = selected.size
+        if (boundary) lineCount += boundaryCommits.size
+        if (objectsMode) lineCount += objectLines.size
+        if (countOnly) {
+            out.line(lineCount.toString())
+            return 0
+        }
+
+        val commitLines = ordered.map { commit ->
+            buildString {
+                append(formatId(commit.id))
+                if (showParents) {
+                    for (parent in commit.commit.parents) {
+                        append(' ')
+                        append(parent.name())
+                    }
+                }
+            }
+        }
+        val boundaryLines = boundaryCommits.map { "-${formatId(it)}" }
+
+        if (objectsEdge) {
+            // Git writes objects-edge boundary commits before the interesting
+            // commits, regardless of --reverse.
+            for (line in boundaryLines) out.line(line)
+            for (line in commitLines) out.line(line)
+        } else if (reverse && boundary) {
+            // Boundary commits are the tail of the forward stream, so reversing
+            // places them first.
+            for (line in boundaryLines) out.line(line)
+            for (line in commitLines) out.line(line)
+        } else {
+            for (line in commitLines) out.line(line)
+            if (boundary) for (line in boundaryLines) out.line(line)
+        }
+        for (line in objectLines) out.line(line)
+        return 0
+    }
+
+    /**
+     * Appends the `rev-list --objects` lines for [treeId] to [result].
+     *
+     * Objects are emitted depth-first in tree order, a tree before its
+     * children, and only the first occurrence of each object id is kept.
+     * With [pathspecs], only trees on the way to a selected path and the
+     * selected blobs are included. Returns true when the tree contains a
+     * selected path.
+     */
+    private fun collectTreeObjectLines(
+        repository: Repository,
+        treeId: ObjectId,
+        path: String,
+        pathspecs: List<Pathspec>,
+        seen: MutableSet<ObjectId>,
+        result: MutableList<String>
+    ): Boolean {
+        val raw = repository.objectDatabase.readRaw(treeId)
+        if (raw.type != ObjectType.TREE) {
+            throw CliFailure("object ${treeId.name()} is a ${raw.type.label}, not a tree")
+        }
+        val tree = Tree.parse(raw.data)
+        var matched = false
+        val childLines = ArrayList<String>()
+        for (entry in tree.entries) {
+            val childPath = if (path.isEmpty()) entry.name else "$path/${entry.name}"
+            if (entry.mode.isTree) {
+                val subtreeLines = ArrayList<String>()
+                val subtreeMatched = collectTreeObjectLines(
+                    repository,
+                    entry.id,
+                    childPath,
+                    pathspecs,
+                    seen,
+                    subtreeLines
+                )
+                if (subtreeMatched) {
+                    matched = true
+                    if (seen.add(entry.id)) {
+                        childLines.add("${entry.id.name()} $childPath")
+                    }
+                    childLines.addAll(subtreeLines)
+                }
+            } else if (pathspecs.isEmpty() ||
+                Pathspec.matchesAny(childPath, pathspecs)
+            ) {
+                matched = true
+                if (seen.add(entry.id)) {
+                    childLines.add("${entry.id.name()} $childPath")
+                }
+            }
+        }
+        val include = (path.isEmpty() && pathspecs.isEmpty()) || matched
+        if (include) {
+            if (seen.add(treeId)) result.add("${treeId.name()} $path")
+            result.addAll(childLines)
+        }
+        return include
+    }
+
+    private fun parseAbbrevLength(value: String): Int {
+        val length = value.toIntOrNull()
+            ?: throw CliFailure("invalid abbrev length: $value")
+        if (length < 0) throw CliFailure("abbrev length must not be negative: $value")
+        return if (length == 0) 7 else length
+    }
+
+    private fun configuredAbbrev(repository: Repository): Int {
+        val value = repository.config.getString("core", null, "abbrev") ?: return 7
+        val length = value.toIntOrNull() ?: return 7
+        return if (length in 4..ObjectId.HEX_CHARS) length else 7
     }
 
     private fun commandDiff(
@@ -6177,6 +6563,16 @@ object Cli {
                 "[--format=<fmt>|--pretty=<fmt>] [--date=<fmt>] [--all] " +
                 "[-p|--patch|--stat|--name-only|--name-status] [--] " +
                 "[<rev>...|A..B|^A]"
+        ),
+        "rev-list" to CommandSpec(
+            "Commit history",
+            "List commit objects in reverse chronological order",
+            "usage: kgit rev-list [--count] [-n <n>|--max-count=<n>] [--reverse] " +
+                "[--topo-order|--date-order] [--first-parent] [--parents] " +
+                "[--objects|--objects-edge] [--boundary] [--no-merges|--merges] " +
+                "[--abbrev-commit[=<n>]|--no-abbrev-commit] " +
+                "[--all|--branches|--tags|--remotes] [--not] " +
+                "[<rev>...|A..B|A...B|^A] [--] [<pathspec>...]"
         ),
         "diff" to CommandSpec(
             "Commit history",

@@ -11,8 +11,10 @@ enum class RevSort {
     COMMIT_TIME_DESC,
 
     /**
-     * Topological order: a commit is emitted before any of its parents. Among
-     * commits that are ready to be emitted, committer timestamps break ties.
+     * Topological order: a commit is emitted before any of its parents. This
+     * follows Git's `--topo-order` graph order: initial roots are seeded by
+     * committer timestamp, then parents that become ready are consumed in
+     * last-in-first-out order so the last parent of a merge is visited first.
      */
     TOPO,
 
@@ -34,8 +36,8 @@ data class RevCommit(val id: ObjectId, val commit: Commit) {
  *
  * At minimum [RevSort.COMMIT_TIME_DESC] and [RevSort.FIRST_PARENT] are exact
  * for linear and simple merge histories. [RevSort.TOPO] is implemented as a
- * full topological ordering (children before parents) with commit dates used
- * only to choose between simultaneously ready commits. [RevSort.REVERSE]
+ * full topological ordering (children before parents) using Git's graph-order
+ * stack, which differs from date order after a merge. [RevSort.REVERSE]
  * buffers the walk and returns it backwards, matching `git log --reverse`.
  *
  * Uninteresting commits and all of their ancestors are excluded. A commit
@@ -130,6 +132,15 @@ class RevWalk(
         clearTraversal()
     }
 
+    /**
+     * Returns a snapshot of the commits excluded by [markUninteresting],
+     * including every ancestor reached by the same parent rules as the walk.
+     *
+     * `rev-list --boundary` uses this to recognize excluded commits that are
+     * directly adjacent to interesting output.
+     */
+    fun uninterestingCommits(): Set<ObjectId> = uninteresting.toSet()
+
     private fun ensureMaterialized(): List<RevCommit> {
         materialized?.let { return it }
         val list = if (RevSort.TOPO in sorts) buildTopoOrder() else buildDateOrder()
@@ -200,15 +211,23 @@ class RevWalk(
             }
         }
 
-        val ready = CommitHeap()
-        for ((id, commit) in collected) {
-            if (childCount[id] == 0) ready.add(QueuedCommit(id, commit))
+        val ready = ArrayList<QueuedCommit>()
+        val initialReady = collected.entries
+            .filter { childCount[it.key] == 0 }
+            .map { RevCommit(it.key, it.value) }
+            .sortedWith(COMMIT_ORDER)
+        // Git seeds its topo queue in date order and then pushes newly ready
+        // parents onto the front. Keeping the initial roots at the bottom of a
+        // stack reproduces both rules, including Git's preference for the last
+        // parent of a merge (``side`` before ``main`` in `--topo-order`).
+        for (commit in initialReady.asReversed()) {
+            ready.add(QueuedCommit(commit.id, commit.commit))
         }
 
         val result = ArrayList<RevCommit>(collected.size)
         val done = HashSet<ObjectId>()
         while (ready.isNotEmpty()) {
-            val item = ready.poll() ?: break
+            val item = ready.removeAt(ready.lastIndex)
             if (!done.add(item.id)) continue
             result.add(RevCommit(item.id, item.commit))
             for (parent in parentsToFollow(item.id, item.commit)) {
@@ -216,11 +235,7 @@ class RevWalk(
                 val remaining = (childCount[parent] ?: 0) - 1
                 childCount[parent] = remaining
                 if (remaining <= 0 && parent !in done) {
-                    // The parent may already be queued; done prevents duplicates
-                    // when a merge has several children.
-                    if (result.none { it.id == parent }) {
-                        ready.add(QueuedCommit(parent, collected.getValue(parent)))
-                    }
+                    ready.add(QueuedCommit(parent, collected.getValue(parent)))
                 }
             }
         }

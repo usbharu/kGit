@@ -286,6 +286,28 @@ class RevisionParserTest {
     }
 
     @Test
+    fun refCommitsSelectsOneNamespaceAndPeelsTags() {
+        val fixture = Fixture()
+        fixture.repository.refDatabase.update("refs/heads/topic", fixture.first)
+        fixture.repository.refDatabase.update("refs/remotes/origin/main", fixture.second)
+
+        assertEquals(
+            listOf(fixture.head, fixture.first),
+            fixture.parser.refCommits("refs/heads/")
+        )
+        assertEquals(
+            listOf(fixture.second),
+            fixture.parser.refCommits("refs/remotes/")
+        )
+        // refs/tags/v1 points at an annotated tag; the selector yields the
+        // tagged commit rather than the tag object.
+        assertEquals(
+            listOf(fixture.second),
+            fixture.parser.refCommits("refs/tags/")
+        )
+    }
+
+    @Test
     fun allRefCommitsIncludesTagsBranchesAndDetachedHead() {
         val fixture = Fixture()
         val detached = fixture.commit(400, listOf(fixture.head), message = "detached")

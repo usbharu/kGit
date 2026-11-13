@@ -158,16 +158,29 @@ class RevisionParser(private val repository: Repository) {
     }
 
     /**
-     * Returns every commit reachable from a ref under `refs/`, peeling annotated
-     * tags. This is the set used by `log --all`.
+     * Returns the commit tips of refs whose full name starts with [prefix],
+     * peeling annotated tags.
+     *
+     * This is the primitive behind `--branches` (`refs/heads/`), `--tags`
+     * (`refs/tags/`) and `--remotes` (`refs/remotes/`). Refs that do not peel
+     * to a commit are skipped, matching Git's namespace selectors.
      */
-    fun allRefCommits(): List<ObjectId> {
+    fun refCommits(prefix: String): List<ObjectId> {
         val result = LinkedHashSet<ObjectId>()
-        for (ref in refs.list("refs/")) {
+        for (ref in refs.list(prefix)) {
             val id = refs.resolve(ref.name) ?: continue
             val peeled = peelTags(id)
             if (readType(peeled) == ObjectType.COMMIT) result.add(peeled)
         }
+        return result.toList()
+    }
+
+    /**
+     * Returns every commit reachable from a ref under `refs/`, peeling annotated
+     * tags. This is the set used by `log --all`.
+     */
+    fun allRefCommits(): List<ObjectId> {
+        val result = LinkedHashSet<ObjectId>(refCommits("refs/"))
         // Git's --all also considers a detached HEAD even though HEAD is not
         // under refs/. For an attached HEAD this is a duplicate and is ignored.
         refs.resolve("HEAD")?.let { id ->
