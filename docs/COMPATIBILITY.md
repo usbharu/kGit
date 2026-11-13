@@ -51,10 +51,10 @@ JS / Native / Wasm の CLI コマンドロジックは JVM と同じ commonMain 
 | `diff` | 対応 | はい | xdiff 互換の change compaction。`--cached` / `--stat` / `--name-only` / `--name-status` / `--exit-code` / `--quiet`。rename detection と binary patch は未対応 |
 | `show` | 対応 | はい | commit / annotated tag / tree / blob。`--stat` / `--name-only` / `--format` / `-s` / `--no-patch` / `--oneline` |
 | `status` | 対応 | はい | porcelain v1 / v2 / short / long。`-z`、`-b`、`-u` / `--untracked-files`、pathspec、サブディレクトリ相対の short/long、空白パスの quote、staged case-only rename。`--ignored` は未対応 |
-| `checkout` | 部分対応 | はい | branch / commit / path / `--detach` / `-b` / `-B` / `--ours` / `--theirs` / `-2` / `-3`。`.git` パスを拒否。path checkout は source に無い index パスを削除しない。checkout 成功時に merge state を削除。skip-worktree を保持。ref 公開失敗時は index bytes / 作業ツリーを正確に復元 |
+| `checkout` | 部分対応 | はい | branch / commit / path / `--detach` / `-b` / `-B` / `--ours` / `--theirs` / `-2` / `-3`（競合 stage は保持）。`.git` パスを拒否。path checkout は source に無い index パスを削除しない。checkout 成功時に merge state を削除。skip-worktree を保持。ref 公開失敗時は index bytes / 作業ツリーを正確に復元 |
 | `switch` | 部分対応 | はい | `-c` / `-C` / `--detach`。checkout と同じ公開順序 |
 | `branch` | 対応 | はい | 一覧、作成、削除、`-d` / `-D`、`-a` / `-v`、`-m` / `-M`、`--show-current`。現在ブランチを rename 先に指定した `-M` は拒否。upstream ref 消失時は HEAD への merge 判定にフォールバック |
-| `reset` | 部分対応 | はい | `--soft` / `--mixed` / `--hard`、pathspec reset。skip-worktree を materialize しない。dirty な assume-unchanged / skip-worktree は拒否。ref 公開失敗時は index bytes / 作業ツリーを操作前の状態へ復元 |
+| `reset` | 部分対応 | はい | `--soft` / `--mixed` / `--hard`、pathspec reset（ファイル/ディレクトリ置換を含む）。skip-worktree を materialize しない。dirty な assume-unchanged / skip-worktree は拒否。ref 公開失敗時は index bytes / 作業ツリーを操作前の状態へ復元 |
 | `merge` | 部分対応 | はい (単一 merge base) | ff / 3-way / conflict / `--abort` / `--no-commit`。`merge.ff` の true/false/only、` into <branch>` 既定メッセージ、skip-worktree / assume-unchanged のローカル変更保護、`merge.conflictStyle`、`AUTO_MERGE`、`MERGE_MSG` の conflict 一覧、rename の基本検出に対応。`--squash` / `--continue` / `--quit` は未対応 |
 | `tag` | 対応 | はい | lightweight / annotated、一覧、削除、`-f`。`show` は tag header を表示 |
 | `gc` | 部分対応 | はい | `git verify-pack` / `git fsck` が受理。既存 pack に含まれる object を新しい pack に重複させない。非 delta、古い pack は削除しない。到達不能オブジェクトは削除しない。`--prune=now` は exit 128 で拒否 |
@@ -270,9 +270,9 @@ git がある環境で実行され、git が無い環境ではスキップされ
   rename は exact blob と類似度 50% 以上の基本検出で、rename/rename・rename/delete・
   rename/add は変更前に拒否します。diff / status の rename detection は未対応です。
 - **改行・属性**: `core.autocrlf` と `.gitattributes` の `text` / `-text` / `eol` /
-  `binary` に対応します。`filter` / `working-tree-encoding` は未対応のため、対象
-  ファイルの add / status / hash-object を **fail-closed** にします（生データを
-  黙って保存しません）。`core.safecrlf`、`ident`、ユーザー定義 `[attr]` マクロ、
+  `binary` に対応します。`filter` / `working-tree-encoding` は未対応のため、`.git/info/attributes`
+  を含む属性解決で対象ファイルの add / status / hash-object を **fail-closed** に
+  します（生データを黙って保存しません）。`core.safecrlf`、`ident`、ユーザー定義 `[attr]` マクロ、
   `$GIT_DIR/info/attributes` は未対応です。
 - **大文字小文字**: `core.ignorecase` に対応します。`core.precomposeunicode` の
   NFC/NFD 正規化は未対応です。
@@ -330,11 +330,11 @@ git がある環境で実行され、git が無い環境ではスキップされ
 
 | ターゲット | テスト数 |
 | --- | ---: |
-| core JVM | 951 |
-| core JS | 811 |
-| core WasmJs | 811 |
-| core macOS Arm64 | 811 |
-| CLI JVM | 274 |
+| core JVM | 955 |
+| core JS | 815 |
+| core WasmJs | 815 |
+| core macOS Arm64 | 815 |
+| CLI JVM | 279 |
 | CLI JS (Node.js) | 10 |
 | CLI macOS Arm64 | 10 |
 | CLI WasmJs (Node.js) | 10 |
