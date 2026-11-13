@@ -322,7 +322,7 @@ object Cli {
     ): Int {
         var quiet = false
         var bare = false
-        var initialBranch = "main"
+        var initialBranch: String? = null
         var directory: String? = null
         var index = 0
         while (index < args.size) {
@@ -375,10 +375,27 @@ object Cli {
                 gitDir = gitDirOption,
                 workTree = if (bare) null else target,
                 bare = bare,
-                initialBranch = initialBranch
+                initialBranch = initialBranch ?: DEFAULT_INITIAL_BRANCH
             )
         } else {
-            host.initRepository(target, bare, initialBranch)
+            host.initRepository(target, bare, initialBranch ?: DEFAULT_INITIAL_BRANCH)
+        }
+
+        if (initialBranch == null && !existed) {
+            // Git consults init.defaultBranch from the system/global config for
+            // a newly initialized repository. The repository's config exposes
+            // those layers as read-only fallbacks, so read it after creation
+            // and point the unborn HEAD at the configured branch.
+            val configured = repository.config.getString("init", null, "defaultBranch")
+            if (configured != null && configured != DEFAULT_INITIAL_BRANCH) {
+                val targetRef = "refs/heads/$configured"
+                if (!repository.refDatabase.isValidRefName(targetRef)) {
+                    throw CliFailure(
+                        "invalid branch name: init.defaultBranch = $configured"
+                    )
+                }
+                repository.refDatabase.setHeadSymbolic(targetRef)
+            }
         }
 
         val gitDirPath = host.gitDirPath(repository)
@@ -1707,13 +1724,16 @@ object Cli {
         out: Output,
         host: CliHost
     ): Int {
-        var onelineShort = false
-        var onelineFull = false
+        var pretty: LogPretty? = null
+        var dateStyle: LogDateStyle? = null
         var firstParent = false
         var maxCount: Int? = null
-        var format: String? = null
-        var formatTerminator = true
         var allRefs = false
+        var patch = false
+        var stat = false
+        var nameOnly = false
+        var nameStatus = false
+        var noPatch = false
         var afterTerminator = false
         val revisions = mutableListOf<String>()
         val rawPathspecs = mutableListOf<String>()
@@ -1727,10 +1747,14 @@ object Cli {
             }
             when {
                 argument == "--" -> afterTerminator = true
-                argument == "--oneline" -> onelineShort = true
+                argument == "--oneline" -> pretty = LogPretty.Oneline(fullHash = false)
                 argument == "--first-parent" -> firstParent = true
                 argument == "--all" -> allRefs = true
-                argument == "--no-patch" || argument == "-s" -> Unit
+                argument == "--no-patch" || argument == "-s" -> noPatch = true
+                argument == "-p" || argument == "--patch" || argument == "-u" -> patch = true
+                argument == "--stat" -> stat = true
+                argument == "--name-only" -> nameOnly = true
+                argument == "--name-status" -> nameStatus = true
                 argument == "-n" -> {
                     maxCount = parseCount(requiredOptionValue(args, index, argument))
                     index++
@@ -1747,41 +1771,19 @@ object Cli {
                 argument.startsWith("--max-count=") ->
                     maxCount = parseCount(argument.substringAfter('='))
                 argument == "--format" -> {
-                    format = requiredOptionValue(args, index, argument)
-                    formatTerminator = true
+                    pretty = parsePrettyValue(requiredOptionValue(args, index, argument))
                     index++
                 }
-                argument.startsWith("--format=") -> {
-                    val value = argument.substringAfter('=')
-                    when {
-                        value == "oneline" -> onelineFull = true
-                        value.startsWith("format:") -> {
-                            format = value.substringAfter("format:")
-                            formatTerminator = false
-                        }
-                        value.startsWith("tformat:") -> {
-                            format = value.substringAfter("tformat:")
-                            formatTerminator = true
-                        }
-                        else -> {
-                            format = value
-                            formatTerminator = true
-                        }
-                    }
+                argument.startsWith("--format=") ->
+                    pretty = parsePrettyValue(argument.substringAfter('='))
+                argument.startsWith("--pretty=") ->
+                    pretty = parsePrettyValue(argument.substringAfter("--pretty="))
+                argument == "--date" -> {
+                    dateStyle = parseDateStyle(requiredOptionValue(args, index, argument))
+                    index++
                 }
-                argument == "--pretty=oneline" -> onelineFull = true
-                argument.startsWith("--pretty=tformat:") -> {
-                    format = argument.substringAfter("--pretty=tformat:")
-                    formatTerminator = true
-                }
-                argument.startsWith("--pretty=format:") -> {
-                    format = argument.substringAfter("--pretty=format:")
-                    formatTerminator = false
-                }
-                argument.startsWith("--pretty=") -> {
-                    format = argument.substringAfter("--pretty=")
-                    formatTerminator = true
-                }
+                argument.startsWith("--date=") ->
+                    dateStyle = parseDateStyle(argument.substringAfter("--date="))
                 argument == "-h" || argument == "--help" ->
                     throw HelpRequested("log")
                 argument.startsWith("-") -> unknownOption("log", argument)
@@ -1897,9 +1899,34 @@ object Cli {
         for (start in starts) walk.markStart(start)
         for (exclusion in exclusions) walk.markUninteresting(exclusion)
         walk.sort(if (firstParent) RevSort.FIRST_PARENT else RevSort.COMMIT_TIME_DESC)
+        val prettySpec = pretty ?: LogPretty.Preset("medium")
+        val diffMode = when {
+            noPatch -> DiffDisplay.NONE
+            nameStatus -> DiffDisplay.NAME_STATUS
+            nameOnly -> DiffDisplay.NAME_ONLY
+            stat -> DiffDisplay.STAT
+            patch -> DiffDisplay.PATCH
+            else -> DiffDisplay.NONE
+        }
+        val quotePaths = repository.config.getBoolean("core", null, "quotepath") ?: true
+        val diffService = if (diffMode == DiffDisplay.NONE) null else DiffService(repository)
+        val formatter = if (diffMode == DiffDisplay.NONE) {
+            null
+        } else {
+            UnifiedDiffFormatter(
+                UnifiedDiffOptions(
+                    nameOnly = diffMode == DiffDisplay.NAME_ONLY,
+                    nameStatus = diffMode == DiffDisplay.NAME_STATUS,
+                    stat = diffMode == DiffDisplay.STAT,
+                    quotePaths = quotePaths
+                )
+            )
+        }
+        val decorations = RefDecorations(repository)
+        val nowEpochSeconds = host.currentEpochSeconds()
+        val localOffsetMinutes = host.currentOffsetMinutes()
         val limit = maxCount ?: Int.MAX_VALUE
         var printed = 0
-        var previousDefaultHadMessage = false
         while (printed < limit) {
             val commit = walk.next() ?: break
             if (pathspecs.isNotEmpty() &&
@@ -1907,30 +1934,76 @@ object Cli {
             ) {
                 continue
             }
-            when {
-                format != null -> {
-                    val text = formatCommit(repository, commit, format)
-                    if (formatTerminator) {
-                        out.text(text)
-                        out.text("\n")
-                    } else {
-                        if (printed > 0) out.text("\n")
-                        out.text(text)
+            if (printed > 0) {
+                when (prettySpec) {
+                    is LogPretty.Oneline -> Unit
+                    is LogPretty.Format -> {
+                        if (!prettySpec.terminator) {
+                            // `format:` has no terminator of its own, so Git
+                            // writes one newline before the next record. When
+                            // the previous record ended with patch/stat output
+                            // this becomes the blank line between commits.
+                            out.text("\n")
+                        }
+                    }
+                    is LogPretty.Preset -> {
+                        if (prettySpec.multiline) out.line()
                     }
                 }
-                onelineShort -> out.line(
-                    "${abbreviate(repository, commit.id, 7)} " +
-                        displaySubject(commit.commit.message)
-                )
-                onelineFull -> out.line(
-                    "${commit.id.name()} " + displaySubject(commit.commit.message)
-                )
-                else -> {
-                    if (printed > 0 && previousDefaultHadMessage) out.line()
-                    printDefaultLogCommit(out, commit)
-                    previousDefaultHadMessage =
-                        commit.commit.message.trimEnd('\n').isNotEmpty()
+            }
+            when (prettySpec) {
+                is LogPretty.Oneline -> {
+                    val hash = if (prettySpec.fullHash) {
+                        commit.id.name()
+                    } else {
+                        abbreviate(repository, commit.id, 7)
+                    }
+                    out.line("$hash ${displaySubject(commit.commit.message)}")
                 }
+                is LogPretty.Format -> {
+                    out.text(
+                        formatCommit(
+                            repository,
+                            commit,
+                            prettySpec.text,
+                            dateStyle,
+                            decorations,
+                            nowEpochSeconds,
+                            localOffsetMinutes
+                        )
+                    )
+                    if (prettySpec.terminator) out.text("\n")
+                }
+                is LogPretty.Preset -> printPrettyCommit(
+                    out,
+                    repository,
+                    commit,
+                    prettySpec.name,
+                    dateStyle,
+                    decorations,
+                    nowEpochSeconds,
+                    localOffsetMinutes
+                )
+            }
+            // Git omits the diff for a merge commit unless a combined diff is
+            // requested; kGit's log never synthesizes one.
+            val entries = if (diffMode == DiffDisplay.NONE ||
+                commit.commit.parents.size > 1
+            ) {
+                emptyList()
+            } else {
+                diffService!!.commitToParent(commit.id, pathspecs)
+            }
+            val diffOutput = formatter?.format(entries) ?: ByteArray(0)
+            if (diffOutput.isNotEmpty()) {
+                when (prettySpec) {
+                    is LogPretty.Oneline -> Unit
+                    is LogPretty.Format -> {
+                        if (prettySpec.terminator) out.line() else out.text("\n")
+                    }
+                    is LogPretty.Preset -> if (prettySpec.blankBeforeDiff) out.line()
+                }
+                out.bytes(diffOutput)
             }
             printed++
         }
@@ -2159,11 +2232,9 @@ object Cli {
         var nameOnly = false
         var nameStatus = false
         var noPatch = false
-        var onelineShort = false
-        var onelineFull = false
+        var pretty: LogPretty? = null
+        var dateStyle: LogDateStyle? = null
         var contextLines = 3
-        var format: String? = null
-        var formatTerminator = true
         val revisions = mutableListOf<String>()
         val pathSpecs = mutableListOf<String>()
         var after = false
@@ -2182,7 +2253,9 @@ object Cli {
                 argument == "--name-status" -> nameStatus = true
                 argument == "--no-color" -> Unit
                 argument == "-s" || argument == "--no-patch" -> noPatch = true
-                argument == "--oneline" -> onelineShort = true
+                argument == "-p" || argument == "--patch" || argument == "-u" ->
+                    noPatch = false
+                argument == "--oneline" -> pretty = LogPretty.Oneline(fullHash = false)
                 argument == "-U" -> {
                     contextLines = parseContextLines(
                         requiredOptionValue(args, index, argument)
@@ -2200,41 +2273,19 @@ object Cli {
                 argument.startsWith("--unified=") ->
                     contextLines = parseContextLines(argument.substringAfter('='))
                 argument == "--format" -> {
-                    format = requiredOptionValue(args, index, argument)
-                    formatTerminator = true
+                    pretty = parsePrettyValue(requiredOptionValue(args, index, argument))
                     index++
                 }
-                argument.startsWith("--format=") -> {
-                    val value = argument.substringAfter('=')
-                    when {
-                        value == "oneline" -> onelineFull = true
-                        value.startsWith("format:") -> {
-                            format = value.substringAfter("format:")
-                            formatTerminator = false
-                        }
-                        value.startsWith("tformat:") -> {
-                            format = value.substringAfter("tformat:")
-                            formatTerminator = true
-                        }
-                        else -> {
-                            format = value
-                            formatTerminator = true
-                        }
-                    }
+                argument.startsWith("--format=") ->
+                    pretty = parsePrettyValue(argument.substringAfter('='))
+                argument.startsWith("--pretty=") ->
+                    pretty = parsePrettyValue(argument.substringAfter("--pretty="))
+                argument == "--date" -> {
+                    dateStyle = parseDateStyle(requiredOptionValue(args, index, argument))
+                    index++
                 }
-                argument == "--pretty=oneline" -> onelineFull = true
-                argument.startsWith("--pretty=tformat:") -> {
-                    format = argument.substringAfter("--pretty=tformat:")
-                    formatTerminator = true
-                }
-                argument.startsWith("--pretty=format:") -> {
-                    format = argument.substringAfter("--pretty=format:")
-                    formatTerminator = false
-                }
-                argument.startsWith("--pretty=") -> {
-                    format = argument.substringAfter("--pretty=")
-                    formatTerminator = true
-                }
+                argument.startsWith("--date=") ->
+                    dateStyle = parseDateStyle(argument.substringAfter("--date="))
                 argument.startsWith("-") && argument.length > 1 &&
                     argument.substring(1).all { it.isDigit() } -> Unit
                 argument == "-h" || argument == "--help" ->
@@ -2261,6 +2312,10 @@ object Cli {
                 quotePaths = quotePaths
             )
         )
+        val prettySpec = pretty ?: LogPretty.Preset("medium")
+        val decorations = RefDecorations(repository)
+        val nowEpochSeconds = host.currentEpochSeconds()
+        val localOffsetMinutes = host.currentOffsetMinutes()
 
         for ((specIndex, spec) in revisions.withIndex()) {
             if (specIndex > 0) out.line()
@@ -2275,10 +2330,16 @@ object Cli {
             var raw = repository.objectDatabase.readRaw(objectId)
             while (raw.type == ObjectType.TAG) {
                 val tag = Tag.parse(raw.data)
-                val style = when {
-                    onelineShort || onelineFull -> ShowTagStyle.ONELINE
-                    format != null -> ShowTagStyle.FORMAT
-                    else -> ShowTagStyle.DEFAULT
+                val style = when (prettySpec) {
+                    is LogPretty.Oneline -> ShowTagStyle.ONELINE
+                    is LogPretty.Format -> ShowTagStyle.FORMAT
+                    is LogPretty.Preset -> {
+                        if (prettySpec.name == "medium") {
+                            ShowTagStyle.DEFAULT
+                        } else {
+                            ShowTagStyle.FORMAT
+                        }
+                    }
                 }
                 printShowTagHeader(out, tag, style)
                 objectId = tag.objectId
@@ -2300,9 +2361,9 @@ object Cli {
                     } else {
                         formatter.format(entries)
                     }
-                    when {
-                        onelineShort || onelineFull -> {
-                            val hash = if (onelineFull) {
+                    when (prettySpec) {
+                        is LogPretty.Oneline -> {
+                            val hash = if (prettySpec.fullHash) {
                                 objectId.name()
                             } else {
                                 abbreviate(repository, objectId, 7)
@@ -2310,16 +2371,26 @@ object Cli {
                             out.line("$hash ${displaySubject(commit.message)}")
                             if (!noPatch) {
                                 if (diffOutput.isNotEmpty()) {
+                                    if (merge) out.line()
                                     out.bytes(diffOutput)
                                 } else if (merge && !stat) {
                                     out.line()
                                 }
                             }
                         }
-                        format != null -> {
-                            val text = formatCommit(repository, revCommit, format)
-                            out.text(text)
-                            if (formatTerminator) out.text("\n")
+                        is LogPretty.Format -> {
+                            out.text(
+                                formatCommit(
+                                    repository,
+                                    revCommit,
+                                    prettySpec.text,
+                                    dateStyle,
+                                    decorations,
+                                    nowEpochSeconds,
+                                    localOffsetMinutes
+                                )
+                            )
+                            if (prettySpec.terminator) out.text("\n")
                             if (!noPatch) {
                                 if (diffOutput.isNotEmpty()) {
                                     out.text("\n")
@@ -2329,11 +2400,20 @@ object Cli {
                                 }
                             }
                         }
-                        else -> {
-                            printDefaultLogCommit(out, revCommit)
+                        is LogPretty.Preset -> {
+                            printPrettyCommit(
+                                out,
+                                repository,
+                                revCommit,
+                                prettySpec.name,
+                                dateStyle,
+                                decorations,
+                                nowEpochSeconds,
+                                localOffsetMinutes
+                            )
                             if (!noPatch) {
                                 if (diffOutput.isNotEmpty()) {
-                                    out.line()
+                                    if (prettySpec.blankBeforeDiff) out.line()
                                     out.bytes(diffOutput)
                                 } else if (merge) {
                                     out.line()
@@ -3963,7 +4043,7 @@ object Cli {
         val source = host.openRepositoryAt(sourcePath)
 
         val directory = positional.getOrNull(1)
-            ?: defaultCloneDirectory(host, sourceArgument)
+            ?: defaultCloneDirectory(host, sourceArgument, bare)
         val target = resolvePath(host, workDir, directory)
         val destinationExisted = host.pathExists(target)
         if (destinationExisted) {
@@ -4023,13 +4103,15 @@ object Cli {
     /**
      * Implements Git's `guess_dir_name` for local clone sources.
      *
-     * Trailing separators are ignored, a final `.git` component or suffix is
-     * removed, and the last remaining path component becomes the destination.
+     * Trailing separators are ignored, and a final `.git` component or suffix
+     * is removed for a non-bare clone. A bare clone keeps the `.git` suffix and
+     * adds one when the source basename does not already have it, matching
+     * `git clone --bare ../sources/repo` -> `repo.git`.
      * `.` and `..` are returned unchanged so the normal destination checks
      * report the same "already exists" error as Git instead of inventing a
      * different directory name.
      */
-    private fun defaultCloneDirectory(host: CliHost, source: String): String {
+    private fun defaultCloneDirectory(host: CliHost, source: String, bare: Boolean): String {
         var raw = source
         while (raw.length > 1 && raw.endsWith('/')) raw = raw.dropLast(1)
         if (raw == "." || raw == "..") return raw
@@ -4037,12 +4119,17 @@ object Cli {
         var name = host.fileName(raw) ?: throw CliFailure(NO_DIRECTORY_NAME_GUESSED)
         if (name == ".git") {
             // A source naming the Git directory itself uses the directory that
-            // contains it: `clone ../g1/.git` produces `g1`.
+            // contains it: `clone ../g1/.git` produces `g1` (or `g1.git` for a
+            // bare clone when that directory does not already end in .git).
             val parent = host.parentPath(raw) ?: throw CliFailure(NO_DIRECTORY_NAME_GUESSED)
             name = host.fileName(parent) ?: throw CliFailure(NO_DIRECTORY_NAME_GUESSED)
         }
         if (name == "." || name == "..") return name
-        if (name.endsWith(".git")) name = name.dropLast(".git".length)
+        if (bare) {
+            if (!name.endsWith(".git")) name += ".git"
+        } else if (name.endsWith(".git")) {
+            name = name.dropLast(".git".length)
+        }
         if (name.isEmpty()) throw CliFailure(NO_DIRECTORY_NAME_GUESSED)
         return name
     }
@@ -4347,27 +4434,460 @@ object Cli {
             .associateBy { it.path }
     }
 
-    private fun printDefaultLogCommit(out: Output, revCommit: RevCommit) {
+    private sealed class LogPretty {
+        abstract val multiline: Boolean
+        abstract val blankBeforeDiff: Boolean
+
+        data class Oneline(val fullHash: Boolean) : LogPretty() {
+            override val multiline: Boolean get() = false
+            override val blankBeforeDiff: Boolean get() = false
+        }
+
+        data class Format(val text: String, val terminator: Boolean) : LogPretty() {
+            override val multiline: Boolean get() = false
+            override val blankBeforeDiff: Boolean get() = terminator
+        }
+
+        data class Preset(val name: String) : LogPretty() {
+            override val multiline: Boolean
+                get() = name != "reference"
+            override val blankBeforeDiff: Boolean get() = true
+        }
+    }
+
+    private enum class LogDateStyle {
+        DEFAULT,
+        ISO,
+        ISO_STRICT,
+        SHORT,
+        RAW,
+        UNIX,
+        RELATIVE,
+        LOCAL,
+        RFC2822
+    }
+
+    private enum class DiffDisplay {
+        NONE,
+        PATCH,
+        STAT,
+        NAME_ONLY,
+        NAME_STATUS
+    }
+
+    private fun parsePrettyValue(value: String): LogPretty = when {
+        value.startsWith("format:") ->
+            LogPretty.Format(value.removePrefix("format:"), terminator = false)
+        value.startsWith("tformat:") ->
+            LogPretty.Format(value.removePrefix("tformat:"), terminator = true)
+        value == "oneline" -> LogPretty.Oneline(fullHash = true)
+        value in PRETTY_PRESETS -> LogPretty.Preset(value)
+        // Git treats a value containing a placeholder as a literal format and
+        // rejects any other unknown preset name.
+        '%' in value -> LogPretty.Format(value, terminator = true)
+        else -> throw CliFailure("invalid --pretty format: $value")
+    }
+
+    private fun parseDateStyle(value: String): LogDateStyle = when (value) {
+        "default" -> LogDateStyle.DEFAULT
+        "iso", "iso8601" -> LogDateStyle.ISO
+        "iso-strict", "iso8601-strict" -> LogDateStyle.ISO_STRICT
+        "short" -> LogDateStyle.SHORT
+        "raw" -> LogDateStyle.RAW
+        "unix" -> LogDateStyle.UNIX
+        "relative" -> LogDateStyle.RELATIVE
+        "local" -> LogDateStyle.LOCAL
+        "rfc2822", "rfc-2822" -> LogDateStyle.RFC2822
+        else -> throw CliFailure("unknown date format $value")
+    }
+
+    /**
+     * Writes one commit in a `--pretty` preset and reports whether it printed a
+     * message. The return value controls the blank line Git puts between
+     * adjacent multi-line entries when there is no patch output.
+     */
+    private fun printPrettyCommit(
+        out: Output,
+        repository: Repository,
+        revCommit: RevCommit,
+        preset: String,
+        dateStyle: LogDateStyle?,
+        decorations: RefDecorations,
+        nowEpochSeconds: Long,
+        localOffsetMinutes: Int
+    ) {
         val commit = revCommit.commit
+        val message = commit.message.trimEnd('\n')
+        when (preset) {
+            "oneline" -> {
+                out.line("${revCommit.id.name()} ${displaySubject(commit.message)}")
+                return
+            }
+            "reference" -> {
+                val date = formatGitDate(
+                    dateStyle ?: LogDateStyle.SHORT,
+                    commit.author.whenSeconds,
+                    commit.author.tzOffsetMinutes,
+                    nowEpochSeconds,
+                    localOffsetMinutes
+                )
+                out.line(
+                    "${abbreviate(repository, revCommit.id, 7)} " +
+                        "(${displaySubject(commit.message)}, $date)"
+                )
+                return
+            }
+            "email" -> {
+                printEmailCommit(out, revCommit, message)
+                return
+            }
+            "raw" -> {
+                out.line("commit ${revCommit.id.name()}")
+                out.line("tree ${commit.tree.name()}")
+                for (parent in commit.parents) out.line("parent ${parent.name()}")
+                out.line("author ${commit.author.toGitString()}")
+                out.line("committer ${commit.committer.toGitString()}")
+                commit.encoding?.let { out.line("encoding $it") }
+                printIndentedMessage(out, message)
+                return
+            }
+        }
+
         out.line("commit ${revCommit.id.name()}")
         if (commit.parents.size > 1) {
             out.line(
-                "Merge: " + commit.parents.joinToString(" ") {
-                    abbreviateId(it, 7)
-                }
+                "Merge: " + commit.parents.joinToString(" ") { abbreviateId(it, 7) }
             )
         }
-        out.line("Author: ${commit.author.name} <${commit.author.email}>")
+        when (preset) {
+            "short" -> {
+                out.line("Author: ${commit.author.name} <${commit.author.email}>")
+                printFirstParagraph(out, message)
+            }
+            "medium" -> {
+                out.line("Author: ${commit.author.name} <${commit.author.email}>")
+                out.line(
+                    "Date:   " + formatGitDate(
+                        dateStyle,
+                        commit.author.whenSeconds,
+                        commit.author.tzOffsetMinutes,
+                        nowEpochSeconds,
+                        localOffsetMinutes
+                    )
+                )
+                printIndentedMessage(out, message)
+            }
+            "full" -> {
+                out.line("Author: ${commit.author.name} <${commit.author.email}>")
+                out.line("Commit: ${commit.committer.name} <${commit.committer.email}>")
+                printIndentedMessage(out, message)
+            }
+            "fuller" -> {
+                out.line("Author:     ${commit.author.name} <${commit.author.email}>")
+                out.line(
+                    "AuthorDate: " + formatGitDate(
+                        dateStyle,
+                        commit.author.whenSeconds,
+                        commit.author.tzOffsetMinutes,
+                        nowEpochSeconds,
+                        localOffsetMinutes
+                    )
+                )
+                out.line(
+                    "Commit:     ${commit.committer.name} <${commit.committer.email}>"
+                )
+                out.line(
+                    "CommitDate: " + formatGitDate(
+                        dateStyle,
+                        commit.committer.whenSeconds,
+                        commit.committer.tzOffsetMinutes,
+                        nowEpochSeconds,
+                        localOffsetMinutes
+                    )
+                )
+                printIndentedMessage(out, message)
+            }
+            else -> throw CliFailure("invalid --pretty format: $preset")
+        }
+    }
+
+    private fun printIndentedMessage(out: Output, message: String) {
+        if (message.isEmpty()) return
+        out.line()
+        for (line in message.split('\n')) out.line("    $line")
+    }
+
+    private fun printFirstParagraph(out: Output, message: String) {
+        val lines = ArrayList<String>()
+        for (line in message.split('\n')) {
+            val trimmed = line.trimEnd(' ', '\t', '\r')
+            if (trimmed.isEmpty()) {
+                if (lines.isNotEmpty()) break
+                continue
+            }
+            lines.add(trimmed)
+        }
+        if (lines.isEmpty()) return
+        out.line()
+        for (line in lines) out.line("    $line")
+    }
+
+    private fun printEmailCommit(
+        out: Output,
+        revCommit: RevCommit,
+        message: String
+    ) {
+        val commit = revCommit.commit
+        val subject = displaySubject(commit.message)
+        val body = messageBody(commit.message)
+        val from = encodeMimeHeader(commit.author.name)
+        out.line("From ${revCommit.id.name()} Mon Sep 17 00:00:00 2001")
+        out.line("From: $from <${commit.author.email}>")
         out.line(
-            "Date:   " + GitDate.formatDefault(
+            "Date: " + formatGitDate(
+                LogDateStyle.RFC2822,
                 commit.author.whenSeconds,
-                commit.author.tzOffsetMinutes
+                commit.author.tzOffsetMinutes,
+                0L
             )
         )
+        out.line("Subject: [PATCH] ${encodeMimeHeader(subject)}")
+        if (hasNonAscii(subject) || hasNonAscii(body)) {
+            out.line("MIME-Version: 1.0")
+            out.line("Content-Type: text/plain; charset=UTF-8")
+            out.line("Content-Transfer-Encoding: 8bit")
+        }
         out.line()
-        val message = commit.message.trimEnd('\n')
-        if (message.isNotEmpty()) {
-            for (line in message.split('\n')) out.line("    $line")
+        if (body.isNotEmpty()) out.text(body)
+    }
+
+    /**
+     * Extracts the part of a commit message after its first paragraph, matching
+     * Git's `%b` and the body of `--pretty=email`.
+     */
+    private fun messageBody(message: String): String {
+        val separator = message.indexOf("\n\n")
+        if (separator < 0) return ""
+        return message.substring(separator + 2)
+    }
+
+    private fun hasNonAscii(text: String): Boolean = text.any { it.code > 0x7f }
+
+    /**
+     * RFC 2047 Q-encoding for a header value. Git only encodes a value when it
+     * contains non-ASCII text; ASCII-only values are written verbatim.
+     */
+    private fun encodeMimeHeader(value: String): String {
+        if (!hasNonAscii(value)) return value
+        val builder = StringBuilder("=?UTF-8?q?")
+        for (byte in value.encodeToByteArray()) {
+            val code = byte.toInt() and 0xff
+            val character = code.toChar()
+            if (character in 'a'..'z' || character in 'A'..'Z' ||
+                character in '0'..'9' || character in "!*+-/"
+            ) {
+                builder.append(character)
+            } else {
+                builder.append('=')
+                builder.append(HEX_UPPER[code ushr 4])
+                builder.append(HEX_UPPER[code and 0x0f])
+            }
+        }
+        builder.append("?=")
+        return builder.toString()
+    }
+
+    private fun formatGitDate(
+        style: LogDateStyle?,
+        epochSeconds: Long,
+        offsetMinutes: Int,
+        nowEpochSeconds: Long,
+        localOffsetMinutes: Int = offsetMinutes
+    ): String {
+        val civil = GitDate.civil(epochSeconds, offsetMinutes)
+        return when (style ?: LogDateStyle.DEFAULT) {
+            LogDateStyle.DEFAULT -> GitDate.formatDefault(epochSeconds, offsetMinutes)
+            LogDateStyle.ISO -> GitDate.formatIso(epochSeconds, offsetMinutes)
+            LogDateStyle.ISO_STRICT -> buildString {
+                append(civil.year.toString().padStart(4, '0'))
+                append('-')
+                append(twoDigits(civil.month))
+                append('-')
+                append(twoDigits(civil.day))
+                append('T')
+                append(twoDigits(civil.hour))
+                append(':')
+                append(twoDigits(civil.minute))
+                append(':')
+                append(twoDigits(civil.second))
+                if (offsetMinutes == 0) {
+                    append('Z')
+                } else {
+                    append(formatOffsetWithColon(offsetMinutes))
+                }
+            }
+            LogDateStyle.SHORT -> buildString {
+                append(civil.year.toString().padStart(4, '0'))
+                append('-')
+                append(twoDigits(civil.month))
+                append('-')
+                append(twoDigits(civil.day))
+            }
+            LogDateStyle.RAW -> "$epochSeconds ${GitDate.formatOffset(offsetMinutes)}"
+            LogDateStyle.UNIX -> epochSeconds.toString()
+            LogDateStyle.RELATIVE -> relativeDate(epochSeconds, nowEpochSeconds)
+            LogDateStyle.LOCAL -> {
+                val local = GitDate.civil(epochSeconds, localOffsetMinutes)
+                buildString {
+                    append(WEEKDAY_NAMES[local.dayOfWeek])
+                    append(' ')
+                    append(MONTH_NAMES[local.month - 1])
+                    append(' ')
+                    append(local.day)
+                    append(' ')
+                    append(twoDigits(local.hour))
+                    append(':')
+                    append(twoDigits(local.minute))
+                    append(':')
+                    append(twoDigits(local.second))
+                    append(' ')
+                    append(local.year)
+                }
+            }
+            LogDateStyle.RFC2822 -> buildString {
+                append(WEEKDAY_NAMES[civil.dayOfWeek])
+                append(", ")
+                append(civil.day)
+                append(' ')
+                append(MONTH_NAMES[civil.month - 1])
+                append(' ')
+                append(civil.year)
+                append(' ')
+                append(twoDigits(civil.hour))
+                append(':')
+                append(twoDigits(civil.minute))
+                append(':')
+                append(twoDigits(civil.second))
+                append(' ')
+                append(GitDate.formatOffset(offsetMinutes))
+            }
+        }
+    }
+
+    private fun relativeDate(epochSeconds: Long, nowEpochSeconds: Long): String {
+        val difference = nowEpochSeconds - epochSeconds
+        if (difference < 0) return "in the future"
+        fun amount(unit: Long): Long = (difference + unit / 2) / unit
+        return when {
+            difference < 90 -> "$difference second${plural(difference)} ago"
+            difference < 90 * 60 ->
+                "${amount(60)} minute${plural(amount(60))} ago"
+            difference < 36 * 3600 ->
+                "${amount(3600)} hour${plural(amount(3600))} ago"
+            difference < 14 * 86400 ->
+                "${amount(86400)} day${plural(amount(86400))} ago"
+            difference < 70 * 86400 ->
+                "${amount(7 * 86400)} week${plural(amount(7 * 86400))} ago"
+            difference < 365 * 86400 ->
+                "${amount(30 * 86400)} month${plural(amount(30 * 86400))} ago"
+            else -> {
+                val year = 365L * 86400L
+                var years = difference / year
+                var months = (difference - years * year + 15 * 86400) / (30 * 86400)
+                if (months == 12L) {
+                    years++
+                    months = 0
+                }
+                if (months == 0L) {
+                    "$years year${plural(years)} ago"
+                } else {
+                    "$years year${plural(years)}, " +
+                        "$months month${plural(months)} ago"
+                }
+            }
+        }
+    }
+
+    private fun plural(value: Long): String = if (value == 1L) "" else "s"
+
+    private fun twoDigits(value: Int): String =
+        if (value in 0..9) "0$value" else value.toString()
+
+    private fun formatOffsetWithColon(offsetMinutes: Int): String {
+        val offset = GitDate.formatOffset(offsetMinutes)
+        return offset.substring(0, 3) + ":" + offset.substring(3)
+    }
+
+    /**
+     * Ref decorations for `%D` / `%d`. Git lists HEAD first, then every ref at
+     * the commit in reverse lexicographic order, using `tag: ` for tags and the
+     * short name for heads and remotes.
+     */
+    private class RefDecorations(repository: Repository) {
+        private val namesByCommit = HashMap<ObjectId, MutableList<String>>()
+        private val head = repository.refDatabase.head()
+        private val headId = repository.refDatabase.resolve("HEAD")
+        private val headTarget = (head as? SymbolicRef)?.target
+        private val headLabel = when (head) {
+            is SymbolicRef -> {
+                if (head.target.startsWith("refs/heads/")) {
+                    "HEAD -> ${head.target.removePrefix("refs/heads/")}"
+                } else {
+                    "HEAD"
+                }
+            }
+            else -> "HEAD"
+        }
+
+        init {
+            val entries = ArrayList<Pair<String, ObjectId>>()
+            for (ref in repository.refDatabase.list("refs/")) {
+                // The branch HEAD points at is rendered as "HEAD -> branch"
+                // instead of being listed twice.
+                if (ref.name == headTarget) continue
+                var id = try {
+                    repository.refDatabase.resolve(ref.name)
+                } catch (_: Exception) {
+                    null
+                } ?: continue
+                if (ref.name.startsWith("refs/tags/")) {
+                    // Git decorates the commit an annotated tag ultimately
+                    // points at, not the tag object itself.
+                    var peeled = true
+                    while (peeled) {
+                        peeled = false
+                        val raw = try {
+                            repository.objectDatabase.readRaw(id)
+                        } catch (_: Exception) {
+                            break
+                        }
+                        if (raw.type == ObjectType.TAG) {
+                            id = Tag.parse(raw.data).objectId
+                            peeled = true
+                        }
+                    }
+                }
+                entries.add(ref.name to id)
+            }
+            entries.sortByDescending { it.first }
+            for ((name, id) in entries) {
+                namesByCommit.getOrPut(id) { ArrayList() }.add(displayName(name))
+            }
+        }
+
+        fun names(commit: ObjectId): List<String> {
+            val result = ArrayList<String>()
+            if (headId == commit) result.add(headLabel)
+            namesByCommit[commit]?.let(result::addAll)
+            return result
+        }
+
+        private fun displayName(name: String): String = when {
+            name.startsWith("refs/tags/") ->
+                "tag: ${name.removePrefix("refs/tags/")}"
+            name.startsWith("refs/heads/") -> name.removePrefix("refs/heads/")
+            name.startsWith("refs/remotes/") -> name.removePrefix("refs/remotes/")
+            else -> name.removePrefix("refs/")
         }
     }
 
@@ -4392,7 +4912,11 @@ object Cli {
     private fun formatCommit(
         repository: Repository,
         revCommit: RevCommit,
-        format: String
+        format: String,
+        dateStyle: LogDateStyle?,
+        decorations: RefDecorations,
+        nowEpochSeconds: Long,
+        localOffsetMinutes: Int
     ): String {
         val commit = revCommit.commit
         val result = StringBuilder()
@@ -4408,6 +4932,24 @@ object Cli {
                 result.append('%')
                 break
             }
+            val authorDate = {
+                formatGitDate(
+                    dateStyle,
+                    commit.author.whenSeconds,
+                    commit.author.tzOffsetMinutes,
+                    nowEpochSeconds,
+                    localOffsetMinutes
+                )
+            }
+            val committerDate = {
+                formatGitDate(
+                    dateStyle,
+                    commit.committer.whenSeconds,
+                    commit.committer.tzOffsetMinutes,
+                    nowEpochSeconds,
+                    localOffsetMinutes
+                )
+            }
             when {
                 format.startsWith("an", index + 1) -> {
                     result.append(commit.author.name)
@@ -4419,6 +4961,54 @@ object Cli {
                 }
                 format.startsWith("at", index + 1) -> {
                     result.append(commit.author.whenSeconds)
+                    index += 3
+                }
+                format.startsWith("ad", index + 1) -> {
+                    result.append(authorDate())
+                    index += 3
+                }
+                format.startsWith("ai", index + 1) -> {
+                    result.append(
+                        formatGitDate(
+                            LogDateStyle.ISO,
+                            commit.author.whenSeconds,
+                            commit.author.tzOffsetMinutes,
+                            nowEpochSeconds
+                        )
+                    )
+                    index += 3
+                }
+                format.startsWith("aI", index + 1) -> {
+                    result.append(
+                        formatGitDate(
+                            LogDateStyle.ISO_STRICT,
+                            commit.author.whenSeconds,
+                            commit.author.tzOffsetMinutes,
+                            nowEpochSeconds
+                        )
+                    )
+                    index += 3
+                }
+                format.startsWith("aD", index + 1) -> {
+                    result.append(
+                        formatGitDate(
+                            LogDateStyle.RFC2822,
+                            commit.author.whenSeconds,
+                            commit.author.tzOffsetMinutes,
+                            nowEpochSeconds
+                        )
+                    )
+                    index += 3
+                }
+                format.startsWith("as", index + 1) -> {
+                    result.append(
+                        formatGitDate(
+                            LogDateStyle.SHORT,
+                            commit.author.whenSeconds,
+                            commit.author.tzOffsetMinutes,
+                            nowEpochSeconds
+                        )
+                    )
                     index += 3
                 }
                 format.startsWith("cn", index + 1) -> {
@@ -4433,6 +5023,54 @@ object Cli {
                     result.append(commit.committer.whenSeconds)
                     index += 3
                 }
+                format.startsWith("cd", index + 1) -> {
+                    result.append(committerDate())
+                    index += 3
+                }
+                format.startsWith("ci", index + 1) -> {
+                    result.append(
+                        formatGitDate(
+                            LogDateStyle.ISO,
+                            commit.committer.whenSeconds,
+                            commit.committer.tzOffsetMinutes,
+                            nowEpochSeconds
+                        )
+                    )
+                    index += 3
+                }
+                format.startsWith("cI", index + 1) -> {
+                    result.append(
+                        formatGitDate(
+                            LogDateStyle.ISO_STRICT,
+                            commit.committer.whenSeconds,
+                            commit.committer.tzOffsetMinutes,
+                            nowEpochSeconds
+                        )
+                    )
+                    index += 3
+                }
+                format.startsWith("cD", index + 1) -> {
+                    result.append(
+                        formatGitDate(
+                            LogDateStyle.RFC2822,
+                            commit.committer.whenSeconds,
+                            commit.committer.tzOffsetMinutes,
+                            nowEpochSeconds
+                        )
+                    )
+                    index += 3
+                }
+                format.startsWith("cs", index + 1) -> {
+                    result.append(
+                        formatGitDate(
+                            LogDateStyle.SHORT,
+                            commit.committer.whenSeconds,
+                            commit.committer.tzOffsetMinutes,
+                            nowEpochSeconds
+                        )
+                    )
+                    index += 3
+                }
                 else -> {
                     when (format[index + 1]) {
                         '%' -> result.append('%')
@@ -4440,13 +5078,26 @@ object Cli {
                         'H' -> result.append(revCommit.id.name())
                         'h' -> result.append(abbreviate(repository, revCommit.id, 7))
                         's' -> result.append(displaySubject(commit.message))
+                        'b' -> result.append(messageBody(commit.message))
+                        'B' -> result.append(commit.message)
                         'T' -> result.append(commit.tree.name())
+                        't' -> result.append(abbreviate(repository, commit.tree, 7))
                         'P' -> result.append(
                             commit.parents.joinToString(" ") { it.name() }
                         )
-                        else -> throw CliFailure(
-                            "unknown log format placeholder: %${format[index + 1]}"
+                        'p' -> result.append(
+                            commit.parents.joinToString(" ") {
+                                abbreviate(repository, it, 7)
+                            }
                         )
+                        'D' -> result.append(decorations.names(revCommit.id).joinToString(", "))
+                        'd' -> {
+                            val names = decorations.names(revCommit.id)
+                            if (names.isNotEmpty()) {
+                                result.append(" (").append(names.joinToString(", ")).append(')')
+                            }
+                        }
+                        else -> result.append('%').append(format[index + 1])
                     }
                     index += 2
                 }
@@ -4869,6 +5520,21 @@ object Cli {
 
     private const val HELP_USAGE = "usage: kgit help [<command>]"
 
+    private const val DEFAULT_INITIAL_BRANCH = "main"
+
+    private val PRETTY_PRESETS = setOf(
+        "short", "medium", "full", "fuller", "email", "raw", "reference"
+    )
+
+    private const val HEX_UPPER = "0123456789ABCDEF"
+
+    private val WEEKDAY_NAMES =
+        arrayOf("Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat")
+
+    private val MONTH_NAMES =
+        arrayOf("Jan", "Feb", "Mar", "Apr", "May", "Jun",
+            "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+
     private const val NO_DIRECTORY_NAME_GUESSED =
         "No directory name could be guessed.\n" +
             "Please specify a directory on the command line"
@@ -4970,7 +5636,8 @@ object Cli {
             "Commit history",
             "Show commit history",
             "usage: kgit log [--oneline] [-n <n>|--max-count=<n>] [--first-parent] " +
-                "[--format=<fmt>|--pretty=<fmt>] [--all] [--] " +
+                "[--format=<fmt>|--pretty=<fmt>] [--date=<fmt>] [--all] " +
+                "[-p|--patch|--stat|--name-only|--name-status] [--] " +
                 "[<rev>...|A..B|^A]"
         ),
         "diff" to CommandSpec(
@@ -4983,8 +5650,9 @@ object Cli {
         "show" to CommandSpec(
             "Commit history",
             "Show a commit and its changes",
-            "usage: kgit show [--stat] [--name-only] [--name-status] [-U<n>] " +
-                "[--format=<fmt>] [<rev>] [--] [<pathspec>...]"
+            "usage: kgit show [--stat] [--name-only] [--name-status] [-p|--patch] " +
+                "[-U<n>] [--format=<fmt>|--pretty=<fmt>] [--date=<fmt>] " +
+                "[<rev>] [--] [<pathspec>...]"
         ),
         "branch" to CommandSpec(
             "Branches & merging",

@@ -54,9 +54,19 @@ class CliShallowInteropTest {
             val catFile = kgOk(shallow, "cat-file", "-p", "HEAD")
             assertTrue(catFile.stdoutText().contains("third"), catFile.stdoutText())
 
-            // gc must stop at the boundary and still produce a pack Git accepts.
+            // gc must stop at the boundary and must not duplicate the pack Git
+            // already wrote for the depth-one clone.
+            val packDirectory = shallow.resolve(".git/objects/pack")
+            fun packEntries(): List<String> = Files.list(packDirectory).use { stream ->
+                stream.map { it.fileName.toString() }.sorted().toList()
+            }
+            val packsBefore = packEntries()
             val gc = kgOk(shallow, "gc")
-            assertTrue(gc.stdoutText().contains("Packed"), gc.stdoutText())
+            assertTrue(
+                gc.stdoutText().contains("Nothing new to pack."),
+                gc.stdoutText()
+            )
+            assertEquals(packsBefore, packEntries())
             val sourceFsck = runGit(shallow, "fsck", "--strict", "--no-progress")
             assertEquals(0, sourceFsck.exitCode, sourceFsck.stderr)
             assertTrue(

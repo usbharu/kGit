@@ -84,9 +84,11 @@ class CommitBuilder(private val objects: ObjectDatabase) {
  *
  * `git commit-tree` appends each `-m` / `-F` argument as a paragraph. A `-m`
  * value is terminated with a newline when it does not already end with one,
- * while `-F` content is used verbatim when it is the last argument. Intermediate
- * arguments are separated by one blank line. These rules reproduce
- * git's object ids for the cases exercised by the interop tests.
+ * while `-F` content is used verbatim when it is the last argument. Each later
+ * argument is preceded by one newline, so a part that already ends in a newline
+ * is separated by a blank line and one that does not is separated by a single
+ * line break. These rules reproduce git's object ids for the cases exercised by
+ * the interop tests.
  */
 object CommitMessage {
     /** One message source, in command-line order. */
@@ -103,7 +105,10 @@ object CommitMessage {
         val builder = ByteArrayBuilder()
         for (input in inputs) {
             if (builder.size > 0) {
-                if (builder[builder.size - 1] != '\n'.code.toByte()) builder.writeByte('\n'.code)
+                // Git appends one newline before each later input. When the
+                // previous part already ends in a newline this creates a blank
+                // separator line; when it does not (typically -F without a
+                // final newline) the newline only terminates that part.
                 builder.writeByte('\n'.code)
             }
             builder.write(input.content)

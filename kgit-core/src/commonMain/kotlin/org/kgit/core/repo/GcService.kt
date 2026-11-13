@@ -8,10 +8,10 @@ import org.kgit.core.pack.PackFile
  *
  * @property reachableObjects number of objects reachable from refs, HEAD, the
  * index, reflogs, and in-progress operation state.
- * @property packedObjects number of objects written to the new pack (0 when
- * there was nothing reachable).
+ * @property packedObjects number of objects newly written to a pack (0 when
+ * every reachable object was already packed or nothing was reachable).
  * @property removedLoose number of reachable loose object files removed after
- * the new pack was verified.
+ * their new pack was verified.
  * @property looseBefore loose-object files observed before packing.
  * @property looseAfter loose-object files observed after removal.
  * @property packPath path of the newly written pack, or `null` for a no-op.
@@ -44,16 +44,23 @@ class GcPruneNotSupportedException(message: String) : IllegalArgumentException(m
 /**
  * A conservative local `gc`.
  *
- * The service computes the reachable set, writes every reachable object into a
- * new non-delta pack, opens that pack through the strict reader, and only then
- * deletes loose files for objects that are now packed. Old packs are never
- * deleted, and unreachable loose objects are never deleted. The index and
- * working tree are not touched.
+ * The service computes the reachable set and writes only reachable objects that
+ * are not already present in an existing primary pack into a new non-delta
+ * pack. Avoided duplication matters when Git has already packed the repository:
+ * running kGit's `gc` on such a repository must not copy every object into a
+ * second pack on each run.
  *
- * Alternate object directories are read for reachability, and objects that only
- * exist there are copied into the new primary pack. Alternate directories are
- * never written to or pruned, so a gc run cannot damage a shared source
- * repository.
+ * The new pack is opened through the strict reader and every written object is
+ * read back before any loose file is deleted. Only loose copies of objects
+ * written by this run are removed; loose copies of objects that were already
+ * packed are left untouched, so a stale or damaged existing pack can never
+ * cause data loss. Old packs are never deleted, and unreachable loose objects
+ * are never deleted. The index and working tree are not touched.
+ *
+ * Alternate object directories are read for reachability, and reachable objects
+ * that only exist there are copied into the new primary pack. Alternate
+ * directories are never written to or pruned, so a gc run cannot damage a
+ * shared source repository.
  *
  * `--prune=now` is rejected before any repository mutation. Safe concurrent
  * pruning would require a lock honored by every ref writer during the
@@ -111,10 +118,40 @@ class GcService(private val repository: Repository) {
             )
         }
 
+        // Skip objects that already live in a primary-repository pack. Git's
+        // own gc leaves the repository in that state, and copying those objects
+        // again makes every kGit gc grow the pack directory. Alternate packs are
+        // deliberately not consulted: an object that only exists in an
+        // alternate still needs a primary packed copy.
+        val alreadyPacked = HashSet<ObjectId>()
+        for (pair in before.packs) {
+            for (entry in pair.index.entries) alreadyPacked.add(entry.id)
+        }
+        val toPack = reachable.filter { it !in alreadyPacked }
+        if (toPack.isEmpty()) {
+            val after = ObjectStorageScan.scan(
+                repository.gitDir,
+                repository.limits.maxIndexSizeBytes
+            )
+            return GcResult(
+                reachableObjects = reachable.size,
+                packedObjects = 0,
+                removedLoose = 0,
+                looseBefore = before.loose.size,
+                looseAfter = after.loose.size,
+                packPath = null,
+                packChecksum = null,
+                packSize = 0L,
+                indexSize = 0L,
+                aggressive = aggressive,
+                warnings = warnings
+            )
+        }
+
         val writer = repository.createPackWriter()
         val packed = try {
             writer.write(
-                reachable,
+                toPack,
                 compressionLevel = if (aggressive) 9 else 6
             )
         } catch (exception: IllegalArgumentException) {
@@ -138,12 +175,12 @@ class GcService(private val repository: Repository) {
             maxDeltaDepth = repository.limits.maxDeltaDepth,
             maxCumulativeDeltaBytes = repository.limits.maxCumulativeDeltaBytes
         )
-        if (pack.objectCount != reachable.size) {
+        if (pack.objectCount != toPack.size) {
             throw IllegalStateException(
-                "new pack contains ${pack.objectCount} objects, expected ${reachable.size}"
+                "new pack contains ${pack.objectCount} objects, expected ${toPack.size}"
             )
         }
-        for (id in reachable) {
+        for (id in toPack) {
             val raw = pack.readRaw(id)
             if (raw.id != id) {
                 throw IllegalStateException(
@@ -152,8 +189,11 @@ class GcService(private val repository: Repository) {
             }
         }
 
+        // Only loose copies of objects written by this run are removed. A loose
+        // copy of an object that was already packed stays in place: skipping it
+        // is the safe behavior if the existing pack is damaged.
         var removed = 0
-        for (id in reachable.sortedBy { it.name() }) {
+        for (id in toPack.sortedBy { it.name() }) {
             if (removeLooseObject(id)) removed++
         }
 

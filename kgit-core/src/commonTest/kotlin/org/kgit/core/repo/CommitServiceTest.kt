@@ -325,6 +325,35 @@ class CommitServiceTest {
                 listOf(CommitMessage.fileContent("one".encodeToByteArray()))
             )
         )
+        // A -F part without a final newline is separated from the next part by
+        // a single newline, not a blank line (git commit-tree behavior).
+        assertContentEquals(
+            "nonl\nm2\n".encodeToByteArray(),
+            CommitMessage.compose(
+                listOf(
+                    CommitMessage.fileContent("nonl".encodeToByteArray()),
+                    CommitMessage.message("m2")
+                )
+            )
+        )
+        assertContentEquals(
+            "m1\n\nnonl".encodeToByteArray(),
+            CommitMessage.compose(
+                listOf(
+                    CommitMessage.message("m1"),
+                    CommitMessage.fileContent("nonl".encodeToByteArray())
+                )
+            )
+        )
+        assertContentEquals(
+            "f1\nf2".encodeToByteArray(),
+            CommitMessage.compose(
+                listOf(
+                    CommitMessage.fileContent("f1".encodeToByteArray()),
+                    CommitMessage.fileContent("f2".encodeToByteArray())
+                )
+            )
+        )
 
         assertContentEquals(
             "  leading\n\n  trailing\n".encodeToByteArray(),
