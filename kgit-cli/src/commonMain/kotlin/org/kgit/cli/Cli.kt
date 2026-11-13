@@ -9,6 +9,7 @@ import org.kgit.core.diff.DiffService
 import org.kgit.core.diff.UnifiedDiffFormatter
 import org.kgit.core.diff.UnifiedDiffOptions
 import org.kgit.core.errors.AmbiguousObjectException
+import org.kgit.core.errors.CorruptObjectException
 import org.kgit.core.errors.CorruptPackException
 import org.kgit.core.errors.IdentityException
 import org.kgit.core.errors.NoSuchFileException
@@ -23,6 +24,7 @@ import org.kgit.core.objects.GitObjectCodec
 import org.kgit.core.objects.PersonIdent
 import org.kgit.core.objects.Tag
 import org.kgit.core.objects.Tree
+import org.kgit.core.objects.TreeEntry
 import org.kgit.core.objects.TreeFlattener
 import org.kgit.core.objects.TreeItem
 import org.kgit.core.pack.VerifyPackService
@@ -69,6 +71,7 @@ import org.kgit.core.revwalk.RevisionRange
 import org.kgit.core.revwalk.RevCommit
 import org.kgit.core.revwalk.RevSort
 import org.kgit.core.revwalk.RevWalk
+import org.kgit.core.storage.ObjectReader
 import org.kgit.core.storage.RawObject
 import org.kgit.core.util.ByteArrayBuilder
 import org.kgit.core.util.GitDate
@@ -255,6 +258,7 @@ object Cli {
                 "init" -> commandInit(rest, workDir, gitDirOption, out, host)
                 "hash-object" -> commandHashObject(rest, workDir, gitDirOption, out, host)
                 "cat-file" -> commandCatFile(rest, workDir, gitDirOption, out, host)
+                "ls-tree" -> commandLsTree(rest, workDir, gitDirOption, out, host)
                 "rev-parse" -> commandRevParse(rest, workDir, gitDirOption, out, err, host)
                 "update-ref" -> commandUpdateRef(rest, workDir, gitDirOption, err, host)
                 "symbolic-ref" -> commandSymbolicRef(rest, workDir, gitDirOption, out, host)
@@ -692,6 +696,634 @@ object Cli {
             else -> throw CliFailure("unknown cat-file mode: -$selectedMode")
         }
         return 0
+    }
+
+    /**
+     * Implements `ls-tree`: lists the entries of a tree-ish.
+     *
+     * Git's path arguments are literal paths (not globs), interpreted relative
+     * to the invocation directory unless `--full-tree` or `:/` is used. With
+     * `-r`, Git also prints tree entries traversed on the way to a path filter
+     * when `-t` (or `-d`) is active, even if the filter itself matches nothing;
+     * the traversal below mirrors that behaviour.
+     */
+    private fun commandLsTree(
+        args: List<String>,
+        workDir: String,
+        gitDirOption: String?,
+        out: Output,
+        host: CliHost
+    ): Int {
+        var recurse = false
+        var showTrees = false
+        var onlyTrees = false
+        var longOutput = false
+        var nulTerminated = false
+        var nameOnly = false
+        var nameStatus = false
+        var objectOnly = false
+        var fullName = false
+        var fullTree = false
+        // null disables abbreviation, 0 means the full object id, values 1..40
+        // are the requested (not necessarily minimal) length.
+        var abbrevLength: Int? = null
+        var format: String? = null
+        var treeish: String? = null
+        val paths = ArrayList<String>()
+        var afterTerminator = false
+        var index = 0
+
+        fun setShortOption(option: Char) {
+            when (option) {
+                'd' -> onlyTrees = true
+                'r' -> recurse = true
+                't' -> showTrees = true
+                'l' -> longOutput = true
+                'z' -> nulTerminated = true
+                'h' -> throw HelpRequested("ls-tree")
+                else -> unknownOption("ls-tree", "-$option")
+            }
+        }
+
+        while (index < args.size) {
+            val argument = args[index]
+            if (afterTerminator) {
+                if (treeish == null) treeish = argument else paths.add(argument)
+                index++
+                continue
+            }
+            when {
+                argument == "--" -> afterTerminator = true
+                argument == "-h" || argument == "--help" -> throw HelpRequested("ls-tree")
+                argument == "-d" -> onlyTrees = true
+                argument == "-r" -> recurse = true
+                argument == "-t" -> showTrees = true
+                argument == "-l" || argument == "--long" -> longOutput = true
+                argument == "-z" -> nulTerminated = true
+                argument == "--name-only" -> nameOnly = true
+                argument == "--name-status" -> nameStatus = true
+                argument == "--object-only" -> objectOnly = true
+                argument == "--full-name" -> fullName = true
+                argument == "--no-full-name" -> fullName = false
+                argument == "--full-tree" -> fullTree = true
+                argument == "--no-full-tree" -> fullTree = false
+                argument == "--abbrev" -> abbrevLength = -1
+                argument == "--no-abbrev" -> abbrevLength = null
+                argument.startsWith("--abbrev=") -> {
+                    val value = argument.substringAfter('=')
+                    val parsed = value.toIntOrNull()
+                        ?: throw CliFailure(
+                            "option `abbrev' expects a numerical value",
+                            exitCode = 129,
+                            prefix = "error"
+                        )
+                    abbrevLength = when {
+                        parsed == 0 -> 0
+                        parsed < 4 -> 4
+                        parsed > ObjectId.HEX_CHARS -> ObjectId.HEX_CHARS
+                        else -> parsed
+                    }
+                }
+                argument == "--format" -> {
+                    format = requiredOptionValue(args, index, "--format")
+                    index++
+                }
+                argument.startsWith("--format=") -> format = argument.substringAfter('=')
+                argument.startsWith("--") -> unknownOption("ls-tree", argument)
+                argument.startsWith("-") && argument.length > 1 -> {
+                    for (option in argument.substring(1)) setShortOption(option)
+                }
+                else -> {
+                    if (treeish == null) treeish = argument else paths.add(argument)
+                }
+            }
+            index++
+        }
+
+        val formatSpec = format
+        val nameOutput = nameOnly || nameStatus
+        if (nameOnly && nameStatus) {
+            throw CliFailure(
+                "options '--name-status' and '--name-only' cannot be used together",
+                exitCode = 129,
+                prefix = "error"
+            )
+        }
+        if (formatSpec != null) {
+            if (longOutput || nameOutput || objectOnly) {
+                throw CliFailure(
+                    "--format can't be combined with other format-altering options\n\n" +
+                        commandUsage("ls-tree"),
+                    exitCode = 129
+                )
+            }
+        } else {
+            if (longOutput && nameOutput) {
+                throw CliFailure(
+                    "options '-l' and '--name-only' cannot be used together",
+                    exitCode = 129,
+                    prefix = "error"
+                )
+            }
+            if (longOutput && objectOnly) {
+                throw CliFailure(
+                    "options '-l' and '--object-only' cannot be used together",
+                    exitCode = 129,
+                    prefix = "error"
+                )
+            }
+            if (nameOutput && objectOnly) {
+                throw CliFailure(
+                    "options '--name-only' and '--object-only' cannot be used together",
+                    exitCode = 129,
+                    prefix = "error"
+                )
+            }
+        }
+
+        val treeishValue = treeish ?: usageFailure("ls-tree", exitCode = 129)
+        val repository = openRepository(host, workDir, gitDirOption)
+        val objects = repository.objectDatabase
+        val revisionParser = RevisionParser(repository)
+        val resolved = try {
+            revisionParser.resolve(treeishValue)
+        } catch (exception: AmbiguousObjectException) {
+            throw exception
+        } catch (_: IllegalArgumentException) {
+            // Git's ls-tree reports every unresolvable tree-ish this way.
+            throw CliFailure("Not a valid object name $treeishValue")
+        }
+        val peeled = revisionParser.peelTags(resolved)
+        val rawRoot = objects.readRaw(peeled)
+        val rootTree = when (rawRoot.type) {
+            ObjectType.COMMIT -> Commit.parse(rawRoot.data).tree
+            ObjectType.TREE -> peeled
+            else -> throw CliFailure("not a tree object")
+        }
+
+        val prefixText = invocationPrefix(host, workDir, repository).replace('\\', '/')
+        val prefixBytes = prefixText.encodeToByteArray()
+        val selectors = if (paths.isEmpty()) {
+            listOf(
+                LsTreeSelector(
+                    path = if (fullTree) ByteArray(0) else prefixBytes,
+                    directoryOnly = true
+                )
+            )
+        } else {
+            paths.map { resolveLsTreeSelector(it, if (fullTree) "" else prefixText) }
+        }
+
+        val quotePaths = repository.config.getBoolean("core", null, "quotepath") ?: true
+        val records = collectLsTreeRecords(
+            reader = objects,
+            rootTree = rootTree,
+            selectors = selectors,
+            recursive = recurse,
+            showTrees = showTrees,
+            onlyTrees = onlyTrees
+        )
+
+        val abbreviation = when (val requested = abbrevLength) {
+            null -> null
+            -1 -> {
+                val configured = repository.config.getString("core", null, "abbrev")
+                val number = configured?.takeUnless { it.equals("auto", ignoreCase = true) }
+                    ?.toIntOrNull()
+                when {
+                    number == null -> 7
+                    number == 0 -> 0
+                    number < 4 -> 4
+                    number > ObjectId.HEX_CHARS -> ObjectId.HEX_CHARS
+                    else -> number
+                }
+            }
+            else -> requested
+        }
+        val formatParts = formatSpec?.let(::parseLsTreeFormat)
+        // Git special-cases the exact format `%(path)` as an alias for
+        // --name-only. Every other custom format quotes the path even with -z.
+        val formatPathFastPath = formatParts != null &&
+            formatParts.size == 1 &&
+            (formatParts.single() as? LsTreeFormatPart.Field)?.name == "path"
+        val abbreviationCache = HashMap<ObjectId, String>()
+        val fullDisplay = fullName || fullTree
+
+        fun objectName(id: ObjectId): String {
+            val length = abbreviation ?: return id.name()
+            if (length == 0) return id.name()
+            return abbreviationCache.getOrPut(id) {
+                var current = length
+                val name = id.name()
+                while (current < ObjectId.HEX_CHARS) {
+                    val prefix = name.substring(0, current)
+                    if (objects.resolveAbbrev(prefix).size <= 1) return@getOrPut prefix
+                    current++
+                }
+                name
+            }
+        }
+
+        for (record in records) {
+            val modeText = record.mode.toString().padStart(6, '0')
+            val typeText = when {
+                record.mode.isTree -> "tree"
+                record.mode.isGitlink -> "commit"
+                else -> "blob"
+            }
+            var display = if (fullDisplay) {
+                record.pathBytes
+            } else {
+                displayPathBytes(record.pathBytes, prefixBytes)
+            }
+            if (!fullDisplay && record.mode.isTree && isNavigationOnlyPath(display)) {
+                // A tree entry that is the invocation directory or one of its
+                // ancestors is shown with a trailing slash: `.`, `..` and
+                // deeper `../..` spellings represent directories, unlike a
+                // normal tree entry such as `dir`.
+                display = display + '/'.code.toByte()
+            }
+            val pathBytes = if (nulTerminated &&
+                (formatParts == null || formatPathFastPath)
+            ) {
+                display
+            } else {
+                quotePathBytes(display, quotePaths)
+            }
+            var sizeText: String? = null
+            fun objectSize(): String {
+                sizeText?.let { return it }
+                val value = if (record.mode.isBlob) {
+                    objects.readRaw(record.id).data.size.toString()
+                } else {
+                    "-"
+                }
+                sizeText = value
+                return value
+            }
+
+            val builder = ByteArrayBuilder(record.pathBytes.size + 96)
+            val oidText = objectName(record.id)
+            when {
+                formatParts != null -> builder.write(
+                    renderLsTreeFormat(
+                        formatParts,
+                        modeText,
+                        typeText,
+                        oidText,
+                        pathBytes,
+                        ::objectSize
+                    )
+                )
+                objectOnly -> builder.writeAscii(oidText)
+                nameOutput -> builder.write(pathBytes)
+                longOutput -> {
+                    builder.writeAscii(modeText)
+                    builder.writeByte(' '.code)
+                    builder.writeAscii(typeText)
+                    builder.writeByte(' '.code)
+                    builder.writeAscii(oidText)
+                    builder.writeByte(' '.code)
+                    builder.writeAscii(objectSize().padStart(7, ' '))
+                    builder.writeByte('\t'.code)
+                    builder.write(pathBytes)
+                }
+                else -> {
+                    builder.writeAscii(modeText)
+                    builder.writeByte(' '.code)
+                    builder.writeAscii(typeText)
+                    builder.writeByte(' '.code)
+                    builder.writeAscii(oidText)
+                    builder.writeByte('\t'.code)
+                    builder.write(pathBytes)
+                }
+            }
+            builder.writeByte(if (nulTerminated) 0 else '\n'.code)
+            out.bytes(builder.toByteArray())
+        }
+        return 0
+    }
+
+    private class LsTreeSelector(
+        val path: ByteArray,
+        val directoryOnly: Boolean
+    )
+
+    private data class LsTreeRecord(
+        val pathBytes: ByteArray,
+        val mode: FileMode,
+        val id: ObjectId
+    )
+
+    private class LsTreeFrame(
+        val treeId: ObjectId,
+        val pathPrefix: ByteArray,
+        val depth: Int,
+        val entries: List<TreeEntry>
+    ) {
+        var index: Int = 0
+    }
+
+    private fun collectLsTreeRecords(
+        reader: ObjectReader,
+        rootTree: ObjectId,
+        selectors: List<LsTreeSelector>,
+        recursive: Boolean,
+        showTrees: Boolean,
+        onlyTrees: Boolean
+    ): List<LsTreeRecord> {
+        val result = ArrayList<LsTreeRecord>()
+        val stack = ArrayList<LsTreeFrame>()
+        val active = HashSet<ObjectId>()
+
+        fun pushFrame(treeId: ObjectId, pathPrefix: ByteArray, depth: Int) {
+            if (depth > MAX_LS_TREE_DEPTH) {
+                throw CorruptObjectException(
+                    "tree nesting exceeds the maximum depth of $MAX_LS_TREE_DEPTH " +
+                        "at ${treeId.name()}"
+                )
+            }
+            if (!active.add(treeId)) {
+                throw CorruptObjectException(
+                    "tree cycle detected at ${treeId.name()} " +
+                        "(path '${pathPrefix.decodeToString()}')"
+                )
+            }
+            val raw = reader.readRaw(treeId)
+            if (raw.type != ObjectType.TREE) {
+                throw CorruptObjectException(
+                    "object ${treeId.name()} is a ${raw.type.label}, not a tree"
+                )
+            }
+            val tree = try {
+                Tree.parse(raw.data)
+            } catch (exception: IllegalArgumentException) {
+                throw CorruptObjectException(
+                    "object ${treeId.name()} has a malformed tree payload: ${exception.message}",
+                    exception
+                )
+            }
+            stack.add(LsTreeFrame(treeId, pathPrefix, depth, tree.entries))
+        }
+
+        pushFrame(rootTree, ByteArray(0), 0)
+        while (stack.isNotEmpty()) {
+            val frame = stack[stack.lastIndex]
+            if (frame.index >= frame.entries.size) {
+                active.remove(frame.treeId)
+                stack.removeAt(stack.lastIndex)
+                continue
+            }
+            val entry = frame.entries[frame.index]
+            frame.index++
+            val path = appendTreePath(frame.pathPrefix, entry.nameBytes)
+
+            if (entry.mode.isTree) {
+                val descend = if (recursive) {
+                    selectors.any { it.needsRecursiveTraversal(path) }
+                } else {
+                    selectors.any { it.needsNonRecursiveTraversal(path) }
+                }
+                val selected = !recursive && selectors.any { it.selects(path) }
+                val emit = if (recursive) {
+                    descend && (showTrees || onlyTrees)
+                } else if (descend) {
+                    // A tree traversed to reach a deeper path is printed only
+                    // when -t asks for it; otherwise it is not a leaf of the
+                    // requested listing.
+                    showTrees
+                } else {
+                    selected
+                }
+                if (emit) result.add(LsTreeRecord(path, entry.mode, entry.id))
+                if (descend) pushFrame(entry.id, path, frame.depth + 1)
+            } else {
+                val selected = selectors.any { it.selects(path) }
+                // Git's -d keeps both trees and gitlink (commit) entries; a
+                // submodule is a directory-like entry even though it is not a
+                // tree object.
+                if (selected && (!onlyTrees || entry.mode.isGitlink)) {
+                    result.add(LsTreeRecord(path, entry.mode, entry.id))
+                }
+            }
+        }
+        return result
+    }
+
+    private fun LsTreeSelector.selects(path: ByteArray): Boolean {
+        if (directoryOnly) return isBelowPathBytes(path, this.path)
+        return path.contentEquals(this.path) || isBelowPathBytes(path, this.path)
+    }
+
+    private fun LsTreeSelector.needsRecursiveTraversal(path: ByteArray): Boolean =
+        path.contentEquals(this.path) ||
+            isBelowPathBytes(path, this.path) ||
+            isBelowPathBytes(this.path, path)
+
+    private fun LsTreeSelector.needsNonRecursiveTraversal(path: ByteArray): Boolean {
+        if (isBelowPathBytes(this.path, path)) return true
+        return directoryOnly && path.contentEquals(this.path)
+    }
+
+    private fun appendTreePath(prefix: ByteArray, name: ByteArray): ByteArray {
+        if (prefix.isEmpty()) return name.copyOf()
+        val result = ByteArray(prefix.size + 1 + name.size)
+        prefix.copyInto(result, 0)
+        result[prefix.size] = '/'.code.toByte()
+        name.copyInto(result, prefix.size + 1)
+        return result
+    }
+
+    /** True when every component of [path] is `.` or `..`. */
+    private fun isNavigationOnlyPath(path: ByteArray): Boolean {
+        if (path.isEmpty()) return false
+        var start = 0
+        var index = 0
+        while (index <= path.size) {
+            if (index == path.size || path[index] == '/'.code.toByte()) {
+                val length = index - start
+                if (length == 0) return false
+                val dot = '.'.code.toByte()
+                if (length == 1) {
+                    if (path[start] != dot) return false
+                } else if (length == 2) {
+                    if (path[start] != dot || path[start + 1] != dot) return false
+                } else {
+                    return false
+                }
+                start = index + 1
+            }
+            index++
+        }
+        return true
+    }
+
+    /** True when [path] is strictly below [base], comparing whole components. */
+    private fun isBelowPathBytes(path: ByteArray, base: ByteArray): Boolean {
+        if (path.size <= base.size) return false
+        if (!hasBytePrefix(path, base)) return false
+        if (base.isEmpty()) return true
+        return path[base.size] == '/'.code.toByte()
+    }
+
+    /**
+     * Resolves one `ls-tree` path argument. Git treats these names as literal
+     * paths; `:`-magic that selects the root is accepted, while glob magic is
+     * rejected by Git for this command.
+     */
+    private fun resolveLsTreeSelector(value: String, prefix: String): LsTreeSelector {
+        if ('\u0000' in value) throw CliFailure("path must not contain NUL: $value")
+        if (value.isEmpty()) {
+            throw CliFailure(
+                "empty string is not a valid pathspec. " +
+                    "please use . instead if you meant to match all paths"
+            )
+        }
+        var text = value
+        var rootRelative = false
+        when {
+            text.startsWith(":/") -> {
+                text = text.substring(2)
+                rootRelative = true
+            }
+            text.startsWith(":(top)") -> {
+                text = text.substring(":(top)".length)
+                rootRelative = true
+            }
+            text.startsWith(":(literal)") -> {
+                text = text.substring(":(literal)".length)
+            }
+        }
+        if (text.startsWith(":(")) {
+            val close = text.indexOf(')')
+            val magic = if (close > 0) text.substring(2, close) else text
+            throw CliFailure(
+                "$value: pathspec magic not supported by this command: '$magic'"
+            )
+        }
+        if (text.startsWith("/")) {
+            throw CliFailure("$value: '$value' is outside repository")
+        }
+
+        val navigationOnly = text.split('/').all {
+            it.isEmpty() || it == "." || it == ".."
+        }
+        val components = ArrayList<String>()
+        if (!rootRelative) {
+            for (component in prefix.split('/')) {
+                if (component.isNotEmpty()) components.add(component)
+            }
+        }
+        for (component in text.split('/')) {
+            when (component) {
+                "", "." -> Unit
+                ".." -> {
+                    if (components.isEmpty()) {
+                        throw CliFailure("$value: '$value' is outside repository")
+                    }
+                    components.removeAt(components.lastIndex)
+                }
+                else -> components.add(component)
+            }
+        }
+        val joined = components.joinToString("/")
+        return LsTreeSelector(
+            path = joined.encodeToByteArray(),
+            directoryOnly = text.endsWith("/") || navigationOnly
+        )
+    }
+
+    private sealed class LsTreeFormatPart {
+        class Text(val bytes: ByteArray) : LsTreeFormatPart()
+        class Field(val name: String) : LsTreeFormatPart()
+    }
+
+    private fun parseLsTreeFormat(format: String): List<LsTreeFormatPart> {
+        val parts = ArrayList<LsTreeFormatPart>()
+        val literal = StringBuilder()
+
+        fun flushLiteral() {
+            if (literal.isNotEmpty()) {
+                parts.add(LsTreeFormatPart.Text(literal.toString().encodeToByteArray()))
+                literal.clear()
+            }
+        }
+
+        var index = 0
+        while (index < format.length) {
+            val character = format[index]
+            if (character != '%') {
+                literal.append(character)
+                index++
+                continue
+            }
+            val next = format.getOrNull(index + 1)
+                ?: throw CliFailure("bad ls-tree format: trailing %")
+            when (next) {
+                '%' -> {
+                    literal.append('%')
+                    index += 2
+                }
+                'x' -> {
+                    if (index + 3 >= format.length) {
+                        throw CliFailure("bad ls-tree format: incomplete %x escape")
+                    }
+                    val digits = format.substring(index + 2, index + 4)
+                    if (digits.any { it !in "0123456789abcdefABCDEF" }) {
+                        throw CliFailure("bad ls-tree format: invalid %x escape %x$digits")
+                    }
+                    flushLiteral()
+                    parts.add(
+                        LsTreeFormatPart.Text(byteArrayOf(digits.toInt(16).toByte()))
+                    )
+                    index += 4
+                }
+                '(' -> {
+                    val close = format.indexOf(')', index + 2)
+                    if (close < 0) {
+                        throw CliFailure("bad ls-tree format: missing ')'")
+                    }
+                    flushLiteral()
+                    parts.add(LsTreeFormatPart.Field(format.substring(index + 2, close)))
+                    index = close + 1
+                }
+                else -> throw CliFailure(
+                    "bad ls-tree format: element '$next' does not start with '('"
+                )
+            }
+        }
+        flushLiteral()
+        for (part in parts) {
+            if (part is LsTreeFormatPart.Field && part.name !in LS_TREE_FORMAT_FIELDS) {
+                throw CliFailure("bad ls-tree format: %(${part.name})")
+            }
+        }
+        return parts
+    }
+
+    private fun renderLsTreeFormat(
+        parts: List<LsTreeFormatPart>,
+        mode: String,
+        type: String,
+        objectName: String,
+        path: ByteArray,
+        objectSize: () -> String
+    ): ByteArray {
+        val builder = ByteArrayBuilder()
+        for (part in parts) {
+            when (part) {
+                is LsTreeFormatPart.Text -> builder.write(part.bytes)
+                is LsTreeFormatPart.Field -> when (part.name) {
+                    "objectmode" -> builder.writeAscii(mode)
+                    "objecttype" -> builder.writeAscii(type)
+                    "objectname" -> builder.writeAscii(objectName)
+                    "objectsize" -> builder.writeAscii(objectSize())
+                    "objectsize:padded" -> builder.writeAscii(objectSize().padStart(7, ' '))
+                    "path" -> builder.write(path)
+                }
+            }
+        }
+        return builder.toByteArray()
     }
 
     private fun commandRevParse(
@@ -6059,6 +6691,17 @@ object Cli {
 
     private const val DEFAULT_INITIAL_BRANCH = "main"
 
+    private const val MAX_LS_TREE_DEPTH = 4096
+
+    private val LS_TREE_FORMAT_FIELDS = setOf(
+        "objectmode",
+        "objecttype",
+        "objectname",
+        "objectsize",
+        "objectsize:padded",
+        "path"
+    )
+
     private val PRETTY_PRESETS = setOf(
         "short", "medium", "full", "fuller", "email", "raw", "reference"
     )
@@ -6101,6 +6744,14 @@ object Cli {
             "Object inspection",
             "Show the type, size or contents of an object",
             "usage: kgit cat-file (-t|-s|-p|-e) <object>"
+        ),
+        "ls-tree" to CommandSpec(
+            "Object inspection",
+            "List the contents of a tree object",
+            "usage: kgit ls-tree [-d] [-r] [-t] [-l|--long] [-z] " +
+                "[--name-only|--name-status] [--object-only] " +
+                "[--full-name|--full-tree] [--abbrev[=<n>]] [--format=<format>] " +
+                "<tree-ish> [<path>...]"
         ),
         "rev-parse" to CommandSpec(
             "Object inspection",

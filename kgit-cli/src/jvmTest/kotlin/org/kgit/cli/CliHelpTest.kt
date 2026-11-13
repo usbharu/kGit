@@ -10,6 +10,7 @@ class CliHelpTest {
         "init",
         "hash-object",
         "cat-file",
+        "ls-tree",
         "rev-parse",
         "update-ref",
         "symbolic-ref",
