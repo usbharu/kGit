@@ -13,6 +13,7 @@ import org.kgit.core.objects.TreeItem
 import org.kgit.core.repo.DirectRef
 import org.kgit.core.repo.Repository
 import org.kgit.core.repo.SymbolicRef
+import org.kgit.core.revwalk.RevWalk
 
 /** Values accepted by `status --untracked-files=<mode>`. */
 enum class UntrackedFilesMode {
@@ -36,7 +37,13 @@ data class StatusBranch(
     val name: String?,
     val detached: Boolean,
     val headId: ObjectId?,
-    val hasCommits: Boolean
+    val hasCommits: Boolean,
+    /** Upstream ref short name, or `null` when the branch has no upstream. */
+    val upstream: String? = null,
+    /** Commits in HEAD that are not in the upstream, when known. */
+    val ahead: Int? = null,
+    /** Commits in the upstream that are not in HEAD, when known. */
+    val behind: Int? = null
 ) {
     /** Alias for [name]. */
     val branchName: String? get() = name
@@ -52,7 +59,24 @@ data class StatusBranch(
 data class StatusEntry(
     val path: String,
     val indexStatus: Char,
-    val workTreeStatus: Char
+    val workTreeStatus: Char,
+    /**
+     * Original path of a staged rename, or `null` for every other entry.
+     * Porcelain v2 calls this the "origPath".
+     */
+    val oldPath: String? = null,
+    /** HEAD tree mode, or `null` when the path is not in HEAD. */
+    val headMode: FileMode? = null,
+    /** HEAD blob id, or `null` when the path is not in HEAD. */
+    val headId: ObjectId? = null,
+    /** Stage-0 index mode, or `null` when the path is not in the index. */
+    val indexMode: FileMode? = null,
+    /** Stage-0 index blob id, or `null` when the path is not in the index. */
+    val indexId: ObjectId? = null,
+    /** Worktree mode used by porcelain v2's `mW`, or `null` when absent. */
+    val workTreeMode: FileMode? = null,
+    /** Stage 1..3 entries for an unmerged path, ordered by stage. */
+    val conflictEntries: List<DirCacheEntry> = emptyList()
 ) {
     val pathBytes: ByteArray get() = path.encodeToByteArray()
 
@@ -72,6 +96,27 @@ data class StatusEntry(
         get() = indexStatus == 'U' || workTreeStatus == 'U' ||
             (indexStatus == 'A' && workTreeStatus == 'A') ||
             (indexStatus == 'D' && workTreeStatus == 'D')
+
+    /**
+     * Object metadata is only used to render porcelain v2 and is not part of
+     * a status entry's identity.
+     */
+    override fun equals(other: Any?): Boolean =
+        this === other || (
+            other is StatusEntry &&
+                path == other.path &&
+                indexStatus == other.indexStatus &&
+                workTreeStatus == other.workTreeStatus &&
+                oldPath == other.oldPath
+            )
+
+    override fun hashCode(): Int {
+        var result = path.hashCode()
+        result = 31 * result + indexStatus.hashCode()
+        result = 31 * result + workTreeStatus.hashCode()
+        result = 31 * result + (oldPath?.hashCode() ?: 0)
+        return result
+    }
 }
 
 /** Complete status information for one repository state. */
@@ -144,16 +189,33 @@ class StatusService(private val repository: Repository) {
     /** Computes status with Git's default untracked-files mode. */
     fun compute(): Status = compute(UntrackedFilesMode.NORMAL)
 
-    /** Computes status using the requested untracked-files mode. */
-    fun status(untrackedFiles: UntrackedFilesMode = UntrackedFilesMode.NORMAL): Status =
-        compute(untrackedFiles)
+    /** Computes status using the requested untracked-files mode and pathspecs. */
+    fun status(
+        untrackedFiles: UntrackedFilesMode = UntrackedFilesMode.NORMAL,
+        pathspecs: List<Pathspec> = emptyList(),
+        trackUpstream: Boolean = false
+    ): Status = compute(untrackedFiles, pathspecs, trackUpstream)
 
-    /** Computes status using the requested untracked-files mode. */
-    fun compute(untrackedFiles: UntrackedFilesMode): Status {
+    /**
+     * Computes status using the requested untracked-files mode and pathspecs.
+     *
+     * An empty pathspec list means "everything". Pathspecs are matched with the
+     * same rules `git add` and `git ls-files` use, and a staged rename whose
+     * two sides are split by the pathspec is reported as a deletion and an
+     * addition, exactly like Git.
+     *
+     * @param trackUpstream count ahead/behind commits; only `--branch` output
+     * needs them, and counting can walk the whole history.
+     */
+    fun compute(
+        untrackedFiles: UntrackedFilesMode,
+        pathspecs: List<Pathspec> = emptyList(),
+        trackUpstream: Boolean = false
+    ): Status {
         val index: DirCache = repository.indexFile.read()
         val fileModeTrusted: Boolean =
             repository.config.getBoolean("core", null, "filemode") ?: true
-        val branch = branchInfo()
+        val branch = branchInfo(trackUpstream)
         val headItems = headTreeItems(branch.headId)
         val stageZero = LinkedHashMap<String, DirCacheEntry>()
         val conflictStages = LinkedHashMap<String, MutableList<DirCacheEntry>>()
@@ -174,9 +236,9 @@ class StatusService(private val repository: Repository) {
 
         val staged = stagedStatus(headItems, stageZero, conflictStages.keys)
         val unstaged = unstagedStatus(stageZero, conflictStages.keys, fileModeTrusted)
-        for ((path, code) in staged) {
+        for ((path, info) in staged) {
             val existing = combined[path]
-            combined[path] = code to (existing?.second ?: ' ')
+            combined[path] = info.code to (existing?.second ?: ' ')
         }
         for ((path, code) in unstaged) {
             val existing = combined[path]
@@ -184,7 +246,47 @@ class StatusService(private val repository: Repository) {
         }
 
         val changed = combined.map { (path, codes) ->
-            StatusEntry(path, codes.first, codes.second)
+            val info = staged[path]
+            // An unstaged-only change has no StagedInfo, but porcelain v2
+            // still needs the HEAD and index sides of the path.
+            val headItem = info?.head ?: headItems[path]
+            val indexEntry = info?.indexEntry ?: stageZero[path]
+            // Intent-to-add entries are not staged content, so porcelain v2
+            // reports zero mode and object id for the index side.
+            val indexSide = indexEntry?.takeUnless { it.intentToAdd }
+            val conflictEntries = conflictStages[path].orEmpty()
+                .sortedBy { entry -> entry.stage }
+            StatusEntry(
+                path = path,
+                indexStatus = codes.first,
+                workTreeStatus = codes.second,
+                oldPath = info?.oldPath,
+                headMode = headItem?.mode,
+                headId = headItem?.id,
+                indexMode = indexSide?.mode,
+                indexId = indexSide?.objectId,
+                // Git leaves mW at zero when the index has no entry (a staged
+                // deletion), even if a file with the old name reappeared as
+                // untracked. Conflicted paths have stages 1..3 instead.
+                workTreeMode = when {
+                    indexEntry != null -> workTreeModeFor(
+                        path,
+                        indexEntry.mode.isGitlink,
+                        fileModeTrusted,
+                        indexEntry.mode
+                    )
+                    conflictEntries.isNotEmpty() -> workTreeModeFor(
+                        path,
+                        conflictEntries.any { it.mode.isGitlink },
+                        fileModeTrusted,
+                        conflictEntries.first().mode
+                    )
+                    else -> null
+                },
+                conflictEntries = conflictEntries
+            )
+        }.let { entries ->
+            if (pathspecs.isEmpty()) entries else filterChanged(entries, pathspecs)
         }.sortedWith(PATH_ORDER)
 
         // Every index path counts as tracked, including conflict stages and
@@ -197,12 +299,58 @@ class StatusService(private val repository: Repository) {
         val untracked = if (untrackedFiles == UntrackedFilesMode.NO) {
             emptyList()
         } else {
-            untrackedStatus(indexPaths, gitlinks, untrackedFiles)
+            untrackedStatus(indexPaths, gitlinks, untrackedFiles, pathspecs)
         }
         return Status(branch, changed, untracked)
     }
 
-    private fun branchInfo(): StatusBranch {
+    /**
+     * Applies a pathspec to already-computed entries.
+     *
+     * When only the old or only the new side of a staged rename is selected,
+     * Git reports the selected side as a plain deletion or addition rather
+     * than a rename.
+     */
+    private fun filterChanged(
+        entries: List<StatusEntry>,
+        pathspecs: List<Pathspec>
+    ): List<StatusEntry> {
+        val result = ArrayList<StatusEntry>()
+        for (entry in entries) {
+            val oldPath = entry.oldPath
+            if (oldPath == null) {
+                if (Pathspec.matchesAny(entry.path, pathspecs)) result.add(entry)
+                continue
+            }
+            val oldMatches = Pathspec.matchesAny(oldPath, pathspecs)
+            val newMatches = Pathspec.matchesAny(entry.path, pathspecs)
+            when {
+                oldMatches && newMatches -> result.add(entry)
+                newMatches -> result.add(
+                    entry.copy(
+                        indexStatus = 'A',
+                        oldPath = null,
+                        headMode = null,
+                        headId = null
+                    )
+                )
+                oldMatches -> result.add(
+                    entry.copy(
+                        path = oldPath,
+                        indexStatus = 'D',
+                        workTreeStatus = ' ',
+                        oldPath = null,
+                        indexMode = null,
+                        indexId = null,
+                        workTreeMode = null
+                    )
+                )
+            }
+        }
+        return result
+    }
+
+    private fun branchInfo(trackUpstream: Boolean): StatusBranch {
         val head = repository.refDatabase.head()
         val name = if (head is SymbolicRef) {
             if (head.target.startsWith("refs/heads/")) {
@@ -214,12 +362,95 @@ class StatusService(private val repository: Repository) {
             null
         }
         val headId = repository.headCommitId()
+        val upstreamRef = upstreamRef(name)
+        val upstreamId = upstreamRef?.let { ref ->
+            try {
+                repository.refDatabase.resolve(ref)
+            } catch (_: Exception) {
+                null
+            }
+        }
+        var ahead: Int? = null
+        var behind: Int? = null
+        if (trackUpstream && headId != null && upstreamId != null) {
+            try {
+                ahead = countCommits(headId, upstreamId)
+                behind = countCommits(upstreamId, headId)
+            } catch (_: Exception) {
+                // A partial clone may not have the commits needed to count.
+                ahead = null
+                behind = null
+            }
+        }
         return StatusBranch(
             name = name,
             detached = head is DirectRef,
             headId = headId,
-            hasCommits = headId != null
+            hasCommits = headId != null,
+            upstream = upstreamRef?.let(::shortenUpstream),
+            ahead = ahead,
+            behind = behind
         )
+    }
+
+    /** Resolves `branch.<name>.remote` and `branch.<name>.merge`. */
+    private fun upstreamRef(branchName: String?): String? {
+        if (branchName == null) return null
+        val remote = repository.config.getString("branch", branchName, "remote") ?: return null
+        val merge = repository.config.getString("branch", branchName, "merge") ?: return null
+        if (merge.isEmpty()) return null
+        if (remote == ".") return merge
+        // The tracking ref is wherever the remote's fetch refspec maps the
+        // merge source; it need not live under refs/remotes/<remote>/.
+        repository.config.getString("remote", remote, "fetch")?.let { fetch ->
+            mapFetchRefspec(fetch, merge)?.let { return it }
+        }
+        val mergeBranch = when {
+            merge.startsWith("refs/heads/") -> merge.removePrefix("refs/heads/")
+            else -> merge
+        }
+        return "refs/remotes/$remote/$mergeBranch"
+    }
+
+    /**
+     * Applies one Git fetch refspec (`[+]src:dst`) to [ref], returning the
+     * destination ref or `null` when the refspec does not match.
+     */
+    private fun mapFetchRefspec(fetch: String, ref: String): String? {
+        val spec = fetch.removePrefix("+")
+        val colon = spec.indexOf(':')
+        if (colon <= 0) return null
+        val source = spec.substring(0, colon)
+        val destination = spec.substring(colon + 1)
+        if (destination.isEmpty()) return null
+        val star = source.indexOf('*')
+        if (star < 0) return if (ref == source) destination else null
+        val prefix = source.substring(0, star)
+        val suffix = source.substring(star + 1)
+        if (!ref.startsWith(prefix) || !ref.endsWith(suffix)) return null
+        if (ref.length < prefix.length + suffix.length) return null
+        val wildcard = ref.substring(prefix.length, ref.length - suffix.length)
+        val destinationStar = destination.indexOf('*')
+        if (destinationStar < 0) return null
+        return destination.substring(0, destinationStar) +
+            wildcard +
+            destination.substring(destinationStar + 1)
+    }
+
+    private fun shortenUpstream(ref: String): String = when {
+        ref.startsWith("refs/remotes/") -> ref.removePrefix("refs/remotes/")
+        ref.startsWith("refs/heads/") -> ref.removePrefix("refs/heads/")
+        else -> ref
+    }
+
+    /** Counts commits reachable from [start] but not from [exclude]. */
+    private fun countCommits(start: ObjectId, exclude: ObjectId): Int {
+        val walk = RevWalk(repository)
+        walk.markStart(start)
+        walk.markUninteresting(exclude)
+        var count = 0
+        while (walk.next() != null) count++
+        return count
     }
 
     private fun headTreeItems(headId: ObjectId?): Map<String, TreeItem> {
@@ -234,13 +465,21 @@ class StatusService(private val repository: Repository) {
         return TreeFlattener(objects).flatten(commit.tree).associateBy { it.path }
     }
 
+    /** One HEAD-tree versus index comparison. */
+    private data class StagedInfo(
+        val code: Char,
+        val oldPath: String?,
+        val head: TreeItem?,
+        val indexEntry: DirCacheEntry?
+    )
+
     private fun stagedStatus(
         headItems: Map<String, TreeItem>,
         stageZero: Map<String, DirCacheEntry>,
         conflicts: Set<String>
-    ): Map<String, Char> {
+    ): Map<String, StagedInfo> {
         if (!ignoreCase) {
-            val result = LinkedHashMap<String, Char>()
+            val result = LinkedHashMap<String, StagedInfo>()
             val paths = LinkedHashSet<String>()
             paths.addAll(headItems.keys)
             paths.addAll(stageZero.keys)
@@ -248,7 +487,8 @@ class StatusService(private val repository: Repository) {
                 if (path in conflicts) continue
                 val head = headItems[path]
                 val indexEntry = stageZero[path]
-                compareStagedEntry(path, head, indexEntry, result)
+                val code = stagedCode(head, indexEntry) ?: continue
+                result[path] = StagedInfo(code, null, head, indexEntry)
             }
             return result
         }
@@ -259,7 +499,7 @@ class StatusService(private val repository: Repository) {
         val headByFold = foldByPath(headItems.values) { it.path }
         val indexByFold = foldByPath(stageZero.values) { it.path }
         val foldedConflicts = conflicts.mapTo(HashSet()) { foldPath(it) }
-        val result = LinkedHashMap<String, Char>()
+        val result = LinkedHashMap<String, StagedInfo>()
         val keys = LinkedHashSet<String>()
         keys.addAll(headByFold.keys)
         keys.addAll(indexByFold.keys)
@@ -267,28 +507,64 @@ class StatusService(private val repository: Repository) {
             if (key in foldedConflicts) continue
             val head = headByFold[key]
             val indexEntry = indexByFold[key]
-            compareStagedEntry(indexEntry?.path ?: head!!.path, head, indexEntry, result)
+            val path = indexEntry?.path ?: head!!.path
+            if (head != null && indexEntry != null &&
+                head.path != indexEntry.path &&
+                !indexEntry.intentToAdd
+            ) {
+                // A case-only rename recorded in the index is a staged rename.
+                // Git's rename detection pairs the two spellings even when the
+                // filesystem is case-insensitive, while a worktree-only case
+                // change leaves the index spelling untouched and stays clean.
+                result[path] = StagedInfo('R', head.path, head, indexEntry)
+                continue
+            }
+            val code = stagedCode(head, indexEntry) ?: continue
+            result[path] = StagedInfo(code, null, head, indexEntry)
         }
         return result
     }
 
-    private fun compareStagedEntry(
+    private fun stagedCode(head: TreeItem?, indexEntry: DirCacheEntry?): Char? = when {
+        // Intent-to-add entries are deliberately not staged content.
+        indexEntry?.intentToAdd == true -> null
+        head == null && indexEntry != null -> 'A'
+        head != null && indexEntry == null -> 'D'
+        head != null && indexEntry != null ->
+            compare(head.mode, head.id, indexEntry.mode, indexEntry.objectId)
+        else -> null
+    }
+
+    /**
+     * Returns the mode Git reports in porcelain v2's `mW` column for [path].
+     * The caller only invokes this for an indexed or conflicted path, matching
+     * Git's zero `mW` for staged deletions.
+     */
+    private fun workTreeModeFor(
         path: String,
-        head: TreeItem?,
-        indexEntry: DirCacheEntry?,
-        result: MutableMap<String, Char>
-    ) {
-        when {
-            // Intent-to-add entries are deliberately not staged content.
-            indexEntry?.intentToAdd == true -> Unit
-            head == null && indexEntry != null -> result[path] = 'A'
-            head != null && indexEntry == null -> result[path] = 'D'
-            head != null && indexEntry != null -> {
-                compare(head.mode, head.id, indexEntry.mode, indexEntry.objectId)?.let {
-                    result[path] = it
-                }
-            }
+        gitlinkExpected: Boolean,
+        fileModeTrusted: Boolean,
+        indexedMode: FileMode?
+    ): FileMode? {
+        val actual = workingTree.resolvePath(path) ?: return null
+        if (workTree.isDirectory(actual)) {
+            return if (gitlinkExpected) FileMode.GITLINK else null
         }
+        if (workTree.isSymbolicLink(actual)) return FileMode.SYMLINK
+        if (!workTree.isRegularFile(actual)) return null
+        // With core.filemode=false Git does not trust the executable bit and
+        // reports the mode recorded in the index.
+        if (!fileModeTrusted && indexedMode != null &&
+            (indexedMode.isRegularFile || indexedMode.isExecutableFile)
+        ) {
+            return indexedMode
+        }
+        val executable = try {
+            workTree.isExecutable(actual)
+        } catch (_: Exception) {
+            false
+        }
+        return if (executable) FileMode.EXECUTABLE_FILE else FileMode.REGULAR_FILE
     }
 
     private fun unstagedStatus(
@@ -384,7 +660,8 @@ class StatusService(private val repository: Repository) {
     private fun untrackedStatus(
         indexPaths: Set<String>,
         indexGitlinks: Set<String>,
-        mode: UntrackedFilesMode
+        mode: UntrackedFilesMode,
+        pathspecs: List<Pathspec>
     ): List<StatusEntry> {
         // Casefold the index paths once; foldPath is the identity when
         // core.ignorecase is off, so the same code preserves exact matching.
@@ -403,18 +680,31 @@ class StatusService(private val repository: Repository) {
         // file; `git status -uall` stays silent for submodule contents.
         val gitlinks = indexGitlinks.mapTo(HashSet()) { foldPath(it) }
 
-        val files = workingTree.walk(listOf("."), includeIgnored = false)
+        // `walk` stops at directories that contain a `.git` entry, so an
+        // embedded repository is reported as one untracked directory instead
+        // of leaking the files of another repository.
+        val walkPathspecs = if (pathspecs.isEmpty()) listOf(".") else pathspecs.map { it.pattern }
+        val files = workingTree.walk(
+            walkPathspecs,
+            includeIgnored = false,
+            includeNestedRepositories = true
+        )
         val paths = LinkedHashSet<String>()
         for (file in files) {
             val folded = foldPath(file.path)
             if (folded in tracked) continue
             if (gitlinks.any { folded == it || folded.startsWith("$it/") }) continue
+            if (file.nestedRepository) {
+                // The path already carries the trailing slash Git prints.
+                paths.add(file.path)
+                continue
+            }
             if (mode == UntrackedFilesMode.ALL) {
                 paths.add(file.path)
                 continue
             }
             if (hasTrackedFileAncestor(folded, tracked)) continue
-            paths.add(collapseUntracked(file.path, trackedDirectories))
+            paths.add(collapseUntracked(file.path, trackedDirectories, pathspecs))
         }
         return paths.map { StatusEntry(it, '?', '?') }.sortedWith(PATH_ORDER)
     }
@@ -428,14 +718,40 @@ class StatusService(private val repository: Repository) {
         return false
     }
 
-    private fun collapseUntracked(path: String, trackedDirectories: Set<String>): String {
+    /**
+     * Collapses an untracked file to the highest untracked directory Git would
+     * display. A pathspec that reaches below a directory makes Git descend
+     * into it instead of collapsing, so `status newdir/file` prints the file
+     * while `status newdir` prints `newdir/`.
+     */
+    private fun collapseUntracked(
+        path: String,
+        trackedDirectories: Set<String>,
+        pathspecs: List<Pathspec>
+    ): String {
         val components = path.split('/')
         var prefix = ""
         for (index in 0 until components.size - 1) {
             prefix = if (prefix.isEmpty()) components[index] else "$prefix/${components[index]}"
-            if (foldPath(prefix) !in trackedDirectories) return "$prefix/"
+            if (foldPath(prefix) in trackedDirectories) continue
+            if (pathspecsSelectDirectory(prefix, pathspecs)) return "$prefix/"
         }
         return path
+    }
+
+    /** True when [pathspecs] select [directory] as a whole, not just paths below it. */
+    private fun pathspecsSelectDirectory(
+        directory: String,
+        pathspecs: List<Pathspec>
+    ): Boolean {
+        if (pathspecs.isEmpty()) return true
+        return pathspecs.any { spec ->
+            // Matching the synthetic `directory/` spelling handles both a
+            // directory-only pathspec and a wildcard that can match the slash.
+            spec.matchesEverything ||
+                spec.matches(directory) ||
+                spec.matches("$directory/")
+        }
     }
 
     private fun foldPath(path: String): String =

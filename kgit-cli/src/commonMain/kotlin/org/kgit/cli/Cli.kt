@@ -16,6 +16,7 @@ import org.kgit.core.errors.NoSuchObjectException
 import org.kgit.core.errors.RefUpdateException
 import org.kgit.core.errors.RepositoryNotFoundException
 import org.kgit.core.errors.UnsupportedPackException
+import org.kgit.core.index.DirCacheEntry
 import org.kgit.core.objects.Commit
 import org.kgit.core.objects.FileMode
 import org.kgit.core.objects.GitObjectCodec
@@ -1318,12 +1319,16 @@ object Cli {
 
         fun inPathspec(path: String): Boolean = Pathspec.matchesAny(path, resolvedSpecs)
 
-        val items = mutableListOf<LsItem>()
+        // Git groups `--others` ahead of every index-derived selector. Each
+        // group is sorted by path, and `-s` only decorates index entries.
+        val othersItems = mutableListOf<LsItem>()
+        val indexItems = mutableListOf<LsItem>()
         val anySelector = showOthers || showDeleted || showModified
-        if (showCached || !anySelector) {
+        // `-s` implies `-c`: stage output contains all cached entries.
+        if (showCached || showStage || !anySelector) {
             for (entry in index.entries) {
                 if (!inPathspec(entry.path)) continue
-                items.add(LsItem(entry.path, entry.pathBytes, entry.mode, entry.objectId, entry.stage))
+                indexItems.add(LsItem(entry.path, entry.pathBytes, entry))
             }
         }
 
@@ -1332,12 +1337,13 @@ object Cli {
                 ?: throw CliFailure("this operation must be run in a work tree")
             for (entry in index.entries) {
                 if (entry.stage != 0 || !inPathspec(entry.path)) continue
+                // Sparse checkouts and assume-unchanged entries are trusted
+                // even when the file is absent from the worktree.
+                if (entry.skipWorktree || entry.assumeValid) continue
                 val missing = !workTree.exists(entry.path) ||
                     (!entry.mode.isGitlink && workTree.isDirectory(entry.path))
                 if (missing) {
-                    items.add(
-                        LsItem(entry.path, entry.pathBytes, entry.mode, entry.objectId, entry.stage)
-                    )
+                    indexItems.add(LsItem(entry.path, entry.pathBytes, entry))
                 }
             }
         }
@@ -1357,15 +1363,14 @@ object Cli {
             )
             for (entry in index.entries) {
                 if (entry.stage != 0 || !inPathspec(entry.path)) continue
+                if (entry.skipWorktree || entry.assumeValid) continue
                 // Git reports a tracked path missing from the worktree as
                 // modified as well as deleted; `-m -d` consequently prints it
                 // twice, exactly like the C implementation.
                 val missing = !workTree.exists(entry.path) ||
                     (!entry.mode.isGitlink && workTree.isDirectory(entry.path))
                 if (missing || !workingTree.isUpToDate(entry)) {
-                    items.add(
-                        LsItem(entry.path, entry.pathBytes, entry.mode, entry.objectId, entry.stage)
-                    )
+                    indexItems.add(LsItem(entry.path, entry.pathBytes, entry))
                 }
             }
         }
@@ -1386,39 +1391,43 @@ object Cli {
             val tracked = index.entries.map { it.path }.toHashSet()
             val files = workingTree.walk(
                 pathspecs = listOf("."),
-                includeIgnored = !excludeStandard
+                includeIgnored = !excludeStandard,
+                includeNestedRepositories = true
             )
             for (file in files) {
-                if (file.path in tracked || !inPathspec(file.path)) continue
-                val objectId = GitObjectCodec.hashObject(
-                    ObjectType.BLOB,
-                    workingTree.readContent(file)
-                )
-                items.add(
-                    LsItem(
-                        file.path,
-                        file.path.encodeToByteArray(),
-                        file.mode,
-                        objectId,
-                        0
-                    )
+                // A tracked submodule is stored without the trailing slash the
+                // walk adds to an embedded-repository boundary.
+                if (file.path in tracked ||
+                    (file.nestedRepository && file.path.removeSuffix("/") in tracked)
+                ) {
+                    continue
+                }
+                if (!inPathspec(file.path)) continue
+                othersItems.add(
+                    LsItem(file.path, file.path.encodeToByteArray(), entry = null)
                 )
             }
         }
 
         // Like Git, an empty result is a successful match of zero paths.
-        if (items.isEmpty()) return 0
+        if (othersItems.isEmpty() && indexItems.isEmpty()) return 0
 
-        items.sortWith { left, right ->
+        val pathOrder = Comparator<LsItem> { left, right ->
+            comparePathBytes(left.pathBytes, right.pathBytes)
+        }
+        othersItems.sortWith(pathOrder)
+        indexItems.sortWith { left, right ->
             val byPath = comparePathBytes(left.pathBytes, right.pathBytes)
-            if (byPath != 0) byPath else left.stage.compareTo(right.stage)
+            if (byPath != 0) byPath
+            else (left.entry?.stage ?: 0).compareTo(right.entry?.stage ?: 0)
         }
 
-        for (item in items) {
-            if (showStage) {
+        for (item in othersItems + indexItems) {
+            val entry = item.entry
+            if (showStage && entry != null) {
                 out.text(
-                    item.mode.toString().padStart(6, '0') + " " +
-                        item.objectId.name() + " " + item.stage + "\t"
+                    entry.mode.toString().padStart(6, '0') + " " +
+                        entry.objectId.name() + " " + entry.stage + "\t"
                 )
             }
             // Index entries retain their raw path bytes; trimming the invocation
@@ -2621,12 +2630,12 @@ object Cli {
         var showBranch = false
         var untrackedMode = UntrackedFilesMode.NORMAL
         var afterTerminator = false
-        var positional = 0
+        val rawPathspecs = mutableListOf<String>()
         var index = 0
         while (index < args.size) {
             val argument = args[index]
             if (afterTerminator) {
-                positional++
+                rawPathspecs.add(argument)
                 index++
                 continue
             }
@@ -2634,11 +2643,11 @@ object Cli {
                 argument == "--" -> afterTerminator = true
                 argument == "--porcelain" -> format = StatusFormat.PORCELAIN
                 argument.startsWith("--porcelain=") -> {
-                    val version = argument.substringAfter('=')
-                    if (version != "v1") {
-                        throw CliFailure("unsupported porcelain version: $version")
+                    format = when (val version = argument.substringAfter('=')) {
+                        "1", "v1" -> StatusFormat.PORCELAIN
+                        "2", "v2" -> StatusFormat.PORCELAIN_V2
+                        else -> throw CliFailure("unsupported porcelain version: $version")
                     }
-                    format = StatusFormat.PORCELAIN
                 }
                 argument == "-s" || argument == "--short" -> format = StatusFormat.SHORT
                 argument == "-z" -> zeroTerminated = true
@@ -2666,22 +2675,47 @@ object Cli {
                         }
                     }
                 }
-                else -> positional++
+                else -> rawPathspecs.add(argument)
             }
             index++
         }
         // `-z` always uses porcelain's root-relative paths, regardless of
-        // option order.
-        if (zeroTerminated) format = StatusFormat.PORCELAIN
-        if (positional > 0) {
-            throw CliFailure("status pathspecs are not supported yet")
+        // option order, but an explicit `--porcelain=v2` stays v2.
+        if (zeroTerminated && format != StatusFormat.PORCELAIN_V2) {
+            format = StatusFormat.PORCELAIN
+        }
+        for (pathspec in rawPathspecs) {
+            if (pathspec.startsWith(":")) {
+                throw CliFailure("pathspec magic is not supported yet: $pathspec")
+            }
         }
 
         val repository = openWorkTreeRepository(host, workDir, gitDirOption)
-        val status = StatusService(repository).compute(untrackedMode)
-        val quotePaths = repository.config.getBoolean("core", null, "quotepath") ?: true
         val prefix = invocationPrefix(host, workDir, repository)
         val prefixBytes = prefix.encodeToByteArray()
+        val pathspecs = if (rawPathspecs.isEmpty()) {
+            emptyList()
+        } else {
+            resolvePathspecs(rawPathspecs, prefix).map { Pathspec.compile(it) }.distinct()
+        }
+        val status = StatusService(repository).compute(
+            untrackedMode,
+            pathspecs,
+            trackUpstream = showBranch && format == StatusFormat.PORCELAIN_V2
+        )
+        val quotePaths = repository.config.getBoolean("core", null, "quotepath") ?: true
+
+        if (format == StatusFormat.PORCELAIN_V2) {
+            printPorcelainV2(
+                out,
+                status,
+                showBranch,
+                zeroTerminated,
+                quotePaths,
+                prefixBytes
+            )
+            return 0
+        }
 
         if (format != StatusFormat.LONG) {
             if (showBranch) {
@@ -2701,14 +2735,39 @@ object Cli {
                     displayStatusPathBytes(entry.pathBytes, prefixBytes)
                 }
                 val code = "${entry.indexStatus}${entry.workTreeStatus} ".encodeToByteArray()
-                writeStatusRecord(
-                    out,
-                    code,
-                    path,
-                    zeroTerminated,
-                    quotePaths,
-                    quoteSpaces = true
-                )
+                val oldPath = entry.oldPath
+                if (oldPath == null) {
+                    writeStatusRecord(
+                        out,
+                        code,
+                        path,
+                        zeroTerminated,
+                        quotePaths,
+                        quoteSpaces = true
+                    )
+                    continue
+                }
+                val oldBytes = if (format == StatusFormat.PORCELAIN) {
+                    oldPath.encodeToByteArray()
+                } else {
+                    displayStatusPathBytes(oldPath.encodeToByteArray(), prefixBytes)
+                }
+                if (zeroTerminated) {
+                    // Git writes the new path first, then the original path.
+                    out.bytes(code)
+                    out.bytes(path)
+                    out.bytes(byteArrayOf(0))
+                    out.bytes(oldBytes)
+                    out.bytes(byteArrayOf(0))
+                } else {
+                    // v1 spells a rename `old -> new`; with -z the selected
+                    // (new) path comes first and the original path follows.
+                    out.bytes(code)
+                    out.bytes(quoteStatusPath(oldBytes, quotePaths))
+                    out.text(" -> ")
+                    out.bytes(quoteStatusPath(path, quotePaths))
+                    out.line()
+                }
             }
             return 0
         }
@@ -2716,6 +2775,183 @@ object Cli {
         printLongStatus(out, repository, status, quotePaths, prefixBytes)
         return 0
     }
+
+    /**
+     * Renders `status --porcelain=v2`.
+     *
+     * Branch headers are NUL-terminated under `-z`, like every other v2
+     * record. Paths are quoted only according to `core.quotePath`; unlike
+     * porcelain v1, spaces need no quoting because the path is the last field.
+     */
+    private fun printPorcelainV2(
+        out: Output,
+        status: Status,
+        showBranch: Boolean,
+        zeroTerminated: Boolean,
+        quotePaths: Boolean,
+        prefixBytes: ByteArray
+    ) {
+        if (showBranch) {
+            val branch = status.branch
+            val oid = branch.headId?.name() ?: "(initial)"
+            writeStatusRecord(
+                out,
+                "# branch.oid $oid".encodeToByteArray(),
+                null,
+                zeroTerminated,
+                quotePaths,
+                quoteSpaces = false
+            )
+            val head = if (branch.detached) "(detached)" else branch.name ?: "HEAD"
+            writeStatusRecord(
+                out,
+                "# branch.head $head".encodeToByteArray(),
+                null,
+                zeroTerminated,
+                quotePaths,
+                quoteSpaces = false
+            )
+            branch.upstream?.let { upstream ->
+                writeStatusRecord(
+                    out,
+                    "# branch.upstream $upstream".encodeToByteArray(),
+                    null,
+                    zeroTerminated,
+                    quotePaths,
+                    quoteSpaces = false
+                )
+            }
+            val ahead = branch.ahead
+            val behind = branch.behind
+            if (ahead != null && behind != null) {
+                writeStatusRecord(
+                    out,
+                    "# branch.ab +$ahead -$behind".encodeToByteArray(),
+                    null,
+                    zeroTerminated,
+                    quotePaths,
+                    quoteSpaces = false
+                )
+            }
+        }
+
+        fun pathBytes(path: String): ByteArray =
+            if (zeroTerminated) {
+                path.encodeToByteArray()
+            } else {
+                displayStatusPathBytes(path.encodeToByteArray(), prefixBytes)
+            }
+
+        for (entry in status.entries) {
+            if (entry.isUnmerged) {
+                val stages = entry.conflictEntries.associateBy { it.stage }
+                val sub = if (entry.conflictEntries.any { it.mode.isGitlink }) {
+                    "S..."
+                } else {
+                    "N..."
+                }
+                val fields = buildString {
+                    append("u ")
+                    append(porcelainV2XY(entry))
+                    append(' ')
+                    append(sub)
+                    for (stage in 1..3) {
+                        append(' ')
+                        append(porcelainV2Mode(stages[stage]?.mode))
+                    }
+                    append(' ')
+                    append(porcelainV2Mode(entry.workTreeMode))
+                    for (stage in 1..3) {
+                        append(' ')
+                        append(porcelainV2Id(stages[stage]?.objectId))
+                    }
+                    append(' ')
+                }.encodeToByteArray()
+                writeStatusRecord(
+                    out,
+                    fields,
+                    pathBytes(entry.path),
+                    zeroTerminated,
+                    quotePaths,
+                    quoteSpaces = false
+                )
+                continue
+            }
+            if (entry.isUntracked) {
+                writeStatusRecord(
+                    out,
+                    "? ".encodeToByteArray(),
+                    pathBytes(entry.path),
+                    zeroTerminated,
+                    quotePaths,
+                    quoteSpaces = false
+                )
+                continue
+            }
+
+            val sub = if (entry.headMode?.isGitlink == true ||
+                entry.indexMode?.isGitlink == true ||
+                entry.workTreeMode?.isGitlink == true
+            ) {
+                "S..."
+            } else {
+                "N..."
+            }
+            val fields = buildString {
+                append(if (entry.oldPath != null) "2 " else "1 ")
+                append(porcelainV2XY(entry))
+                append(' ')
+                append(sub)
+                append(' ')
+                append(porcelainV2Mode(entry.headMode))
+                append(' ')
+                append(porcelainV2Mode(entry.indexMode))
+                append(' ')
+                append(porcelainV2Mode(entry.workTreeMode))
+                append(' ')
+                append(porcelainV2Id(entry.headId))
+                append(' ')
+                append(porcelainV2Id(entry.indexId))
+                append(' ')
+                if (entry.oldPath != null) append("R100 ")
+            }.encodeToByteArray()
+            val newPath = pathBytes(entry.path)
+            val oldPath = entry.oldPath
+            if (oldPath == null) {
+                writeStatusRecord(
+                    out,
+                    fields,
+                    newPath,
+                    zeroTerminated,
+                    quotePaths,
+                    quoteSpaces = false
+                )
+            } else if (zeroTerminated) {
+                out.bytes(fields)
+                out.bytes(newPath)
+                out.bytes(byteArrayOf(0))
+                out.bytes(pathBytes(oldPath))
+                out.bytes(byteArrayOf(0))
+            } else {
+                out.bytes(fields)
+                out.bytes(quotePathBytes(newPath, quotePaths))
+                out.bytes(byteArrayOf('\t'.code.toByte()))
+                out.bytes(quotePathBytes(pathBytes(oldPath), quotePaths))
+                out.line()
+            }
+        }
+    }
+
+    /** Porcelain v2 writes `.` for an unmodified column. */
+    private fun porcelainV2XY(entry: StatusEntry): String = buildString {
+        append(if (entry.indexStatus == ' ') '.' else entry.indexStatus)
+        append(if (entry.workTreeStatus == ' ') '.' else entry.workTreeStatus)
+    }
+
+    private fun porcelainV2Mode(mode: FileMode?): String =
+        if (mode == null) "000000" else mode.toString().padStart(6, '0')
+
+    private fun porcelainV2Id(id: ObjectId?): String = (id ?: ObjectId.ZERO).name()
 
     private fun commandCheckout(
         args: List<String>,
@@ -4185,9 +4421,8 @@ object Cli {
     private data class LsItem(
         val path: String,
         val pathBytes: ByteArray,
-        val mode: FileMode,
-        val objectId: ObjectId,
-        val stage: Int
+        /** The index entry for cached/modified/deleted output, `null` for others. */
+        val entry: DirCacheEntry?
     )
 
     private fun comparePathBytes(left: ByteArray, right: ByteArray): Int {
@@ -5211,9 +5446,19 @@ object Cli {
             out.line("  (use \"git commit\" to conclude merge)")
         }
 
-        fun line(entry: StatusEntry, label: String?) {
+        fun line(entry: StatusEntry, label: String?, includeOldPath: Boolean = false) {
             if (label != null) out.text("\t$label")
             else out.text("\t")
+            val oldPath = if (includeOldPath) entry.oldPath else null
+            if (oldPath != null) {
+                out.bytes(
+                    quotePathBytes(
+                        displayStatusPathBytes(oldPath.encodeToByteArray(), prefixBytes),
+                        quotePaths
+                    )
+                )
+                out.text(" -> ")
+            }
             out.bytes(
                 quotePathBytes(
                     displayStatusPathBytes(entry.pathBytes, prefixBytes),
@@ -5227,6 +5472,7 @@ object Cli {
             title: String,
             entries: List<StatusEntry>,
             hints: List<String>,
+            includeOldPath: Boolean,
             label: (StatusEntry) -> String
         ) {
             if (entries.isEmpty()) return
@@ -5234,14 +5480,15 @@ object Cli {
             firstContent = false
             out.line(title)
             for (hint in hints) out.line(hint)
-            for (entry in entries) line(entry, label(entry))
+            for (entry in entries) line(entry, label(entry), includeOldPath)
             printedSection = true
         }
 
         section(
             "Changes to be committed:",
             staged,
-            listOf("  (use \"git restore --staged <file>...\" to unstage)")
+            listOf("  (use \"git restore --staged <file>...\" to unstage)"),
+            includeOldPath = true
         ) { stagedLabel(it.indexStatus) }
         section(
             "Changes not staged for commit:",
@@ -5249,7 +5496,8 @@ object Cli {
             listOf(
                 "  (use \"git add <file>...\" to update what will be committed)",
                 "  (use \"git restore <file>...\" to discard changes in working directory)"
-            )
+            ),
+            includeOldPath = false
         ) { unstagedLabel(it.workTreeStatus) }
         if (unmerged.isNotEmpty()) {
             if (!firstContent || !branch.hasCommits) out.line()
@@ -5307,6 +5555,8 @@ object Cli {
         'A' -> "new file:   "
         'M' -> "modified:   "
         'D' -> "deleted:    "
+        'R' -> "renamed:    "
+        'C' -> "copied:     "
         'T' -> "typechange: "
         else -> "unmerged:   "
     }
@@ -5315,6 +5565,8 @@ object Cli {
         'A' -> "new file:   "
         'M' -> "modified:   "
         'D' -> "deleted:    "
+        'R' -> "renamed:    "
+        'C' -> "copied:     "
         'T' -> "typechange: "
         else -> "unmerged:   "
     }
@@ -5623,8 +5875,8 @@ object Cli {
         "status" to CommandSpec(
             "Working tree",
             "Show the working tree status",
-            "usage: kgit status [--porcelain[=v1]] [-s|--short] [-z] [-b|--branch] " +
-                "[-u|--untracked-files[=no|normal|all]]"
+            "usage: kgit status [--porcelain[=v1|v2]] [-s|--short] [-z] [-b|--branch] " +
+                "[-u|--untracked-files[=no|normal|all]] [--] [<pathspec>...]"
         ),
         "commit" to CommandSpec(
             "Commit history",
@@ -5768,11 +6020,12 @@ private enum class ShowTagStyle {
     ONELINE
 }
 
-/** Path spelling used by the three `status` output formats. */
+/** Path spelling used by the `status` output formats. */
 private enum class StatusFormat {
     LONG,
     SHORT,
-    PORCELAIN
+    PORCELAIN,
+    PORCELAIN_V2
 }
 
 fun runCli(args: List<String>, host: CliHost): Int = Cli.execute(args, host)

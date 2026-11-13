@@ -266,8 +266,19 @@ class CliStage2BUnitTest {
             assertTrue(long.stdoutText().contains("No commits yet"))
             assertTrue(long.stdoutText().contains("Changes to be committed:"))
 
-            val unsupported = runKg(repo, "status", "--porcelain=v2")
-            assertEquals(128, unsupported.exitCode)
+            val v2 = runKg(repo, "status", "--porcelain=v2", "--branch")
+            assertEquals(0, v2.exitCode, v2.stderr)
+            val v2Lines = v2.stdoutText().lines()
+            assertEquals("# branch.oid (initial)", v2Lines[0])
+            assertEquals("# branch.head main", v2Lines[1])
+            assertTrue(
+                v2Lines[2].startsWith(
+                    "1 A. N... 000000 100644 100644 " +
+                        "0000000000000000000000000000000000000000 "
+                ),
+                v2Lines[2]
+            )
+            assertTrue(v2Lines[2].endsWith(" a.txt"), v2Lines[2])
         }
     }
 
