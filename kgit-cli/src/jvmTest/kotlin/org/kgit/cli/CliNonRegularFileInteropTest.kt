@@ -9,6 +9,7 @@ import java.net.UnixDomainSocketAddress
 import java.nio.channels.ServerSocketChannel
 import java.nio.file.FileSystems
 import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.nio.file.attribute.PosixFilePermissions
 import java.time.Duration
@@ -278,6 +279,90 @@ class CliNonRegularFileInteropTest {
             assertEquals("", runKg(repo, "status", "--porcelain").stdoutText())
             assertEquals("", runGit(repo, "status", "--porcelain").stdoutText())
             assertNoIndexLock(repo)
+        }
+    }
+
+    @Test
+    fun symlinkTargetsPointingToDirectoriesSurviveStatusAddAndRm() {
+        requirePosixHost()
+        withTempDir { root ->
+            val gitRepo = root.resolve("git-repo")
+            val kgitRepo = root.resolve("kgit-repo")
+            val absoluteDir = root.resolve("absolute-dir")
+            Files.createDirectories(absoluteDir)
+            for (repo in listOf(gitRepo, kgitRepo)) {
+                initGitRepository(repo)
+                commitFile(repo)
+                Files.createDirectories(repo.resolve("d"))
+                Files.createDirectories(repo.resolve("sub"))
+                Files.createSymbolicLink(repo.resolve("linkD"), Path.of("d"))
+                Files.createSymbolicLink(repo.resolve("linkDot"), Path.of("."))
+                Files.createSymbolicLink(repo.resolve("sub/linkUp"), Path.of("../d"))
+                Files.createSymbolicLink(repo.resolve("linkAbsolute"), absoluteDir)
+            }
+
+            val store = NioFileStore(kgitRepo)
+            assertContentEquals("d".encodeToByteArray(), store.readSymbolicLinkBytes("linkD"))
+            assertContentEquals(".".encodeToByteArray(), store.readSymbolicLinkBytes("linkDot"))
+            assertContentEquals(
+                "../d".encodeToByteArray(),
+                store.readSymbolicLinkBytes("sub/linkUp")
+            )
+            assertContentEquals(
+                absoluteDir.toString().encodeToByteArray(),
+                store.readSymbolicLinkBytes("linkAbsolute")
+            )
+
+            val expectedStatus = runGit(gitRepo, "status", "--porcelain")
+            val actualStatus = runKg(kgitRepo, "status", "--porcelain")
+            assertEquals(expectedStatus.stdoutText(), actualStatus.stdoutText())
+            assertFalse(actualStatus.stdoutText().isEmpty())
+
+            val paths = listOf("linkD", "linkDot", "sub/linkUp", "linkAbsolute")
+            val expectedAdd = runGit(gitRepo, "add", *paths.toTypedArray())
+            val actualAdd = runKg(kgitRepo, "add", *paths.toTypedArray())
+            assertEquals(expectedAdd.exitCode, actualAdd.exitCode, actualAdd.stderr)
+            assertEquals(
+                git(gitRepo, "ls-files", "-s"),
+                git(kgitRepo, "ls-files", "-s"),
+                "add must store the same symlink blobs and modes as git"
+            )
+            for ((path, target) in listOf(
+                "linkD" to "d",
+                "linkDot" to ".",
+                "sub/linkUp" to "../d",
+                "linkAbsolute" to absoluteDir.toString()
+            )) {
+                assertEquals(
+                    target,
+                    git(kgitRepo, "cat-file", "-p", ":$path"),
+                    "add stored a corrupted target for $path"
+                )
+            }
+            for (repo in listOf(gitRepo, kgitRepo)) {
+                git(repo, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "symlinks")
+            }
+            assertEquals("", runKg(kgitRepo, "status", "--porcelain").stdoutText())
+            assertEquals("", runGit(gitRepo, "status", "--porcelain").stdoutText())
+
+            val expectedRm = runGit(gitRepo, "rm", *paths.toTypedArray())
+            val actualRm = runKg(kgitRepo, "rm", *paths.toTypedArray())
+            assertEquals(expectedRm.exitCode, actualRm.exitCode, actualRm.stderr)
+            assertEquals(
+                git(gitRepo, "ls-files"),
+                git(kgitRepo, "ls-files")
+            )
+            for (path in paths) {
+                assertFalse(
+                    Files.exists(kgitRepo.resolve(path), LinkOption.NOFOLLOW_LINKS),
+                    "$path was not removed"
+                )
+            }
+            val expectedRemovedStatus = runGit(gitRepo, "status", "--porcelain")
+            val actualRemovedStatus = runKg(kgitRepo, "status", "--porcelain")
+            assertEquals(expectedRemovedStatus.stdoutText(), actualRemovedStatus.stdoutText())
+            assertTrue(actualRemovedStatus.stdoutText().contains("D  linkD"), actualRemovedStatus.stdoutText())
+            assertNoIndexLock(kgitRepo)
         }
     }
 

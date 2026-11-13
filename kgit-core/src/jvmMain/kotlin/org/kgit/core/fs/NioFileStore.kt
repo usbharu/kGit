@@ -464,9 +464,34 @@ class NioFileStore(val root: Path) : RootedFileStore {
      * name charset, replacing invalid sequences. On POSIX hosts `Path.toUri()`
      * percent-encodes the original bytes instead, so a relative link target can
      * be recovered by removing the (equally encoded) working directory prefix.
+     *
+     * `Path.toUri()` appends a trailing `/` when the target names an existing
+     * directory, even though that slash is not part of the bytes Git stored.
+     * A [Path] never preserves a trailing slash, so the `toString()` bytes are
+     * used whenever they round-trip to the URI bytes; otherwise only the URI
+     * can preserve non-UTF-8 targets, and its artificial slash is removed.
      */
     private fun symbolicLinkTargetBytes(link: Path): ByteArray {
-        if (File.separatorChar != '/') return link.toString().encodeToByteArray()
+        val text = link.toString()
+        val textBytes = text.encodeToByteArray()
+        if (File.separatorChar != '/') return textBytes
+        val uriBytes = symbolicLinkUriTargetBytes(link)
+        val withoutDirectorySlash = if (!text.endsWith("/") &&
+            uriBytes.isNotEmpty() &&
+            uriBytes[uriBytes.size - 1] == '/'.code.toByte()
+        ) {
+            uriBytes.copyOfRange(0, uriBytes.size - 1)
+        } else {
+            uriBytes
+        }
+        return if (withoutDirectorySlash.contentEquals(textBytes)) {
+            textBytes
+        } else {
+            withoutDirectorySlash
+        }
+    }
+
+    private fun symbolicLinkUriTargetBytes(link: Path): ByteArray {
         val absoluteBytes = percentDecode(link.toUri().rawPath)
         if (link.isAbsolute) return absoluteBytes
         val workingDirectory = percentDecode(Path.of("").toAbsolutePath().toUri().rawPath)
