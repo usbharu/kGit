@@ -646,9 +646,25 @@ object Cli {
         }
         if (type != null &&
             action != ConfigAction.LIST && action != ConfigAction.GET &&
-            action != ConfigAction.GET_ALL && action != ConfigAction.GET_REGEXP
+            action != ConfigAction.GET_ALL && action != ConfigAction.GET_REGEXP &&
+            action != ConfigAction.SET && action != ConfigAction.ADD
         ) {
             usageFailure("--type is only applicable to --list and --get")
+        }
+
+        fun typedWriteValue(value: String): String = when (type) {
+            null -> value
+            ConfigType.BOOL -> try {
+                GitConfig.parseBooleanValue(value).toString()
+            } catch (_: IllegalArgumentException) {
+                throw CliFailure("invalid boolean value '$value'")
+            }
+            ConfigType.INT -> try {
+                GitConfig.parseIntegerValue(value).toString()
+            } catch (_: IllegalArgumentException) {
+                throw CliFailure("invalid integer value '$value'")
+            }
+            ConfigType.PATH -> value
         }
 
         val key = when (action) {
@@ -1076,7 +1092,7 @@ object Cli {
                     targetKey.section,
                     targetKey.subsection,
                     targetKey.key,
-                    positionals[1]
+                    typedWriteValue(positionals[1])
                 )
                 layer.save()
                 0
@@ -1089,7 +1105,7 @@ object Cli {
                     targetKey.section,
                     targetKey.subsection,
                     targetKey.key,
-                    positionals[1]
+                    typedWriteValue(positionals[1])
                 )
                 layer.save()
                 0
@@ -4252,9 +4268,20 @@ object Cli {
 
         val starts = LinkedHashSet<ObjectId>()
         val exclusions = LinkedHashSet<ObjectId>()
+        val tagObjectLines = LinkedHashSet<Pair<ObjectId, String>>()
+        fun addTagObjects(prefix: String) {
+            for (ref in repository.refDatabase.list(prefix)) {
+                val id = repository.refDatabase.resolve(ref.name) ?: continue
+                if (repository.objectDatabase.readRaw(id).type != ObjectType.TAG) continue
+                tagObjectLines.add(
+                    id to ref.name.removePrefix("refs/tags/")
+                )
+            }
+        }
         var revisionInput = false
         if (allRefs) {
             starts.addAll(parser.allRefCommits())
+            addTagObjects("refs/tags/")
             revisionInput = true
         }
         if (branches) {
@@ -4263,6 +4290,7 @@ object Cli {
         }
         if (tags) {
             starts.addAll(parser.refCommits("refs/tags/"))
+            addTagObjects("refs/tags/")
             revisionInput = true
         }
         if (remotes) {
@@ -4315,6 +4343,11 @@ object Cli {
                         parser.resolve(spec)
                     } catch (exception: IllegalArgumentException) {
                         throw CliFailure("unknown revision: $spec (${exception.message})")
+                    }
+                    if (repository.objectDatabase.readRaw(id).type == ObjectType.TAG) {
+                        tagObjectLines.add(
+                            id to spec.removePrefix("refs/tags/")
+                        )
                     }
                     val commit = try {
                         parser.peelToCommit(id, spec)
@@ -4389,6 +4422,9 @@ object Cli {
         val objectLines = mutableListOf<String>()
         if (objectsMode) {
             val seen = HashSet<ObjectId>()
+            for ((id, name) in tagObjectLines) {
+                if (seen.add(id)) objectLines.add("${id.name()} $name")
+            }
             for (commit in ordered) {
                 collectTreeObjectLines(
                     repository,
