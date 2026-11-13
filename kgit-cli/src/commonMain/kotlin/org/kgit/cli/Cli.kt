@@ -75,6 +75,7 @@ import org.kgit.core.util.GitDate
 import org.kgit.core.util.GitPathQuote
 import org.kgit.core.worktree.CheckoutResult
 import org.kgit.core.worktree.CheckoutService
+import org.kgit.core.worktree.GitAttributes
 import org.kgit.core.worktree.IgnoreRules
 import org.kgit.core.worktree.IndexOperations
 import org.kgit.core.worktree.Pathspec
@@ -418,7 +419,10 @@ object Cli {
         var type = ObjectType.BLOB
         var write = false
         var stdinMode = false
+        var stdinPaths = false
         var literally = false
+        var filters = true
+        var filterPath: String? = null
         var afterTerminator = false
         val files = mutableListOf<String>()
         var index = 0
@@ -430,8 +434,30 @@ object Cli {
                 when {
                     argument == "--" -> afterTerminator = true
                     argument == "-w" -> write = true
-                    argument == "--stdin" -> stdinMode = true
+                    argument == "--stdin" -> {
+                        if (stdinMode) {
+                            hashObjectUsageError("Multiple --stdin arguments are not supported")
+                        }
+                        stdinMode = true
+                    }
+                    argument == "--no-stdin" -> stdinMode = false
+                    argument == "--stdin-paths" -> stdinPaths = true
+                    argument == "--no-stdin-paths" -> stdinPaths = false
+                    argument == "--filters" -> filters = true
+                    argument == "--no-filters" -> filters = false
                     argument == "--literally" -> literally = true
+                    argument == "--no-literally" -> literally = false
+                    argument == "--path" || argument == "--no-path" -> {
+                        if (argument == "--no-path") {
+                            filterPath = null
+                        } else {
+                            filterPath = args.getOrNull(index + 1)
+                                ?: hashObjectUsageError("option `path' requires a value")
+                            index++
+                        }
+                    }
+                    argument.startsWith("--path=") ->
+                        filterPath = argument.substringAfter('=')
                     argument == "-t" || argument == "--type" -> {
                         val value = args.getOrNull(index + 1)
                             ?: throw CliFailure("option $argument requires a type")
@@ -451,39 +477,130 @@ object Cli {
             index++
         }
 
-        if (stdinMode && files.isNotEmpty()) {
-            throw CliFailure("cannot use --stdin together with file arguments")
+        // Validation order mirrors Git's builtin/hash-object.c.
+        if (stdinPaths && stdinMode) {
+            hashObjectUsageError("Can't use --stdin-paths with --stdin")
+        }
+        if (stdinPaths && files.isNotEmpty()) {
+            hashObjectUsageError("Can't specify files with --stdin-paths")
+        }
+        if (stdinPaths && filterPath != null) {
+            hashObjectUsageError("Can't use --stdin-paths with --path")
+        }
+        if (!filters && filterPath != null) {
+            hashObjectUsageError("Can't use --path with --no-filters")
         }
         // Like Git, doing nothing is a successful no-op: stdin is only read when
-        // --stdin is given explicitly.
-        if (!stdinMode && files.isEmpty()) return 0
+        // --stdin or --stdin-paths is given explicitly.
+        if (!stdinMode && !stdinPaths && files.isEmpty()) return 0
 
-        val repository = if (write) openRepository(host, workDir, gitDirOption) else null
-        val inputs: List<ByteArray> = if (stdinMode) {
-            listOf(host.readStdin())
+        // Filters need the repository's attributes and config even without -w;
+        // outside a repository Git has nothing to consult either.
+        val repository = try {
+            openRepository(host, workDir, gitDirOption)
+        } catch (notFound: RepositoryNotFoundException) {
+            if (write) throw notFound
+            null
+        }
+        val attributes = if (filters && repository != null) {
+            // A bare repository has no working tree. Git still applies
+            // core.autocrlf from its config, which only needs the config, so
+            // use the git directory as the (attribute-less) store.
+            val store = repository.workTree ?: repository.gitDir
+            GitAttributes(store, repository.config, repository.isWindows)
         } else {
-            files.map { name ->
-                val path = resolvePath(host, workDir, name)
-                if (!host.isRegularFile(path)) {
-                    throw CliFailure("could not open '$name' for reading")
-                }
-                host.readFile(path)
-            }
+            null
         }
 
-        for (data in inputs) {
+        fun relativeToWorkTree(absolute: String): String {
+            val repo = repository ?: return absolute.replace('\\', '/')
+            val workTreePath = host.workTreePath(repo) ?: return absolute.replace('\\', '/')
+            if (!host.pathStartsWith(absolute, workTreePath)) {
+                return absolute.replace('\\', '/')
+            }
+            return host.relativePath(workTreePath, absolute).replace('\\', '/')
+        }
+
+        // --path names the path the content should be treated as coming from.
+        val explicitFilterPath: String? = filterPath?.let {
+            relativeToWorkTree(resolvePath(host, workDir, it))
+        }
+
+        fun process(data: ByteArray, attributePath: String?) {
+            val payload = if (attributePath == null || attributes == null ||
+                type != ObjectType.BLOB
+            ) {
+                data
+            } else {
+                attributes.clean(attributePath, data)
+            }
             if (!literally && type != ObjectType.BLOB) {
                 try {
-                    GitObjectCodec.decode(type, data)
+                    GitObjectCodec.decode(type, payload)
                 } catch (_: Exception) {
                     throw CliFailure("refusing to create malformed object")
                 }
             }
-            val id = repository?.objectDatabase?.insert(type, data)
-                ?: GitObjectCodec.hashObject(type, data)
+            val id = if (write) {
+                repository!!.objectDatabase.insert(type, payload)
+            } else {
+                GitObjectCodec.hashObject(type, payload)
+            }
             out.line(id.name())
         }
+
+        fun readInput(name: String, attributePath: String?) {
+            val path = resolvePath(host, workDir, name)
+            if (!host.isRegularFile(path)) {
+                throw CliFailure("could not open '$name' for reading")
+            }
+            process(host.readFile(path), attributePath)
+        }
+
+        // Git processes stdin first, then the file arguments one at a time so a
+        // failure still leaves earlier -w writes in place.
+        if (stdinMode) {
+            // Unlike file arguments, stdin has no path unless --path is given;
+            // without one Git does not apply filters.
+            process(host.readStdin(), explicitFilterPath)
+        }
+        if (stdinPaths) {
+            for (name in stdinPathLines(host.readStdin())) {
+                readInput(name, relativeToWorkTree(resolvePath(host, workDir, name)))
+            }
+        }
+        for (name in files) {
+            val absolute = resolvePath(host, workDir, name)
+            readInput(name, explicitFilterPath ?: relativeToWorkTree(absolute))
+        }
         return 0
+    }
+
+    private fun hashObjectUsageError(message: String): Nothing =
+        throw CliFailure(
+            "$message\n${commandUsage("hash-object")}",
+            exitCode = 129,
+            prefix = "error"
+        )
+
+    /**
+     * Splits `--stdin-paths` input into one path per line. Git strips the LF
+     * and an optional CR, keeps blank lines (which fail as empty paths), and
+     * does not add a final empty path when the input ends with a newline.
+     */
+    private fun stdinPathLines(data: ByteArray): List<String> {
+        val text = data.decodeToString()
+        val lines = ArrayList<String>()
+        var start = 0
+        while (start < text.length) {
+            val newline = text.indexOf('\n', start)
+            val end = if (newline < 0) text.length else newline
+            var line = text.substring(start, end)
+            if (line.endsWith('\r')) line = line.dropLast(1)
+            lines.add(line)
+            start = if (newline < 0) text.length else newline + 1
+        }
+        return lines
     }
 
     private fun commandCatFile(
@@ -5941,7 +6058,8 @@ object Cli {
         "hash-object" to CommandSpec(
             "Object inspection",
             "Compute object IDs and optionally store objects",
-            "usage: kgit hash-object [-t <type>] [-w] [--stdin] [--literally] " +
+            "usage: kgit hash-object [-t <type>] [-w] [--stdin] [--stdin-paths] " +
+                "[--path=<file>] [--filters|--no-filters] [--literally] " +
                 "[--] [<file>...]"
         ),
         "cat-file" to CommandSpec(

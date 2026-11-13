@@ -5,6 +5,28 @@ import org.kgit.core.fs.FileStore
 import org.kgit.core.fs.FileStorePaths
 import org.kgit.core.repo.GitConfig
 
+/**
+ * Thrown when a path selects a Git feature kGit cannot implement.
+ *
+ * Attributes such as `filter=lfs` or `working-tree-encoding=UTF-16` change the
+ * bytes between the working tree and the object database. Ignoring them would
+ * store content that Git considers a different object, so kGit refuses to clean
+ * or smudge such a path instead of silently writing the wrong blob.
+ */
+class UnsupportedGitAttributeException(
+    val path: String,
+    val attribute: String,
+    val value: String?
+) : RuntimeException(
+    buildString {
+        append("unsupported gitattribute '")
+        append(attribute)
+        if (!value.isNullOrEmpty()) append('=').append(value)
+        append("' for '").append(path)
+        append("': kGit cannot apply it, refusing to store unfiltered content")
+    }
+)
+
 /** Line-ending style used for a working-tree file. */
 enum class LineEnding {
     LF,
@@ -43,6 +65,11 @@ data class EolAttributes(
  * `eol=crlf`, `diff`/`-diff` and the built-in `binary` macro (equivalent to
  * `-text -diff`). Other attributes are ignored, as are unsupported attribute
  * values.
+ *
+ * `filter` and `working-tree-encoding` are parsed but not implemented: when a
+ * path selects one of them, [clean] and [smudge] throw
+ * [UnsupportedGitAttributeException] instead of silently storing or checking
+ * out bytes that differ from what Git would produce.
  *
  * Pattern matching follows Git's gitattributes rules: patterns are relative to
  * the directory containing the attributes file, a pattern without a slash
@@ -135,6 +162,8 @@ class GitAttributes(
                 rule.text?.let { resolved.text = it }
                 if (rule.eolAssigned) resolved.eol = rule.eol
                 if (rule.diffAssigned) resolved.diffDisabled = rule.diffDisabled
+                if (rule.filterAssigned) resolved.filter = rule.filter
+                if (rule.encodingAssigned) resolved.workingTreeEncoding = rule.encoding
             }
         }
         return resolved
@@ -146,13 +175,41 @@ class GitAttributes(
 
         /** `null` means no `diff` assignment; true means `-diff`/`binary`. */
         var diffDisabled: Boolean? = null
+
+        /** Non-null when the path selects a clean/smudge filter. */
+        var filter: String? = null
+
+        /** Non-null when the path selects a working-tree encoding. */
+        var workingTreeEncoding: String? = null
+    }
+
+    /**
+     * Rejects attributes whose conversion kGit does not implement.
+     *
+     * A later `-filter`/`!filter` (or the encoding equivalents) unsets the
+     * attribute, matching Git's attribute stack.
+     */
+    private fun rejectUnsupportedAttributes(path: String) {
+        val resolved = resolve(path)
+        val filter = resolved.filter
+        if (filter != null) {
+            throw UnsupportedGitAttributeException(path, "filter", filter)
+        }
+        val encoding = resolved.workingTreeEncoding
+        if (encoding != null) {
+            throw UnsupportedGitAttributeException(path, "working-tree-encoding", encoding)
+        }
     }
 
     /**
      * Converts working-tree [data] to its canonical (blob) form: CRLF becomes
      * LF for text paths. Binary and `-text` content is returned unchanged.
+     *
+     * @throws UnsupportedGitAttributeException when [path] selects a `filter`
+     * or `working-tree-encoding` attribute.
      */
     fun clean(path: String, data: ByteArray): ByteArray {
+        rejectUnsupportedAttributes(path)
         val conversion = attributesFor(path, data)
         if (!conversion.isText) return data
         return crlfToLf(data)
@@ -162,8 +219,12 @@ class GitAttributes(
      * Converts blob [data] to its working-tree form: LF becomes CRLF when the
      * resolved line ending is [LineEnding.CRLF]. Binary and `-text` content is
      * returned unchanged.
+     *
+     * @throws UnsupportedGitAttributeException when [path] selects a `filter`
+     * or `working-tree-encoding` attribute.
      */
     fun smudge(path: String, data: ByteArray): ByteArray {
+        rejectUnsupportedAttributes(path)
         val conversion = attributesFor(path, data)
         if (!conversion.isText || conversion.eol != LineEnding.CRLF) return data
         return lfToCrlf(data)
@@ -257,6 +318,10 @@ class GitAttributes(
             var eol: LineEnding? = null
             var diffAssigned = false
             var diffDisabled: Boolean? = null
+            var filterAssigned = false
+            var filter: String? = null
+            var encodingAssigned = false
+            var encoding: String? = null
             for (field in fields.drop(1)) {
                 when {
                     field == "binary" -> {
@@ -268,6 +333,30 @@ class GitAttributes(
                         textState = TextState.UNSPECIFIED
                         diffAssigned = true
                         diffDisabled = null
+                    }
+                    field == "filter" -> {
+                        filterAssigned = true
+                        filter = ""
+                    }
+                    field == "-filter" || field == "!filter" -> {
+                        filterAssigned = true
+                        filter = null
+                    }
+                    field.startsWith("filter=") -> {
+                        filterAssigned = true
+                        filter = field.substring("filter=".length)
+                    }
+                    field == "working-tree-encoding" -> {
+                        encodingAssigned = true
+                        encoding = ""
+                    }
+                    field == "-working-tree-encoding" || field == "!working-tree-encoding" -> {
+                        encodingAssigned = true
+                        encoding = null
+                    }
+                    field.startsWith("working-tree-encoding=") -> {
+                        encodingAssigned = true
+                        encoding = field.substring("working-tree-encoding=".length)
                     }
                     field == "diff" -> {
                         diffAssigned = true
@@ -310,9 +399,24 @@ class GitAttributes(
                     }
                 }
             }
-            if (textState == null && !eolAssigned && !diffAssigned) continue
+            if (textState == null && !eolAssigned && !diffAssigned &&
+                !filterAssigned && !encodingAssigned
+            ) {
+                continue
+            }
             rules.add(
-                AttributeRule(pattern, textState, eolAssigned, eol, diffAssigned, diffDisabled)
+                AttributeRule(
+                    pattern = pattern,
+                    text = textState,
+                    eolAssigned = eolAssigned,
+                    eol = eol,
+                    diffAssigned = diffAssigned,
+                    diffDisabled = diffDisabled,
+                    filterAssigned = filterAssigned,
+                    filter = filter,
+                    encodingAssigned = encodingAssigned,
+                    encoding = encoding
+                )
             )
         }
         return rules
@@ -373,7 +477,11 @@ class GitAttributes(
         val eolAssigned: Boolean,
         val eol: LineEnding?,
         val diffAssigned: Boolean,
-        val diffDisabled: Boolean?
+        val diffDisabled: Boolean?,
+        val filterAssigned: Boolean,
+        val filter: String?,
+        val encodingAssigned: Boolean,
+        val encoding: String?
     )
 
     private companion object {
