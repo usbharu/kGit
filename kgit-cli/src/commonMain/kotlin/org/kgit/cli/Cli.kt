@@ -73,6 +73,7 @@ import org.kgit.core.revwalk.RevisionRange
 import org.kgit.core.revwalk.RevCommit
 import org.kgit.core.revwalk.RevSort
 import org.kgit.core.revwalk.RevWalk
+import org.kgit.core.storage.ObjectDatabase
 import org.kgit.core.storage.ObjectReader
 import org.kgit.core.storage.RawObject
 import org.kgit.core.util.ByteArrayBuilder
@@ -1421,6 +1422,142 @@ object Cli {
         return lines
     }
 
+    private enum class CatFileBatchMode { BATCH, CHECK, COMMAND }
+
+    private enum class CatFileFormatAtom {
+        OBJECT_NAME,
+        OBJECT_TYPE,
+        OBJECT_SIZE,
+        OBJECT_SIZE_DISK,
+        DELTA_BASE,
+        REST
+    }
+
+    private sealed class CatFileFormatPart {
+        class Literal(val text: String) : CatFileFormatPart()
+
+        class Atom(val atom: CatFileFormatAtom) : CatFileFormatPart()
+    }
+
+    /**
+     * A parsed `--batch[-check|-command]=<format>` template.
+     *
+     * Literal text and the supported atoms are kept separately so output can be
+     * written as bytes; [CatFileFormatAtom.REST] carries the raw remainder of
+     * the input record without a UTF-8 round trip.
+     */
+    private class CatFileFormat(
+        private val parts: List<CatFileFormatPart>,
+        val hasRest: Boolean,
+        val needsTypeAndSize: Boolean,
+        val needsStorage: Boolean
+    ) {
+        fun write(out: Output, objectInfo: CatFileBatchObject, rest: ByteArray) {
+            for (part in parts) {
+                when (part) {
+                    is CatFileFormatPart.Literal -> out.text(part.text)
+                    is CatFileFormatPart.Atom -> when (part.atom) {
+                        CatFileFormatAtom.OBJECT_NAME -> out.text(objectInfo.id.name())
+                        CatFileFormatAtom.OBJECT_TYPE -> out.text(objectInfo.type)
+                        CatFileFormatAtom.OBJECT_SIZE -> out.text(objectInfo.size.toString())
+                        CatFileFormatAtom.OBJECT_SIZE_DISK ->
+                            out.text(objectInfo.diskSize.toString())
+                        CatFileFormatAtom.DELTA_BASE ->
+                            out.text((objectInfo.deltaBase ?: ObjectId.ZERO).name())
+                        CatFileFormatAtom.REST -> out.bytes(rest)
+                    }
+                }
+            }
+        }
+
+        companion object {
+            fun parse(text: String): CatFileFormat {
+                val parts = mutableListOf<CatFileFormatPart>()
+                val literal = StringBuilder()
+                var hasRest = false
+                var needsTypeAndSize = false
+                var needsStorage = false
+
+                fun flushLiteral() {
+                    if (literal.isEmpty()) return
+                    parts.add(CatFileFormatPart.Literal(literal.toString()))
+                    literal.clear()
+                }
+
+                var index = 0
+                while (index < text.length) {
+                    val character = text[index]
+                    if (character != '%' || index + 1 >= text.length) {
+                        literal.append(character)
+                        index++
+                        continue
+                    }
+                    when (text[index + 1]) {
+                        '%' -> {
+                            literal.append('%')
+                            index += 2
+                        }
+                        '(' -> {
+                            val close = text.indexOf(')', index + 2)
+                            if (close < 0) {
+                                val element = text.substring(index + 1)
+                                throw CliFailure(
+                                    "bad cat-file format: element '$element' does not end in ')'"
+                                )
+                            }
+                            val name = text.substring(index + 2, close)
+                            val atom = when (name) {
+                                "objectname" -> CatFileFormatAtom.OBJECT_NAME
+                                "objecttype" -> CatFileFormatAtom.OBJECT_TYPE
+                                "objectsize" -> CatFileFormatAtom.OBJECT_SIZE
+                                "objectsize:disk" -> CatFileFormatAtom.OBJECT_SIZE_DISK
+                                "deltabase" -> CatFileFormatAtom.DELTA_BASE
+                                "rest" -> CatFileFormatAtom.REST
+                                else -> throw CliFailure(
+                                    "bad cat-file format: ${text.substring(index, close + 1)}"
+                                )
+                            }
+                            flushLiteral()
+                            parts.add(CatFileFormatPart.Atom(atom))
+                            when (atom) {
+                                CatFileFormatAtom.OBJECT_TYPE,
+                                CatFileFormatAtom.OBJECT_SIZE -> needsTypeAndSize = true
+                                CatFileFormatAtom.OBJECT_SIZE_DISK,
+                                CatFileFormatAtom.DELTA_BASE -> needsStorage = true
+                                CatFileFormatAtom.REST -> hasRest = true
+                                CatFileFormatAtom.OBJECT_NAME -> Unit
+                            }
+                            index = close + 1
+                        }
+                        else -> {
+                            literal.append(character)
+                            index++
+                        }
+                    }
+                }
+                flushLiteral()
+                return CatFileFormat(parts, hasRest, needsTypeAndSize, needsStorage)
+            }
+        }
+    }
+
+    private class CatFileBatchObject(
+        val id: ObjectId,
+        val type: String,
+        val size: Long,
+        val data: ByteArray?,
+        val diskSize: Long,
+        val deltaBase: ObjectId?
+    )
+
+    private data class CatFileBatchOptions(
+        val mode: CatFileBatchMode,
+        val format: CatFileFormat,
+        val nulTerminated: Boolean,
+        val buffer: Boolean,
+        val allObjects: Boolean
+    )
+
     private fun commandCatFile(
         args: List<String>,
         workDir: String,
@@ -1429,17 +1566,35 @@ object Cli {
         host: CliHost
     ): Int {
         var mode: Char? = null
-        var objectSpec: String? = null
+        val positional = mutableListOf<String>()
+        var batchMode: CatFileBatchMode? = null
+        var batchFormat: String? = null
+        var batchAllObjects = false
+        var nulTerminated = false
+        var buffer = false
+        var bufferSpecified = false
         var afterTerminator = false
+
+        fun selectBatch(selected: CatFileBatchMode, format: String?) {
+            if (batchMode != null) {
+                throw CliFailure(
+                    "only one batch option may be specified",
+                    exitCode = 129,
+                    prefix = "error"
+                )
+            }
+            batchMode = selected
+            batchFormat = format
+        }
+
         for (argument in args) {
             if (afterTerminator) {
-                if (objectSpec != null) throw CliFailure("too many arguments")
-                objectSpec = argument
+                positional.add(argument)
                 continue
             }
-            when (argument) {
-                "--" -> afterTerminator = true
-                "-t", "-s", "-p", "-e" -> {
+            when {
+                argument == "--" -> afterTerminator = true
+                argument == "-t" || argument == "-s" || argument == "-p" || argument == "-e" -> {
                     val requested = argument[1]
                     val previous = mode
                     if (previous != null && previous != requested) {
@@ -1451,25 +1606,141 @@ object Cli {
                     }
                     mode = requested
                 }
-                "-h", "--help" -> throw HelpRequested("cat-file")
-                else -> {
-                    if (argument.startsWith("-") && argument.length > 1) {
-                        unknownOption("cat-file", argument)
-                    }
-                    if (objectSpec != null) throw CliFailure("too many arguments")
-                    objectSpec = argument
+                argument == "--batch" -> selectBatch(CatFileBatchMode.BATCH, null)
+                argument.startsWith("--batch=") ->
+                    selectBatch(CatFileBatchMode.BATCH, argument.substringAfter('='))
+                argument == "--batch-check" -> selectBatch(CatFileBatchMode.CHECK, null)
+                argument.startsWith("--batch-check=") ->
+                    selectBatch(CatFileBatchMode.CHECK, argument.substringAfter('='))
+                argument == "--batch-command" -> selectBatch(CatFileBatchMode.COMMAND, null)
+                argument.startsWith("--batch-command=") ->
+                    selectBatch(CatFileBatchMode.COMMAND, argument.substringAfter('='))
+                argument == "--batch-all-objects" -> batchAllObjects = true
+                argument == "-Z" -> nulTerminated = true
+                argument == "--buffer" -> {
+                    buffer = true
+                    bufferSpecified = true
                 }
+                argument == "--no-buffer" -> {
+                    buffer = false
+                    bufferSpecified = true
+                }
+                argument == "--unordered" || argument == "--no-unordered" ||
+                    argument == "--follow-symlinks" || argument == "--no-follow-symlinks" ||
+                    argument == "--textconv" || argument == "--no-textconv" ||
+                    argument == "--filters" || argument == "--no-filters" ||
+                    argument == "--path" || argument.startsWith("--path=") -> throw CliFailure(
+                    "cat-file: $argument is not supported",
+                    exitCode = 129,
+                    prefix = "error"
+                )
+                argument == "-h" || argument == "--help" -> throw HelpRequested("cat-file")
+                argument.startsWith("-") && argument.length > 1 ->
+                    unknownOption("cat-file", argument)
+                else -> positional.add(argument)
             }
         }
-        val selectedMode = mode
-            ?: usageFailure("cat-file")
-        val spec = objectSpec
-            ?: usageFailure("cat-file")
 
+        val selectedBatch = batchMode
+        if (selectedBatch != null) {
+            if (mode != null) {
+                throw CliFailure(
+                    "'-$mode' is incompatible with batch mode\n${commandUsage("cat-file")}",
+                    exitCode = 129
+                )
+            }
+            if (positional.isNotEmpty()) {
+                throw CliFailure(
+                    "batch modes take no arguments\n${commandUsage("cat-file")}",
+                    exitCode = 129
+                )
+            }
+            val format = CatFileFormat.parse(
+                batchFormat ?: CAT_FILE_DEFAULT_BATCH_FORMAT
+            )
+            val repository = openRepository(host, workDir, gitDirOption)
+            return runCatFileBatch(
+                CatFileBatchOptions(
+                    mode = selectedBatch,
+                    format = format,
+                    nulTerminated = nulTerminated,
+                    buffer = buffer,
+                    allObjects = batchAllObjects
+                ),
+                repository,
+                out,
+                host
+            )
+        }
+
+        if (batchAllObjects) {
+            throw CliFailure(
+                "'--batch-all-objects' requires a batch mode\n${commandUsage("cat-file")}",
+                exitCode = 129
+            )
+        }
+        if (nulTerminated) {
+            throw CliFailure(
+                "'-Z' requires a batch mode\n${commandUsage("cat-file")}",
+                exitCode = 129
+            )
+        }
+        if (bufferSpecified) {
+            throw CliFailure(
+                "'--buffer' requires a batch mode\n${commandUsage("cat-file")}",
+                exitCode = 129
+            )
+        }
+
+        val selectedMode = mode
+        if (selectedMode != null) {
+            val spec = positional.singleOrNull() ?: run {
+                if (positional.size > 1) throw CliFailure("too many arguments")
+                usageFailure("cat-file")
+            }
+            return runCatFileSingleMode(
+                selectedMode,
+                spec,
+                workDir,
+                gitDirOption,
+                out,
+                host
+            )
+        }
+
+        if (positional.isEmpty()) usageFailure("cat-file")
+        if (positional.size == 1) usageFailure("cat-file")
+        if (positional.size > 2) throw CliFailure("too many arguments")
+        val typeName = positional[0]
+        val expectedType = try {
+            ObjectType.fromString(typeName)
+        } catch (_: IllegalArgumentException) {
+            throw CliFailure("invalid object type \"$typeName\"")
+        }
+        val spec = positional[1]
+        val repository = openRepository(host, workDir, gitDirOption)
+        val raw = repository.objectDatabase.readRaw(
+            RevisionParser(repository).resolve(spec)
+        )
+        if (raw.type != expectedType) {
+            throw CliFailure("git cat-file $spec: bad file")
+        }
+        out.bytes(raw.data)
+        return 0
+    }
+
+    private fun runCatFileSingleMode(
+        mode: Char,
+        spec: String,
+        workDir: String,
+        gitDirOption: String?,
+        out: Output,
+        host: CliHost
+    ): Int {
         val repository = openRepository(host, workDir, gitDirOption)
         val id = RevisionParser(repository).resolve(spec)
 
-        if (selectedMode == 'e') {
+        if (mode == 'e') {
             return try {
                 repository.objectDatabase.readRaw(id)
                 0
@@ -1479,7 +1750,7 @@ object Cli {
         }
 
         val raw = repository.objectDatabase.readRaw(id)
-        when (selectedMode) {
+        when (mode) {
             't' -> out.line(raw.type.label)
             's' -> out.line(raw.data.size.toString())
             'p' -> when (raw.type) {
@@ -1501,20 +1772,220 @@ object Cli {
                 }
                 ObjectType.COMMIT, ObjectType.TAG -> out.bytes(raw.data)
             }
-            else -> throw CliFailure("unknown cat-file mode: -$selectedMode")
+            else -> throw CliFailure("unknown cat-file mode: -$mode")
         }
         return 0
     }
 
+    private fun runCatFileBatch(
+        options: CatFileBatchOptions,
+        repository: Repository,
+        out: Output,
+        host: CliHost
+    ): Int {
+        val parser = RevisionParser(repository)
+        val objects = repository.objectDatabase
+        val terminator = if (options.nulTerminated) 0.toByte() else '\n'.code.toByte()
+
+        fun writeTerminator() {
+            out.bytes(byteArrayOf(terminator))
+        }
+
+        fun writeMissing(input: ByteArray) {
+            out.bytes(input)
+            out.text(" missing")
+            writeTerminator()
+        }
+
+        fun writeObject(objectInfo: CatFileBatchObject, rest: ByteArray, contents: Boolean) {
+            options.format.write(out, objectInfo, rest)
+            writeTerminator()
+            if (contents) {
+                out.bytes(objectInfo.data ?: objects.readRaw(objectInfo.id).data)
+                if (options.nulTerminated) writeTerminator() else out.line()
+            }
+        }
+
+        fun processName(name: ByteArray, rest: ByteArray, contents: Boolean) {
+            val resolved = catFileMissingAsNull {
+                catFileBatchObject(
+                    parser = parser,
+                    objects = objects,
+                    name = name.decodeToString(),
+                    format = options.format,
+                    includeContents = contents
+                )
+            }
+            if (resolved == null) {
+                writeMissing(name)
+            } else {
+                writeObject(resolved, rest, contents)
+            }
+            if (!options.buffer) out.flush()
+        }
+
+        fun processCommand(record: ByteArray) {
+            if (record.contentEquals(CAT_FILE_FLUSH_COMMAND)) {
+                if (!options.buffer) throw CliFailure("flush is only for --buffer mode")
+                out.flush()
+                return
+            }
+            if (record.contentEquals(CAT_FILE_INFO_COMMAND)) {
+                throw CliFailure("info requires arguments")
+            }
+            if (record.contentEquals(CAT_FILE_CONTENTS_COMMAND)) {
+                throw CliFailure("contents requires arguments")
+            }
+            if (record.startsWithBytes(CAT_FILE_INFO_PREFIX)) {
+                val name = record.copyOfRange(CAT_FILE_INFO_PREFIX.size, record.size)
+                if (name.isEmpty()) throw CliFailure("info requires arguments")
+                processName(name, EMPTY_BYTES, contents = false)
+                return
+            }
+            if (record.startsWithBytes(CAT_FILE_CONTENTS_PREFIX)) {
+                val name = record.copyOfRange(CAT_FILE_CONTENTS_PREFIX.size, record.size)
+                if (name.isEmpty()) throw CliFailure("contents requires arguments")
+                processName(name, EMPTY_BYTES, contents = true)
+                return
+            }
+            if (record.startsWithBytes(CAT_FILE_FLUSH_PREFIX)) {
+                throw CliFailure("flush takes no arguments")
+            }
+            if (record.isEmpty()) throw CliFailure("empty command in input")
+            throw CliFailure("unknown command: '${record.decodeToString()}'")
+        }
+
+        if (options.allObjects) {
+            val batchContents = options.mode == CatFileBatchMode.BATCH
+            for (id in objects.allObjectIds()) {
+                val objectInfo = catFileBatchObjectForId(
+                    objects = objects,
+                    id = id,
+                    format = options.format,
+                    includeContents = batchContents
+                )
+                writeObject(objectInfo, EMPTY_BYTES, batchContents)
+                if (!options.buffer) out.flush()
+            }
+            out.flush()
+            return 0
+        }
+
+        host.readStdinRecords(terminator) { record ->
+            val input = stripCatFileCarriageReturn(record, options.nulTerminated)
+            when (options.mode) {
+                CatFileBatchMode.BATCH, CatFileBatchMode.CHECK -> {
+                    val (name, rest) = if (options.format.hasRest) {
+                        splitCatFileRest(input)
+                    } else {
+                        input to EMPTY_BYTES
+                    }
+                    processName(
+                        name = name,
+                        rest = rest,
+                        contents = options.mode == CatFileBatchMode.BATCH
+                    )
+                }
+                CatFileBatchMode.COMMAND -> processCommand(input)
+            }
+        }
+        out.flush()
+        return 0
+    }
+
+    private fun catFileBatchObject(
+        parser: RevisionParser,
+        objects: ObjectDatabase,
+        name: String,
+        format: CatFileFormat,
+        includeContents: Boolean
+    ): CatFileBatchObject {
+        val id = parser.resolve(name)
+        return catFileBatchObjectForId(objects, id, format, includeContents)
+    }
+
+    private fun catFileBatchObjectForId(
+        objects: ObjectDatabase,
+        id: ObjectId,
+        format: CatFileFormat,
+        includeContents: Boolean
+    ): CatFileBatchObject {
+        val needsPayload = includeContents || format.needsTypeAndSize
+        val raw = if (needsPayload) objects.readRaw(id) else null
+        if (raw == null && !objects.has(id)) throw NoSuchObjectException(id)
+        val size = raw?.data?.size?.toLong() ?: 0L
+        var diskSize = size
+        var deltaBase: ObjectId? = null
+        if (format.needsStorage) {
+            val storage = objects.storageInfo(id) ?: throw NoSuchObjectException(id)
+            diskSize = storage.diskSize
+            deltaBase = storage.deltaBase
+        }
+        return CatFileBatchObject(
+            id = id,
+            type = raw?.type?.label ?: "",
+            size = size,
+            data = raw?.data,
+            diskSize = diskSize,
+            deltaBase = deltaBase
+        )
+    }
+
+    private inline fun <T> catFileMissingAsNull(block: () -> T): T? = try {
+        block()
+    } catch (_: IllegalArgumentException) {
+        null
+    } catch (_: AmbiguousObjectException) {
+        null
+    } catch (_: NoSuchObjectException) {
+        null
+    } catch (_: CorruptObjectException) {
+        null
+    } catch (_: CorruptPackException) {
+        null
+    } catch (_: NoSuchFileException) {
+        null
+    }
+
+    private fun stripCatFileCarriageReturn(record: ByteArray, nulTerminated: Boolean): ByteArray {
+        if (nulTerminated) return record
+        if (record.isEmpty() || record[record.size - 1] != '\r'.code.toByte()) return record
+        return record.copyOfRange(0, record.size - 1)
+    }
+
     /**
-     * Implements `ls-tree`: lists the entries of a tree-ish.
-     *
-     * Git's path arguments are literal paths (not globs), interpreted relative
-     * to the invocation directory unless `--full-tree` or `:/` is used. With
-     * `-r`, Git also prints tree entries traversed on the way to a path filter
-     * when `-t` (or `-d`) is active, even if the filter itself matches nothing;
-     * the traversal below mirrors that behaviour.
+     * Splits `<object> <rest>` the way Git's `%(rest)` does: the first space or
+     * tab ends the object name, and the run of spaces/tabs after it is skipped.
+     * Subsequent whitespace belongs to the rest unchanged.
      */
+    private fun splitCatFileRest(record: ByteArray): Pair<ByteArray, ByteArray> {
+        var separator = -1
+        for (index in record.indices) {
+            if (record[index] == ' '.code.toByte() || record[index] == '\t'.code.toByte()) {
+                separator = index
+                break
+            }
+        }
+        if (separator < 0) return record to EMPTY_BYTES
+        var restStart = separator + 1
+        while (
+            restStart < record.size &&
+            (record[restStart] == ' '.code.toByte() || record[restStart] == '\t'.code.toByte())
+        ) {
+            restStart++
+        }
+        return record.copyOfRange(0, separator) to
+            record.copyOfRange(restStart, record.size)
+    }
+
+    private fun ByteArray.startsWithBytes(prefix: ByteArray): Boolean {
+        if (size < prefix.size) return false
+        for (index in prefix.indices) {
+            if (this[index] != prefix[index]) return false
+        }
+        return true
+    }
+
     private fun commandLsTree(
         args: List<String>,
         workDir: String,
@@ -7860,6 +8331,10 @@ object Cli {
         fun line(value: String = "") {
             sink.writeLine(value)
         }
+
+        fun flush() {
+            sink.flush()
+        }
     }
 
     private class CliFailure(
@@ -7953,6 +8428,16 @@ object Cli {
     private val PRETTY_PRESETS = setOf(
         "short", "medium", "full", "fuller", "email", "raw", "reference"
     )
+
+    private const val CAT_FILE_DEFAULT_BATCH_FORMAT =
+        "%(objectname) %(objecttype) %(objectsize)"
+    private val CAT_FILE_FLUSH_COMMAND = "flush".encodeToByteArray()
+    private val CAT_FILE_INFO_COMMAND = "info".encodeToByteArray()
+    private val CAT_FILE_CONTENTS_COMMAND = "contents".encodeToByteArray()
+    private val CAT_FILE_INFO_PREFIX = "info ".encodeToByteArray()
+    private val CAT_FILE_CONTENTS_PREFIX = "contents ".encodeToByteArray()
+    private val CAT_FILE_FLUSH_PREFIX = "flush ".encodeToByteArray()
+    private val EMPTY_BYTES = ByteArray(0)
 
     private const val HEX_UPPER = "0123456789ABCDEF"
 

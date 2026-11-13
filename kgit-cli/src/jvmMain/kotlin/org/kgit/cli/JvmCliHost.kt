@@ -8,6 +8,7 @@ import org.kgit.core.fs.RootedFileStore
 import org.kgit.core.repo.JvmHostEnvironment
 import org.kgit.core.repo.JvmRepository
 import org.kgit.core.repo.Repository
+import org.kgit.core.util.ByteArrayBuilder
 import java.io.InputStream
 import java.io.OutputStream
 import java.nio.file.AtomicMoveNotSupportedException
@@ -46,6 +47,25 @@ class JvmCliHost(
     private val hostEnvironment = JvmHostEnvironment(environment = env)
 
     override fun readStdin(): ByteArray = stdin.readBytes()
+
+    override fun readStdinRecords(terminator: Byte, block: (ByteArray) -> Unit) {
+        var record = ByteArrayBuilder()
+        val chunk = ByteArray(8192)
+        while (true) {
+            val count = stdin.read(chunk)
+            if (count < 0) break
+            var start = 0
+            for (index in 0 until count) {
+                if (chunk[index] != terminator) continue
+                record.write(chunk, start, index - start)
+                block(record.toByteArray())
+                record = ByteArrayBuilder()
+                start = index + 1
+            }
+            if (start < count) record.write(chunk, start, count - start)
+        }
+        if (record.size > 0) block(record.toByteArray())
+    }
 
     override fun resolvePath(base: String, value: String): String {
         val path = Path.of(value)

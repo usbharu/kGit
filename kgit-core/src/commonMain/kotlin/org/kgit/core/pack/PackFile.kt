@@ -42,6 +42,18 @@ data class PackEntryInfo(
 )
 
 /**
+ * On-disk metadata for one packed object, read without inflating its payload.
+ *
+ * @property compressedSize number of bytes occupied by the complete packed
+ * representation of the object, matching Git's `%(objectsize:disk)`.
+ * @property deltaBaseId immediate delta base, or `null` for a non-delta entry.
+ */
+data class PackObjectStorage(
+    val compressedSize: Long,
+    val deltaBaseId: ObjectId?
+)
+
+/**
  * A read-only Git pack file (`.pack`) paired with its validated index (`.idx`).
  *
  * The pack header and trailer SHA-1 are verified when the file is opened. Every
@@ -260,6 +272,109 @@ class PackFile private constructor(
             offset = offset,
             context = newResolveContext()
         ).info
+
+    /**
+     * Returns on-disk metadata for [id] without inflating its payload.
+     *
+     * [PackObjectStorage.compressedSize] is the number of bytes the entry
+     * occupies in the pack, including its header and any base reference. This is
+     * the value Git reports for `%(objectsize:disk)`.
+     *
+     * [PackObjectStorage.deltaBaseId] is the immediate base of a delta entry, or
+     * `null` when the entry stores the object directly. Only the entry header is
+     * read; the body and delta chain are not verified.
+     *
+     * @return `null` when [id] is absent from this pack.
+     * @throws CorruptPackException when the entry header is truncated or malformed.
+     */
+    fun objectStorage(id: ObjectId): PackObjectStorage? {
+        val indexPosition = index.find(id)
+        if (indexPosition < 0) return null
+        val offset = index.offsetAt(indexPosition)
+        val span = nextOffset(offset) - offset
+        if (span <= 0L) {
+            throw CorruptPackException("$packPath offset $offset has non-positive length $span")
+        }
+        val headerLength = minOf(span, MAX_STORAGE_HEADER_BYTES.toLong()).toInt()
+        val bytes = try {
+            store.readRange(packPath, offset, headerLength)
+        } catch (exception: NoSuchFileException) {
+            throw CorruptPackException("$packPath disappeared while reading $id", exception)
+        }
+
+        var cursor = 0
+        if (bytes.isEmpty()) {
+            throw CorruptPackException("$packPath offset $offset has an empty entry")
+        }
+        var byte = bytes[cursor++].toInt() and 0xFF
+        val typeCode = (byte ushr 4) and 0x07
+        if (typeCode == 0 || typeCode == 5 || typeCode > TYPE_REF_DELTA) {
+            throw CorruptPackException(
+                "$packPath entry ${id.name()} at offset $offset has unsupported object type $typeCode"
+            )
+        }
+        while (byte and 0x80 != 0) {
+            if (cursor >= bytes.size) {
+                throw CorruptPackException(
+                    "$packPath entry ${id.name()} at offset $offset has a truncated object header"
+                )
+            }
+            byte = bytes[cursor++].toInt() and 0xFF
+        }
+
+        var baseId: ObjectId? = null
+        when (typeCode) {
+            TYPE_OFS_DELTA -> {
+                if (cursor >= bytes.size) {
+                    throw CorruptPackException(
+                        "$packPath ofs-delta ${id.name()} at offset $offset is missing its base offset"
+                    )
+                }
+                byte = bytes[cursor++].toInt() and 0xFF
+                var distance = (byte and 0x7F).toLong()
+                while (byte and 0x80 != 0) {
+                    if (cursor >= bytes.size) {
+                        throw CorruptPackException(
+                            "$packPath ofs-delta ${id.name()} at offset $offset has a " +
+                                "truncated base offset"
+                        )
+                    }
+                    byte = bytes[cursor++].toInt() and 0xFF
+                    if (distance > (Long.MAX_VALUE ushr 7) - 1L) {
+                        throw CorruptPackException(
+                            "$packPath ofs-delta ${id.name()} at offset $offset has a " +
+                                "base offset that overflows 64 bits"
+                        )
+                    }
+                    distance = ((distance + 1L) shl 7) or (byte and 0x7F).toLong()
+                }
+                if (distance <= 0L || distance > offset - PACK_HEADER_BYTES) {
+                    throw CorruptPackException(
+                        "$packPath ofs-delta ${id.name()} at offset $offset has an invalid " +
+                            "base distance $distance"
+                    )
+                }
+                val baseOffset = offset - distance
+                val basePosition = offsetToIndex[baseOffset]
+                    ?: throw CorruptPackException(
+                        "$packPath ofs-delta ${id.name()} at offset $offset points to " +
+                            "$baseOffset, which is not an object boundary"
+                    )
+                baseId = index.objectIdAt(basePosition)
+            }
+            TYPE_REF_DELTA -> {
+                if (cursor + ObjectId.RAW_BYTES > bytes.size) {
+                    throw CorruptPackException(
+                        "$packPath ref-delta ${id.name()} at offset $offset has a truncated base id"
+                    )
+                }
+                baseId = ObjectId(bytes.copyOfRange(cursor, cursor + ObjectId.RAW_BYTES))
+            }
+            else -> Unit
+        }
+
+        return PackObjectStorage(compressedSize = span, deltaBaseId = baseId)
+    }
 
     private fun resolveInfoAt(
         offset: Long,
@@ -846,6 +961,7 @@ class PackFile private constructor(
         private const val CACHE_MAX_ENTRIES = 64
         private const val CACHE_MAX_BYTES = 32L * 1024 * 1024
         private const val CHECKSUM_CHUNK_BYTES = 64 * 1024
+        private const val MAX_STORAGE_HEADER_BYTES = 64
 
         /**
          * Default upper bound for delta-chain depth, including cross-pack bases.

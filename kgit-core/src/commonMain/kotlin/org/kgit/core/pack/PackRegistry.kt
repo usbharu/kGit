@@ -165,6 +165,41 @@ class PackRegistry(
     }
 
     /**
+     * Returns every object id stored in a readable pack index, sorted and
+     * without duplicates.
+     *
+     * Damaged packs are omitted, matching ordinary reads, which also cannot
+     * serve their objects. The index order is already sorted within each pack;
+     * this method merges the packs and sorts the combined result.
+     */
+    fun allObjectIds(): List<ObjectId> {
+        refreshIfNeeded()
+        val state = currentState()
+        val ids = LinkedHashSet<ObjectId>()
+        for (pack in state.packs) {
+            for (position in 0 until pack.index.objectCount) {
+                ids.add(pack.index.objectIdAt(position))
+            }
+        }
+        return ids.sortedBy { it.name() }
+    }
+
+    /**
+     * Returns on-disk metadata for [id] from the first readable pack containing
+     * it, or `null` when no readable pack has the object.
+     *
+     * Only the pack entry header is read; the payload is not inflated.
+     */
+    fun objectStorage(id: ObjectId): PackObjectStorage? {
+        refreshIfNeeded()
+        for (pack in currentState().packs) {
+            if (!pack.has(id)) continue
+            return pack.objectStorage(id)
+        }
+        return null
+    }
+
+    /**
      * Returns the number of readable packs, refreshing first.
      *
      * Damaged packs are not counted; [diagnostics] reports them separately.

@@ -50,6 +50,28 @@ interface CliHost {
     /** Reads all remaining standard input. */
     fun readStdin(): ByteArray
 
+    /**
+     * Reads standard input one record at a time.
+     *
+     * Records are separated by [terminator]. A trailing terminator does not
+     * produce an empty final record, and a final unterminated record is still
+     * delivered. The default implementation reads all input first; hosts that
+     * can stream, such as the JVM host, override this so batch commands do not
+     * buffer unbounded stdin.
+     */
+    fun readStdinRecords(terminator: Byte, block: (ByteArray) -> Unit) {
+        val data = readStdin()
+        if (data.isEmpty()) return
+        var start = 0
+        while (start < data.size) {
+            var end = start
+            while (end < data.size && data[end] != terminator) end++
+            block(data.copyOfRange(start, end))
+            if (end >= data.size) return
+            start = end + 1
+        }
+    }
+
     val stdout: CliOutput
     val stderr: CliOutput
 

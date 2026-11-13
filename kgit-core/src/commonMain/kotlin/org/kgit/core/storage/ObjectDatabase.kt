@@ -54,6 +54,19 @@ data class ObjectDirectory(
 }
 
 /**
+ * On-disk storage details for an object.
+ *
+ * @property diskSize bytes the object occupies in loose storage (the compressed
+ * file size) or in its pack entry (the complete packed representation).
+ * @property deltaBase immediate delta base when the object is stored as a packed
+ * delta, or `null` when it is stored directly or as a loose object.
+ */
+data class ObjectStorageInfo(
+    val diskSize: Long,
+    val deltaBase: ObjectId?
+)
+
+/**
  * Reads `objects/info/alternates` recursively and opens every reachable
  * alternate object directory.
  *
@@ -667,6 +680,60 @@ class ObjectDatabase(
             matches.add(id.name())
         }
         return matches.map { ObjectId.fromString(it) }.sortedBy { it.name() }
+    }
+
+    /**
+     * Returns every object id present in loose storage or in a readable pack,
+     * sorted ascending and without duplicates.
+     *
+     * The primary object directory and every alternate directory reachable
+     * through `objects/info/alternates` are scanned. Damaged pack indexes are
+     * skipped, consistent with [has] and [readRaw]. Only names that form a
+     * complete 40-character object id are included, so temporary files under
+     * `objects/xx` are ignored.
+     */
+    fun allObjectIds(): List<ObjectId> {
+        val ids = LinkedHashSet<ObjectId>()
+        for (directory in objectDirectories) {
+            val root = directory.resolve("")
+            if (!directory.store.isDirectory(root)) continue
+            for (prefix in directory.store.list(root)) {
+                if (!prefix.isDirectory) continue
+                if (prefix.name.length != 2 || !prefix.name.all(::isHexChar)) continue
+                val prefixPath = if (root.isEmpty()) prefix.name else "$root/${prefix.name}"
+                if (!directory.store.isDirectory(prefixPath)) continue
+                for (entry in directory.store.list(prefixPath)) {
+                    if (entry.isDirectory) continue
+                    if (entry.name.length != ObjectId.HEX_CHARS - 2) continue
+                    val id = ObjectId.fromHexOrNull(prefix.name + entry.name) ?: continue
+                    ids.add(id)
+                }
+            }
+        }
+        for (id in packRegistry.allObjectIds()) ids.add(id)
+        return ids.sortedBy { it.name() }
+    }
+
+    /**
+     * Returns on-disk size and delta-base metadata for [id], or `null` when the
+     * object is absent from both loose storage and readable packs.
+     *
+     * Loose objects take precedence, matching [readRaw]. A loose object's
+     * [ObjectStorageInfo.deltaBase] is always `null`; a packed delta reports its
+     * immediate base.
+     */
+    fun storageInfo(id: ObjectId): ObjectStorageInfo? {
+        for (directory in objectDirectories) {
+            val path = directory.resolve(looseName(id))
+            if (directory.store.isFile(path)) {
+                return ObjectStorageInfo(diskSize = directory.store.size(path), deltaBase = null)
+            }
+        }
+        val packed = packRegistry.objectStorage(id) ?: return null
+        return ObjectStorageInfo(
+            diskSize = packed.compressedSize,
+            deltaBase = packed.deltaBaseId
+        )
     }
 
     /** Returns the object's path inside one object directory (`xx/yyyy...`). */
