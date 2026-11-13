@@ -146,12 +146,17 @@ class CliStage2BInteropTest {
             val tree = git(repo, "write-tree").trim()
             val messageFile = root.resolve("message.txt")
             Files.writeString(messageFile, "file line\n\nbody  \n\n\n")
+            val noNewlineFile = root.resolve("no-newline.txt")
+            Files.writeString(noNewlineFile, "nonl")
 
             val cases = listOf(
                 listOf("-m", "one", "-m", "two"),
                 listOf("-F", messageFile.toString()),
                 listOf("-m", "before", "-F", messageFile.toString()),
-                listOf("-F", messageFile.toString(), "-m", "after")
+                listOf("-F", messageFile.toString(), "-m", "after"),
+                listOf("-F", noNewlineFile.toString(), "-m", "after"),
+                listOf("-m", "before", "-F", noNewlineFile.toString()),
+                listOf("-F", noNewlineFile.toString(), "-F", noNewlineFile.toString())
             )
             for (extra in cases) {
                 val gitResult = runGit(

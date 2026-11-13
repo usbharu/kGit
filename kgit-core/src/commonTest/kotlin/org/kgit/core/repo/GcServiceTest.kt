@@ -5,6 +5,7 @@ import org.kgit.core.ObjectType
 import org.kgit.core.fs.FileStore
 import org.kgit.core.objects.PersonIdent
 import org.kgit.core.objects.Tag
+import org.kgit.core.pack.PackIndex
 import org.kgit.core.pack.PackWriter
 import org.kgit.core.repo.CommitBuilder
 import org.kgit.core.repo.Repository
@@ -99,17 +100,99 @@ class GcServiceTest {
         val service = GcService(fixture.repository)
 
         val first = service.gc()
+        val packsAfterFirst = fixture.gitStore.list("objects/pack").map { it.name }.sorted()
+        assertEquals(first.reachableObjects, first.packedObjects)
+
         val second = service.gc()
         val aggressive = service.gc(aggressive = true)
 
-        assertEquals(first.packChecksum, second.packChecksum)
+        // All reachable objects are already in the pack written above, so later
+        // runs must not write another copy.
+        assertEquals(0, second.packedObjects)
+        assertEquals(null, second.packPath)
         assertEquals(0, second.removedLoose)
+        assertEquals(0, aggressive.packedObjects)
+        assertEquals(null, aggressive.packPath)
         assertEquals(0, aggressive.removedLoose)
-        assertEquals(first.packedObjects, aggressive.packedObjects)
+        assertEquals(first.looseAfter, second.looseAfter)
         assertEquals(first.looseAfter, aggressive.looseAfter)
+        assertEquals(
+            packsAfterFirst,
+            fixture.gitStore.list("objects/pack").map { it.name }.sorted()
+        )
         assertTrue(fixture.repository.objectDatabase.has(commit))
-        assertTrue(fixture.gitStore.isFile(requireNotNull(aggressive.packPath)))
         assertEquals(commit, fixture.repository.objectDatabase.readRaw(commit).id)
+    }
+
+    @Test
+    fun doesNotDuplicateReachableObjectsAlreadyInAnExistingPack() {
+        val fixture = WorktreeFixture()
+        val tree = fixture.tree(listOf(TestFile.text("a.txt", "a\n")))
+        val commit = fixture.commit(tree)
+        fixture.setMain(commit)
+
+        // Simulate `git gc`: move every reachable object into an existing pack
+        // and remove its loose copy.
+        val reachable = Reachability(fixture.repository).collectAll()
+        val existing = PackWriter(fixture.objects, fixture.gitStore).write(reachable)
+        for (id in reachable) {
+            fixture.gitStore.delete(ObjectStorageScan.loosePath(id))
+        }
+        val packsBefore = fixture.gitStore.list("objects/pack").map { it.name }.sorted()
+
+        val result = GcService(fixture.repository).gc()
+
+        assertEquals(reachable.size, result.reachableObjects)
+        assertEquals(0, result.packedObjects)
+        assertEquals(0, result.removedLoose)
+        assertEquals(null, result.packPath)
+        assertEquals(
+            packsBefore,
+            fixture.gitStore.list("objects/pack").map { it.name }.sorted()
+        )
+        assertTrue(fixture.gitStore.isFile(existing.packPath))
+        assertTrue(fixture.gitStore.isFile(existing.indexPath))
+        for (id in reachable) {
+            assertEquals(id, fixture.repository.objectDatabase.readRaw(id).id)
+        }
+        assertEquals(1, CountObjects(fixture.repository).count().packs)
+    }
+
+    @Test
+    fun packsOnlyReachableObjectsMissingFromExistingPacks() {
+        val fixture = WorktreeFixture()
+        val firstTree = fixture.tree(listOf(TestFile.text("a.txt", "a\n")))
+        val first = fixture.commit(firstTree, message = "first")
+        fixture.setMain(first)
+
+        val firstReachable = Reachability(fixture.repository).collectAll()
+        val existing = PackWriter(fixture.objects, fixture.gitStore).write(firstReachable)
+
+        val secondTree = fixture.tree(listOf(TestFile.text("b.txt", "b\n")))
+        val second = fixture.commit(secondTree, listOf(first), message = "second")
+        fixture.setMain(second)
+        val allReachable = Reachability(fixture.repository).collectAll()
+        val missing = allReachable - firstReachable
+        assertTrue(missing.isNotEmpty())
+
+        val result = GcService(fixture.repository).gc()
+
+        assertEquals(missing.size, result.packedObjects)
+        assertEquals(missing.size, result.removedLoose)
+        assertNotNull(result.packPath)
+        assertTrue(result.packPath != existing.packPath)
+        assertTrue(fixture.gitStore.isFile(existing.packPath))
+        assertEquals(
+            2,
+            fixture.gitStore.list("objects/pack").count { it.name.endsWith(".pack") }
+        )
+        for (id in allReachable) {
+            assertEquals(id, fixture.repository.objectDatabase.readRaw(id).id)
+        }
+        // The new pack contains only objects that were not in the old pack.
+        val newIdx = result.packPath!!.replace(".pack", ".idx")
+        val newIndex = PackIndex.parse(fixture.gitStore.read(newIdx))
+        assertEquals(missing.map { it.name() }.sorted(), newIndex.entries.map { it.id.name() })
     }
 
     @Test
