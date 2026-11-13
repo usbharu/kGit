@@ -3,6 +3,7 @@ package org.kgit.cli
 import java.nio.file.Files
 import java.nio.file.Path
 import kotlin.test.Test
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNotEquals
@@ -82,12 +83,13 @@ class CliCommitResetCheckoutCompatInteropTest {
         gitOk(repo, "ls-files", "-s", "--", path).trim()
             .lineSequence().filter { it.isNotEmpty() }.toList()
 
-    private fun assertResolvedTo(repo: Path, path: String, contents: String) {
-        assertEquals(contents, Files.readString(repo.resolve(path)))
-        val entries = stagedEntries(repo, path)
-        assertEquals(1, entries.size, entries.toString())
-        assertTrue(entries.single().endsWith(" 0\t$path"), entries.single())
-    }
+    private fun stagedStages(repo: Path, path: String): List<String> =
+        stagedEntries(repo, path).map {
+            it.substringBefore('\t').trim().substringAfterLast(' ')
+        }
+
+    private fun indexBytes(repo: Path): ByteArray =
+        Files.readAllBytes(repo.resolve(".git/index"))
 
     @Test
     fun amendReplacesHeadKeepsItsParentAndPreservesTheOriginalAuthor() {
@@ -200,13 +202,16 @@ class CliCommitResetCheckoutCompatInteropTest {
     }
 
     @Test
-    fun checkoutStageOptionsResolveConflictPathsAndStageTheChosenSide() {
+    fun checkoutStageOptionsUpdateOnlyTheWorktreeAndKeepTheConflict() {
         requireGit()
         withTempDir { repo ->
             createConflict(repo)
 
             for (option in listOf("--ours", "-2", "--theirs", "-3")) {
                 resetConflict(repo)
+                val stage = if (option == "--ours" || option == "-2") 2 else 3
+                val expected = gitOk(repo, "cat-file", "blob", ":$stage:f")
+                val entriesBefore = stagedEntries(repo, "f")
                 // `--ours` and `--theirs` are also accepted without `--`,
                 // exactly like Git; exercise both spellings.
                 val result = if (option == "--theirs" || option == "-3") {
@@ -214,16 +219,125 @@ class CliCommitResetCheckoutCompatInteropTest {
                 } else {
                     kgOk(repo, "checkout", option, "--", "f")
                 }
-                assertEquals("", result.stdoutText())
-                val expected = if (option == "--ours" || option == "-2") "main\n" else "side\n"
-                assertResolvedTo(repo, "f", expected)
-                val porcelain = gitOk(repo, "status", "--porcelain")
+
+                // The worktree gets the chosen stage, but the index keeps all
+                // three unmerged entries so status still reports the conflict.
+                assertEquals("", result.stdoutText(), option)
+                assertEquals(expected, Files.readString(repo.resolve("f")), option)
+                assertEquals(entriesBefore, stagedEntries(repo, "f"), option)
                 assertEquals(
-                    if (expected == "main\n") "" else "M  f\n",
-                    porcelain,
+                    listOf("1", "2", "3"),
+                    stagedStages(repo, "f"),
                     option
                 )
+                assertEquals("UU f\n", kgOk(repo, "status", "--porcelain").stdoutText(), option)
+                assertEquals("UU f\n", gitOk(repo, "status", "--porcelain"), option)
+
+                // Verify the same state against Git performing the operation.
+                resetConflict(repo)
+                gitOk(repo, "checkout", option, "f")
+                assertEquals(expected, Files.readString(repo.resolve("f")), option)
+                assertEquals(entriesBefore, stagedEntries(repo, "f"), option)
+                assertEquals("UU f\n", gitOk(repo, "status", "--porcelain"), option)
+
+                // Only `add` marks the conflict resolved.
+                gitOk(repo, "add", "f")
+                assertEquals(listOf("0"), stagedStages(repo, "f"), option)
             }
+        }
+    }
+
+    @Test
+    fun checkoutTheirsFailsWhenTheConflictHasNoTheirsStage() {
+        requireGit()
+        withTempDir { repo ->
+            initRepo(repo)
+            commitFile(repo, "f", "base\n", "base")
+            gitOk(repo, "checkout", "-q", "-b", "side")
+            Files.delete(repo.resolve("f"))
+            gitOk(repo, "add", "-u")
+            gitOk(repo, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "delete f")
+            gitOk(repo, "checkout", "-q", "main")
+            commitFile(repo, "f", "main\n", "change f")
+            val merge = git(repo, "merge", "side")
+            assertNotEquals(0, merge.exitCode, "expected a delete/modify conflict")
+            assertEquals("UD f\n", gitOk(repo, "status", "--porcelain"))
+            val before = indexBytes(repo)
+
+            val result = kg(repo, "checkout", "--theirs", "f")
+
+            assertEquals(1, result.exitCode)
+            assertEquals("", result.stdoutText())
+            assertEquals(
+                "error: path 'f' does not have their version\n",
+                result.stderr
+            )
+            assertContentEquals(before, indexBytes(repo))
+            assertEquals("main\n", Files.readString(repo.resolve("f")))
+
+            val gitResult = runGit(repo, "checkout", "--theirs", "f")
+            assertEquals(1, gitResult.exitCode)
+            assertEquals(gitResult.stderr, result.stderr)
+            assertContentEquals(before, indexBytes(repo))
+        }
+    }
+
+    @Test
+    fun checkoutHeadDuringConflictIsRejectedWithoutClearingMergeState() {
+        requireGit()
+        withTempDir { repo ->
+            createConflict(repo)
+            val before = indexBytes(repo)
+            val mergeHead = Files.readAllBytes(repo.resolve(".git/MERGE_HEAD"))
+
+            val result = kg(repo, "checkout", "HEAD")
+
+            assertEquals(1, result.exitCode)
+            assertEquals("f: needs merge\n", result.stdoutText())
+            assertEquals(
+                "error: you need to resolve your current index first\n",
+                result.stderr
+            )
+            assertContentEquals(before, indexBytes(repo))
+            assertContentEquals(mergeHead, Files.readAllBytes(repo.resolve(".git/MERGE_HEAD")))
+            assertEquals("UU f\n", gitOk(repo, "status", "--porcelain"))
+
+            val gitResult = runGit(repo, "checkout", "HEAD")
+            assertEquals(1, gitResult.exitCode)
+            assertEquals(gitResult.stdoutText(), result.stdoutText())
+            assertEquals(gitResult.stderr, result.stderr)
+
+            // `switch` hits the same guard when the merge marker is absent but
+            // the index is still unmerged.
+            Files.delete(repo.resolve(".git/MERGE_HEAD"))
+            val switchResult = kg(repo, "switch", "main")
+            assertEquals(1, switchResult.exitCode)
+            assertEquals("f: needs merge\n", switchResult.stdoutText())
+            assertEquals(
+                "error: you need to resolve your current index first\n",
+                switchResult.stderr
+            )
+            assertContentEquals(before, indexBytes(repo))
+
+            val gitSwitch = runGit(repo, "switch", "main")
+            assertEquals(1, gitSwitch.exitCode)
+            assertEquals(gitSwitch.stdoutText(), switchResult.stdoutText())
+            assertEquals(gitSwitch.stderr, switchResult.stderr)
+        }
+    }
+
+    @Test
+    fun forcedCheckoutHeadDiscardsAConflictLikeGit() {
+        requireGit()
+        withTempDir { repo ->
+            createConflict(repo)
+
+            kgOk(repo, "checkout", "-f", "HEAD")
+
+            assertFalse(Files.exists(repo.resolve(".git/MERGE_HEAD")))
+            assertEquals("", gitOk(repo, "status", "--porcelain"))
+            assertEquals("main\n", Files.readString(repo.resolve("f")))
+            assertTrue(stagedStages(repo, "f").all { it == "0" })
         }
     }
 
@@ -270,6 +384,71 @@ class CliCommitResetCheckoutCompatInteropTest {
                 unmatched.stdoutText()
             )
             assertEquals(oldHead, head(repo))
+        }
+    }
+
+    @Test
+    fun pathspecResetReplacesFileAndDirectoryEntriesLikeGit() {
+        requireGit()
+        withTempDir { root ->
+            fun setupNestedHead(repo: Path) {
+                initRepo(repo)
+                Files.createDirectories(repo.resolve("a"))
+                Files.writeString(repo.resolve("a/b"), "nested\n")
+                gitOk(repo, "add", "a/b")
+                gitOk(repo, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "nested")
+                // Stage a file `a` where HEAD has `a/b`.
+                Files.delete(repo.resolve("a/b"))
+                Files.delete(repo.resolve("a"))
+                Files.writeString(repo.resolve("a"), "file\n")
+                gitOk(repo, "add", "-A")
+                assertEquals("A  a\nD  a/b\n", gitOk(repo, "status", "--porcelain"))
+            }
+
+            fun setupFileHead(repo: Path) {
+                initRepo(repo)
+                Files.writeString(repo.resolve("a"), "file\n")
+                gitOk(repo, "add", "a")
+                gitOk(repo, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "file")
+                // Stage `a/b` where HEAD has a file `a`.
+                Files.delete(repo.resolve("a"))
+                Files.createDirectories(repo.resolve("a"))
+                Files.writeString(repo.resolve("a/b"), "nested\n")
+                gitOk(repo, "add", "-A")
+            }
+
+            val kgNested = root.resolve("kg-nested")
+            val gitNested = root.resolve("git-nested")
+            setupNestedHead(kgNested)
+            setupNestedHead(gitNested)
+            kgOk(kgNested, "reset", "-q", "HEAD", "--", "a/b")
+            gitOk(gitNested, "reset", "-q", "HEAD", "--", "a/b")
+            assertEquals(
+                gitOk(gitNested, "ls-files", "-s"),
+                gitOk(kgNested, "ls-files", "-s")
+            )
+            assertEquals(
+                gitOk(gitNested, "status", "--porcelain"),
+                gitOk(kgNested, "status", "--porcelain")
+            )
+            assertEquals("file\n", Files.readString(kgNested.resolve("a")))
+
+            val kgFile = root.resolve("kg-file")
+            val gitFile = root.resolve("git-file")
+            setupFileHead(kgFile)
+            setupFileHead(gitFile)
+            kgOk(kgFile, "reset", "-q", "HEAD", "--", "a")
+            gitOk(gitFile, "reset", "-q", "HEAD", "--", "a")
+            assertEquals(
+                gitOk(gitFile, "ls-files", "-s"),
+                gitOk(kgFile, "ls-files", "-s")
+            )
+            assertEquals(
+                gitOk(gitFile, "status", "--porcelain"),
+                gitOk(kgFile, "status", "--porcelain")
+            )
+            // Reset only edits the index; the staged directory stays on disk.
+            assertTrue(Files.isRegularFile(kgFile.resolve("a/b")))
         }
     }
 

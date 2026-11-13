@@ -95,7 +95,8 @@ class WorktreeUpdater(private val repository: Repository) {
     private val attributes = GitAttributes(
         workTree,
         repository.config,
-        repository.isWindows
+        repository.isWindows,
+        gitDir = repository.gitDir
     )
     private val fileModeTrusted: Boolean =
         repository.config.getBoolean("core", null, "filemode") ?: true
@@ -538,13 +539,16 @@ class WorktreeUpdater(private val repository: Repository) {
      * `checkout HEAD -- <new-file>` fails with a pathspec error and leaves the
      * staged file alone. Unrelated paths are never touched.
      *
-     * When [stage] is 2 or 3, the path is taken from that conflict stage
-     * instead of stage 0 (`checkout --ours` / `--theirs`). The selected path's
-     * unmerged entries are replaced by a single stage-0 entry so the conflict
-     * is marked resolved.
+     * When [stage] is 2 or 3, the working-tree file is taken from that conflict
+     * stage (`checkout --ours` / `--theirs`), but the index is left untouched.
+     * Git keeps the stage 1/2/3 entries until the user stages the chosen side,
+     * so the conflict remains visible in `status`; replacing them here would
+     * silently mark the path resolved.
      *
-     * @return the number of paths examined and acted on.
+     * @return the number of paths written or deleted.
      * @throws PathspecNotMatchedException when a pathspec selects no path at all.
+     * @throws WorktreeConflictException when `--ours`/`--theirs` selects an
+     * unmerged path that has no such stage.
      */
     fun restorePaths(
         pathspecs: List<String>,
@@ -604,12 +608,11 @@ class WorktreeUpdater(private val repository: Repository) {
     ): RestorePlan {
         val compiled = normalized.map { Pathspec.compile(it) }
         val current = stageZero(currentIndex)
-        val conflicted = if (stage == null) {
-            emptyMap()
-        } else {
-            currentIndex.entries
-                .filter { it.stage == stage }
-                .associateBy { it.path }
+        val conflictStages = LinkedHashMap<String, MutableSet<Int>>()
+        for (entry in currentIndex.entries) {
+            if (entry.stage != 0) {
+                conflictStages.getOrPut(entry.path) { LinkedHashSet() }.add(entry.stage)
+            }
         }
         val skipped = skippedPaths(currentIndex)
         val sourceItems = source?.let {
@@ -630,11 +633,12 @@ class WorktreeUpdater(private val repository: Repository) {
         // may contain staged additions and deletions that do not exist in the
         // source; Git reports a pathspec mismatch for those instead of
         // deleting them from the index and working tree. A conflict-stage
-        // checkout selects paths that have that stage, and falls back to the
-        // stage-0 entry for paths that are not unmerged, like Git.
+        // checkout can name any index path: Git ignores stage-0 paths selected
+        // by `--ours`/`--theirs` and fails for an unmerged path that lacks the
+        // requested stage.
         val candidates: Collection<String> = when {
             sourceItems != null -> sourceItems.keys
-            stage != null -> current.keys + conflicted.keys
+            stage != null -> currentIndex.entries.map { it.path }.distinct()
             else -> current.keys
         }.filter { foldPath(it) !in skipped }
         val selected = LinkedHashSet<String>()
@@ -646,11 +650,32 @@ class WorktreeUpdater(private val repository: Repository) {
 
         val actions = LinkedHashMap<String, RestoreAction>()
         for (path in selected.sortedWith(PATH_COMPARATOR)) {
+            if (stage != null) {
+                val conflicting = conflictStages[path].orEmpty()
+                val staged = currentIndex.getEntry(path, stage)
+                if (staged == null) {
+                    if (conflicting.isNotEmpty()) {
+                        throw WorktreeConflictException(
+                            "error: path '$path' does not have " +
+                                (if (stage == 2) "our" else "their") + " version"
+                        )
+                    }
+                    // A path that is not unmerged has no conflict stage. Git
+                    // reports it as updated with no paths changed.
+                    continue
+                }
+                actions[path] = RestoreAction.Write(
+                    TreeItem(staged.path, staged.mode, staged.objectId, staged.pathBytes),
+                    if (staged.mode.isGitlink) {
+                        null
+                    } else {
+                        WorktreeFiles.readBlob(objects, staged.objectId)
+                    }
+                )
+                continue
+            }
             val target = when {
                 sourceItems != null -> sourceItems[path]
-                stage != null -> (conflicted[path] ?: current[path])?.let {
-                    TreeItem(it.path, it.mode, it.objectId, it.pathBytes)
-                }
                 else -> current[path]?.let {
                     TreeItem(it.path, it.mode, it.objectId, it.pathBytes)
                 }
@@ -686,12 +711,16 @@ class WorktreeUpdater(private val repository: Repository) {
         return RestorePlan(
             actions,
             mutationRoots,
-            selected.size,
+            // `--ours`/`--theirs` writes only the selected conflict stages;
+            // stage-0 paths selected by the same pathspec are left alone.
+            if (stage != null) actions.size else selected.size,
             writeAttributes,
             // Restoring from the index keeps an intent-to-add entry as it is;
-            // restoring from a tree or a conflict stage replaces it with real
-            // content.
-            preserveIntentToAdd = sourceItems == null && stage == null
+            // restoring from a tree replaces it with real content.
+            preserveIntentToAdd = sourceItems == null,
+            // A conflict-stage checkout never edits the index: the conflict is
+            // resolved only when the user runs `add`.
+            preserveIndex = stage != null
         )
     }
 
@@ -759,6 +788,11 @@ class WorktreeUpdater(private val repository: Repository) {
                 }
             }
         }
+
+        // `checkout --ours`/`--theirs` is a working-tree-only operation.
+        // Returning the original index keeps the stage 1/2/3 entries (and even
+        // the stat data) byte-for-byte intact.
+        if (plan.preserveIndex) return currentIndex
 
         // Keep every untouched entry, including all conflict stages. Keying
         // only by path would collapse stages 1/2/3 of an unselected file into
@@ -854,7 +888,8 @@ class WorktreeUpdater(private val repository: Repository) {
             repository.config,
             repository.isWindows,
             entries.toMap(),
-            fallbackToWorkTree
+            fallbackToWorkTree,
+            repository.gitDir
         )
 
     private fun isAttributeFile(path: String): Boolean =
@@ -1290,7 +1325,8 @@ class WorktreeUpdater(private val repository: Repository) {
         val mutationRoots: Set<String>,
         val count: Int,
         val attributes: GitAttributes,
-        val preserveIntentToAdd: Boolean
+        val preserveIntentToAdd: Boolean,
+        val preserveIndex: Boolean
     )
 
     private companion object {

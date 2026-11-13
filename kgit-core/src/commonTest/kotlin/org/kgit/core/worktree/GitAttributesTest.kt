@@ -287,4 +287,43 @@ class GitAttributesTest {
         assertContentEquals(data, unset.clean("f.dat", data))
         assertContentEquals(data, unset.clean("f.enc", data))
     }
+
+    @Test
+    fun infoAttributesOverrideWorkTreeFilesAndCanUnsetUnsupportedValues() {
+        val gitDir = MemoryFileStore()
+        write(".gitattributes", "*.dat -filter\na.txt text eol=crlf\n")
+        gitDir.write(
+            "info/attributes",
+            "*.dat filter=up\n*.enc working-tree-encoding=UTF-16\na.txt -text\n"
+                .encodeToByteArray()
+        )
+        val attributes = GitAttributes(store, GitConfig(), gitDir = gitDir)
+        val data = "hello\r\n".encodeToByteArray()
+
+        // info/attributes wins over the root .gitattributes, even when the
+        // latter unsets the filter.
+        val filterFailure = assertFailsWith<UnsupportedGitAttributeException> {
+            attributes.clean("deep/f.dat", data)
+        }
+        assertEquals("filter", filterFailure.attribute)
+        assertEquals("up", filterFailure.value)
+        assertEquals(
+            "working-tree-encoding",
+            assertFailsWith<UnsupportedGitAttributeException> {
+                attributes.clean("f.enc", data)
+            }.attribute
+        )
+        // The same precedence applies to ordinary attributes: info's -text
+        // overrides the working tree's eol=crlf.
+        assertFalse(attributes.attributesFor("a.txt").isText)
+
+        // A later -filter in info/attributes clears a filter set by the
+        // working-tree file, not just one set by the same info file.
+        write(".gitattributes", "*.dat filter=up\n")
+        gitDir.write("info/attributes", "*.dat -filter\n".encodeToByteArray())
+        assertContentEquals(
+            data,
+            GitAttributes(store, GitConfig(), gitDir = gitDir).clean("f.dat", data)
+        )
+    }
 }

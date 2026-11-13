@@ -33,6 +33,19 @@ data class CheckoutResult(
 )
 
 /**
+ * Thrown when a branch checkout is requested while the index still contains
+ * unmerged stage 1/2/3 entries.
+ *
+ * Git refuses to move `HEAD` in that state, prints one `<path>: needs merge`
+ * line per conflicted path to stdout, and exits with status 1. The merge state
+ * (`MERGE_HEAD` and friends) and the index are left untouched so the user can
+ * resolve the conflict first. `--force` discards the conflict instead.
+ */
+class CheckoutUnmergedIndexException(
+    val paths: List<String>
+) : RuntimeException("error: you need to resolve your current index first")
+
+/**
  * High-level `checkout`/`switch` operations.
  *
  * A single argument is resolved as a local branch first and only then as a
@@ -65,6 +78,10 @@ class CheckoutService(private val repository: Repository) {
             throw IllegalArgumentException("'$branchName' is not a valid branch name")
         }
         val state = repoState()
+        // Check the index before the same-branch no-op shortcut: Git rejects
+        // `checkout HEAD` (and `switch` to the current branch) while conflicts
+        // are unresolved instead of silently clearing the merge state.
+        refuseUnmergedIndex(force)
         val branchOldId = refs.resolve(branchRef)
         if (!create && branchOldId == null && state.branchName != branchName) {
             throw IllegalArgumentException("no such branch: '$branchName'")
@@ -212,6 +229,7 @@ class CheckoutService(private val repository: Repository) {
     ): CheckoutResult {
         val target = parser.peelToCommit(commit, commit.name())
         val state = repoState()
+        refuseUnmergedIndex(force)
         val alreadyDetachedAtTarget = state.ref is DirectRef &&
             state.headId == target
         val warnings = ArrayList<String>()
@@ -299,9 +317,10 @@ class CheckoutService(private val repository: Repository) {
     /**
      * Restores [pathspecs] from the index, or from [source] when given.
      *
-     * @param stage when 2 or 3, take the path from that conflict stage
-     * (`--ours`/`-2` or `--theirs`/`-3`) and mark it resolved in the index.
-     * @return number of selected paths.
+     * @param stage when 2 or 3, write the path from that conflict stage
+     * (`--ours`/`-2` or `--theirs`/`-3`) to the working tree without touching
+     * the unmerged index entries; the user must still `add` the result.
+     * @return number of paths written or deleted.
      */
     fun checkoutPaths(
         pathspecs: List<String>,
@@ -331,6 +350,23 @@ class CheckoutService(private val repository: Repository) {
 
     private fun repoState(): HeadUpdater.State =
         HeadUpdater(repository).state()
+
+    /**
+     * Rejects a non-forced checkout while the index is unmerged.
+     *
+     * Conflict stages must be resolved and staged before `HEAD` may move; a
+     * forced checkout is allowed to discard them, exactly like
+     * `git checkout -f HEAD`.
+     */
+    private fun refuseUnmergedIndex(force: Boolean) {
+        if (force) return
+        val paths = repository.indexFile.read().entries
+            .filter { it.stage != 0 }
+            .map { it.path }
+            .distinct()
+            .sorted()
+        if (paths.isNotEmpty()) throw CheckoutUnmergedIndexException(paths)
+    }
 
     private fun oldDisplay(state: HeadUpdater.State): String =
         state.branchName ?: state.headId?.name() ?: "HEAD"

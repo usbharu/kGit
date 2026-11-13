@@ -3,6 +3,7 @@ package org.kgit.cli
 import org.junit.jupiter.api.Assumptions.assumeTrue
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.UncheckedIOException
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.Comparator
@@ -117,6 +118,9 @@ internal fun <T> withTempDir(block: (Path) -> T): T {
             } catch (_: java.io.IOException) {
                 // The directory is under the system temp root and can be
                 // removed concurrently by Git's background maintenance.
+            } catch (_: UncheckedIOException) {
+                // Files.walk can discover an entry that background Git
+                // maintenance removes before the visitor deletes it.
             }
         }
     }

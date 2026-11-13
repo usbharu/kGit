@@ -75,6 +75,7 @@ import org.kgit.core.util.GitDate
 import org.kgit.core.util.GitPathQuote
 import org.kgit.core.worktree.CheckoutResult
 import org.kgit.core.worktree.CheckoutService
+import org.kgit.core.worktree.CheckoutUnmergedIndexException
 import org.kgit.core.worktree.GitAttributes
 import org.kgit.core.worktree.IgnoreRules
 import org.kgit.core.worktree.IndexOperations
@@ -507,7 +508,12 @@ object Cli {
             // core.autocrlf from its config, which only needs the config, so
             // use the git directory as the (attribute-less) store.
             val store = repository.workTree ?: repository.gitDir
-            GitAttributes(store, repository.config, repository.isWindows)
+            GitAttributes(
+                store,
+                repository.config,
+                repository.isWindows,
+                gitDir = repository.gitDir
+            )
         } else {
             null
         }
@@ -3313,6 +3319,8 @@ object Cli {
             val commit = resolveBranchOrCommit(repository, target)
             val result = try {
                 service.checkoutDetached(commit, force, target, ident)
+            } catch (exception: CheckoutUnmergedIndexException) {
+                return reportUnmergedIndex(out, err, exception)
             } catch (exception: WorktreeConflictException) {
                 err.text((exception.message ?: "checkout failed") + "\n")
                 return 1
@@ -3341,6 +3349,8 @@ object Cli {
                         ?: throw CliFailure("invalid reference: $target")
                     service.checkoutDetached(commit, force, target, ident)
                 }
+            } catch (exception: CheckoutUnmergedIndexException) {
+                return reportUnmergedIndex(out, err, exception)
             } catch (exception: WorktreeConflictException) {
                 err.text((exception.message ?: "checkout failed") + "\n")
                 return 1
@@ -3363,6 +3373,8 @@ object Cli {
                     resetExisting = false,
                     ident = ident
                 )
+            } catch (exception: CheckoutUnmergedIndexException) {
+                return reportUnmergedIndex(out, err, exception)
             } catch (exception: WorktreeConflictException) {
                 err.text((exception.message ?: "checkout failed") + "\n")
                 return 1
@@ -3376,6 +3388,8 @@ object Cli {
             }
             try {
                 service.checkoutDetached(commit, force, target, ident)
+            } catch (exception: CheckoutUnmergedIndexException) {
+                return reportUnmergedIndex(out, err, exception)
             } catch (exception: WorktreeConflictException) {
                 err.text((exception.message ?: "checkout failed") + "\n")
                 return 1
@@ -3383,6 +3397,21 @@ object Cli {
         }
         emitCheckoutResult(err, result, quiet)
         return 0
+    }
+
+    /**
+     * Reports an unmerged-index refusal the way Git does: one
+     * `<path>: needs merge` line per conflicted path on stdout, the actionable
+     * error on stderr, and exit status 1.
+     */
+    private fun reportUnmergedIndex(
+        out: Output,
+        err: Output,
+        exception: CheckoutUnmergedIndexException
+    ): Int {
+        for (path in exception.paths) out.line("$path: needs merge")
+        err.line(exception.message ?: "error: you need to resolve your current index first")
+        return 1
     }
 
     private fun commandSwitch(
@@ -3481,6 +3510,8 @@ object Cli {
                     resetExisting = resetBranch != null,
                     ident = ident
                 )
+            } catch (exception: CheckoutUnmergedIndexException) {
+                return reportUnmergedIndex(out, err, exception)
             } catch (exception: WorktreeConflictException) {
                 err.text((exception.message ?: "switch failed") + "\n")
                 return 1
@@ -3501,6 +3532,8 @@ object Cli {
                 val commit = resolveBranchOrCommit(repository, target)
                 try {
                     service.checkoutDetached(commit, force, target, ident)
+                } catch (exception: CheckoutUnmergedIndexException) {
+                    return reportUnmergedIndex(out, err, exception)
                 } catch (exception: WorktreeConflictException) {
                     err.text((exception.message ?: "switch failed") + "\n")
                     return 1
@@ -3515,6 +3548,8 @@ object Cli {
                     resetExisting = false,
                     ident = ident
                 )
+            } catch (exception: CheckoutUnmergedIndexException) {
+                return reportUnmergedIndex(out, err, exception)
             } catch (exception: WorktreeConflictException) {
                 err.text((exception.message ?: "switch failed") + "\n")
                 return 1

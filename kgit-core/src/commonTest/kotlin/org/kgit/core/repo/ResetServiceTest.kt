@@ -12,6 +12,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class ResetServiceTest {
@@ -128,6 +129,76 @@ class ResetServiceTest {
         val older = fixture.service().resetPaths("HEAD~1", listOf("a.txt"))
         assertEquals(fixture.commitB, fixture.base.headId())
         assertEquals(fixture.aBlob("A\n"), fixture.base.indexEntry("a.txt")!!.objectId)
+    }
+
+    @Test
+    fun pathspecResetReplacesFileAndDirectoryEntriesInBothDirections() {
+        // HEAD has `a/b`, the index has a file `a`: resetting `a/b` must drop
+        // the conflicting ancestor before restoring the nested path.
+        val nestedHead = WorktreeFixture()
+        val nestedTree = nestedHead.tree(
+            listOf(TestFile.text("a/b", "nested\n"), TestFile.text("keep.txt", "keep\n"))
+        )
+        val nestedCommit = nestedHead.commit(nestedTree, message = "nested")
+        nestedHead.initialise(nestedCommit, nestedTree)
+        val fileBlob = nestedHead.objects.insert(
+            ObjectType.BLOB,
+            "file\n".encodeToByteArray()
+        )
+        nestedHead.repository.indexFile.update {
+            DirCache(
+                it.entries.filter { entry -> entry.path != "a/b" } +
+                    DirCacheEntry(
+                        path = "a",
+                        objectId = fileBlob,
+                        mode = FileMode.REGULAR_FILE
+                    )
+            )
+        }
+
+        val restoredNested = ResetService(nestedHead.repository)
+            .resetPaths("HEAD", listOf("a/b"))
+
+        assertNull(nestedHead.indexEntry("a"))
+        assertEquals(
+            nestedHead.objects.insert(ObjectType.BLOB, "nested\n".encodeToByteArray()),
+            nestedHead.indexEntry("a/b")!!.objectId
+        )
+        assertEquals(1, restoredNested.updated)
+        assertEquals(1, restoredNested.removed)
+
+        // The opposite direction: HEAD has a file `a`, the index has `a/b`.
+        val fileHead = WorktreeFixture()
+        val fileTree = fileHead.tree(
+            listOf(TestFile.text("a", "file\n"), TestFile.text("keep.txt", "keep\n"))
+        )
+        val fileCommit = fileHead.commit(fileTree, message = "file")
+        fileHead.initialise(fileCommit, fileTree)
+        val nestedBlob = fileHead.objects.insert(
+            ObjectType.BLOB,
+            "nested\n".encodeToByteArray()
+        )
+        fileHead.repository.indexFile.update {
+            DirCache(
+                it.entries.filter { entry -> entry.path != "a" } +
+                    DirCacheEntry(
+                        path = "a/b",
+                        objectId = nestedBlob,
+                        mode = FileMode.REGULAR_FILE
+                    )
+            )
+        }
+
+        val restoredFile = ResetService(fileHead.repository)
+            .resetPaths("HEAD", listOf("a"))
+
+        assertNull(fileHead.indexEntry("a/b"))
+        assertEquals(
+            fileHead.objects.insert(ObjectType.BLOB, "file\n".encodeToByteArray()),
+            fileHead.indexEntry("a")!!.objectId
+        )
+        assertEquals(1, restoredFile.updated)
+        assertEquals(1, restoredFile.removed)
     }
 
     @Test
