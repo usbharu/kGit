@@ -3,6 +3,7 @@ package org.kgit.core.repo
 import org.kgit.core.ObjectId
 import org.kgit.core.diff.ConflictStyle
 import org.kgit.core.diff.ThreeWayMerge
+import org.kgit.core.index.DirCache
 import org.kgit.core.index.DirCacheEntry
 import org.kgit.core.objects.Blob
 import org.kgit.core.objects.Commit
@@ -51,7 +52,9 @@ class MergeServiceTest {
         message: String = "Merge branch 'side'\n",
         noFf: Boolean = false,
         ffOnly: Boolean = false,
-        commit: Boolean = true
+        commit: Boolean = true,
+        ff: Boolean = false,
+        intoName: String? = null
     ): MergeResult = service(fixture).merge(
         target = target,
         author = fixture.ident,
@@ -61,8 +64,35 @@ class MergeServiceTest {
         ffOnly = ffOnly,
         targetArg = "side",
         targetLabel = "side",
-        commit = commit
+        commit = commit,
+        ff = ff,
+        intoName = intoName
     )
+
+    private fun setFlag(
+        fixture: WorktreeFixture,
+        path: String,
+        skipWorktree: Boolean
+    ) {
+        fixture.repository.indexFile.update { index ->
+            DirCache(
+                index.entries.map { entry ->
+                    if (entry.path != path) {
+                        entry
+                    } else {
+                        entry.withFlags(
+                            assumeValid = !skipWorktree,
+                            skipWorktree = skipWorktree
+                        )
+                    }
+                },
+                version = 3
+            )
+        }
+    }
+
+    private fun blobText(fixture: WorktreeFixture, id: ObjectId): String =
+        fixture.objects.readRaw(id).data.decodeToString()
 
     private fun assertNoConflictsInIndex(fixture: WorktreeFixture) {
         assertTrue(
@@ -588,6 +618,171 @@ class MergeServiceTest {
         }
         assertTrue(staged.message!!.contains("local changes"), staged.message)
         assertEquals(ourCommit, fixture.headId())
+    }
+
+    @Test
+    fun skipWorktreeAndAssumeUnchangedEditsOnTouchedPathsRefuseTheMerge() {
+        for (skipWorktree in listOf(true, false)) {
+            val fixture = fixture()
+            val (_, ourCommit, sideCommit) = diverged(
+                fixture,
+                listOf(TestFile.text("f.txt", "base\n")),
+                listOf(TestFile.text("f.txt", "ours\n")),
+                listOf(TestFile.text("f.txt", "theirs\n"))
+            )
+            setFlag(fixture, "f.txt", skipWorktree)
+            fixture.workTree.write("f.txt", "local\n".encodeToByteArray())
+
+            val failure = assertFailsWith<MergeLocalChangesException> {
+                merge(fixture, sideCommit)
+            }
+
+            assertEquals(2, failure.exitCode)
+            assertTrue(failure.message!!.contains("would be overwritten by merge"), failure.message)
+            assertTrue(failure.message!!.contains("f.txt"), failure.message)
+            assertEquals(ourCommit, fixture.headId())
+            assertEquals("local\n", fixture.read("f.txt"))
+            assertEquals("ours\n", blobText(fixture, fixture.indexEntry("f.txt")!!.objectId))
+            assertFalse(fixture.repository.gitDir.isFile("MERGE_HEAD"))
+            assertFalse(fixture.repository.gitDir.isFile("ORIG_HEAD"))
+            assertEquals(skipWorktree, fixture.indexEntry("f.txt")!!.skipWorktree)
+            assertEquals(!skipWorktree, fixture.indexEntry("f.txt")!!.assumeValid)
+        }
+    }
+
+    @Test
+    fun unrelatedFlaggedEditSurvivesAMergeThatDoesNotTouchItsPath() {
+        val fixture = fixture()
+        val (_, _, sideCommit) = diverged(
+            fixture,
+            listOf(TestFile.text("f.txt", "base\n"), TestFile.text("u.txt", "u\n")),
+            listOf(TestFile.text("f.txt", "base\n"), TestFile.text("u.txt", "u\n")),
+            listOf(
+                TestFile.text("f.txt", "theirs\n"),
+                TestFile.text("u.txt", "u\n")
+            )
+        )
+        setFlag(fixture, "u.txt", skipWorktree = true)
+        fixture.workTree.write("u.txt", "local\n".encodeToByteArray())
+
+        val result = merge(fixture, sideCommit)
+
+        assertEquals(MergeStatus.MERGED, result.status)
+        assertEquals("theirs\n", fixture.read("f.txt"))
+        assertEquals("local\n", fixture.read("u.txt"))
+        assertTrue(fixture.indexEntry("u.txt")!!.skipWorktree)
+    }
+
+    @Test
+    fun mergeFfOnlyConfigRefusesADivergedTargetBeforeChangingState() {
+        val fixture = fixture()
+        val (_, ourCommit, sideCommit) = diverged(
+            fixture,
+            listOf(TestFile.text("f.txt", "base\n")),
+            listOf(TestFile.text("f.txt", "ours\n")),
+            listOf(TestFile.text("f.txt", "theirs\n"))
+        )
+        fixture.repository.config.setString("merge", null, "ff", "only")
+
+        assertFailsWith<MergeNotFastForwardException> {
+            merge(fixture, sideCommit)
+        }
+
+        assertEquals(ourCommit, fixture.headId())
+        assertEquals("ours\n", fixture.read("f.txt"))
+        assertFalse(fixture.repository.gitDir.isFile("ORIG_HEAD"))
+    }
+
+    @Test
+    fun mergeFfFalseConfigCreatesAMergeCommitForAFastForwardableTarget() {
+        val fixture = fixture()
+        val baseTree = fixture.tree(listOf(TestFile.text("a.txt", "a\n")))
+        val baseCommit = fixture.commit(baseTree, message = "base")
+        fixture.initialise(baseCommit, baseTree)
+        val sideTree = fixture.tree(
+            listOf(TestFile.text("a.txt", "a\n"), TestFile.text("s.txt", "s\n"))
+        )
+        val sideCommit = fixture.commit(sideTree, listOf(baseCommit), "side")
+        fixture.setBranch("side", sideCommit)
+        fixture.repository.config.setString("merge", null, "ff", "false")
+
+        val result = merge(fixture, sideCommit)
+
+        assertEquals(MergeStatus.MERGED, result.status)
+        assertNotNull(result.mergeCommit)
+        assertEquals(listOf(baseCommit, sideCommit), result.parents)
+        assertEquals(result.mergeCommit, fixture.headId())
+        assertEquals("s\n", fixture.read("s.txt"))
+    }
+
+    @Test
+    fun explicitFfFlagsOverrideMergeFfConfig() {
+        val fastForward = fixture()
+        val ffBaseTree = fastForward.tree(listOf(TestFile.text("a.txt", "a\n")))
+        val ffBase = fastForward.commit(ffBaseTree, message = "base")
+        fastForward.initialise(ffBase, ffBaseTree)
+        val ffSideTree = fastForward.tree(
+            listOf(TestFile.text("a.txt", "a\n"), TestFile.text("s.txt", "s\n"))
+        )
+        val ffSide = fastForward.commit(ffSideTree, listOf(ffBase), "side")
+        fastForward.setBranch("side", ffSide)
+        fastForward.repository.config.setString("merge", null, "ff", "false")
+
+        val forced = merge(fastForward, ffSide, ff = true)
+        assertEquals(MergeStatus.FAST_FORWARD, forced.status)
+        assertEquals(ffSide, fastForward.headId())
+
+        val mergeCommit = fixture()
+        val mcBaseTree = mergeCommit.tree(listOf(TestFile.text("a.txt", "a\n")))
+        val mcBase = mergeCommit.commit(mcBaseTree, message = "base")
+        mergeCommit.initialise(mcBase, mcBaseTree)
+        val mcSideTree = mergeCommit.tree(
+            listOf(TestFile.text("a.txt", "a\n"), TestFile.text("s.txt", "s\n"))
+        )
+        val mcSide = mergeCommit.commit(mcSideTree, listOf(mcBase), "side")
+        mergeCommit.setBranch("side", mcSide)
+
+        val noFf = merge(mergeCommit, mcSide, noFf = true)
+        assertEquals(MergeStatus.MERGED, noFf.status)
+        assertEquals(listOf(mcBase, mcSide), noFf.parents)
+    }
+
+    @Test
+    fun defaultMergeMessageNamesTheDestinationBranchUnlessSuppressed() {
+        fun messageOnTopic(
+            configure: (WorktreeFixture) -> Unit = {},
+            intoName: String? = null
+        ): String {
+            val fixture = fixture()
+            val (_, ourCommit, sideCommit) = diverged(
+                fixture,
+                listOf(TestFile.text("f.txt", "base\n"), TestFile.text("g.txt", "g\n")),
+                listOf(TestFile.text("f.txt", "ours\n"), TestFile.text("g.txt", "g\n")),
+                listOf(TestFile.text("f.txt", "base\n"), TestFile.text("g.txt", "side\n"))
+            )
+            fixture.setBranch("topic", ourCommit)
+            fixture.repository.refDatabase.setHeadSymbolic("refs/heads/topic")
+            configure(fixture)
+            val result = merge(
+                fixture,
+                sideCommit,
+                message = "Merge branch 'side'\n",
+                intoName = intoName
+            )
+            return Commit.parse(
+                fixture.objects.readRaw(result.mergeCommit!!).data
+            ).message
+        }
+
+        assertEquals("Merge branch 'side' into topic\n", messageOnTopic())
+        assertEquals(
+            "Merge branch 'side'\n",
+            messageOnTopic({ it.repository.config.setString("merge", null, "suppressDest", "to*") })
+        )
+        assertEquals(
+            "Merge branch 'side' into custom\n",
+            messageOnTopic(intoName = "custom")
+        )
     }
 
     @Test

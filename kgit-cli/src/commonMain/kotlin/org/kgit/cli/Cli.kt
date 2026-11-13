@@ -41,6 +41,7 @@ import org.kgit.core.repo.GitConfig
 import org.kgit.core.repo.IdentityResolver
 import org.kgit.core.repo.MergeConflict
 import org.kgit.core.repo.MergeConflictType
+import org.kgit.core.repo.MergeLocalChangesException
 import org.kgit.core.repo.MergeService
 import org.kgit.core.repo.MergeState
 import org.kgit.core.repo.MergeStatus
@@ -56,6 +57,7 @@ import org.kgit.core.repo.ReflogEntry
 import org.kgit.core.repo.ReflogWriter
 import org.kgit.core.repo.Repository
 import org.kgit.core.repo.ResetMode
+import org.kgit.core.repo.ResetNotUpToDateException
 import org.kgit.core.repo.ResetService
 import org.kgit.core.repo.SymbolicRef
 import org.kgit.core.repo.TagAlreadyExistsException
@@ -2766,6 +2768,34 @@ object Cli {
             return 0
         }
 
+        // `git checkout HEAD` (and the `@` alias) does not detach: it checks
+        // out the branch HEAD already points at. Only an explicit --detach or
+        // a revision expression such as HEAD^{commit} detaches.
+        if (target == "HEAD" || target == "@") {
+            val result = try {
+                val currentBranch = repository.headBranchName()
+                if (currentBranch != null) {
+                    service.checkoutBranch(
+                        branchName = currentBranch,
+                        create = false,
+                        force = force,
+                        startPoint = null,
+                        resetExisting = false,
+                        ident = ident
+                    )
+                } else {
+                    val commit = repository.headCommitId()
+                        ?: throw CliFailure("invalid reference: $target")
+                    service.checkoutDetached(commit, force, target, ident)
+                }
+            } catch (exception: WorktreeConflictException) {
+                err.text((exception.message ?: "checkout failed") + "\n")
+                return 1
+            }
+            emitCheckoutResult(err, result, quiet)
+            return 0
+        }
+
         val branchRef = "refs/heads/$target"
         val branchExists = repository.refDatabase.resolve(branchRef) != null
         val unbornCurrent = repository.headBranchName() == target &&
@@ -2873,6 +2903,15 @@ object Cli {
         if (positional.size > 1) throw CliFailure("too many arguments")
 
         val repository = openWorkTreeRepository(host, workDir, gitDirOption)
+        // `git switch` refuses to move HEAD while a merge is in progress, even
+        // with --force.
+        if (repository.gitDir.isFile("MERGE_HEAD")) {
+            err.text(
+                "fatal: cannot switch branch while merging\n" +
+                    "Consider \"git merge --quit\" or \"git worktree add\".\n"
+            )
+            return 128
+        }
         val service = CheckoutService(repository)
         val ident = reflogIdentity(host, repository)
         val newBranch = createBranch ?: resetBranch
@@ -3210,6 +3249,10 @@ object Cli {
                 target = positional.firstOrNull() ?: "HEAD",
                 ident = reflogIdentity(host, repository)
             )
+        } catch (exception: ResetNotUpToDateException) {
+            err.line("error: ${exception.message}")
+            err.line("fatal: Could not reset index file to revision '${exception.targetArg}'.")
+            return 128
         } catch (exception: IllegalArgumentException) {
             throw CliFailure(exception.message ?: "reset failed")
         }
@@ -3234,6 +3277,10 @@ object Cli {
     ): Int {
         var noFf = false
         var ffOnly = false
+        var ff = false
+        var sawNoFf = false
+        var sawFfOnly = false
+        var intoName: String? = null
         var abort = false
         var noCommit = false
         var targetSpec: String? = null
@@ -3250,8 +3297,29 @@ object Cli {
             }
             when {
                 argument == "--" -> afterTerminator = true
-                argument == "--no-ff" -> noFf = true
-                argument == "--ff-only" -> ffOnly = true
+                argument == "--ff" -> {
+                    ff = true
+                    noFf = false
+                    ffOnly = false
+                }
+                argument == "--no-ff" -> {
+                    sawNoFf = true
+                    noFf = true
+                    ff = false
+                    ffOnly = false
+                }
+                argument == "--ff-only" -> {
+                    sawFfOnly = true
+                    ffOnly = true
+                    ff = false
+                    noFf = false
+                }
+                argument == "--into-name" -> {
+                    intoName = requiredOptionValue(args, index, argument)
+                    index++
+                }
+                argument.startsWith("--into-name=") ->
+                    intoName = argument.substringAfter('=')
                 argument == "--abort" -> abort = true
                 argument == "--no-commit" -> noCommit = true
                 argument == "-m" || argument == "--message" -> {
@@ -3273,11 +3341,13 @@ object Cli {
             index++
         }
 
-        if (noFf && ffOnly) {
+        if (sawNoFf && sawFfOnly) {
             throw CliFailure("options '--no-ff' and '--ff-only' cannot be used together")
         }
         if (abort) {
-            if (targetSpec != null || noFf || ffOnly || noCommit || messageParts.isNotEmpty()) {
+            if (targetSpec != null || noFf || ffOnly || ff || intoName != null ||
+                noCommit || messageParts.isNotEmpty()
+            ) {
                 throw CliFailure("--abort cannot be combined with other merge arguments")
             }
             val repository = openWorkTreeRepository(host, workDir, gitDirOption)
@@ -3327,8 +3397,13 @@ object Cli {
                 ffOnly = ffOnly,
                 targetArg = spec,
                 targetLabel = spec,
-                commit = !noCommit
+                commit = !noCommit,
+                ff = ff,
+                intoName = intoName
             )
+        } catch (exception: MergeLocalChangesException) {
+            err.text((exception.message ?: "merge refused") + "\n")
+            return exception.exitCode
         } catch (exception: MergeRefusedException) {
             err.text((exception.message ?: "merge refused") + "\n")
             return 128
@@ -4925,8 +5000,8 @@ object Cli {
         "merge" to CommandSpec(
             "Branches & merging",
             "Join another branch into the current branch",
-            "usage: kgit merge [-m <message>] [--no-ff] [--ff-only] [--no-commit] " +
-                "<commit>\n   or: kgit merge --abort"
+            "usage: kgit merge [--ff|--no-ff|--ff-only] [-m <message>] [--into-name <name>] " +
+                "[--no-commit] <commit>\n   or: kgit merge --abort"
         ),
         "tag" to CommandSpec(
             "Branches & merging",

@@ -7,6 +7,7 @@ import org.kgit.core.diff.DiffStatus
 import org.kgit.core.fs.FileStore
 import org.kgit.core.objects.Commit
 import org.kgit.core.objects.PersonIdent
+import org.kgit.core.objects.TreeFlattener
 import org.kgit.core.revwalk.RevisionParser
 import org.kgit.core.worktree.IndexBuilder
 import org.kgit.core.worktree.WorktreeUpdateException
@@ -41,6 +42,16 @@ data class ResetResult(
     val warnings: List<String> = emptyList(),
     val message: String? = null
 )
+
+/**
+ * `reset --hard` would overwrite a `skip-worktree` or `assume-unchanged` path
+ * whose working-tree content differs from the index. Git aborts before moving
+ * HEAD, index or the working tree.
+ */
+class ResetNotUpToDateException(
+    val path: String,
+    val targetArg: String
+) : RuntimeException("Entry '$path' not uptodate. Cannot merge.")
 
 /**
  * Implements `reset --soft`, `--mixed` and `--hard`.
@@ -84,6 +95,9 @@ class ResetService(private val repository: Repository) {
             throw IllegalArgumentException("${commit.name()} is a ${raw.type.label}, not a commit")
         }
         val tree = Commit.parse(raw.data).tree
+        if (mode == ResetMode.HARD) {
+            refuseNotUpToDateFlaggedEntries(tree, targetArg)
+        }
         val updater = HeadUpdater(repository)
         val headState = updater.state()
         val mergeState = MergeState(repository.gitDir)
@@ -218,6 +232,31 @@ class ResetService(private val repository: Repository) {
             warnings = warnings,
             message = message
         )
+    }
+
+    /**
+     * Mirrors Git's `verify_uptodate` for index entries that hide local edits.
+     *
+     * Only entries whose target tree entry differs from the index are checked:
+     * Git lets `reset --hard HEAD` overwrite an `assume-unchanged` file when the
+     * tree does not change, but refuses when the reset would replace it. A
+     * missing file counts as up to date for both flags.
+     */
+    private fun refuseNotUpToDateFlaggedEntries(tree: ObjectId, targetArg: String) {
+        val index = repository.indexFile.read()
+        val flagged = index.entries.filter {
+            it.stage == 0 && (it.skipWorktree || it.assumeValid)
+        }
+        if (flagged.isEmpty()) return
+        val target = TreeFlattener(objects).flatten(tree).associateBy { it.path }
+        val check = IndexWorktreeCheck(repository)
+        for (entry in flagged) {
+            val item = target[entry.path]
+            if (item != null && item.id == entry.objectId && item.mode == entry.mode) continue
+            if (!check.matches(entry)) {
+                throw ResetNotUpToDateException(entry.path, targetArg)
+            }
+        }
     }
 
     /**

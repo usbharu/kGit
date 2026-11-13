@@ -130,6 +130,53 @@ class ResetServiceTest {
     }
 
     @Test
+    fun hardResetRefusesFlaggedLocalChangesWhenTheTargetChangesTheirPath() {
+        for (skipWorktree in listOf(true, false)) {
+            val fixture = Fixture()
+            fixture.base.repository.indexFile.update { index ->
+                DirCache(
+                    index.entries.map { entry ->
+                        if (entry.path != "a.txt") {
+                            entry
+                        } else {
+                            entry.withFlags(
+                                assumeValid = !skipWorktree,
+                                skipWorktree = skipWorktree
+                            )
+                        }
+                    },
+                    version = 3
+                )
+            }
+            fixture.base.workTree.write("a.txt", "local\n".encodeToByteArray())
+            val indexBefore = fixture.base.repository.indexFile.read()
+            val blobBefore = fixture.base.indexEntry("a.txt")!!.objectId
+
+            val failure = assertFailsWith<ResetNotUpToDateException> {
+                fixture.service().reset(
+                    ResetMode.HARD,
+                    fixture.commitA,
+                    "HEAD~1",
+                    fixture.base.ident
+                )
+            }
+
+            assertEquals("a.txt", failure.path)
+            assertEquals(
+                "Entry 'a.txt' not uptodate. Cannot merge.",
+                failure.message
+            )
+            assertEquals(fixture.commitB, fixture.base.headId())
+            assertEquals("local\n", fixture.base.read("a.txt"))
+            assertEquals(blobBefore, fixture.base.indexEntry("a.txt")!!.objectId)
+            assertEquals(indexBefore.entries, fixture.base.repository.indexFile.read().entries)
+            assertTrue(fixture.base.exists("c.txt"))
+            assertFalse(fixture.base.gitStore.isFile("ORIG_HEAD"))
+        }
+    }
+
+
+    @Test
     fun hardResetOnADetachedHeadDoesNotMoveTheBranch() {
         val fixture = Fixture()
         fixture.base.setDetached(fixture.commitB)

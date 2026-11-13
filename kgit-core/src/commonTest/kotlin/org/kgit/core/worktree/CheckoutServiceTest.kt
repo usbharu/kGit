@@ -50,6 +50,41 @@ class CheckoutServiceTest {
     }
 
     @Test
+    fun successfulBranchAndDetachedCheckoutsClearTheMergeState() {
+        val fixture = Fixture()
+        val service = fixture.service()
+        writeMergeState(fixture, fixture.commitC)
+
+        service.checkoutBranch("side", ident = fixture.base.ident)
+
+        assertFalse(fixture.base.gitStore.isFile("MERGE_HEAD"))
+        assertFalse(fixture.base.gitStore.isFile("MERGE_MSG"))
+        assertFalse(fixture.base.gitStore.isFile("MERGE_MODE"))
+        assertFalse(fixture.base.gitStore.isFile("AUTO_MERGE"))
+        assertTrue(fixture.base.gitStore.isFile("ORIG_HEAD"))
+
+        writeMergeState(fixture, fixture.commitC)
+        service.checkoutDetached(fixture.commitB, displayArg = "main", ident = fixture.base.ident)
+
+        assertFalse(fixture.base.gitStore.isFile("MERGE_HEAD"))
+        assertFalse(fixture.base.gitStore.isFile("MERGE_MSG"))
+        assertFalse(fixture.base.gitStore.isFile("MERGE_MODE"))
+        assertFalse(fixture.base.gitStore.isFile("AUTO_MERGE"))
+        assertEquals(fixture.commitB, fixture.base.headId())
+    }
+
+    private fun writeMergeState(fixture: Fixture, mergeHead: org.kgit.core.ObjectId) {
+        fixture.base.gitStore.write(
+            "MERGE_HEAD",
+            (mergeHead.name() + "\n").encodeToByteArray()
+        )
+        fixture.base.gitStore.write("MERGE_MSG", "Merge branch 'side'\n".encodeToByteArray())
+        fixture.base.gitStore.write("MERGE_MODE", ByteArray(0))
+        fixture.base.gitStore.write("AUTO_MERGE", (fixture.treeC.name() + "\n").encodeToByteArray())
+        fixture.base.gitStore.write("ORIG_HEAD", (fixture.commitB.name() + "\n").encodeToByteArray())
+    }
+
+    @Test
     fun switchesBranchesInBothDirectionsAndWritesHeadReflog() {
         val fixture = Fixture()
         val service = fixture.service()

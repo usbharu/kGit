@@ -9,12 +9,14 @@ import org.kgit.core.index.DirCache
 import org.kgit.core.index.DirCacheEntry
 import org.kgit.core.objects.Commit
 import org.kgit.core.objects.FileMode
+import org.kgit.core.objects.GitObjectCodec
 import org.kgit.core.objects.PersonIdent
 import org.kgit.core.objects.Tag
 import org.kgit.core.objects.TreeFlattener
 import org.kgit.core.objects.TreeItem
 import org.kgit.core.revwalk.MergeBase
 import org.kgit.core.revwalk.RevisionParser
+import org.kgit.core.util.WildMatch
 import org.kgit.core.worktree.GitAttributes
 import org.kgit.core.worktree.IndexBuilder
 import org.kgit.core.worktree.RemoveRefusedException
@@ -116,7 +118,17 @@ class UnrelatedHistoriesException :
     RuntimeException("refusing to merge unrelated histories")
 
 /** Local state makes the merge unsafe to start. The message is user-facing. */
-class MergeRefusedException(message: String) : RuntimeException(message)
+open class MergeRefusedException(message: String) : RuntimeException(message)
+
+/**
+ * The merge would overwrite local edits on a path whose index entry is flagged
+ * `skip-worktree` or `assume-unchanged`. Git reports the same local-changes
+ * message and exits 2 for a non-fast-forward merge (1 for a fast-forward).
+ */
+class MergeLocalChangesException(
+    message: String,
+    val exitCode: Int
+) : MergeRefusedException(message)
 
 /** A file/directory path collision that cannot be represented by a tree. */
 class MergePathConflictException(message: String) : RuntimeException(message)
@@ -157,6 +169,10 @@ class MergeService(private val repository: Repository) {
      * [targetArg].
      * @param commit false for `--no-commit`; a clean three-way merge then leaves
      * `MERGE_HEAD`/`MERGE_MSG` for a later `commit`.
+     * @param ff explicit `--ff`; overrides `merge.ff`. Ignored when [noFf] or
+     * [ffOnly] is set.
+     * @param intoName `--into-name`; replaces the current branch in the default
+     * merge message's ` into <name>` suffix.
      */
     fun merge(
         target: ObjectId,
@@ -167,7 +183,9 @@ class MergeService(private val repository: Repository) {
         ffOnly: Boolean = false,
         targetArg: String? = null,
         targetLabel: String? = null,
-        commit: Boolean = true
+        commit: Boolean = true,
+        ff: Boolean = false,
+        intoName: String? = null
     ): MergeResult {
         val targetName = targetArg ?: target.name()
         val label = targetLabel ?: targetName
@@ -213,9 +231,15 @@ class MergeService(private val repository: Repository) {
             )
         }
 
+        val fastForwardPolicy = when {
+            ffOnly -> FastForwardPolicy.ONLY
+            noFf -> FastForwardPolicy.NEVER
+            ff -> FastForwardPolicy.ALLOW
+            else -> configuredFastForwardPolicy()
+        }
         val canFastForward = MergeBase.isAncestor(repository, previousHead, targetCommitId)
-        if (canFastForward && !noFf) {
-            ensureClean(changedPaths(headCommit.tree, targetCommit.tree))
+        if (canFastForward && fastForwardPolicy != FastForwardPolicy.NEVER) {
+            ensureClean(changedPaths(headCommit.tree, targetCommit.tree), fastForward = true)
             return fastForward(
                 previousHead,
                 targetCommitId,
@@ -225,8 +249,9 @@ class MergeService(private val repository: Repository) {
                 headSnapshot
             )
         }
-        if (ffOnly) {
-            ensureClean(changedPaths(headCommit.tree, targetCommit.tree))
+        if (fastForwardPolicy == FastForwardPolicy.ONLY) {
+            // Git reports the non-fast-forward condition before inspecting any
+            // local changes, so no worktree/index check runs here.
             throw MergeNotFastForwardException()
         }
 
@@ -253,7 +278,7 @@ class MergeService(private val repository: Repository) {
         // A merge only rewrites paths where the two sides differ. Unstaged
         // edits on any other path can be carried across untouched, as Git
         // does; staging anything is still refused.
-        ensureClean(changedPaths(ourItems, theirItems))
+        ensureClean(changedPaths(ourItems, theirItems), fastForward = false)
 
         // Renames are folded into the ordinary per-path merge before anything
         // is classified. The plan removes renamed source paths and presents
@@ -301,7 +326,13 @@ class MergeService(private val repository: Repository) {
         }
         if (conflicts.isNotEmpty()) {
             preflightWrites(outcomes, ourItems)
-            val messageBytes = messageWithConflicts(message, targetCommitId, conflicts, targetArg)
+            val messageBytes = messageWithConflicts(
+                message,
+                targetCommitId,
+                conflicts,
+                targetArg,
+                intoName
+            )
             val guard = headUpdater.beginGuard(headSnapshot)
             val stateTransaction = try {
                 state.beginTransaction()
@@ -381,7 +412,7 @@ class MergeService(private val repository: Repository) {
         }
         val mergedIndex = DirCache(entries)
         val mergedTree = TreeBuilder(objects).writeTree(mergedIndex)
-        val messageBytes = normalizeMergeMessage(message, targetCommitId, targetArg)
+        val messageBytes = normalizeMergeMessage(message, targetCommitId, targetArg, intoName)
         val parents = listOf(previousHead, targetCommitId)
         val failOnEmptyMessage = commit && emptyMessageRequested
 
@@ -849,27 +880,69 @@ class MergeService(private val repository: Repository) {
      * Staged changes and unmerged entries always block. An unstaged change
      * only blocks when the merge would update or delete that same path;
      * unrelated edits are carried through by [WorktreeUpdater].
+     *
+     * `skip-worktree` and `assume-unchanged` entries are invisible to
+     * [StatusService], so they are compared directly against the working tree.
+     * Git only refuses when such an entry is part of what the merge updates;
+     * an unrelated flagged edit survives the merge untouched.
      */
-    private fun ensureClean(touched: Set<PathKey>) {
+    private fun ensureClean(touched: Set<PathKey>, fastForward: Boolean) {
         val status = StatusService(repository).compute(UntrackedFilesMode.NO)
-        if (status.changed.isEmpty()) return
         if (status.unmerged.isNotEmpty()) {
             throw unmergedIndexFailure()
         }
-        val offenders = status.changed.filter { entry ->
+        val ordinary = status.changed.filter { entry ->
             entry.indexStatus != ' ' ||
                 (entry.workTreeStatus != ' ' &&
                     PathKey(entry.pathBytes) in touched)
         }
-        if (offenders.isEmpty()) return
-        throw MergeRefusedException(
-            buildString {
-                append("error: Your local changes to the following files would be overwritten by merge:\n")
-                for (entry in offenders) append("\t").append(entry.path).append('\n')
-                append("Please commit your changes or stash them before you merge.\n")
-                append("Aborting")
-            }
-        )
+        val flagged = flaggedLocalChanges(touched)
+        if (ordinary.isEmpty() && flagged.isEmpty()) return
+        val paths = (ordinary.map { it.path } + flagged)
+            .distinct()
+            .sortedWith(PATH_ORDER_STRINGS)
+        val message = buildString {
+            append("error: Your local changes to the following files would be overwritten by merge:\n")
+            for (path in paths) append("\t").append(path).append('\n')
+            append("Please commit your changes or stash them before you merge.\n")
+            append("Aborting")
+        }
+        if (flagged.isNotEmpty()) {
+            throw MergeLocalChangesException(message, if (fastForward) 1 else 2)
+        }
+        throw MergeRefusedException(message)
+    }
+
+    /** Flags entries whose worktree content differs from the index. */
+    private fun flaggedLocalChanges(touched: Set<PathKey>): List<String> {
+        val index = repository.indexFile.read()
+        val relevant = index.entries.filter { entry ->
+            entry.stage == 0 &&
+                (entry.skipWorktree || entry.assumeValid) &&
+                PathKey(entry.pathBytes) in touched
+        }
+        if (relevant.isEmpty()) return emptyList()
+        val check = IndexWorktreeCheck(repository)
+        return relevant.filter { !check.matches(it) }.map { it.path }
+    }
+
+    private enum class FastForwardPolicy {
+        ALLOW,
+        NEVER,
+        ONLY
+    }
+
+    /** Reads `merge.ff`; an absent or non-false/only value means fast-forward. */
+    private fun configuredFastForwardPolicy(): FastForwardPolicy {
+        val raw = repository.config.getString("merge", key = "ff") ?: return FastForwardPolicy.ALLOW
+        if (raw.trim().equals("only", ignoreCase = true)) return FastForwardPolicy.ONLY
+        val enabled = try {
+            repository.config.getBoolean("merge", null, "ff")
+        } catch (_: IllegalArgumentException) {
+            // Git treats an unparseable merge.ff value as true.
+            true
+        }
+        return if (enabled == false) FastForwardPolicy.NEVER else FastForwardPolicy.ALLOW
     }
 
     /** Paths whose tree entry differs between two trees. */
@@ -1856,10 +1929,11 @@ class MergeService(private val repository: Repository) {
     private fun normalizeMergeMessage(
         message: String?,
         target: ObjectId,
-        targetArg: String?
+        targetArg: String?,
+        intoName: String?
     ): ByteArray {
         val text = when {
-            message == null -> defaultMergeMessage(targetArg, target)
+            message == null -> defaultMergeMessage(targetArg, target, intoName)
             // An explicit blank message is preserved as an empty message; the
             // commit path refuses it instead of silently substituting default.
             message.isBlank() -> ""
@@ -1870,7 +1944,7 @@ class MergeService(private val repository: Repository) {
                 // with the full Git-compatible message (tag body, remote name).
                 val legacy = targetArg?.let { legacyDefaultMessage(it) }
                 if (legacy != null && trimmed == legacy) {
-                    defaultMergeMessage(targetArg, target)
+                    defaultMergeMessage(targetArg, target, intoName)
                 } else {
                     trimmed
                 }
@@ -1881,10 +1955,19 @@ class MergeService(private val repository: Repository) {
 
     /**
      * Builds Git's `fmt-merge-msg` default. Annotated tags contribute their
-     * message body, and remote-tracking refs are named as such; a bare object
-     * id still falls back to `Merge commit '<abbrev>'`.
+     * message body, remote-tracking refs are named as such; a bare object id
+     * still falls back to `Merge commit '<abbrev>'`.
+     *
+     * Unless the destination branch is `main`, `master`, or matches
+     * `merge.suppressDest`, the title ends with ` into <branch>`, exactly like
+     * `git fmt-merge-msg`.
      */
-    private fun defaultMergeMessage(targetArg: String?, target: ObjectId): String {
+    private fun defaultMergeMessage(
+        targetArg: String?,
+        target: ObjectId,
+        intoName: String?
+    ): String {
+        val destination = mergeDestination(intoName)
         val spec = targetArg
         if (spec != null) {
             val refName = resolveRefName(spec)
@@ -1892,25 +1975,49 @@ class MergeService(private val repository: Repository) {
                 when {
                     refName.startsWith("refs/heads/") -> {
                         val name = refDisplayName(spec, refName, "refs/heads/")
-                        return "Merge branch '$name'"
+                        return "Merge branch '$name'$destination"
                     }
                     refName.startsWith("refs/remotes/") -> {
                         val name = refDisplayName(spec, refName, "refs/remotes/")
-                        return "Merge remote-tracking branch '$name'"
+                        return "Merge remote-tracking branch '$name'$destination"
                     }
                     refName.startsWith("refs/tags/") -> {
                         val name = refDisplayName(spec, refName, "refs/tags/")
                         val tagMessage = annotatedTagMessage(refName)
                         return if (tagMessage.isEmpty()) {
-                            "Merge tag '$name'"
+                            "Merge tag '$name'$destination"
                         } else {
-                            "Merge tag '$name'\n\n$tagMessage"
+                            "Merge tag '$name'$destination\n\n$tagMessage"
                         }
                     }
                 }
             }
         }
-        return "Merge commit '${spec ?: abbreviate(target)}'"
+        return "Merge commit '${spec ?: abbreviate(target)}'$destination"
+    }
+
+    /**
+     * The ` into <name>` suffix for the default merge title, or an empty
+     * string when [mergeDestination] is the traditional mainline branch.
+     */
+    private fun mergeDestination(intoName: String?): String {
+        val branch = intoName ?: repository.headBranchName() ?: "HEAD"
+        if (branch.isEmpty()) return ""
+        val patterns = suppressDestPatterns()
+        if (patterns.any { WildMatch.matches(it, branch) }) return ""
+        return " into $branch"
+    }
+
+    /**
+     * `merge.suppressDest` replaces Git's built-in `main`/`master` defaults
+     * when present, including an explicitly empty value.
+     */
+    private fun suppressDestPatterns(): List<String> {
+        val configured = repository.config.getString("merge", key = "suppressDest")
+            ?: return listOf("master", "main")
+        return configured
+            .split(' ', '\t', '\n', '\r')
+            .filter { it.isNotEmpty() }
     }
 
     /** The default text older kGit versions wrote for [spec]. */
@@ -1959,9 +2066,10 @@ class MergeService(private val repository: Repository) {
         message: String?,
         target: ObjectId,
         conflicts: List<MergeConflict>,
-        targetArg: String?
+        targetArg: String?,
+        intoName: String?
     ): ByteArray {
-        val base = normalizeMergeMessage(message, target, targetArg)
+        val base = normalizeMergeMessage(message, target, targetArg, intoName)
         val text = base.decodeToString().trimEnd('\r', '\n')
         return buildString {
             append(text)
@@ -2113,5 +2221,50 @@ class MergeService(private val repository: Repository) {
             }
             return left.size - right.size
         }
+    }
+}
+
+/**
+ * Compares a stage-0 index entry with its working-tree file, ignoring the
+ * `assume-unchanged` / `skip-worktree` flags that normally suppress stat
+ * checks. A missing file counts as up to date: Git treats absent
+ * `skip-worktree` entries and deleted `assume-unchanged` paths the same way
+ * when deciding whether a reset or merge may proceed.
+ */
+internal class IndexWorktreeCheck(private val repository: Repository) {
+    private val workTree = repository.workTree
+    private val attributes = workTree?.let {
+        GitAttributes(it, repository.config, repository.isWindows)
+    }
+    private val fileModeTrusted: Boolean =
+        repository.config.getBoolean("core", null, "filemode") ?: true
+
+    fun matches(entry: DirCacheEntry): Boolean {
+        val tree = workTree ?: return true
+        val path = entry.path
+        if (!tree.exists(path)) return true
+        if (entry.mode.isGitlink) return tree.isDirectory(path)
+        if (tree.isDirectory(path)) return false
+        val symbolicLink = tree.isSymbolicLink(path)
+        if (entry.mode.isSymlink != symbolicLink) return false
+        if (symbolicLink) {
+            val target = try {
+                tree.readSymbolicLinkBytes(path)
+            } catch (_: Exception) {
+                return false
+            }
+            return GitObjectCodec.hashObject(ObjectType.BLOB, target) == entry.objectId
+        }
+        if (!tree.isRegularFile(path)) return false
+        if (fileModeTrusted && entry.mode.isExecutableFile != tree.isExecutable(path)) {
+            return false
+        }
+        val content = try {
+            tree.read(path)
+        } catch (_: Exception) {
+            return false
+        }
+        val cleaned = attributes?.clean(path, content) ?: content
+        return GitObjectCodec.hashObject(ObjectType.BLOB, cleaned) == entry.objectId
     }
 }
