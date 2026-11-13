@@ -7,12 +7,18 @@ import org.kgit.core.index.DirCacheEntry
 import org.kgit.core.objects.FileMode
 import org.kgit.core.objects.GitObjectCodec
 
-/** One file or symlink discovered in the working tree. */
+/** One file, symlink or embedded-repository boundary discovered in the working tree. */
 data class WorkTreeFile(
     val path: String,
     val mode: FileMode,
     val size: Long,
-    val lastModifiedMillis: Long
+    val lastModifiedMillis: Long,
+    /**
+     * True when [path] names a directory that contains its own `.git` entry.
+     * Such a directory is another repository, so its contents are never
+     * untracked files of the superproject. [path] then ends in `/`.
+     */
+    val nestedRepository: Boolean = false
 )
 
 /**
@@ -20,7 +26,9 @@ data class WorkTreeFile(
  *
  * `.git` files and directories are skipped at every depth, ignored paths are
  * omitted (unless explicitly requested), and symlinks are reported as
- * [FileMode.SYMLINK] with their target length. FIFOs, sockets and device nodes
+ * [FileMode.SYMLINK] with their target length. When the caller asks for
+ * nested-repository boundaries, a directory containing its own `.git` entry is
+ * reported as one entry instead of being descended into. FIFOs, sockets and device nodes
  * are skipped entirely, as Git does; reading one would block. Directories
  * containing only ignored or non-regular entries are not represented at all
  * because Git's index has no directory entries.
@@ -89,10 +97,15 @@ class WorkingTree(
      * Absolute paths and `..` components are rejected.
      * @param includeIgnored when true, ignore rules are not applied (used by
      * `git add -f`).
+     * @param includeNestedRepositories when true, a directory containing a
+     * `.git` entry is reported as a single [WorkTreeFile] whose path ends in
+     * `/` instead of being descended into. `git status` and `git ls-files -o`
+     * collapse embedded repositories this way.
      */
     fun walk(
         pathspecs: List<String> = listOf("."),
-        includeIgnored: Boolean = false
+        includeIgnored: Boolean = false,
+        includeNestedRepositories: Boolean = false
     ): List<WorkTreeFile> {
         val specs = pathspecs.map { Pathspec.compile(Pathspec.normalize(it)) }
         val all = specs.isEmpty() || specs.any { it.matchesEverything }
@@ -130,6 +143,21 @@ class WorkingTree(
                     }
                     info.isDirectory -> {
                         if (!includeIgnored && ignore.isIgnored(path, isDirectory = true)) continue
+                        if (includeNestedRepositories && hasNestedRepository(path)) {
+                            val directoryPath = "$path/"
+                            if (matchesAny(directoryPath, specs, all)) {
+                                result.add(
+                                    WorkTreeFile(
+                                        path = directoryPath,
+                                        mode = FileMode.GITLINK,
+                                        size = 0,
+                                        lastModifiedMillis = info.lastModified,
+                                        nestedRepository = true
+                                    )
+                                )
+                            }
+                            continue
+                        }
                         walkDirectory(path)
                     }
                     info.isRegularFile -> {
@@ -224,6 +252,16 @@ class WorkingTree(
 
     private fun isExecutable(path: String): Boolean = try {
         workTree.isExecutable(path)
+    } catch (_: Exception) {
+        false
+    }
+
+    /**
+     * True when [directory] belongs to an embedded repository (a `.git`
+     * directory) or a submodule worktree (a `.git` file).
+     */
+    private fun hasNestedRepository(directory: String): Boolean = try {
+        workTree.exists("$directory/.git")
     } catch (_: Exception) {
         false
     }

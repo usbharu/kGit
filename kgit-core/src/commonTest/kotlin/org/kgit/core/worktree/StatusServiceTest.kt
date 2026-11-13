@@ -42,8 +42,10 @@ class StatusServiceTest {
             )
         }
 
-        fun status(mode: UntrackedFilesMode = UntrackedFilesMode.NORMAL): Status =
-            StatusService(repository).compute(mode)
+        fun status(
+            mode: UntrackedFilesMode = UntrackedFilesMode.NORMAL,
+            pathspecs: List<Pathspec> = emptyList()
+        ): Status = StatusService(repository).compute(mode, pathspecs)
     }
 
     @Test
@@ -363,6 +365,119 @@ class StatusServiceTest {
             modified.changed.map { "${it.indexStatus}${it.workTreeStatus} ${it.path}" }
         )
         assertEquals(emptyList(), modified.untracked)
+    }
+
+    @Test
+    fun stagedCaseOnlyRenameReportsTheOriginalPath() {
+        val fixture = Fixture(ignoreCase = true)
+        fixture.workTree.write("File.txt", "one\n".encodeToByteArray())
+        fixture.commit()
+        // Simulate `git mv File.txt file.txt`: only the index spelling changes.
+        fixture.repository.indexFile.update { index ->
+            val entry = index.getEntry("File.txt")!!
+            DirCache(
+                listOf(
+                    DirCacheEntry(
+                        path = "file.txt",
+                        objectId = entry.objectId,
+                        mode = entry.mode
+                    )
+                )
+            )
+        }
+
+        val status = fixture.status(UntrackedFilesMode.NO)
+        val entry = status.changed.single()
+        assertEquals("R ", entry.code)
+        assertEquals("file.txt", entry.path)
+        assertEquals("File.txt", entry.oldPath)
+        assertEquals(entry.headId, entry.indexId)
+        assertEquals(emptyList(), status.untracked)
+    }
+
+    @Test
+    fun pathspecSelectsOnlyItsOwnSideOfAStagedCaseRename() {
+        val fixture = Fixture(ignoreCase = true)
+        fixture.workTree.write("File.txt", "one\n".encodeToByteArray())
+        fixture.commit()
+        fixture.repository.indexFile.update { index ->
+            val entry = index.getEntry("File.txt")!!
+            DirCache(
+                listOf(
+                    DirCacheEntry(
+                        path = "file.txt",
+                        objectId = entry.objectId,
+                        mode = entry.mode
+                    )
+                )
+            )
+        }
+
+        val oldOnly = fixture.status(
+            UntrackedFilesMode.NO,
+            listOf(Pathspec.compile("File.txt"))
+        )
+        assertEquals(
+            listOf("D  File.txt"),
+            oldOnly.changed.map { "${it.code} ${it.path}" }
+        )
+        assertEquals(null, oldOnly.changed.single().oldPath)
+
+        val newOnly = fixture.status(
+            UntrackedFilesMode.NO,
+            listOf(Pathspec.compile("file.txt"))
+        )
+        assertEquals(
+            listOf("A  file.txt"),
+            newOnly.changed.map { "${it.code} ${it.path}" }
+        )
+        assertEquals(null, newOnly.changed.single().oldPath)
+    }
+
+    @Test
+    fun untrackedPathspecDescendsOnlyWhenItNamesAPathBelowTheDirectory() {
+        val fixture = Fixture()
+        fixture.workTree.write("u/a", "a\n".encodeToByteArray())
+        fixture.workTree.write("u/sub/b", "b\n".encodeToByteArray())
+        fixture.workTree.write("top", "t\n".encodeToByteArray())
+
+        assertEquals(
+            listOf("u/"),
+            fixture.status(
+                UntrackedFilesMode.NORMAL,
+                listOf(Pathspec.compile("u"))
+            ).untracked.map { it.path }
+        )
+        assertEquals(
+            listOf("u/a"),
+            fixture.status(
+                UntrackedFilesMode.NORMAL,
+                listOf(Pathspec.compile("u/a"))
+            ).untracked.map { it.path }
+        )
+        assertEquals(
+            emptyList(),
+            fixture.status(
+                UntrackedFilesMode.NORMAL,
+                listOf(Pathspec.compile("nope"))
+            ).untracked
+        )
+    }
+
+    @Test
+    fun embeddedRepositoriesAreReportedAsOneUntrackedDirectory() {
+        val fixture = Fixture()
+        fixture.workTree.write("sub/.git/config", "[core]\n".encodeToByteArray())
+        fixture.workTree.write("sub/new", "new\n".encodeToByteArray())
+        fixture.workTree.write("top", "top\n".encodeToByteArray())
+
+        for (mode in listOf(UntrackedFilesMode.NORMAL, UntrackedFilesMode.ALL)) {
+            assertEquals(
+                listOf("sub/", "top"),
+                fixture.status(mode).untracked.map { it.path },
+                "mode $mode"
+            )
+        }
     }
 
     @Test
