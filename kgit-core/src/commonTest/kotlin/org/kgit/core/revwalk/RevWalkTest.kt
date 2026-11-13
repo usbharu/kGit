@@ -138,6 +138,26 @@ class RevWalkTest {
     }
 
     @Test
+    fun topoVisitsTheLastMergeParentFirstRegardlessOfDates() {
+        val fixture = Fixture()
+        val base = fixture.commit(100)
+        // The first parent is newer, but Git's graph order is LIFO: the last
+        // parent is emitted before the first. This is why `--topo-order`
+        // differs from `--date-order` after a merge.
+        val firstParent = fixture.commit(300, listOf(base))
+        val lastParent = fixture.commit(200, listOf(base))
+        val merge = fixture.commit(400, listOf(firstParent, lastParent))
+
+        val walk = fixture.walk()
+        walk.markStart(merge)
+        walk.sort(RevSort.TOPO)
+        assertEquals(
+            listOf(merge, lastParent, firstParent, base),
+            generate(walk).map { it.id }
+        )
+    }
+
+    @Test
     fun nonCommitStartObjectFailsClearly() {
         val fixture = Fixture()
         val blob = fixture.objects.insert(ObjectType.BLOB, "not a commit".encodeToByteArray())
