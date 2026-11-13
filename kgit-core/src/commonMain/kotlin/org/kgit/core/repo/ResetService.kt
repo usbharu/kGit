@@ -5,11 +5,14 @@ import org.kgit.core.ObjectType
 import org.kgit.core.diff.DiffService
 import org.kgit.core.diff.DiffStatus
 import org.kgit.core.fs.FileStore
+import org.kgit.core.index.DirCache
+import org.kgit.core.index.DirCacheEntry
 import org.kgit.core.objects.Commit
 import org.kgit.core.objects.PersonIdent
 import org.kgit.core.objects.TreeFlattener
 import org.kgit.core.revwalk.RevisionParser
 import org.kgit.core.worktree.IndexBuilder
+import org.kgit.core.worktree.Pathspec
 import org.kgit.core.worktree.WorktreeUpdateException
 import org.kgit.core.worktree.WorktreeUpdatePolicy
 import org.kgit.core.worktree.WorktreeUpdater
@@ -41,6 +44,17 @@ data class ResetResult(
     val removed: Int = 0,
     val warnings: List<String> = emptyList(),
     val message: String? = null
+)
+
+/** Observable result of a pathspec reset (`reset [<tree-ish>] -- <path>`). */
+data class PathResetResult(
+    val target: ObjectId,
+    /** Paths written to the index from the target tree. */
+    val updated: Int = 0,
+    /** Paths removed from the index because the target tree does not have them. */
+    val removed: Int = 0,
+    /** Index-to-worktree differences reported as `Unstaged changes after reset:`. */
+    val unstaged: List<String> = emptyList()
 )
 
 /**
@@ -80,6 +94,91 @@ class ResetService(private val repository: Repository) {
             )
         }
         return reset(mode, targetId, target, ident)
+    }
+
+    /**
+     * Resets only the selected index entries to [target] (`reset [<tree-ish>] -- <path>`).
+     *
+     * HEAD, the reflog, `ORIG_HEAD` and the working tree are left untouched.
+     * Selected paths are replaced by a single stage-0 entry from the target
+     * tree, or removed from the index when the target does not have them. A
+     * pathspec that matches nothing is a successful no-op, matching Git.
+     */
+    fun resetPaths(
+        target: String = "HEAD",
+        pathspecs: List<String>
+    ): PathResetResult {
+        val targetId = try {
+            parser.resolveCommit(target)
+        } catch (exception: IllegalArgumentException) {
+            throw IllegalArgumentException(
+                "Failed to resolve '$target' as a valid ref. (${exception.message})",
+                exception
+            )
+        }
+        val commit = parser.peelToCommit(targetId, target)
+        val raw = objects.readRaw(commit)
+        if (raw.type != ObjectType.COMMIT) {
+            throw IllegalArgumentException("${commit.name()} is a ${raw.type.label}, not a commit")
+        }
+        val tree = Commit.parse(raw.data).tree
+        val normalized = pathspecs.map { Pathspec.normalize(it) }.distinct()
+        if (normalized.isEmpty()) {
+            throw IllegalArgumentException(
+                "No pathspec was given. Which paths should be reset?"
+            )
+        }
+        val compiled = normalized.map { Pathspec.compile(it) }
+        val targetItems = TreeFlattener(objects).flatten(tree).associateBy { it.path }
+        var updated = 0
+        var removed = 0
+        repository.indexFile.update { index ->
+            // A pathspec reset selects paths known to either the target tree
+            // or the index: staged additions are removed, staged deletions are
+            // restored, and unrelated entries (including other conflict
+            // stages) are preserved byte-for-byte.
+            val candidates = LinkedHashSet<String>()
+            candidates.addAll(targetItems.keys)
+            for (entry in index.entries) candidates.add(entry.path)
+            val selected = candidates.filterTo(LinkedHashSet()) { path ->
+                compiled.any { it.matches(path) }
+            }
+            if (selected.isEmpty()) return@update index
+            val existing = index.entries.filter { it.path in selected }.map { it.path }.toSet()
+            val newEntries = ArrayList<DirCacheEntry>(
+                index.entries.size - index.entries.count { it.path in selected } + selected.size
+            )
+            for (entry in index.entries) {
+                if (entry.path !in selected) newEntries.add(entry)
+            }
+            for (path in selected) {
+                val item = targetItems[path]
+                if (item != null) {
+                    newEntries.add(
+                        DirCacheEntry(
+                            pathBytes = item.pathBytes,
+                            objectId = item.id,
+                            mode = item.mode
+                        )
+                    )
+                    updated++
+                } else if (path in existing) {
+                    removed++
+                }
+            }
+            DirCache(newEntries, index.version, emptyList())
+        }
+        val unstaged = if (repository.workTree != null) {
+            unstagedAfterMixedReset()
+        } else {
+            emptyList()
+        }
+        return PathResetResult(
+            target = commit,
+            updated = updated,
+            removed = removed,
+            unstaged = unstaged
+        )
     }
 
     /** Performs the reset against an already resolved commit. */

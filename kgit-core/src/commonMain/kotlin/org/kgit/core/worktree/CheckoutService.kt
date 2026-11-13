@@ -299,10 +299,15 @@ class CheckoutService(private val repository: Repository) {
     /**
      * Restores [pathspecs] from the index, or from [source] when given.
      *
+     * @param stage when 2 or 3, take the path from that conflict stage
+     * (`--ours`/`-2` or `--theirs`/`-3`) and mark it resolved in the index.
      * @return number of selected paths.
      */
-    fun checkoutPaths(pathspecs: List<String>, source: ObjectId? = null): Int =
-        WorktreeUpdater(repository).restorePaths(pathspecs, source)
+    fun checkoutPaths(
+        pathspecs: List<String>,
+        source: ObjectId? = null,
+        stage: Int? = null
+    ): Int = WorktreeUpdater(repository).restorePaths(pathspecs, source, stage)
 
     /**
      * Starts a transaction that removes Git's in-progress merge state after a

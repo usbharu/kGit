@@ -14,6 +14,7 @@ import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
@@ -104,6 +105,90 @@ class CommitServiceTest {
         assertEquals(2, lines.size)
         assertTrue(lines[1].startsWith("${first.id.name()} ${second.id.name()} "))
         assertTrue(lines[1].endsWith("\tcommit: second"))
+    }
+
+    @Test
+    fun amendReplacesHeadKeepsParentsAndOriginalAuthor() {
+        val fixture = Fixture()
+        fixture.workTree.write("a.txt", "one\n".encodeToByteArray())
+        fixture.stageAll()
+        val first = fixture.commit("first\n", reflog = "commit (initial): first")
+        fixture.workTree.write("a.txt", "two\n".encodeToByteArray())
+        fixture.stageAll()
+        val second = fixture.commit("second\n", reflog = "commit: second")
+
+        fixture.workTree.write("b.txt", "new\n".encodeToByteArray())
+        fixture.stageAll()
+        val amended = fixture.service.amend(
+            committer = fixture.committer,
+            messageBytes = "amended\n".encodeToByteArray()
+        )
+
+        assertEquals(second.id, amended.previousHead)
+        assertEquals(listOf(first.id), amended.parents)
+        assertTrue(amended.id != second.id)
+        assertEquals(amended.id, fixture.repository.headCommitId())
+        assertEquals(amended.id, fixture.repository.refDatabase.resolve("refs/heads/main"))
+        assertNotEquals(second.tree, amended.tree)
+
+        val commit = fixture.objects.read(amended.id) as Commit
+        assertEquals(listOf(first.id), commit.parents)
+        assertEquals(fixture.author, commit.author)
+        assertEquals(fixture.committer, commit.committer)
+        assertEquals("amended\n", commit.message)
+
+        val lines = fixture.gitStore.read("logs/refs/heads/main").decodeToString()
+            .lineSequence().filter { it.isNotEmpty() }.toList()
+        assertEquals(3, lines.size)
+        assertTrue(lines.last().startsWith("${second.id.name()} ${amended.id.name()} "))
+        assertTrue(lines.last().endsWith("\tcommit (amend): amended"))
+        assertEquals(first.id, (fixture.objects.read(second.id) as Commit).parents.single())
+    }
+
+    @Test
+    fun amendUsesAnExplicitAuthorAndAllowsAnUnchangedTree() {
+        val fixture = Fixture()
+        fixture.workTree.write("a.txt", "one\n".encodeToByteArray())
+        fixture.stageAll()
+        val first = fixture.commit("first\n", reflog = "commit (initial): first")
+        val explicit = PersonIdent("Carol", "carol@example.com", 1_600_000_000, 0)
+
+        val amended = fixture.service.amend(
+            author = explicit,
+            committer = fixture.committer,
+            messageBytes = "same tree\n".encodeToByteArray()
+        )
+
+        assertEquals(emptyList(), amended.parents)
+        assertEquals(first.tree, amended.tree)
+        assertEquals(first.id, amended.previousHead)
+        assertEquals(amended.id, fixture.repository.headCommitId())
+        val commit = fixture.objects.read(amended.id) as Commit
+        assertEquals(explicit, commit.author)
+    }
+
+    @Test
+    fun amendRefusesAnUnbornHeadOrAnInProgressMerge() {
+        val fixture = Fixture()
+        assertFailsWith<NothingToAmendException> {
+            fixture.service.amend(
+                committer = fixture.committer,
+                messageBytes = "no head\n".encodeToByteArray()
+            )
+        }
+
+        fixture.workTree.write("a.txt", "one\n".encodeToByteArray())
+        fixture.stageAll()
+        val first = fixture.commit("first\n", reflog = "commit (initial): first")
+        fixture.gitStore.write("MERGE_HEAD", "${ObjectId.ZERO.name()}\n".encodeToByteArray())
+
+        assertFailsWith<IllegalStateException> {
+            fixture.service.amend(
+                committer = fixture.committer,
+                messageBytes = "during merge\n".encodeToByteArray()
+            )
+        }
+        assertEquals(first.id, fixture.repository.headCommitId())
     }
 
     @Test
