@@ -88,6 +88,62 @@ class ResetServiceTest {
     }
 
     @Test
+    fun pathspecResetRestoresOnlySelectedIndexEntriesAndKeepsTheWorktree() {
+        val fixture = Fixture()
+        val head = fixture.base.headId()
+        fixture.base.workTree.write("a.txt", "local\n".encodeToByteArray())
+        IndexOperations(fixture.base.repository).add(listOf("a.txt"))
+        assertEquals(
+            fixture.aBlob("local\n"),
+            fixture.base.indexEntry("a.txt")!!.objectId
+        )
+
+        val result = fixture.service().resetPaths("HEAD", listOf("a.txt"))
+
+        assertEquals(head, fixture.base.headId())
+        assertEquals(fixture.commitB, fixture.base.repository.refDatabase.resolve("refs/heads/main"))
+        assertEquals(fixture.aBlob("B\n"), fixture.base.indexEntry("a.txt")!!.objectId)
+        assertEquals("local\n", fixture.base.read("a.txt"))
+        assertEquals(1, result.updated)
+        assertEquals(0, result.removed)
+        assertTrue(result.unstaged.any { it == "M\ta.txt" }, result.unstaged.toString())
+    }
+
+    @Test
+    fun pathspecResetRemovesAStagedAdditionAndCanUseAnotherTree() {
+        val fixture = Fixture()
+        fixture.base.workTree.write("new.txt", "new\n".encodeToByteArray())
+        IndexOperations(fixture.base.repository).add(listOf("new.txt"))
+        assertEquals(
+            fixture.aBlob("new\n"),
+            fixture.base.indexEntry("new.txt")!!.objectId
+        )
+
+        val removed = fixture.service().resetPaths("HEAD", listOf("new.txt"))
+        assertEquals(1, removed.removed)
+        assertEquals(null, fixture.base.indexEntry("new.txt"))
+        assertEquals("new\n", fixture.base.read("new.txt"))
+        assertEquals(fixture.commitB, fixture.base.headId())
+
+        val older = fixture.service().resetPaths("HEAD~1", listOf("a.txt"))
+        assertEquals(fixture.commitB, fixture.base.headId())
+        assertEquals(fixture.aBlob("A\n"), fixture.base.indexEntry("a.txt")!!.objectId)
+    }
+
+    @Test
+    fun pathspecResetWithNoMatchingPathIsANoOp() {
+        val fixture = Fixture()
+        val head = fixture.base.headId()
+
+        val result = fixture.service().resetPaths("HEAD", listOf("does-not-exist"))
+
+        assertEquals(0, result.updated)
+        assertEquals(0, result.removed)
+        assertEquals(head, fixture.base.headId())
+        assertEquals(fixture.aBlob("B\n"), fixture.base.indexEntry("a.txt")!!.objectId)
+    }
+
+    @Test
     fun hardResetRestoresTheWorkingTreeAndPreservesUnrelatedUntrackedFiles() {
         val fixture = Fixture()
         fixture.base.workTree.write("a.txt", "modified\n".encodeToByteArray())

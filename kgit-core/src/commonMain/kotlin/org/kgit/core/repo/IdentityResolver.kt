@@ -95,7 +95,7 @@ class IdentityResolver(
         val text = value.trim()
         val open = text.lastIndexOf('<')
         val close = text.lastIndexOf('>')
-        if (open <= 0 || close <= open + 1 || close != text.lastIndex) {
+        if (open <= 0 || close < open + 1 || close != text.lastIndex) {
             throw IdentityException(
                 "invalid author identity '$value' (expected 'Name <email>')"
             )
@@ -105,9 +105,8 @@ class IdentityResolver(
         if (name.isEmpty()) {
             throw IdentityException("author identity '$value' has an empty name")
         }
-        if (email.isEmpty()) {
-            throw IdentityException("author identity '$value' has an empty email address")
-        }
+        // Git accepts an empty email address (`Name <>`) and writes an empty
+        // addr field into the commit object.
         try {
             PersonIdent(name, email, nowEpochSeconds, localOffsetMinutes)
         } catch (exception: IllegalArgumentException) {

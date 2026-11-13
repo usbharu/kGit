@@ -538,10 +538,25 @@ class WorktreeUpdater(private val repository: Repository) {
      * `checkout HEAD -- <new-file>` fails with a pathspec error and leaves the
      * staged file alone. Unrelated paths are never touched.
      *
+     * When [stage] is 2 or 3, the path is taken from that conflict stage
+     * instead of stage 0 (`checkout --ours` / `--theirs`). The selected path's
+     * unmerged entries are replaced by a single stage-0 entry so the conflict
+     * is marked resolved.
+     *
      * @return the number of paths examined and acted on.
      * @throws PathspecNotMatchedException when a pathspec selects no path at all.
      */
-    fun restorePaths(pathspecs: List<String>, source: ObjectId? = null): Int {
+    fun restorePaths(
+        pathspecs: List<String>,
+        source: ObjectId? = null,
+        stage: Int? = null
+    ): Int {
+        require(stage == null || stage == 2 || stage == 3) {
+            "checkout stage must be 2 or 3, was $stage"
+        }
+        require(source == null || stage == null) {
+            "a checkout source and a conflict stage cannot be combined"
+        }
         workingTree.invalidatePathIndex()
         val normalized = pathspecs.map { Pathspec.normalize(it) }.distinct()
         if (normalized.isEmpty()) {
@@ -549,7 +564,7 @@ class WorktreeUpdater(private val repository: Repository) {
         }
         var restored = 0
         repository.indexFile.updateTransaction { currentIndex, publish ->
-            val plan = prepareRestore(currentIndex, normalized, source)
+            val plan = prepareRestore(currentIndex, normalized, source, stage)
             val snapshots = WorktreeTransactions.capture(workTree, plan.mutationRoots, repository.isWindows)
             val mutatedRoots = LinkedHashSet<String>()
             try {
@@ -584,10 +599,18 @@ class WorktreeUpdater(private val repository: Repository) {
     private fun prepareRestore(
         currentIndex: DirCache,
         normalized: List<String>,
-        source: ObjectId?
+        source: ObjectId?,
+        stage: Int?
     ): RestorePlan {
         val compiled = normalized.map { Pathspec.compile(it) }
         val current = stageZero(currentIndex)
+        val conflicted = if (stage == null) {
+            emptyMap()
+        } else {
+            currentIndex.entries
+                .filter { it.stage == stage }
+                .associateBy { it.path }
+        }
         val skipped = skippedPaths(currentIndex)
         val sourceItems = source?.let {
             TreeFlattener(objects).flatten(resolveTree(it)).associateBy { item -> item.path }
@@ -606,12 +629,14 @@ class WorktreeUpdater(private val repository: Repository) {
         // When a source tree is given, only its paths are candidates. The index
         // may contain staged additions and deletions that do not exist in the
         // source; Git reports a pathspec mismatch for those instead of
-        // deleting them from the index and working tree.
-        val candidates: Collection<String> = (if (sourceItems == null) {
-            current.keys
-        } else {
-            sourceItems.keys
-        }).filter { foldPath(it) !in skipped }
+        // deleting them from the index and working tree. A conflict-stage
+        // checkout selects paths that have that stage, and falls back to the
+        // stage-0 entry for paths that are not unmerged, like Git.
+        val candidates: Collection<String> = when {
+            sourceItems != null -> sourceItems.keys
+            stage != null -> current.keys + conflicted.keys
+            else -> current.keys
+        }.filter { foldPath(it) !in skipped }
         val selected = LinkedHashSet<String>()
         for (spec in compiled) {
             val matches = candidates.filter { spec.matches(it) }
@@ -621,10 +646,14 @@ class WorktreeUpdater(private val repository: Repository) {
 
         val actions = LinkedHashMap<String, RestoreAction>()
         for (path in selected.sortedWith(PATH_COMPARATOR)) {
-            val target = if (sourceItems == null) {
-                current[path]?.let { TreeItem(it.path, it.mode, it.objectId, it.pathBytes) }
-            } else {
-                sourceItems[path]
+            val target = when {
+                sourceItems != null -> sourceItems[path]
+                stage != null -> (conflicted[path] ?: current[path])?.let {
+                    TreeItem(it.path, it.mode, it.objectId, it.pathBytes)
+                }
+                else -> current[path]?.let {
+                    TreeItem(it.path, it.mode, it.objectId, it.pathBytes)
+                }
             }
             actions[path] = if (target == null) {
                 RestoreAction.Delete
@@ -660,8 +689,9 @@ class WorktreeUpdater(private val repository: Repository) {
             selected.size,
             writeAttributes,
             // Restoring from the index keeps an intent-to-add entry as it is;
-            // restoring from a tree replaces it with real content.
-            preserveIntentToAdd = sourceItems == null
+            // restoring from a tree or a conflict stage replaces it with real
+            // content.
+            preserveIntentToAdd = sourceItems == null && stage == null
         )
     }
 

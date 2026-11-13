@@ -13,6 +13,11 @@ class NothingToCommitException(
     message: String = "nothing to commit, working tree clean"
 ) : RuntimeException(message)
 
+/** Thrown when `--amend` is requested but HEAD does not name a commit. */
+class NothingToAmendException(
+    message: String = "You have nothing to amend."
+) : RuntimeException(message)
+
 /** Observable result of a successful commit operation. */
 data class CommitResult(
     val id: ObjectId,
@@ -126,6 +131,57 @@ class CommitService(private val repository: Repository) {
             id = created.commitId,
             tree = created.treeId,
             parents = parents,
+            previousHead = previousHead,
+            warnings = warnings
+        )
+    }
+
+    /**
+     * Replaces the current HEAD commit with a new commit made from the index.
+     *
+     * The new commit inherits HEAD's parents, so amending a merge keeps every
+     * parent. When [author] is omitted the original commit's author identity
+     * (including its timestamp) is preserved, matching Git's `--amend` default.
+     * An amendment is always allowed to keep the same tree: unlike an ordinary
+     * commit it is not an empty-change error.
+     *
+     * @throws NothingToAmendException when HEAD does not point at a commit.
+     */
+    fun amend(
+        author: PersonIdent? = null,
+        committer: PersonIdent,
+        messageBytes: ByteArray,
+        reflogMessage: String? = null
+    ): CommitResult {
+        val previousHeadRef = repository.refDatabase.head()
+        val previousHead = when (previousHeadRef) {
+            is DirectRef -> previousHeadRef.objectId
+            is SymbolicRef -> repository.refDatabase.resolve(previousHeadRef.target)
+            null -> null
+        } ?: throw NothingToAmendException()
+        if (MergeState(repository.gitDir).isMergeInProgress()) {
+            throw IllegalStateException("You are in the middle of a merge -- cannot amend.")
+        }
+        val original = parentCommit(previousHead)
+        val created = create(
+            repository.indexFile.read(),
+            original.parents,
+            author ?: original.author,
+            committer,
+            messageBytes,
+            allowEmpty = true
+        )
+        val warnings = updateHead(
+            previousHead,
+            previousHeadRef,
+            created.commitId,
+            committer,
+            reflogMessage ?: "commit (amend): ${CommitMessage.subject(messageBytes)}"
+        )
+        return CommitResult(
+            id = created.commitId,
+            tree = created.treeId,
+            parents = original.parents,
             previousHead = previousHead,
             warnings = warnings
         )

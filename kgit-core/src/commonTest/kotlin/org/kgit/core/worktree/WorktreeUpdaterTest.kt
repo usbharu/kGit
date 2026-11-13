@@ -509,6 +509,77 @@ class WorktreeUpdaterTest {
     }
 
     @Test
+    fun conflictStageRestoreWritesThatStageAndMarksThePathResolved() {
+        val fixture = WorktreeFixture()
+        val base = fixture.tree(
+            listOf(
+                TestFile.text("a.txt", "one\n"),
+                TestFile.text("conflict.txt", "base\n")
+            )
+        )
+        val baseCommit = fixture.commit(base, message = "base")
+        fixture.initialise(baseCommit, base)
+        val stages = listOf(
+            DirCacheEntry(
+                path = "conflict.txt",
+                objectId = fixture.objects.insert(ObjectType.BLOB, "base\n".encodeToByteArray()),
+                mode = FileMode.REGULAR_FILE,
+                stage = 1
+            ),
+            DirCacheEntry(
+                path = "conflict.txt",
+                objectId = fixture.objects.insert(ObjectType.BLOB, "ours\n".encodeToByteArray()),
+                mode = FileMode.REGULAR_FILE,
+                stage = 2
+            ),
+            DirCacheEntry(
+                path = "conflict.txt",
+                objectId = fixture.objects.insert(ObjectType.BLOB, "theirs\n".encodeToByteArray()),
+                mode = FileMode.REGULAR_FILE,
+                stage = 3
+            )
+        )
+        fun installConflict() {
+            fixture.repository.indexFile.update {
+                DirCache(
+                    it.entries.filter { entry -> entry.path != "conflict.txt" } + stages
+                )
+            }
+        }
+
+        installConflict()
+        val ours = WorktreeUpdater(fixture.repository)
+            .restorePaths(listOf("conflict.txt"), stage = 2)
+        assertEquals(1, ours)
+        assertEquals("ours\n", fixture.read("conflict.txt"))
+        assertEquals(
+            listOf(0),
+            fixture.repository.indexFile.read().getEntries("conflict.txt").map { it.stage }
+        )
+        assertEquals(
+            fixture.objects.insert(ObjectType.BLOB, "ours\n".encodeToByteArray()),
+            fixture.repository.indexFile.read().getEntry("conflict.txt", 0)!!.objectId
+        )
+
+        installConflict()
+        WorktreeUpdater(fixture.repository).restorePaths(listOf("conflict.txt"), stage = 3)
+        assertEquals("theirs\n", fixture.read("conflict.txt"))
+        assertEquals(
+            fixture.objects.insert(ObjectType.BLOB, "theirs\n".encodeToByteArray()),
+            fixture.repository.indexFile.read().getEntry("conflict.txt", 0)!!.objectId
+        )
+        assertEquals("one\n", fixture.read("a.txt"))
+
+        // A path without that conflict stage falls back to stage 0, like Git.
+        assertEquals(
+            1,
+            WorktreeUpdater(fixture.repository).restorePaths(listOf("a.txt"), stage = 2)
+        )
+        assertEquals("one\n", fixture.read("a.txt"))
+        assertEquals(0, fixture.repository.indexFile.read().getEntry("a.txt", 0)!!.stage)
+    }
+
+    @Test
     fun restoresASubdirectoryPathspec() {
         val fixture = WorktreeFixture()
         val base = fixture.tree(

@@ -299,7 +299,7 @@ class CliCompatibilityFixesInteropTest {
     }
 
     @Test
-    fun mixedFileAndMessageCommitIdsMatchGit() {
+    fun repeatedMessageOptionsProduceTheSameCommitIdsAsGit() {
         requireGit()
         withTempDir { root ->
             val repo = root.resolve("repo")
@@ -316,27 +316,21 @@ class CliCompatibilityFixesInteropTest {
             val baseId = base.stdoutText().trim()
             git(repo, "update-ref", "refs/heads/main", baseId)
 
-            val noNewline = root.resolve("no-newline.txt")
-            Files.writeString(noNewline, "nonl")
-
-            // Git's own `commit` rejects mixing -m and -F, so compare kGit's
-            // mixed invocation with Git committing the message Git would build
-            // from the same inputs via commit-tree.
+            // Git accepts repeated -m options; each becomes its own paragraph.
+            // Comparing object ids verifies the exact byte-level composition.
             val cases = listOf(
-                listOf("-F", noNewline.toString(), "-m", "m2") to "nonl\nm2\n",
-                listOf("-m", "m1", "-F", noNewline.toString()) to "m1\n\nnonl\n"
+                listOf("-m", "m1", "-m", "m2"),
+                listOf("-m", "first\n\nbody", "-m", "second")
             )
-            for ((arguments, composedMessage) in cases) {
+            for (arguments in cases) {
                 git(repo, "reset", "--soft", baseId)
-                val composed = root.resolve("composed.txt")
-                Files.writeString(composed, composedMessage)
                 Files.writeString(repo.resolve("a.txt"), "changed\n")
                 git(repo, "add", "a.txt")
 
                 val gitCommit = runGit(
                     repo,
                     "-c", "commit.gpgsign=false",
-                    "commit", "-q", "-F", composed.toString(),
+                    "commit", "-q", *arguments.toTypedArray(),
                     environment = identityEnv
                 )
                 assertEquals(0, gitCommit.exitCode, gitCommit.stderr)

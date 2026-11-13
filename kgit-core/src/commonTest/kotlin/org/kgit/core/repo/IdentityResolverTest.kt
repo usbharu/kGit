@@ -81,6 +81,15 @@ class IdentityResolverTest {
     }
 
     @Test
+    fun explicitAuthorAllowsAnEmptyEmailAddress() {
+        val identities = resolver().resolveIdentities("Bob <>")
+
+        assertEquals("Bob", identities.author.name)
+        assertEquals("", identities.author.email)
+        assertEquals("Config Name", identities.committer.name)
+    }
+
+    @Test
     fun sharedConfigWinsOverCommitterEnvironmentForTheAuthorJustLikeGit() {
         val identities = resolver(
             config = config("Config Name", "config@example.com"),
@@ -138,7 +147,7 @@ class IdentityResolverTest {
 
     @Test
     fun malformedExplicitAuthorIsRejected() {
-        for (value in listOf("No Email", "<only@example.com>", "Name <>")) {
+        for (value in listOf("No Email", "<only@example.com>", "Name <a> trailing")) {
             assertFailsWith<IdentityException>(value) {
                 resolver().resolveAuthor(value)
             }

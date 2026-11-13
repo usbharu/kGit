@@ -1560,6 +1560,11 @@ object Cli {
     ): Int {
         var all = false
         var allowEmpty = false
+        var amend = false
+        var noEdit = false
+        var quiet = false
+        var sawMessageOption = false
+        var sawFileOption = false
         var author: String? = null
         var afterTerminator = false
         val messageParts = mutableListOf<CommitMessage.Input>()
@@ -1576,6 +1581,9 @@ object Cli {
                 argument == "--" -> afterTerminator = true
                 argument == "-a" || argument == "--all" -> all = true
                 argument == "--allow-empty" -> allowEmpty = true
+                argument == "--amend" -> amend = true
+                argument == "--no-edit" -> noEdit = true
+                argument == "-q" || argument == "--quiet" -> quiet = true
                 argument == "--author" -> {
                     author = requiredOptionValue(args, index, argument)
                     index++
@@ -1589,6 +1597,7 @@ object Cli {
                     while (position < argument.length) {
                         when (val flag = argument[position]) {
                             'a' -> all = true
+                            'q' -> quiet = true
                             'm', 'F' -> {
                                 val remainder = argument.substring(position + 1)
                                 var value = remainder
@@ -1599,8 +1608,10 @@ object Cli {
                                 }
                                 messageParts.add(
                                     if (flag == 'm') {
+                                        sawMessageOption = true
                                         CommitMessage.message(value)
                                     } else {
+                                        sawFileOption = true
                                         CommitMessage.fileContent(
                                             readMessageFile(host, value, workDir)
                                         )
@@ -1619,6 +1630,10 @@ object Cli {
             index++
         }
 
+        if (sawMessageOption && sawFileOption) {
+            throw CliFailure("options '-m' and '-F' cannot be used together")
+        }
+
         if (pathspecs.isNotEmpty()) {
             throw CliFailure("partial commits with a pathspec are not supported yet")
         }
@@ -1626,18 +1641,49 @@ object Cli {
         val repository = openWorkTreeRepository(host, workDir, gitDirOption)
         val mergeState = MergeState(repository.gitDir)
         val mergeInProgress = mergeState.isMergeInProgress()
-        if (messageParts.isEmpty()) {
-            val mergeMessage = if (mergeInProgress) mergeState.mergeMessage() else null
-            if (mergeMessage != null) {
-                // Git reuses MERGE_MSG when no -m/-F was supplied. Keeping the
-                // file content as one input preserves its paragraphs verbatim.
-                messageParts.add(CommitMessage.fileContent(mergeMessage))
-            } else {
-                throw CliFailure(
-                    "no commit message was given (use -m or -F; interactive editors " +
-                        "are not supported)"
-                )
+        val amendBaseCommit = if (amend) {
+            if (mergeInProgress) {
+                err.line("fatal: You are in the middle of a merge -- cannot amend.")
+                return 128
             }
+            val headId = repository.headCommitId()
+            if (headId == null) {
+                err.line("fatal: You have nothing to amend.")
+                return 128
+            }
+            Commit.parse(repository.objectDatabase.readRaw(headId).data)
+        } else {
+            null
+        }
+        if (messageParts.isEmpty()) {
+            if (noEdit && amendBaseCommit != null) {
+                // Git's --no-edit reuses HEAD's message verbatim for an
+                // amendment, including its paragraphs and trailing newline.
+                messageParts.add(
+                    CommitMessage.fileContent(amendBaseCommit.messageBytes)
+                )
+            } else {
+                val mergeMessage = if (mergeInProgress) mergeState.mergeMessage() else null
+                if (mergeMessage != null) {
+                    // Git reuses MERGE_MSG when no -m/-F was supplied. Keeping
+                    // the file content as one input preserves its paragraphs
+                    // verbatim.
+                    messageParts.add(CommitMessage.fileContent(mergeMessage))
+                } else {
+                    throw CliFailure(
+                        "no commit message was given (use -m or -F; interactive editors " +
+                            "are not supported)"
+                    )
+                }
+            }
+        }
+
+        // `commit -a` stages tracked files (including resolutions of unmerged
+        // paths) before the unmerged check, like Git. Otherwise a resolved
+        // conflict would still be rejected merely because the index has not
+        // been updated yet.
+        if (all) {
+            IndexOperations(repository).add(pathspecs = emptyList(), updateOnly = true)
         }
 
         val unmerged = repository.indexFile.read().entries
@@ -1652,10 +1698,6 @@ object Cli {
             return 128
         }
 
-        if (all) {
-            IndexOperations(repository).add(pathspecs = emptyList(), updateOnly = true)
-        }
-
         val identities = IdentityResolver(
             repository.config,
             host.env,
@@ -1667,7 +1709,9 @@ object Cli {
         val currentIndex = repository.indexFile.read()
         val candidateTree = TreeBuilder(repository.objectDatabase).writeTree(currentIndex)
         val baseTree = headTreeId(repository) ?: TreeBuilder.EMPTY_TREE_ID
-        if ((candidateTree != baseTree || allowEmpty || mergeInProgress) && message.isEmpty()) {
+        if ((candidateTree != baseTree || allowEmpty || mergeInProgress || amend) &&
+            message.isEmpty()
+        ) {
             // Match git: an empty cleaned message is an error when a commit
             // would be created, but "nothing to commit" wins over it otherwise.
             err.line("Aborting commit due to empty commit message.")
@@ -1675,19 +1719,42 @@ object Cli {
         }
         val root = repository.headCommitId() == null
         val reflogMessage = when {
+            amend -> null
             mergeInProgress -> "commit (merge): $subject"
             root -> "commit (initial): $subject"
             else -> "commit: $subject"
         }
 
         val result = try {
-            CommitService(repository).commit(
-                author = identities.author,
-                committer = identities.committer,
-                messageBytes = message,
-                allowEmpty = allowEmpty,
-                reflogMessage = reflogMessage
-            )
+            if (amend) {
+                val amendAuthor = if (author == null) {
+                    // Without an explicit --author, --amend keeps the original
+                    // author identity even when GIT_AUTHOR_* is set.
+                    null
+                } else {
+                    // --author replaces name/email but keeps the original
+                    // author timestamp unless --reset-author is given.
+                    PersonIdent(
+                        identities.author.name,
+                        identities.author.email,
+                        amendBaseCommit!!.author.whenSeconds,
+                        amendBaseCommit.author.tzOffsetMinutes
+                    )
+                }
+                CommitService(repository).amend(
+                    author = amendAuthor,
+                    committer = identities.committer,
+                    messageBytes = message
+                )
+            } else {
+                CommitService(repository).commit(
+                    author = identities.author,
+                    committer = identities.committer,
+                    messageBytes = message,
+                    allowEmpty = allowEmpty,
+                    reflogMessage = reflogMessage
+                )
+            }
         } catch (_: NothingToCommitException) {
             val status = StatusService(repository).compute()
             val prefix = invocationPrefix(host, workDir, repository)
@@ -1705,14 +1772,22 @@ object Cli {
             err.line("warning: $warning")
         }
 
-        val branch = repository.headBranchName() ?: "detached HEAD"
-        val rootMarker = if (result.isRoot) "(root-commit) " else ""
-        out.line(
-            "[$branch $rootMarker${abbreviate(repository, result.id, 7)}] $subject"
-        )
-        val changed = changedPathCount(repository, result.previousHead, result.tree)
-        if (changed > 0) {
-            out.line(" $changed file${if (changed == 1) "" else "s"} changed")
+        if (!quiet) {
+            val branch = repository.headBranchName() ?: "detached HEAD"
+            val rootMarker = if (result.isRoot && !amend) "(root-commit) " else ""
+            out.line(
+                "[$branch $rootMarker${abbreviate(repository, result.id, 7)}] $subject"
+            )
+            // An amendment is compared with the new commit's first parent, not
+            // with the old HEAD it replaced.
+            val changed = changedPathCount(
+                repository,
+                result.parents.firstOrNull(),
+                result.tree
+            )
+            if (changed > 0) {
+                out.line(" $changed file${if (changed == 1) "" else "s"} changed")
+            }
         }
         return 0
     }
@@ -2730,6 +2805,7 @@ object Cli {
         var force = false
         var detach = false
         var quiet = false
+        var stage: Int? = null
         val beforeTerminator = mutableListOf<String>()
         val afterTerminator = mutableListOf<String>()
         var after = false
@@ -2746,6 +2822,8 @@ object Cli {
                 argument == "--force" -> force = true
                 argument == "--detach" -> detach = true
                 argument == "--quiet" -> quiet = true
+                argument == "--ours" -> stage = 2
+                argument == "--theirs" -> stage = 3
                 argument == "-h" || argument == "--help" ->
                     throw HelpRequested("checkout")
                 argument.startsWith("--") -> unknownOption("checkout", argument)
@@ -2755,6 +2833,8 @@ object Cli {
                         when (val flag = argument[position]) {
                             'f' -> force = true
                             'q' -> quiet = true
+                            '2' -> stage = 2
+                            '3' -> stage = 3
                             'b', 'B' -> {
                                 val remainder = argument.substring(position + 1)
                                 val value = if (remainder.isNotEmpty()) {
@@ -2780,29 +2860,55 @@ object Cli {
         if (createBranch != null && resetBranch != null) {
             throw CliFailure("options '-b' and '-B' cannot be used together")
         }
+        if (stage != null && (createBranch != null || resetBranch != null || detach)) {
+            throw CliFailure(
+                "options '--ours'/'-2' or '--theirs'/'-3' cannot be combined with " +
+                    "branch creation or --detach"
+            )
+        }
 
-        if (after) {
-            if (afterTerminator.isEmpty()) {
-                throw CliFailure("nothing to checkout (a pathspec is required after --)")
-            }
-            if (createBranch != null || resetBranch != null || detach) {
+        // `checkout --ours <path>` addresses paths without a `--` separator,
+        // exactly like Git. With a stage selection every positional argument
+        // is a pathspec, not a source tree.
+        val stageCheckout = stage != null && !after
+        if (after || stageCheckout) {
+            if (!stageCheckout && (createBranch != null || resetBranch != null || detach)) {
                 throw CliFailure("branch creation and --detach cannot be combined with pathspecs")
             }
-            if (beforeTerminator.size > 1) {
+            val rawPaths = if (stageCheckout) beforeTerminator else afterTerminator
+            if (rawPaths.isEmpty()) {
+                throw CliFailure(
+                    if (stageCheckout) {
+                        "you must specify path(s) to restore"
+                    } else {
+                        "nothing to checkout (a pathspec is required after --)"
+                    }
+                )
+            }
+            if (!stageCheckout && beforeTerminator.size > 1) {
                 throw CliFailure("too many arguments for a path checkout")
+            }
+            if (!stageCheckout && stage != null && beforeTerminator.isNotEmpty()) {
+                throw CliFailure(
+                    "'--ours' or '--theirs' cannot be used when checking out of a tree"
+                )
             }
             val repository = openWorkTreeRepository(host, workDir, gitDirOption)
             val prefix = invocationPrefix(host, workDir, repository)
-            val pathspecs = resolvePathspecs(afterTerminator, prefix)
-            val source = beforeTerminator.firstOrNull()?.let { spec ->
-                try {
-                    RevisionParser(repository).resolve(spec)
-                } catch (exception: IllegalArgumentException) {
-                    throw CliFailure("invalid reference: $spec (${exception.message})")
+            val pathspecs = resolvePathspecs(rawPaths, prefix)
+            val source = if (stageCheckout) {
+                null
+            } else {
+                beforeTerminator.firstOrNull()?.let { spec ->
+                    try {
+                        RevisionParser(repository).resolve(spec)
+                    } catch (exception: IllegalArgumentException) {
+                        throw CliFailure("invalid reference: $spec (${exception.message})")
+                    }
                 }
             }
             return try {
-                CheckoutService(repository).checkoutPaths(pathspecs, source)
+                CheckoutService(repository).checkoutPaths(pathspecs, source, stage)
                 0
             } catch (exception: PathspecNotMatchedException) {
                 err.line(
@@ -3315,10 +3421,11 @@ object Cli {
         var mode = ResetMode.MIXED
         var quiet = false
         val positional = mutableListOf<String>()
+        val pathArgs = mutableListOf<String>()
         var after = false
         for (argument in args) {
             if (after) {
-                positional.add(argument)
+                pathArgs.add(argument)
                 continue
             }
             when (argument) {
@@ -3335,6 +3442,32 @@ object Cli {
             }
         }
         if (positional.size > 1) throw CliFailure("too many arguments")
+
+        if (pathArgs.isNotEmpty()) {
+            if (mode != ResetMode.MIXED) {
+                val modeName = if (mode == ResetMode.SOFT) "soft" else "hard"
+                err.line("fatal: Cannot do $modeName reset with paths.")
+                return 128
+            }
+            val repository = openWorkTreeRepository(host, workDir, gitDirOption)
+            val prefix = invocationPrefix(host, workDir, repository)
+            val pathspecs = resolvePathspecs(pathArgs, prefix)
+            val result = try {
+                ResetService(repository).resetPaths(
+                    target = positional.firstOrNull() ?: "HEAD",
+                    pathspecs = pathspecs
+                )
+            } catch (exception: IllegalArgumentException) {
+                throw CliFailure(exception.message ?: "reset failed")
+            }
+            if (!quiet) {
+                if (result.unstaged.isNotEmpty()) {
+                    out.line("Unstaged changes after reset:")
+                    for (line in result.unstaged) out.line(line)
+                }
+            }
+            return 0
+        }
 
         val repository = openWorkTreeRepository(host, workDir, gitDirOption)
         val result = try {
@@ -5629,8 +5762,8 @@ object Cli {
         "commit" to CommandSpec(
             "Commit history",
             "Record staged changes as a commit",
-            "usage: kgit commit [-a|--all] [--allow-empty] [-m <message>]... " +
-                "[-F <file>] [--author=<author>]"
+            "usage: kgit commit [-a|--all] [--allow-empty] [--amend] [--no-edit] " +
+                "[-q|--quiet] [-m <message>]... [-F <file>] [--author=<author>]"
         ),
         "log" to CommandSpec(
             "Commit history",
@@ -5666,7 +5799,8 @@ object Cli {
             "Switch branches or restore working-tree files",
             "usage: kgit checkout [-b <new>] [-B <new>] [-f|--force] [--detach] " +
                 "[-q|--quiet] <branch|commit>\n" +
-                "   or: kgit checkout [-f|--force] [<tree-ish>] -- <pathspec>..."
+                "   or: kgit checkout [-f|--force] [" +
+                "--ours|-2|--theirs|-3] [<tree-ish>] -- <pathspec>..."
         ),
         "switch" to CommandSpec(
             "Branches & merging",
@@ -5677,7 +5811,8 @@ object Cli {
         "reset" to CommandSpec(
             "Branches & merging",
             "Reset HEAD, the index or the working tree",
-            "usage: kgit reset [--soft|--mixed|--hard] [-q|--quiet] [<commit>]"
+            "usage: kgit reset [--soft|--mixed|--hard] [-q|--quiet] [<commit>]\n" +
+                "   or: kgit reset [<tree-ish>] -- <pathspec>..."
         ),
         "merge" to CommandSpec(
             "Branches & merging",
