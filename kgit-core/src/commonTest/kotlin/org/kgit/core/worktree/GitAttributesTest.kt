@@ -5,6 +5,7 @@ import org.kgit.core.repo.GitConfig
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
@@ -216,5 +217,74 @@ class GitAttributesTest {
         assertTrue(attributes.attributesFor(".gitattributes", crlf).isText)
         assertContentEquals(lf, attributes.clean(".gitattributes", crlf))
         assertContentEquals(crlf, attributes.smudge(".gitattributes", lf))
+    }
+
+    @Test
+    fun filterAndWorkingTreeEncodingFailClosedInsteadOfBeingIgnored() {
+        write(
+            ".gitattributes",
+            """
+            *.dat filter=up
+            *.bare-filter filter
+            *.enc working-tree-encoding=UTF-16
+            *.enc2 working-tree-encoding
+            *.plain text eol=lf
+            """.trimIndent()
+        )
+        val attributes = attributes()
+        val data = "hello\r\n".encodeToByteArray()
+
+        val filterFailure = assertFailsWith<UnsupportedGitAttributeException> {
+            attributes.clean("f.dat", data)
+        }
+        assertEquals("f.dat", filterFailure.path)
+        assertEquals("filter", filterFailure.attribute)
+        assertEquals("up", filterFailure.value)
+        assertTrue(filterFailure.message!!.contains("filter=up"))
+        assertTrue(filterFailure.message!!.contains("f.dat"))
+
+        // smudge is equally unsafe: writing the blob as-is would lose the
+        // conversion Git would perform on checkout.
+        assertEquals(
+            "filter",
+            assertFailsWith<UnsupportedGitAttributeException> {
+                attributes.smudge("f.dat", data)
+            }.attribute
+        )
+        assertEquals(
+            "",
+            assertFailsWith<UnsupportedGitAttributeException> {
+                attributes.clean("f.bare-filter", data)
+            }.value
+        )
+        assertEquals(
+            "working-tree-encoding=UTF-16",
+            assertFailsWith<UnsupportedGitAttributeException> {
+                attributes.clean("f.enc", data)
+            }.let { "${it.attribute}=${it.value}" }
+        )
+        assertEquals(
+            "",
+            assertFailsWith<UnsupportedGitAttributeException> {
+                attributes.clean("f.enc2", data)
+            }.value
+        )
+
+        // Unaffected paths keep their ordinary end-of-line conversion.
+        assertContentEquals("hello\n".encodeToByteArray(), attributes.clean("f.plain", data))
+
+        // Git's attribute stack lets a later line unset the unsupported value.
+        write(
+            ".gitattributes",
+            """
+            *.dat filter=up
+            *.dat -filter
+            *.enc working-tree-encoding=UTF-16
+            *.enc !working-tree-encoding
+            """.trimIndent()
+        )
+        val unset = attributes()
+        assertContentEquals(data, unset.clean("f.dat", data))
+        assertContentEquals(data, unset.clean("f.enc", data))
     }
 }
