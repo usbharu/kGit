@@ -36,7 +36,10 @@ JS / Native / Wasm の CLI コマンドロジックは JVM と同じ commonMain 
 | --- | --- | --- | --- |
 | `init` | 対応 | はい | `git fsck --strict` が受理。`--bare` / `--initial-branch`、`init.defaultBranch`、reinit 判定。macOS / Windows では `core.ignorecase`、macOS では `core.precomposeunicode` を書く |
 | `hash-object` | 対応 | はい | `-t` / `-w` / `--stdin` / `--stdin-paths` / `--literally` / `--path` / `--no-filters` / `--filters`。clean filter と `core.autocrlf` を適用し、git と同じ ID。`filter` / `working-tree-encoding` は fail-closed |
-| `cat-file` | 対応 | はい | `-t` / `-s` / `-p` / `-e`。tree の表示形式も比較 |
+| `cat-file` | 対応 | はい | `-t` / `-s` / `-p` / `-e` / `<type> <object>` / `--batch` / `--batch-check` / `--batch-all-objects` / `--batch-command` / `-Z`。tree の表示形式も比較 |
+| `rev-list` | 対応 | はい | `--count` / `--all` / `--branches` / `--tags` / `--remotes` / `--parents` / `--objects` / `--reverse` / `--topo-order` / `--first-parent` / `--no-merges` / `--merges` / `-n` / range / `^A` / `--not` / `--abbrev-commit` |
+| `ls-tree` | 対応 | はい | `-r` / `-t` / `-d` / `-l` / `-z` / `--name-only` / `--name-status` / `--object-only` / `--full-tree` / `--abbrev` / `--format` / path / subdir / tag・tree・commit |
+| `config` | 対応 | はい | get / set / `--get` / `--get-all` / `--get-regexp` / `--add` / `--unset` / `--unset-all` / `--list` / `--local` / `--global` / `--system` / `--file` / `--bool` / `--int` / `--path` / `--rename-section` / `--remove-section` / `--show-origin` / `--show-scope` / `-z` |
 | `rev-parse` | 対応 | はい | `^` / `~n` / `^{}` / `^{commit}` / `^{tree}` / `^{blob}` / range、`HEAD@{n}` / `@{u}`、`--show-prefix` / `--show-cdup` / `--is-inside-git-dir` / `--is-bare-repository` / `--git-common-dir` / `--absolute-git-dir`。index の `:path` と `^{/regex}` は未対応 |
 | `update-ref` | 対応 | はい | expected-old 付き更新、`--no-deref`、削除、`-m`、reflog 追記。削除時は reflog も削除。存在しない object と branch への非 commit 書き込みを拒否 |
 | `symbolic-ref` | 対応 | はい | 読み書き、`--short`、`-d`。`HEAD` の削除は拒否 |
@@ -287,7 +290,7 @@ git がある環境で実行され、git が無い環境ではスキップされ
 - **CLI**: コミットメッセージの対話的エディタは起動しません。`-m` / `-F` /
   `--no-edit` が必要です。`commit` の pathspec、`merge --squash` / `--continue` /
   `--quit`、`log --graph`、`diff` の rename detection / binary patch、
-  `cat-file --batch`、`update-ref --stdin`、`status --ignored` は未対応です。
+  `update-ref --stdin`、`status --ignored` は未対応です。
 - **count-objects**: loose の `size` は論理ファイルサイズの合計で、git の割り当て
   ブロック数とは一致しないことがあります。
 - **verify-pack**: delta entry の `size` 列は、git が delta データのサイズを出すのに対し、
@@ -307,7 +310,7 @@ git がある環境で実行され、git が無い環境ではスキップされ
   そのディレクトリだけを削除します。コア `CloneService` は既定で宛先を所有せず、
   失敗時に部分的な内容を残して報告します。SIGKILL 時は一時ディレクトリが残る可能性が
   あります。
-- **未実装コマンド**: `config`、`clean`、`rev-list`、`ls-tree`、`reflog`、`describe`、
+- **未実装コマンド**: `clean`、`reflog`、`for-each-ref`、`fsck`、`describe`、
   `remote`、`fetch`、`push`、`pull`、`stash`、`worktree`、`submodule`、`blame`、
   `grep`、`archive`、`apply`、`format-patch`、`cherry-pick`、`revert`、`rebase`、
   `bisect`、`sparse-checkout` などはありません。`fsck` / `for-each-ref` /
@@ -330,11 +333,11 @@ git がある環境で実行され、git が無い環境ではスキップされ
 
 | ターゲット | テスト数 |
 | --- | ---: |
-| core JVM | 955 |
-| core JS | 815 |
-| core WasmJs | 815 |
-| core macOS Arm64 | 815 |
-| CLI JVM | 279 |
+| core JVM | 962 |
+| core JS | 822 |
+| core WasmJs | 822 |
+| core macOS Arm64 | 822 |
+| CLI JVM | 313 |
 | CLI JS (Node.js) | 10 |
 | CLI macOS Arm64 | 10 |
 | CLI WasmJs (Node.js) | 10 |

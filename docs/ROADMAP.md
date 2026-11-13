@@ -141,8 +141,9 @@ gc prune、clone ownership、ref lock の解放を修正済み。
 
 ## Stage 6: バグハードニング
 
-状態: 完了 (2026-11-13)。core JVM 955 tests + JS/Wasm/macOS 815 tests、
-CLI JVM 279 tests + JS/Wasm/macOS 10 tests。`scripts/interop-smoke.sh` と
+状態: 実装継続中 (2026-11-13)。core JVM 962 tests + JS/Wasm/macOS 822 tests、
+CLI JVM 313 tests + JS/Wasm/macOS 10 tests。`config` / `ls-tree` / `rev-list` /
+`cat-file --batch` を追加。`scripts/interop-smoke.sh` と
 `git fsck --strict` も成功。Codex CLI レビューを複数回実施し、指摘された
 pathspec の破壊的マッチ、config の生バイト保持、reflog の既存ログ追記、
 ignorecase の index 綴り、FIFO rollback などを修正済み。
