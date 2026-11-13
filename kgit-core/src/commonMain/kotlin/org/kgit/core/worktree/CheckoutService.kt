@@ -7,6 +7,7 @@ import org.kgit.core.objects.PersonIdent
 import org.kgit.core.repo.BranchAlreadyExistsException
 import org.kgit.core.repo.DirectRef
 import org.kgit.core.repo.HeadUpdater
+import org.kgit.core.repo.MergeState
 import org.kgit.core.repo.Ref
 import org.kgit.core.repo.RefChange
 import org.kgit.core.repo.ReflogEntry
@@ -141,6 +142,12 @@ class CheckoutService(private val repository: Repository) {
         }
 
         val transaction = headUpdater.beginTransaction(changes, reflogs, state)
+        val mergeStateTransaction = try {
+            beginMergeStateClear()
+        } catch (failure: Throwable) {
+            transaction.abort()
+            throw failure
+        }
         var worktreeTransaction: WorktreeUpdateTransaction? = null
         try {
             if (targetCommit != null && (!alreadyOn || force)) {
@@ -153,15 +160,21 @@ class CheckoutService(private val repository: Repository) {
             }
         } catch (failure: Throwable) {
             transaction.abort()
+            mergeStateTransaction?.abort()
             throw failure
         }
 
         try {
             warnings.addAll(transaction.publish())
             worktreeTransaction?.commit()
+            mergeStateTransaction?.let { clear ->
+                clear.clearMergeFiles()
+                warnings.addAll(clear.commit())
+            }
         } catch (failure: Throwable) {
             transaction.abort()
-            val rollbackErrors = worktreeTransaction?.rollback().orEmpty()
+            val mergeStateErrors = mergeStateTransaction?.abort().orEmpty()
+            val rollbackErrors = worktreeTransaction?.rollback().orEmpty() + mergeStateErrors
             throw rollbackCheckout(
                 failure,
                 rollbackErrors,
@@ -230,6 +243,12 @@ class CheckoutService(private val repository: Repository) {
             ),
             expected = state
         )
+        val mergeStateTransaction = try {
+            beginMergeStateClear()
+        } catch (failure: Throwable) {
+            transaction.abort()
+            throw failure
+        }
         var worktreeTransaction: WorktreeUpdateTransaction? = null
         try {
             if (!alreadyDetachedAtTarget || force) {
@@ -242,14 +261,20 @@ class CheckoutService(private val repository: Repository) {
             }
         } catch (failure: Throwable) {
             transaction.abort()
+            mergeStateTransaction?.abort()
             throw failure
         }
         try {
             warnings.addAll(transaction.publish())
             worktreeTransaction?.commit()
+            mergeStateTransaction?.let { clear ->
+                clear.clearMergeFiles()
+                warnings.addAll(clear.commit())
+            }
         } catch (failure: Throwable) {
             transaction.abort()
-            val rollbackErrors = worktreeTransaction?.rollback().orEmpty()
+            val mergeStateErrors = mergeStateTransaction?.abort().orEmpty()
+            val rollbackErrors = worktreeTransaction?.rollback().orEmpty() + mergeStateErrors
             throw rollbackCheckout(
                 failure,
                 rollbackErrors,
@@ -278,6 +303,16 @@ class CheckoutService(private val repository: Repository) {
      */
     fun checkoutPaths(pathspecs: List<String>, source: ObjectId? = null): Int =
         WorktreeUpdater(repository).restorePaths(pathspecs, source)
+
+    /**
+     * Starts a transaction that removes Git's in-progress merge state after a
+     * successful checkout. Only `MERGE_HEAD` marks a merge; other checkouts
+     * leave the state files alone and avoid taking the merge lock.
+     */
+    private fun beginMergeStateClear(): MergeState.MergeStateTransaction? {
+        if (!repository.gitDir.isFile("MERGE_HEAD")) return null
+        return MergeState(repository.gitDir).beginTransaction()
+    }
 
     private fun commitTree(commit: ObjectId): ObjectId {
         val raw = objects.readRaw(commit)
