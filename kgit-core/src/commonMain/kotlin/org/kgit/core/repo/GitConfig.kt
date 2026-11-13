@@ -4,6 +4,23 @@ import org.kgit.core.errors.NoSuchFileException
 import org.kgit.core.fs.FileStore
 
 /**
+ * One configuration entry as stored, in file order.
+ *
+ * [section] and [key] keep the spelling from the file; matching is
+ * case-insensitive. [subsection] is `null` for a section without a subsection
+ * and is matched case-sensitively. [hasValue] is false when the entry was
+ * written as a bare variable name, which Git treats as boolean true but prints
+ * without `=value`.
+ */
+data class GitConfigEntry(
+    val section: String,
+    val subsection: String?,
+    val key: String,
+    val value: String,
+    val hasValue: Boolean
+)
+
+/**
  * A small model of Git's textual configuration format.
  *
  * Section names and keys are matched case-insensitively. Subsections are matched
@@ -18,7 +35,7 @@ import org.kgit.core.fs.FileStore
  * repository file.
  */
 class GitConfig(private var fallbacks: List<GitConfig> = emptyList()) {
-    private class Section(val name: String, val subsection: String?) {
+    private class Section(var name: String, var subsection: String?) {
         val entries = mutableListOf<Entry>()
 
         /** Raw bytes of comment/blank lines immediately before the header. */
@@ -37,6 +54,12 @@ class GitConfig(private var fallbacks: List<GitConfig> = emptyList()) {
 
         /** Raw bytes of the entry's logical line(s), including continuations. */
         var rawLine: ByteArray? = null
+
+        /**
+         * False for Git's bare-variable form (`key` with no `=`), whose value is
+         * logically true but which `git config --list` prints without `=value`.
+         */
+        var hasValue: Boolean = true
     }
 
     private val sections = mutableListOf<Section>()
@@ -93,6 +116,52 @@ class GitConfig(private var fallbacks: List<GitConfig> = emptyList()) {
     }
 
     /**
+     * Returns every value of `section.subsection.key` in precedence order.
+     *
+     * Fallback configurations are lower priority, so their values come first
+     * (in the order they were supplied), followed by this configuration's own
+     * values in file order. Duplicate keys are preserved. An empty result means
+     * the key is absent; it never distinguishes an absent key from an empty
+     * value.
+     */
+    fun getAll(section: String, subsection: String? = null, key: String): List<String> {
+        val result = mutableListOf<String>()
+        for (fallback in fallbacks) {
+            result.addAll(fallback.getAll(section, subsection, key))
+        }
+        for (candidate in sections) {
+            if (!candidate.matches(section, subsection)) continue
+            for (entry in candidate.entries) {
+                if (entry.key.equals(key, ignoreCase = true)) result.add(entry.value)
+            }
+        }
+        return result
+    }
+
+    /**
+     * Returns this configuration's own entries in file order, with duplicates
+     * and empty/implicit values. Fallback configurations are not included;
+     * callers that layer files should walk the layers themselves.
+     */
+    fun listEntries(): List<GitConfigEntry> {
+        val result = mutableListOf<GitConfigEntry>()
+        for (section in sections) {
+            for (entry in section.entries) {
+                result.add(
+                    GitConfigEntry(
+                        section = section.name,
+                        subsection = section.subsection,
+                        key = entry.key,
+                        value = entry.value,
+                        hasValue = entry.hasValue
+                    )
+                )
+            }
+        }
+        return result
+    }
+
+    /**
      * Attaches lower-priority [configs] used when this configuration has no value
      * for a key. The returned object is this same instance, so later mutations
      * still affect only the local entries rendered by [render] and [save].
@@ -128,6 +197,7 @@ class GitConfig(private var fallbacks: List<GitConfig> = emptyList()) {
                 target.entries.add(Entry(entry.key, entry.value).also {
                     it.rawPrefix = entry.rawPrefix
                     it.rawLine = entry.rawLine
+                    it.hasValue = entry.hasValue
                 })
                 if (!isIncludeSection(section) || !entry.key.equals(PATH_KEY, ignoreCase = true)) {
                     continue
@@ -175,18 +245,10 @@ class GitConfig(private var fallbacks: List<GitConfig> = emptyList()) {
      */
     fun getBoolean(section: String, subsection: String? = null, key: String): Boolean? {
         val raw = getString(section, subsection, key) ?: return null
-        val text = raw.trim().lowercase()
-        return when (text) {
-            "", "false", "no", "off", "0" -> false
-            "true", "yes", "on", "1" -> true
-            else -> {
-                val number = try {
-                    parseIntegerValue(raw)
-                } catch (_: IllegalArgumentException) {
-                    throw invalidBoolean(section, subsection, key, raw)
-                }
-                number != 0L
-            }
+        return try {
+            parseBooleanValue(raw)
+        } catch (_: IllegalArgumentException) {
+            throw invalidBoolean(section, subsection, key, raw)
         }
     }
 
@@ -224,77 +286,7 @@ class GitConfig(private var fallbacks: List<GitConfig> = emptyList()) {
         }
     }
 
-    private fun parseIntegerValue(raw: String): Long {
-        val text = raw.trim()
-        if (text.isEmpty()) throw IllegalArgumentException("empty integer value")
-        var index = 0
-        val negative = when (text[0]) {
-            '-' -> {
-                index = 1
-                true
-            }
-            '+' -> {
-                index = 1
-                false
-            }
-            else -> false
-        }
-        var end = text.length
-        var multiplier = 1L
-        if (end > index) {
-            when (text[end - 1].lowercaseChar()) {
-                'k' -> {
-                    multiplier = 1024L
-                    end--
-                }
-                'm' -> {
-                    multiplier = 1024L * 1024L
-                    end--
-                }
-                'g' -> {
-                    multiplier = 1024L * 1024L * 1024L
-                    end--
-                }
-            }
-        }
-        if (end <= index) throw IllegalArgumentException("missing digits")
-        val body = text.substring(index, end)
-        val radix: Int
-        val digits: String
-        when {
-            body.length >= 2 && body[0] == '0' && body[1].lowercaseChar() == 'x' -> {
-                radix = 16
-                digits = body.substring(2)
-            }
-            body.length > 1 && body[0] == '0' -> {
-                radix = 8
-                digits = body.substring(1)
-            }
-            else -> {
-                radix = 10
-                digits = body
-            }
-        }
-        if (digits.isEmpty() || digits.any { digitValue(it) !in 0 until radix }) {
-            throw IllegalArgumentException("invalid digits")
-        }
-        val signed = if (negative) "-$digits" else digits
-        val value = signed.toLongOrNull(radix)
-            ?: throw IllegalArgumentException("integer out of range")
-        if (value > Long.MAX_VALUE / multiplier ||
-            value < Long.MIN_VALUE / multiplier
-        ) {
-            throw IllegalArgumentException("integer out of range")
-        }
-        return value * multiplier
-    }
-
-    private fun digitValue(character: Char): Int = when (character) {
-        in '0'..'9' -> character - '0'
-        in 'a'..'f' -> character - 'a' + 10
-        in 'A'..'F' -> character - 'A' + 10
-        else -> -1
-    }
+    private fun parseIntegerValue(raw: String): Long = GitConfig.parseIntegerValue(raw)
 
     private fun invalidBoolean(
         section: String,
@@ -332,12 +324,25 @@ class GitConfig(private var fallbacks: List<GitConfig> = emptyList()) {
         if (index >= 0) {
             val entry = target.entries[index]
             entry.value = value
+            entry.hasValue = true
             // The replacement is rendered from its decoded value, so the old
             // raw bytes (which may not be valid UTF-8) must not be reused.
             entry.rawLine = null
         } else {
             target.entries.add(Entry(key, value))
         }
+        modified = true
+    }
+
+    /**
+     * Appends `section.subsection.key = value` as a new entry without replacing
+     * an existing value. The last matching section is selected (creating one
+     * when absent), matching Git's `--add`.
+     */
+    fun addString(section: String, subsection: String? = null, key: String, value: String) {
+        val target = sections.lastOrNull { it.matches(section, subsection) }
+            ?: Section(section, subsection).also { sections.add(it) }
+        target.entries.add(Entry(key, value))
         modified = true
     }
 
@@ -393,6 +398,45 @@ class GitConfig(private var fallbacks: List<GitConfig> = emptyList()) {
     }
 
     /**
+     * Renames every section matching [section]/[subsection] to [newSection] /
+     * [newSubsection]. Section names are compared case-insensitively and
+     * subsections case-sensitively, as in Git. Entries keep their values and
+     * order; an existing section with the new name is not merged. Returns true
+     * if any section matched.
+     */
+    fun renameSection(
+        section: String,
+        subsection: String?,
+        newSection: String,
+        newSubsection: String?
+    ): Boolean {
+        var renamed = false
+        for (candidate in sections) {
+            if (!candidate.matches(section, subsection)) continue
+            candidate.name = newSection
+            candidate.subsection = newSubsection
+            // The header must be rendered again; reusing the old raw bytes
+            // would silently keep the previous section name.
+            candidate.rawHeader = null
+            renamed = true
+        }
+        if (renamed) modified = true
+        return renamed
+    }
+
+    /**
+     * Removes every section matching [section]/[subsection], including its
+     * entries. Returns true if any section matched.
+     */
+    fun removeSection(section: String, subsection: String? = null): Boolean {
+        val before = sections.size
+        sections.removeAll { it.matches(section, subsection) }
+        val removed = sections.size != before
+        if (removed) modified = true
+        return removed
+    }
+
+    /**
      * Writes this configuration to [store] at [path].
      *
      * A configuration loaded with [load] and not modified is written back with
@@ -422,16 +466,21 @@ class GitConfig(private var fallbacks: List<GitConfig> = emptyList()) {
     private fun renderSectionHeader(section: Section): String = buildString {
         append('[')
         append(section.name)
-        if (section.subsection != null) {
+        val subsection = section.subsection
+        if (subsection != null) {
             append(" \"")
-            append(escapeSubsection(section.subsection))
+            append(escapeSubsection(subsection))
             append('"')
         }
         append(']')
     }
 
     private fun renderEntry(entry: Entry, lineSeparator: String): String =
-        "\t" + entry.key + " = " + renderValue(entry.value) + lineSeparator
+        if (entry.hasValue) {
+            "\t" + entry.key + " = " + renderValue(entry.value) + lineSeparator
+        } else {
+            "\t" + entry.key + lineSeparator
+        }
 
     /**
      * Renders the configuration as bytes, reusing the raw bytes of every
@@ -538,6 +587,98 @@ class GitConfig(private var fallbacks: List<GitConfig> = emptyList()) {
 
     companion object {
         private const val PATH_KEY = "path"
+
+        /**
+         * Parses Git's boolean spellings: `true/yes/on/1`, `false/no/off/0`
+         * (case-insensitively), an empty value (false), or an integer where zero
+         * is false and any other value is true. Suffixed integers such as `1k`
+         * follow [parseIntegerValue].
+         *
+         * @throws IllegalArgumentException when the text is not a boolean.
+         */
+        fun parseBooleanValue(raw: String): Boolean = when (raw.trim().lowercase()) {
+            "", "false", "no", "off", "0" -> false
+            "true", "yes", "on", "1" -> true
+            else -> parseIntegerValue(raw) != 0L
+        }
+
+        /**
+         * Parses Git's integer spellings: decimal, `0x` hexadecimal,
+         * leading-zero octal, optional sign, and `k`/`m`/`g` multipliers.
+         *
+         * @throws IllegalArgumentException when the text is not an integer.
+         */
+        fun parseIntegerValue(raw: String): Long {
+            val text = raw.trim()
+            if (text.isEmpty()) throw IllegalArgumentException("empty integer value")
+            var index = 0
+            val negative = when (text[0]) {
+                '-' -> {
+                    index = 1
+                    true
+                }
+                '+' -> {
+                    index = 1
+                    false
+                }
+                else -> false
+            }
+            var end = text.length
+            var multiplier = 1L
+            if (end > index) {
+                when (text[end - 1].lowercaseChar()) {
+                    'k' -> {
+                        multiplier = 1024L
+                        end--
+                    }
+                    'm' -> {
+                        multiplier = 1024L * 1024L
+                        end--
+                    }
+                    'g' -> {
+                        multiplier = 1024L * 1024L * 1024L
+                        end--
+                    }
+                }
+            }
+            if (end <= index) throw IllegalArgumentException("missing digits")
+            val body = text.substring(index, end)
+            val radix: Int
+            val digits: String
+            when {
+                body.length >= 2 && body[0] == '0' && body[1].lowercaseChar() == 'x' -> {
+                    radix = 16
+                    digits = body.substring(2)
+                }
+                body.length > 1 && body[0] == '0' -> {
+                    radix = 8
+                    digits = body.substring(1)
+                }
+                else -> {
+                    radix = 10
+                    digits = body
+                }
+            }
+            if (digits.isEmpty() || digits.any { digitValue(it) !in 0 until radix }) {
+                throw IllegalArgumentException("invalid digits")
+            }
+            val signed = if (negative) "-$digits" else digits
+            val value = signed.toLongOrNull(radix)
+                ?: throw IllegalArgumentException("integer out of range")
+            if (value > Long.MAX_VALUE / multiplier ||
+                value < Long.MIN_VALUE / multiplier
+            ) {
+                throw IllegalArgumentException("integer out of range")
+            }
+            return value * multiplier
+        }
+
+        private fun digitValue(character: Char): Int = when (character) {
+            in '0'..'9' -> character - '0'
+            in 'a'..'f' -> character - 'a' + 10
+            in 'A'..'F' -> character - 'A' + 10
+            else -> -1
+        }
 
         /**
          * Parses Git configuration text.
@@ -667,11 +808,12 @@ class GitConfig(private var fallbacks: List<GitConfig> = emptyList()) {
 
                 val section = current
                     ?: throw IllegalArgumentException("line $lineNumber: key outside a section")
-                val (key, value) = parseKeyValue(trimmed, lineNumber)
+                val parsed = parseKeyValue(trimmed, lineNumber)
                 section.entries.add(
-                    Entry(key, value).also {
+                    Entry(parsed.key, parsed.value).also {
                         it.rawPrefix = concatBytes(pending)
                         it.rawLine = concatBytes(rawParts)
+                        it.hasValue = parsed.hasValue
                     }
                 )
                 pending.clear()
@@ -808,7 +950,13 @@ class GitConfig(private var fallbacks: List<GitConfig> = emptyList()) {
             return result.toString()
         }
 
-        private fun parseKeyValue(line: String, lineNumber: Int): Pair<String, String> {
+        private class ParsedKeyValue(
+            val key: String,
+            val value: String,
+            val hasValue: Boolean
+        )
+
+        private fun parseKeyValue(line: String, lineNumber: Int): ParsedKeyValue {
             var index = 0
             while (index < line.length && isKeyCharacter(line[index])) index++
             val key = line.substring(0, index)
@@ -816,7 +964,7 @@ class GitConfig(private var fallbacks: List<GitConfig> = emptyList()) {
 
             while (index < line.length && line[index].isWhitespace()) index++
             if (index >= line.length || line[index] == '#' || line[index] == ';') {
-                return key to "true"
+                return ParsedKeyValue(key, "true", hasValue = false)
             }
             if (line[index] != '=') {
                 throw IllegalArgumentException("line $lineNumber: expected '=' after key '$key'")
@@ -824,7 +972,7 @@ class GitConfig(private var fallbacks: List<GitConfig> = emptyList()) {
             index++
             while (index < line.length && line[index].isWhitespace()) index++
             val value = parseValue(line, index, lineNumber)
-            return key to value
+            return ParsedKeyValue(key, value, hasValue = true)
         }
 
         private fun isKeyCharacter(character: Char): Boolean =

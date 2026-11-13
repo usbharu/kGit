@@ -8,6 +8,7 @@ import kotlin.test.assertTrue
 class CliHelpTest {
     private val commands = listOf(
         "init",
+        "config",
         "hash-object",
         "cat-file",
         "rev-parse",
