@@ -225,11 +225,20 @@ class CliPathspecRefSafetyInteropTest {
             assertEquals(0, tagBlob.exitCode, tagBlob.stderr)
             assertEquals("blob\n", git(repo, "cat-file", "-t", "refs/tags/blob-tag"))
 
-            // Annotated tags are allowed for branches by peeling them to the
-            // commit they name.
+            // An annotated tag names the tag object, not the commit, so a
+            // branch update must reject it unless the caller peels explicitly.
             git(repo, "tag", "-a", "-m", "annotated", "v1")
+            val expectedTag = runGit(repo, "update-ref", "refs/heads/from-tag", "v1")
             val fromTag = runKg(repo, "update-ref", "refs/heads/from-tag", "v1")
-            assertEquals(0, fromTag.exitCode, fromTag.stderr)
+            assertEquals(expectedTag.exitCode, fromTag.exitCode)
+            assertEquals(128, fromTag.exitCode)
+            assertEquals(
+                1,
+                runGit(repo, "show-ref", "--verify", "--quiet", "refs/heads/from-tag").exitCode
+            )
+
+            val fromPeeledTag = runKg(repo, "update-ref", "refs/heads/from-tag", "v1^{}")
+            assertEquals(0, fromPeeledTag.exitCode, fromPeeledTag.stderr)
             assertEquals(
                 git(repo, "rev-parse", "v1^{commit}"),
                 git(repo, "rev-parse", "refs/heads/from-tag")
@@ -238,6 +247,161 @@ class CliPathspecRefSafetyInteropTest {
             assertEquals("refs/heads/main\n", runKg(repo, "symbolic-ref", "HEAD").stdoutText())
             assertEquals(commit, git(repo, "rev-parse", "HEAD").trim())
             assertEquals(0, runGit(repo, "fsck", "--no-dangling").exitCode)
+        }
+    }
+
+    @Test
+    fun updateRefRefusesToWriteMergeAndFetchPseudoRefs() {
+        requireGit()
+        withTempDir { root ->
+            val repo = root.resolve("repo")
+            initGitRepository(repo)
+            commitFile(repo)
+            Files.writeString(repo.resolve("second.txt"), "second\n")
+            git(repo, "add", "second.txt")
+            git(repo, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "second")
+            val first = git(repo, "rev-parse", "HEAD~1").trim()
+
+            for (name in listOf("MERGE_HEAD", "FETCH_HEAD")) {
+                val expectedUpdate = runGit(repo, "update-ref", name, first)
+                val actualUpdate = runKg(repo, "update-ref", name, first)
+                assertEquals(128, expectedUpdate.exitCode)
+                assertEquals(expectedUpdate.exitCode, actualUpdate.exitCode)
+                assertFalse(Files.exists(repo.resolve(".git/$name")))
+
+                // A stale file cannot be deleted through update-ref either.
+                Files.writeString(repo.resolve(".git/$name"), "$first\n")
+                val expectedDelete = runGit(repo, "update-ref", "-d", name)
+                val actualDelete = runKg(repo, "update-ref", "-d", name)
+                assertEquals(1, expectedDelete.exitCode)
+                assertEquals(expectedDelete.exitCode, actualDelete.exitCode)
+                assertTrue(Files.exists(repo.resolve(".git/$name")))
+                Files.delete(repo.resolve(".git/$name"))
+            }
+
+            // Other pseudo-refs are ordinary per-worktree state and stay writable.
+            for (name in listOf("ORIG_HEAD", "AUTO_MERGE")) {
+                val update = runKg(repo, "update-ref", name, first)
+                assertEquals(0, update.exitCode, update.stderr)
+                assertEquals(first, git(repo, "rev-parse", name).trim())
+                val delete = runKg(repo, "update-ref", "-d", name)
+                assertEquals(0, delete.exitCode, delete.stderr)
+                assertFalse(Files.exists(repo.resolve(".git/$name")))
+            }
+        }
+    }
+
+    @Test
+    fun branchMoveRefusesToOverwriteTheCheckedOutBranch() {
+        requireGit()
+        withTempDir { root ->
+            val gitRepo = root.resolve("git-repo")
+            val kgitRepo = root.resolve("kgit-repo")
+            for (repo in listOf(gitRepo, kgitRepo)) {
+                initGitRepository(repo)
+                commitFile(repo)
+                git(repo, "branch", "feature")
+                commitFile(repo, fileName = "second.txt", contents = "second\n", message = "two")
+            }
+            val gitMain = git(gitRepo, "rev-parse", "main").trim()
+            val gitFeature = git(gitRepo, "rev-parse", "feature").trim()
+            val kgitMain = git(kgitRepo, "rev-parse", "main").trim()
+            val kgitFeature = git(kgitRepo, "rev-parse", "feature").trim()
+            assertEquals(gitMain, kgitMain)
+            assertEquals(gitFeature, kgitFeature)
+
+            for (flag in listOf("-m", "-M")) {
+                val expected = runGit(gitRepo, "branch", flag, "feature", "main")
+                val actual = runKg(kgitRepo, "branch", flag, "feature", "main")
+                assertEquals(128, expected.exitCode)
+                assertEquals(expected.exitCode, actual.exitCode, actual.stderr)
+
+                assertEquals(kgitMain, git(kgitRepo, "rev-parse", "main").trim())
+                assertEquals(kgitFeature, git(kgitRepo, "rev-parse", "feature").trim())
+                assertEquals("main\n", git(kgitRepo, "branch", "--show-current"))
+            }
+        }
+    }
+
+    @Test
+    fun renamingTheCurrentBranchUpdatesBothBranchAndHeadReflogs() {
+        requireGit()
+        withTempDir { root ->
+            val repo = root.resolve("repo")
+            initGitRepository(repo)
+            commitFile(repo)
+            val first = git(repo, "rev-parse", "HEAD").trim()
+            val headLogBefore = Files.readAllLines(repo.resolve(".git/logs/HEAD"))
+
+            val rename = runKg(repo, "branch", "-m", "main", "trunk")
+            assertEquals(0, rename.exitCode, rename.stderr)
+            assertEquals("trunk\n", git(repo, "branch", "--show-current"))
+
+            val branchLog = Files.readAllLines(repo.resolve(".git/logs/refs/heads/trunk"))
+            assertEquals(2, branchLog.size)
+            assertTrue(
+                branchLog[1].endsWith("\tBranch: renamed refs/heads/main to refs/heads/trunk"),
+                branchLog[1]
+            )
+
+            val headLog = Files.readAllLines(repo.resolve(".git/logs/HEAD"))
+            assertEquals(headLogBefore.size + 2, headLog.size)
+            val removed = headLog[headLog.size - 2]
+            assertTrue(
+                removed.startsWith("$first ${"0".repeat(40)} "),
+                removed
+            )
+            assertTrue(
+                removed.endsWith(
+                    "\tBranch: renamed refs/heads/main to refs/heads/trunk"
+                ),
+                removed
+            )
+            assertTrue(
+                headLog[headLog.size - 1].startsWith("${"0".repeat(40)} $first "),
+                headLog[headLog.size - 1]
+            )
+        }
+    }
+
+    @Test
+    fun branchForceRenameReplacesTheDestinationReflogWithTheSourceReflog() {
+        requireGit()
+        withTempDir { root ->
+            val repo = root.resolve("repo")
+            initGitRepository(repo)
+            commitFile(repo)
+            val first = git(repo, "rev-parse", "HEAD").trim()
+            git(repo, "branch", "source")
+            commitFile(repo, fileName = "second.txt", contents = "second\n", message = "two")
+            val second = git(repo, "rev-parse", "HEAD").trim()
+            git(repo, "branch", "dest")
+
+            val sourceLog = Files.readAllLines(repo.resolve(".git/logs/refs/heads/source"))
+            val destLog = Files.readAllLines(repo.resolve(".git/logs/refs/heads/dest"))
+            assertEquals(1, sourceLog.size)
+            assertEquals(1, destLog.size)
+            assertTrue(sourceLog[0].contains(first))
+            assertTrue(destLog[0].contains(second))
+
+            val rename = runKg(repo, "branch", "-M", "source", "dest")
+            assertEquals(0, rename.exitCode, rename.stderr)
+
+            assertEquals(first, git(repo, "rev-parse", "dest").trim())
+            assertEquals(1, runGit(repo, "show-ref", "--verify", "--quiet", "refs/heads/source").exitCode)
+            assertFalse(Files.exists(repo.resolve(".git/logs/refs/heads/source")))
+
+            val movedLog = Files.readAllLines(repo.resolve(".git/logs/refs/heads/dest"))
+            assertEquals(2, movedLog.size)
+            assertEquals(sourceLog[0], movedLog[0], "the source reflog must be moved")
+            assertTrue(
+                movedLog[1].endsWith("\tBranch: renamed refs/heads/source to refs/heads/dest"),
+                movedLog[1]
+            )
+            assertTrue(
+                movedLog.none { it.contains(second) },
+                "the overwritten destination reflog must not survive the rename"
+            )
         }
     }
 

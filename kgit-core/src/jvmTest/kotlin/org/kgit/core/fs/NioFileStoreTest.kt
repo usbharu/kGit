@@ -120,6 +120,35 @@ class NioFileStoreTest : FileStoreContractTest() {
     }
 
     @Test
+    fun symbolicLinkTargetsForExistingDirectoriesKeepTheirExactBytes() {
+        assumeTrue(supportsSymlinks(), "symbolic links are not supported")
+        assumeTrue(java.io.File.separatorChar == '/', "raw link targets require POSIX")
+        val root = Files.createTempDirectory("kgit-nio-directory-link-")
+        temporaryDirectories.add(root)
+        val store = NioFileStore(root)
+        store.mkdirs("d")
+        store.mkdirs("sub")
+        Files.createSymbolicLink(root.resolve("linkD"), Path.of("d"))
+        Files.createSymbolicLink(root.resolve("linkDot"), Path.of("."))
+        Files.createSymbolicLink(root.resolve("sub/linkUp"), Path.of("../d"))
+        Files.createSymbolicLink(root.resolve("linkAbsolute"), root.resolve("d"))
+
+        // NIO adds a trailing slash to the URI of an existing directory. The
+        // link must still read back as the exact target Git recorded.
+        assertContentEquals("d".encodeToByteArray(), store.readSymbolicLinkBytes("linkD"))
+        assertEquals("d", store.readSymbolicLink("linkD"))
+        assertContentEquals(".".encodeToByteArray(), store.readSymbolicLinkBytes("linkDot"))
+        assertContentEquals(
+            "../d".encodeToByteArray(),
+            store.readSymbolicLinkBytes("sub/linkUp")
+        )
+        assertContentEquals(
+            root.resolve("d").toString().encodeToByteArray(),
+            store.readSymbolicLinkBytes("linkAbsolute")
+        )
+    }
+
+    @Test
     fun readsThroughSymlinksInsideTheRoot() {
         assumeTrue(supportsSymlinks(), "symbolic links are not supported")
         val root = Files.createTempDirectory("kgit-nio-symlink-inside-")

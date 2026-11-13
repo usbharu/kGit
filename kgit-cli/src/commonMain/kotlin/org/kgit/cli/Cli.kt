@@ -809,6 +809,21 @@ object Cli {
         val repository = openRepository(host, workDir, gitDirOption)
         val database = repository.refDatabase
         val requestedName = positional[0]
+        // MERGE_HEAD and FETCH_HEAD are read by commit and merge, so accepting a
+        // caller-supplied value would let a script fabricate merge state.
+        if (requestedName == "MERGE_HEAD" || requestedName == "FETCH_HEAD") {
+            if (delete) {
+                throw CliFailure(
+                    "refusing to update pseudoref '$requestedName'",
+                    exitCode = 1,
+                    prefix = "error"
+                )
+            }
+            throw CliFailure(
+                "update_ref failed for ref '$requestedName': " +
+                    "refusing to update pseudoref '$requestedName'"
+            )
+        }
         val refName = if (noDeref) requestedName else dereference(database, requestedName)
         val parser = RevisionParser(repository)
 
@@ -834,19 +849,18 @@ object Cli {
                     "'$refName' with nonexistent object ${newId.name()}"
             )
         }
-        // Branches and HEAD may only point at commits. An annotated tag is
-        // accepted by peeling it to the commit it names; Git rejects the tag
-        // object itself for a branch. Other refs, including tags, may point at
-        // any existing object.
+        // Branches and HEAD may only point at commits. This is a raw object-type
+        // check: an annotated tag is rejected rather than silently peeled, so
+        // only an explicit `tag^{}` names the commit Git is allowed to write.
+        // Other refs, including tags, may point at any existing object.
         val targetId = if (refName == "HEAD" || refName.startsWith("refs/heads/")) {
-            try {
-                parser.peelToCommit(newId, newValue)
-            } catch (_: IllegalArgumentException) {
+            if (repository.objectDatabase.readRaw(newId).type != ObjectType.COMMIT) {
                 throw CliFailure(
                     "update_ref failed for ref '$refName': trying to write non-commit " +
                         "object ${newId.name()} to branch '$refName'"
                 )
             }
+            newId
         } else {
             newId
         }

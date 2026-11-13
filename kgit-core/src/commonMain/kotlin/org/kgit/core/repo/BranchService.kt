@@ -257,28 +257,82 @@ class BranchService(private val repository: Repository) {
         if (oldRef == newRef) {
             return BranchRenameResult(source, newName, target)
         }
+        // Git refuses to overwrite the branch HEAD is on, even with -M: the
+        // old commit would become unreachable while the worktree stays put.
+        if (repository.headBranchName() == newName) {
+            throw BranchInUseException(
+                newName,
+                "cannot force update the branch '$newName' used by worktree"
+            )
+        }
         val previous = refs.resolve(newRef)
         if (previous != null && !force) {
             throw BranchAlreadyExistsException("a branch named '$newName' already exists")
         }
         val wasCurrent = repository.headBranchName() == source
+        val warnings = ArrayList<String>()
+        val reflog = ReflogWriter(repository.gitDir, repository.config)
+        val oldLogPath = "logs/$oldRef"
+        val newLogPath = "logs/$newRef"
+        // refs.delete() removes the source reflog together with the ref, so the
+        // outgoing log has to be captured before the ref updates below.
+        var oldLogAvailable = true
+        val oldLog = try {
+            if (repository.gitDir.isFile(oldLogPath)) {
+                repository.gitDir.read(oldLogPath)
+            } else {
+                null
+            }
+        } catch (exception: Throwable) {
+            oldLogAvailable = false
+            warnings.add(
+                "unable to read reflog for $oldRef: " +
+                    (exception.message ?: exception::class.simpleName ?: "unknown error")
+            )
+            null
+        }
         refs.update(newRef, target, previous ?: ObjectId.ZERO)
         refs.delete(oldRef, target)
         if (wasCurrent) refs.setHeadSymbolic(newRef)
-        val warnings = ArrayList<String>()
+        if (oldLogAvailable) {
+            try {
+                // Git replaces the destination reflog with the source reflog, so
+                // the rename does not leave the overwritten branch's history
+                // behind. write() publishes atomically; a missing source log
+                // removes the destination log instead.
+                if (oldLog != null) {
+                    repository.gitDir.write(newLogPath, oldLog)
+                } else if (repository.gitDir.isFile(newLogPath)) {
+                    repository.gitDir.delete(newLogPath)
+                }
+            } catch (exception: Throwable) {
+                warnings.add(
+                    "unable to move reflog for $oldRef to $newRef: " +
+                        (exception.message ?: exception::class.simpleName ?: "unknown error")
+                )
+            }
+        }
+        val message = "Branch: renamed $oldRef to $newRef"
         try {
-            ReflogWriter(repository.gitDir, repository.config).append(
-                newRef,
-                previous ?: ObjectId.ZERO,
-                target,
-                ident,
-                "branch: renamed refs/heads/$source to $newRef"
-            )
+            reflog.append(newRef, target, target, ident, message)
         } catch (exception: Throwable) {
             warnings.add(
                 "unable to update reflog for $newRef: " +
                     (exception.message ?: exception::class.simpleName ?: "unknown error")
             )
+        }
+        if (wasCurrent) {
+            // Git records the old tip disappearing and the same tip reappearing
+            // under the new name in HEAD's reflog.
+            try {
+                reflog.append("HEAD", target, ObjectId.ZERO, ident, message)
+                reflog.append("HEAD", ObjectId.ZERO, target, ident, message)
+            } catch (exception: Throwable) {
+                warnings.add(
+                    "unable to update reflog for HEAD: " +
+                        (exception.message ?: exception::class.simpleName ?: "unknown error")
+                )
+            }
         }
         return BranchRenameResult(source, newName, target, warnings)
     }
