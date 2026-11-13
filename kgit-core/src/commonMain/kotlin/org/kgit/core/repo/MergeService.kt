@@ -157,7 +157,8 @@ class MergeService(private val repository: Repository) {
     private val attributes = GitAttributes(
         workTree,
         repository.config,
-        repository.isWindows
+        repository.isWindows,
+        gitDir = repository.gitDir
     )
 
     /**
@@ -2234,7 +2235,12 @@ class MergeService(private val repository: Repository) {
 internal class IndexWorktreeCheck(private val repository: Repository) {
     private val workTree = repository.workTree
     private val attributes = workTree?.let {
-        GitAttributes(it, repository.config, repository.isWindows)
+        GitAttributes(
+            it,
+            repository.config,
+            repository.isWindows,
+            gitDir = repository.gitDir
+        )
     }
     private val fileModeTrusted: Boolean =
         repository.config.getBoolean("core", null, "filemode") ?: true

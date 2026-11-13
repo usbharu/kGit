@@ -6,6 +6,7 @@ import org.kgit.core.diff.DiffService
 import org.kgit.core.diff.DiffStatus
 import org.kgit.core.fs.FileStore
 import org.kgit.core.index.DirCache
+import org.kgit.core.index.DirCacheBuilder
 import org.kgit.core.index.DirCacheEntry
 import org.kgit.core.objects.Commit
 import org.kgit.core.objects.PersonIdent
@@ -144,29 +145,51 @@ class ResetService(private val repository: Repository) {
                 compiled.any { it.matches(path) }
             }
             if (selected.isEmpty()) return@update index
-            val existing = index.entries.filter { it.path in selected }.map { it.path }.toSet()
-            val newEntries = ArrayList<DirCacheEntry>(
-                index.entries.size - index.entries.count { it.path in selected } + selected.size
-            )
-            for (entry in index.entries) {
-                if (entry.path !in selected) newEntries.add(entry)
-            }
+
+            // A tree cannot contain `a` and `a/b` at the same time, but the
+            // index and the target may disagree about which one exists. Remove
+            // every conflicting ancestor/descendant before inserting the
+            // target entry, so the rebuilt index never has both.
+            val selectedAncestors = HashSet<String>()
             for (path in selected) {
-                val item = targetItems[path]
-                if (item != null) {
-                    newEntries.add(
-                        DirCacheEntry(
-                            pathBytes = item.pathBytes,
-                            objectId = item.id,
-                            mode = item.mode
-                        )
-                    )
-                    updated++
-                } else if (path in existing) {
-                    removed++
+                var slash = path.indexOf('/')
+                while (slash > 0) {
+                    selectedAncestors.add(path.substring(0, slash))
+                    slash = path.indexOf('/', slash + 1)
                 }
             }
-            DirCache(newEntries, index.version, emptyList())
+            fun conflictsWithSelection(path: String): Boolean {
+                if (path in selected || path in selectedAncestors) return true
+                var slash = path.indexOf('/')
+                while (slash > 0) {
+                    if (path.substring(0, slash) in selected) return true
+                    slash = path.indexOf('/', slash + 1)
+                }
+                return false
+            }
+
+            val builder = DirCacheBuilder(index.version)
+            val removedPaths = LinkedHashSet<String>()
+            for (entry in index.entries) {
+                if (conflictsWithSelection(entry.path)) {
+                    if (entry.path !in targetItems) removedPaths.add(entry.path)
+                } else {
+                    builder.add(entry)
+                }
+            }
+            for (path in selected) {
+                val item = targetItems[path] ?: continue
+                builder.add(
+                    DirCacheEntry(
+                        pathBytes = item.pathBytes,
+                        objectId = item.id,
+                        mode = item.mode
+                    )
+                )
+                updated++
+            }
+            removed = removedPaths.size
+            builder.build()
         }
         val unstaged = if (repository.workTree != null) {
             unstagedAfterMixedReset()

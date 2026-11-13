@@ -1,6 +1,8 @@
 package org.kgit.core.worktree
 
 import org.kgit.core.ObjectType
+import org.kgit.core.index.DirCache
+import org.kgit.core.index.DirCacheEntry
 import org.kgit.core.objects.FileMode
 import org.kgit.core.repo.DirectRef
 import org.kgit.core.repo.SymbolicRef
@@ -82,6 +84,69 @@ class CheckoutServiceTest {
         fixture.base.gitStore.write("MERGE_MODE", ByteArray(0))
         fixture.base.gitStore.write("AUTO_MERGE", (fixture.treeC.name() + "\n").encodeToByteArray())
         fixture.base.gitStore.write("ORIG_HEAD", (fixture.commitB.name() + "\n").encodeToByteArray())
+    }
+
+    @Test
+    fun refusesBranchAndDetachedCheckoutWhileTheIndexIsUnmerged() {
+        val fixture = Fixture()
+        val service = fixture.service()
+        val stages = listOf(
+            DirCacheEntry(
+                path = "a.txt",
+                objectId = fixture.base.objects.insert(
+                    ObjectType.BLOB,
+                    "base\n".encodeToByteArray()
+                ),
+                mode = FileMode.REGULAR_FILE,
+                stage = 1
+            ),
+            DirCacheEntry(
+                path = "a.txt",
+                objectId = fixture.base.objects.insert(
+                    ObjectType.BLOB,
+                    "ours\n".encodeToByteArray()
+                ),
+                mode = FileMode.REGULAR_FILE,
+                stage = 2
+            ),
+            DirCacheEntry(
+                path = "a.txt",
+                objectId = fixture.base.objects.insert(
+                    ObjectType.BLOB,
+                    "theirs\n".encodeToByteArray()
+                ),
+                mode = FileMode.REGULAR_FILE,
+                stage = 3
+            )
+        )
+        fixture.base.repository.indexFile.update {
+            DirCache(
+                it.entries.filter { entry -> entry.path != "a.txt" } + stages
+            )
+        }
+        writeMergeState(fixture, fixture.commitC)
+        val conflicted = fixture.base.repository.indexFile.read()
+
+        // Even the same-branch no-op (`checkout HEAD`/`switch main`) must be
+        // rejected before the merge state is cleared.
+        for (block in listOf<() -> Unit>(
+            { service.checkoutBranch("main", ident = fixture.base.ident) },
+            { service.checkoutDetached(fixture.commitB, ident = fixture.base.ident) }
+        )) {
+            val failure = assertFailsWith<CheckoutUnmergedIndexException> { block() }
+            assertEquals(listOf("a.txt"), failure.paths)
+            assertEquals(fixture.commitB, fixture.base.headId())
+            assertTrue(fixture.base.gitStore.isFile("MERGE_HEAD"))
+            assertEquals(conflicted, fixture.base.repository.indexFile.read())
+            assertEquals("B\n", fixture.base.read("a.txt"))
+        }
+
+        // `--force` discards the conflict like `git checkout -f`.
+        service.checkoutBranch("side", force = true, ident = fixture.base.ident)
+        assertFalse(fixture.base.gitStore.isFile("MERGE_HEAD"))
+        assertEquals(fixture.commitC, fixture.base.headId())
+        assertEquals("C\n", fixture.base.read("a.txt"))
+        assertTrue(fixture.base.repository.indexFile.read().entries.all { it.stage == 0 })
     }
 
     @Test

@@ -509,7 +509,7 @@ class WorktreeUpdaterTest {
     }
 
     @Test
-    fun conflictStageRestoreWritesThatStageAndMarksThePathResolved() {
+    fun conflictStageRestoreWritesThatStageAndKeepsTheUnmergedIndex() {
         val fixture = WorktreeFixture()
         val base = fixture.tree(
             listOf(
@@ -552,31 +552,82 @@ class WorktreeUpdaterTest {
             .restorePaths(listOf("conflict.txt"), stage = 2)
         assertEquals(1, ours)
         assertEquals("ours\n", fixture.read("conflict.txt"))
-        assertEquals(
-            listOf(0),
-            fixture.repository.indexFile.read().getEntries("conflict.txt").map { it.stage }
-        )
-        assertEquals(
-            fixture.objects.insert(ObjectType.BLOB, "ours\n".encodeToByteArray()),
-            fixture.repository.indexFile.read().getEntry("conflict.txt", 0)!!.objectId
-        )
+        // `checkout --ours` only updates the working tree. The conflict stays
+        // in the index until the user stages the chosen side.
+        val afterOurs = fixture.repository.indexFile.read().getEntries("conflict.txt")
+        assertEquals(listOf(1, 2, 3), afterOurs.map { it.stage })
+        assertEquals(stages.map { it.objectId }, afterOurs.map { it.objectId })
 
-        installConflict()
         WorktreeUpdater(fixture.repository).restorePaths(listOf("conflict.txt"), stage = 3)
         assertEquals("theirs\n", fixture.read("conflict.txt"))
-        assertEquals(
-            fixture.objects.insert(ObjectType.BLOB, "theirs\n".encodeToByteArray()),
-            fixture.repository.indexFile.read().getEntry("conflict.txt", 0)!!.objectId
-        )
+        val afterTheirs = fixture.repository.indexFile.read().getEntries("conflict.txt")
+        assertEquals(listOf(1, 2, 3), afterTheirs.map { it.stage })
+        assertEquals(stages.map { it.objectId }, afterTheirs.map { it.objectId })
         assertEquals("one\n", fixture.read("a.txt"))
 
-        // A path without that conflict stage falls back to stage 0, like Git.
+        // A normal stage-0 path has no conflict stage: Git accepts the
+        // pathspec but updates zero paths and leaves the index alone.
+        val beforeUnmerged = fixture.repository.indexFile.read()
         assertEquals(
-            1,
+            0,
             WorktreeUpdater(fixture.repository).restorePaths(listOf("a.txt"), stage = 2)
         )
         assertEquals("one\n", fixture.read("a.txt"))
-        assertEquals(0, fixture.repository.indexFile.read().getEntry("a.txt", 0)!!.stage)
+        assertEquals(beforeUnmerged, fixture.repository.indexFile.read())
+    }
+
+    @Test
+    fun conflictStageRestoreFailsWhenTheRequestedStageDoesNotExist() {
+        val fixture = WorktreeFixture()
+        val base = fixture.tree(
+            listOf(
+                TestFile.text("a.txt", "one\n"),
+                TestFile.text("deleted.txt", "base\n")
+            )
+        )
+        val baseCommit = fixture.commit(base, message = "base")
+        fixture.initialise(baseCommit, base)
+        val baseBlob = fixture.objects.insert(ObjectType.BLOB, "base\n".encodeToByteArray())
+        val theirsBlob = fixture.objects.insert(ObjectType.BLOB, "theirs\n".encodeToByteArray())
+        // "deleted by us": stages 1 and 3 exist, stage 2 does not.
+        val stages = listOf(
+            DirCacheEntry(
+                path = "deleted.txt",
+                objectId = baseBlob,
+                mode = FileMode.REGULAR_FILE,
+                stage = 1
+            ),
+            DirCacheEntry(
+                path = "deleted.txt",
+                objectId = theirsBlob,
+                mode = FileMode.REGULAR_FILE,
+                stage = 3
+            )
+        )
+        fixture.repository.indexFile.update {
+            DirCache(
+                it.entries.filter { entry -> entry.path != "deleted.txt" } + stages
+            )
+        }
+        val before = fixture.repository.indexFile.read()
+
+        val failure = assertFailsWith<WorktreeConflictException> {
+            WorktreeUpdater(fixture.repository).restorePaths(listOf("deleted.txt"), stage = 2)
+        }
+        assertTrue(failure.message!!.contains("does not have our version"), failure.message)
+        assertEquals(before, fixture.repository.indexFile.read())
+        assertEquals("base\n", fixture.read("deleted.txt"))
+
+        // The same path can still be checked out from the stage it does have.
+        assertEquals(
+            1,
+            WorktreeUpdater(fixture.repository).restorePaths(listOf("deleted.txt"), stage = 3)
+        )
+        assertEquals("theirs\n", fixture.read("deleted.txt"))
+        assertEquals(
+            listOf(1, 3),
+            fixture.repository.indexFile.read().getEntries("deleted.txt").map { it.stage }
+        )
     }
 
     @Test

@@ -3,6 +3,7 @@ package org.kgit.cli
 import java.nio.file.Files
 import java.nio.file.Path
 import kotlin.test.Test
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNotEquals
@@ -341,6 +342,63 @@ class CliHashObjectFiltersInteropTest {
             assertEquals(128, status.exitCode)
             assertTrue(status.stderr.startsWith("fatal: "))
             assertTrue(status.stderr.contains("filter=up"))
+        }
+    }
+
+    @Test
+    fun infoAttributesFiltersFailClosedAndCanBeUnset() {
+        requireGit()
+        withTempDir { directory ->
+            initRepository(directory)
+            git(directory, "config", "filter.up.clean", "tr a-z A-Z")
+            git(directory, "config", "filter.up.required", "true")
+            write(directory.resolve(".git/info/attributes"), "*.dat filter=up\n")
+            write(directory.resolve("f.dat"), "hello\n")
+
+            val rawId = hashWithGit(directory, "--no-filters", "f.dat").stdoutText().trim()
+            val convertedId = hashWithGit(directory, "f.dat").stdoutText().trim()
+            assertNotEquals(rawId, convertedId)
+            // `--no-filters` still bypasses info/attributes, exactly like Git.
+            assertEquals(rawId, hashWithKg(directory, "--no-filters", "f.dat").stdoutText().trim())
+            val objectsBefore = objectFiles(directory)
+
+            // hash-object must see info/attributes and refuse instead of
+            // writing the unfiltered blob.
+            val hashed = hashWithKg(directory, "-w", "f.dat")
+            assertEquals(128, hashed.exitCode, hashed.stderr)
+            assertTrue(hashed.stderr.contains("filter=up"), hashed.stderr)
+            assertEquals("", hashed.stdoutText())
+            assertEquals(objectsBefore, objectFiles(directory))
+
+            // add must fail before creating index.lock or writing objects.
+            val added = runKg(directory, "add", "f.dat")
+            assertEquals(128, added.exitCode, added.stderr)
+            assertTrue(added.stderr.contains("filter=up"), added.stderr)
+            assertFalse(Files.exists(directory.resolve(".git/index")), "index must not exist")
+            assertEquals(objectsBefore, objectFiles(directory))
+
+            // Status normally trusts the index, but the filter still changes
+            // how the working-tree bytes would be stored, so it must refuse.
+            git(directory, "add", "f.dat")
+            assertEquals(convertedId, git(directory, "rev-parse", ":f.dat").trim())
+            val statusIndex = Files.readAllBytes(directory.resolve(".git/index"))
+            val status = runKg(directory, "status", "--porcelain", "--untracked-files=no")
+            assertEquals(128, status.exitCode, status.stderr)
+            assertTrue(status.stderr.contains("filter=up"), status.stderr)
+            assertContentEquals(statusIndex, Files.readAllBytes(directory.resolve(".git/index")))
+
+            // `-filter` in info/attributes unsets the worktree filter. Git
+            // hashes the raw bytes; kGit must do the same and accept add.
+            write(directory.resolve(".git/info/attributes"), "*.dat -filter\n")
+            assertEquals(
+                rawId,
+                hashWithKg(directory, "f.dat").stdoutText().trim()
+            )
+            val unsetStatus = runKg(directory, "status", "--porcelain", "--untracked-files=no")
+            assertEquals(0, unsetStatus.exitCode, unsetStatus.stderr)
+            val unsetAdd = runKg(directory, "add", "f.dat")
+            assertEquals(0, unsetAdd.exitCode, unsetAdd.stderr)
+            assertEquals(rawId, git(directory, "rev-parse", ":f.dat").trim())
         }
     }
 

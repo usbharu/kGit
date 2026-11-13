@@ -75,7 +75,12 @@ class DiffService(private val repository: Repository) {
     private val objects = repository.objectDatabase
     private val workTree = repository.workTree
     private val attributes = workTree?.let {
-        GitAttributes(it, repository.config, repository.isWindows)
+        GitAttributes(
+            it,
+            repository.config,
+            repository.isWindows,
+            gitDir = repository.gitDir
+        )
     }
 
     /** Compares two flattened trees; `null` denotes the empty tree. */

@@ -183,7 +183,8 @@ class StatusService(private val repository: Repository) {
     private val attributes = GitAttributes(
         workTree,
         repository.config,
-        repository.isWindows
+        repository.isWindows,
+        gitDir = repository.gitDir
     )
 
     /** Computes status with Git's default untracked-files mode. */

@@ -84,6 +84,11 @@ data class EolAttributes(
  * `false` disables conversion). With explicit `text`, the working-tree line
  * ending comes from `eol`, then `core.autocrlf`, then `core.eol`/the platform
  * default, matching Git's precedence.
+ *
+ * [`$GIT_DIR/info/attributes`](https://git-scm.com/docs/gitattributes) is read
+ * from [gitDir] and has the highest precedence, overriding every
+ * `.gitattributes` in the working tree or the attribute overrides. Its
+ * patterns are relative to the repository root.
  */
 class GitAttributes(
     private val workTree: FileStore,
@@ -101,11 +106,18 @@ class GitAttributes(
      * attribute edits keep working while a missing file falls back to the
      * source tree or index.
      */
-    private val fallbackToWorkTree: Boolean = false
+    private val fallbackToWorkTree: Boolean = false,
+    /**
+     * Git directory used to read `info/attributes`. When `null`, only
+     * `.gitattributes` files are consulted; pure in-memory attribute tests use
+     * this to opt out of repository metadata.
+     */
+    private val gitDir: FileStore? = null
 ) {
     private val autoCrlf: AutoCrlf = readAutoCrlf()
     private val coreEol: LineEnding = readCoreEol()
     private val rulesByDirectory = HashMap<String, List<AttributeRule>>()
+    private val infoRules: List<AttributeRule> by lazy { loadInfoRules() }
 
     /**
      * Resolves the effective conversion for [path].
@@ -159,14 +171,25 @@ class GitAttributes(
             val relative = relativePath(directory, path) ?: continue
             for (rule in rules(directory)) {
                 if (!rule.pattern.matches(relative)) continue
-                rule.text?.let { resolved.text = it }
-                if (rule.eolAssigned) resolved.eol = rule.eol
-                if (rule.diffAssigned) resolved.diffDisabled = rule.diffDisabled
-                if (rule.filterAssigned) resolved.filter = rule.filter
-                if (rule.encodingAssigned) resolved.workingTreeEncoding = rule.encoding
+                applyRule(resolved, rule)
             }
         }
+        // `$GIT_DIR/info/attributes` is the last word: Git gives it precedence
+        // over every .gitattributes file and reads its patterns relative to the
+        // repository root.
+        for (rule in infoRules) {
+            if (!rule.pattern.matches(path)) continue
+            applyRule(resolved, rule)
+        }
         return resolved
+    }
+
+    private fun applyRule(resolved: ResolvedAttributes, rule: AttributeRule) {
+        rule.text?.let { resolved.text = it }
+        if (rule.eolAssigned) resolved.eol = rule.eol
+        if (rule.diffAssigned) resolved.diffDisabled = rule.diffDisabled
+        if (rule.filterAssigned) resolved.filter = rule.filter
+        if (rule.encodingAssigned) resolved.workingTreeEncoding = rule.encoding
     }
 
     private class ResolvedAttributes {
@@ -302,6 +325,28 @@ class GitAttributes(
                 readWorkTreeFile(path) ?: attributeOverrides[path] ?: return emptyList()
             else -> attributeOverrides[path] ?: return emptyList()
         }
+        return parseRules(bytes)
+    }
+
+    /**
+     * Reads `$GIT_DIR/info/attributes`. A missing or unreadable file means no
+     * repository-specific attributes, matching Git.
+     */
+    private fun loadInfoRules(): List<AttributeRule> {
+        val store = gitDir ?: return emptyList()
+        val bytes = try {
+            store.read(INFO_ATTRIBUTES)
+        } catch (_: NoSuchFileException) {
+            return emptyList()
+        } catch (_: IllegalArgumentException) {
+            return emptyList()
+        } catch (_: Exception) {
+            return emptyList()
+        }
+        return parseRules(bytes)
+    }
+
+    private fun parseRules(bytes: ByteArray): List<AttributeRule> {
         val text = bytes.decodeToString()
         val rules = ArrayList<AttributeRule>()
         for (rawLine in text.lineSequence()) {
@@ -486,6 +531,7 @@ class GitAttributes(
 
     private companion object {
         const val ATTRIBUTES_FILE = ".gitattributes"
+        const val INFO_ATTRIBUTES = "info/attributes"
         const val BINARY_CHECK_LIMIT = 8000
 
         fun isBinary(data: ByteArray): Boolean {
