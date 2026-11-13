@@ -103,8 +103,20 @@ internal fun <T> withTempDir(block: (Path) -> T): T {
         return block(directory)
     } finally {
         if (Files.exists(directory)) {
-            Files.walk(directory).use { stream ->
-                stream.sorted(Comparator.reverseOrder()).forEach { Files.deleteIfExists(it) }
+            try {
+                Files.walk(directory).use { stream ->
+                    stream.sorted(Comparator.reverseOrder()).forEach {
+                        try {
+                            Files.deleteIfExists(it)
+                        } catch (_: java.io.IOException) {
+                            // Git's background maintenance can remove its lock
+                            // between the directory listing and the deletion.
+                        }
+                    }
+                }
+            } catch (_: java.io.IOException) {
+                // The directory is under the system temp root and can be
+                // removed concurrently by Git's background maintenance.
             }
         }
     }

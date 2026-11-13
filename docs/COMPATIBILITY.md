@@ -34,8 +34,8 @@ JS / Native / Wasm の CLI コマンドロジックは JVM と同じ commonMain 
 
 | コマンド | 状態 | git 2.56.0 で検証 | 備考 |
 | --- | --- | --- | --- |
-| `init` | 対応 | はい | `git fsck --strict` が受理。`--bare` / `--initial-branch`、reinit 判定。macOS / Windows では `core.ignorecase`、macOS では `core.precomposeunicode` を書く |
-| `hash-object` | 対応 | はい | `-t` / `-w` / `--stdin` / `--literally`。git と同じ ID |
+| `init` | 対応 | はい | `git fsck --strict` が受理。`--bare` / `--initial-branch`、`init.defaultBranch`、reinit 判定。macOS / Windows では `core.ignorecase`、macOS では `core.precomposeunicode` を書く |
+| `hash-object` | 対応 | はい | `-t` / `-w` / `--stdin` / `--stdin-paths` / `--literally` / `--path` / `--no-filters` / `--filters`。clean filter と `core.autocrlf` を適用し、git と同じ ID。`filter` / `working-tree-encoding` は fail-closed |
 | `cat-file` | 対応 | はい | `-t` / `-s` / `-p` / `-e`。tree の表示形式も比較 |
 | `rev-parse` | 対応 | はい | `^` / `~n` / `^{}` / `^{commit}` / `^{tree}` / `^{blob}` / range、`HEAD@{n}` / `@{u}`、`--show-prefix` / `--show-cdup` / `--is-inside-git-dir` / `--is-bare-repository` / `--git-common-dir` / `--absolute-git-dir`。index の `:path` と `^{/regex}` は未対応 |
 | `update-ref` | 対応 | はい | expected-old 付き更新、`--no-deref`、削除、`-m`、reflog 追記。削除時は reflog も削除。存在しない object と branch への非 commit 書き込みを拒否 |
@@ -46,21 +46,21 @@ JS / Native / Wasm の CLI コマンドロジックは JVM と同じ commonMain 
 | `ls-files` | 対応 | はい | `--stage` / `-o` / `-d` / `-m` / `-z` / `--exclude-standard` |
 | `write-tree` | 対応 | はい | tree ID が git と一致 |
 | `commit-tree` | 対応 | はい | tree / parent / message から同一の commit ID |
-| `commit` | 対応 | はい | `-a` / `--allow-empty` / `-m` / `-F` / `--author`。グローバル config と `EMAIL` fallback。エディタは起動しない。`--amend` と pathspec は未対応 |
-| `log` | 対応 | はい | 既定、`--oneline`、`--pretty=oneline`、`-<n>`、`-n`、`--first-parent`、`--format` / `format:` / `tformat:`、`-- <path>`。`--graph` / `-p` / topo-order 指定は未対応 |
+| `commit` | 対応 | はい | `-a` / `--allow-empty` / `--amend` / `--no-edit` / `-q` / `-m` / `-F` / `--author`。`-m` と `-F` の併用は拒否。グローバル config と `EMAIL` fallback。エディタと pathspec は未対応 |
+| `log` | 対応 | はい | 既定、`--oneline`、`--pretty` の主要プリセット、`--format` / `format:` / `tformat:`、`-<n>`、`-n`、`--first-parent`、`--date`、`-p` / `--stat` / `--name-only` / `--name-status`、`%t/%p/%ad/%ai/%aI/%cd/%cI/%b/%B/%D/%d`、`-- <path>`。`--graph` / topo-order 指定は未対応 |
 | `diff` | 対応 | はい | xdiff 互換の change compaction。`--cached` / `--stat` / `--name-only` / `--name-status` / `--exit-code` / `--quiet`。rename detection と binary patch は未対応 |
 | `show` | 対応 | はい | commit / annotated tag / tree / blob。`--stat` / `--name-only` / `--format` / `-s` / `--no-patch` / `--oneline` |
-| `status` | 対応 | はい | porcelain v1 / short / long。`-z`、`-b`、`-u` / `--untracked-files`、サブディレクトリ相対の short/long、空白パスの quote。`--porcelain=v2` と pathspec は未対応 |
-| `checkout` | 部分対応 | はい | branch / commit / path / `--detach` / `-b` / `-B`。`.git` パスを拒否。path checkout は source に無い index パスを削除しない。skip-worktree を保持。ref 公開失敗時は index bytes / 作業ツリーを正確に復元 |
+| `status` | 対応 | はい | porcelain v1 / v2 / short / long。`-z`、`-b`、`-u` / `--untracked-files`、pathspec、サブディレクトリ相対の short/long、空白パスの quote、staged case-only rename。`--ignored` は未対応 |
+| `checkout` | 部分対応 | はい | branch / commit / path / `--detach` / `-b` / `-B` / `--ours` / `--theirs` / `-2` / `-3`。`.git` パスを拒否。path checkout は source に無い index パスを削除しない。checkout 成功時に merge state を削除。skip-worktree を保持。ref 公開失敗時は index bytes / 作業ツリーを正確に復元 |
 | `switch` | 部分対応 | はい | `-c` / `-C` / `--detach`。checkout と同じ公開順序 |
-| `branch` | 対応 | はい | 一覧、作成、削除、`-d` / `-D`、`-a` / `-v`、`-m`、`--show-current`。upstream ref 消失時は HEAD への merge 判定にフォールバック |
-| `reset` | 部分対応 | はい | `--soft` / `--mixed` / `--hard`。skip-worktree を materialize しない。ref 公開失敗時は index bytes / 作業ツリーを操作前の状態へ復元 |
-| `merge` | 部分対応 | はい (単一 merge base) | ff / 3-way / conflict / `--abort` / `--no-commit`。`merge.conflictStyle` の `merge` / `diff3` / `zdiff3`、`AUTO_MERGE`、`MERGE_MSG` の conflict 一覧、rename の基本検出に対応。完了 merge の公開失敗時も index bytes / 作業ツリーを復元 |
+| `branch` | 対応 | はい | 一覧、作成、削除、`-d` / `-D`、`-a` / `-v`、`-m` / `-M`、`--show-current`。現在ブランチを rename 先に指定した `-M` は拒否。upstream ref 消失時は HEAD への merge 判定にフォールバック |
+| `reset` | 部分対応 | はい | `--soft` / `--mixed` / `--hard`、pathspec reset。skip-worktree を materialize しない。dirty な assume-unchanged / skip-worktree は拒否。ref 公開失敗時は index bytes / 作業ツリーを操作前の状態へ復元 |
+| `merge` | 部分対応 | はい (単一 merge base) | ff / 3-way / conflict / `--abort` / `--no-commit`。`merge.ff` の true/false/only、` into <branch>` 既定メッセージ、skip-worktree / assume-unchanged のローカル変更保護、`merge.conflictStyle`、`AUTO_MERGE`、`MERGE_MSG` の conflict 一覧、rename の基本検出に対応。`--squash` / `--continue` / `--quit` は未対応 |
 | `tag` | 対応 | はい | lightweight / annotated、一覧、削除、`-f`。`show` は tag header を表示 |
-| `gc` | 部分対応 | はい | `git verify-pack` / `git fsck` が受理。非 delta、古い pack は削除しない。到達不能オブジェクトは削除しない。`--prune=now` は exit 128 で拒否 |
+| `gc` | 部分対応 | はい | `git verify-pack` / `git fsck` が受理。既存 pack に含まれる object を新しい pack に重複させない。非 delta、古い pack は削除しない。到達不能オブジェクトは削除しない。`--prune=now` は exit 128 で拒否 |
 | `count-objects` | 対応 | はい | `-v` / `-H` / `--human-readable`。loose `size` は割り当てブロックではなく論理サイズ |
 | `verify-pack` | 部分対応 | はい | delta chain の depth / base は一致。`kgit.*` の上限を使用。delta entry の `size` 列は解決後サイズで git と異なる |
-| `clone` | 部分対応 | はい (ローカル) | ローカルパスのみ。通常 / bare、ref 配置と worktree を git と比較。既定ディレクトリ名、symlink 宛先、権限、reflog を git に合わせる。`-b` / `--depth` は未対応。CLI は一時ディレクトリを排他的に所有 |
+| `clone` | 部分対応 | はい (ローカル) | ローカルパスのみ。通常 / bare、ref 配置と worktree を git と比較。bare の既定ディレクトリ名、symlink 宛先、権限、reflog を git に合わせる。`-b` / `--depth` / `--shared` / `--mirror` は未対応。CLI は一時ディレクトリを排他的に所有 |
 | `help` | 対応 | 対象外 | `-h` / `--help` / `help <command>`。git のコマンドではない |
 
 ## オブジェクト・refs・index・pack
@@ -255,8 +255,8 @@ git がある環境で実行され、git が無い環境ではスキップされ
 - **ネットワーク**: fetch / push / network transport はありません。clone はローカル
   パスのみです。
 - **SHA-256**: SHA-1 前提です。`extensions.objectFormat=sha256` は拒否します。
-- **index**: v4 と split index (`link`) は未対応です。v2 / v3 のみ読み書きします。
-  `status --porcelain=v2`、`status` / `commit` の pathspec も未対応です。
+- **index**: v4、split index (`link`)、sparse index は未対応です。v2 / v3 のみ
+  読み書きします。`commit` の pathspec も未対応です。
 - **pack の読み込み**: `multi-pack-index` の内容は読みません (存在しても無視します)。
   `.rev`、`.bitmap`、`.keep`、cruft pack の `*.mtimes` も無視します。alternates は
   loose / pack とも読みます。
@@ -270,8 +270,10 @@ git がある環境で実行され、git が無い環境ではスキップされ
   rename は exact blob と類似度 50% 以上の基本検出で、rename/rename・rename/delete・
   rename/add は変更前に拒否します。diff / status の rename detection は未対応です。
 - **改行・属性**: `core.autocrlf` と `.gitattributes` の `text` / `-text` / `eol` /
-  `binary` に対応します。`core.safecrlf`、`filter`、`working-tree-encoding`、
-  ユーザー定義 `[attr]` マクロ、`$GIT_DIR/info/attributes` は未対応です。
+  `binary` に対応します。`filter` / `working-tree-encoding` は未対応のため、対象
+  ファイルの add / status / hash-object を **fail-closed** にします（生データを
+  黙って保存しません）。`core.safecrlf`、`ident`、ユーザー定義 `[attr]` マクロ、
+  `$GIT_DIR/info/attributes` は未対応です。
 - **大文字小文字**: `core.ignorecase` に対応します。`core.precomposeunicode` の
   NFC/NFD 正規化は未対応です。
 - **pathspec**: 末尾 `/` はリテラルなディレクトリ prefix として扱い、wildcard を展開しません。バックスラッシュは wildcard のエスケープとして処理し、通常文字の前ではリテラルなファイル名文字として扱います。`:(top)` / `:(glob)` / `:!` などの magic は未対応です。
@@ -282,9 +284,10 @@ git がある環境で実行され、git が無い環境ではスキップされ
 - **shallow**: `.git/shallow` の読み込みと shallow source の clone に対応します。
   `clone --depth` / `--single-branch` で新しい shallow clone を作る機能はありません。
 - **linked worktree**: `commondir` / per-worktree ref / config は未対応です。
-- **CLI**: コミットメッセージの対話的エディタは起動しません。`-m` / `-F` が必要です。
-  `commit --amend`、`status` / `commit` の pathspec、`log --graph` / `-p`、
-  `diff` の rename detection / binary patch は未対応です。
+- **CLI**: コミットメッセージの対話的エディタは起動しません。`-m` / `-F` /
+  `--no-edit` が必要です。`commit` の pathspec、`merge --squash` / `--continue` /
+  `--quit`、`log --graph`、`diff` の rename detection / binary patch、
+  `cat-file --batch`、`update-ref --stdin`、`status --ignored` は未対応です。
 - **count-objects**: loose の `size` は論理ファイルサイズの合計で、git の割り当て
   ブロック数とは一致しないことがあります。
 - **verify-pack**: delta entry の `size` 列は、git が delta データのサイズを出すのに対し、
@@ -300,10 +303,17 @@ git がある環境で実行され、git が無い環境ではスキップされ
 - **`gc --prune=now`**: 未対応です。安全な並行 prune を保証できないため、リポジトリを
   変更せず exit 128 で拒否します。通常の `gc` も到達不能な loose object を削除しません。
 - **clone**: ローカルパスのみです。`-b` / `--branch`、`--depth`、`--single-branch`、
-  `--mirror` は未対応です。CLI は一時ディレクトリを排他的に所有し、失敗時は
+  `--shared`、`--mirror`、`--no-checkout`、`-o` は未対応です。CLI は一時ディレクトリを排他的に所有し、失敗時は
   そのディレクトリだけを削除します。コア `CloneService` は既定で宛先を所有せず、
   失敗時に部分的な内容を残して報告します。SIGKILL 時は一時ディレクトリが残る可能性が
   あります。
+- **未実装コマンド**: `config`、`clean`、`rev-list`、`ls-tree`、`reflog`、`describe`、
+  `remote`、`fetch`、`push`、`pull`、`stash`、`worktree`、`submodule`、`blame`、
+  `grep`、`archive`、`apply`、`format-patch`、`cherry-pick`、`revert`、`rebase`、
+  `bisect`、`sparse-checkout` などはありません。`fsck` / `for-each-ref` /
+  `diff-tree` / `read-tree` / `update-index` などの plumbing もありません。
+- **環境変数**: `GIT_DIR` / `GIT_WORK_TREE` / `GIT_INDEX_FILE` / `--work-tree` は
+  未対応です。スクリプトは通常の cwd と `.git/config` を使ってください。
 - **プラットフォーム**: JS / Native / Wasm の CLI は JVM と同じコマンド実装を
   使いますが、ファイルシステムの差分は残ります。Okio が返さないメタデータ (作成時刻
   など) は 0、実行ビットはプラットフォーム別ヘルパー、MinGW では実行ビットなし・
@@ -320,11 +330,11 @@ git がある環境で実行され、git が無い環境ではスキップされ
 
 | ターゲット | テスト数 |
 | --- | ---: |
-| core JVM | 927 |
-| core JS | 788 |
-| core WasmJs | 788 |
-| core macOS Arm64 | 788 |
-| CLI JVM | 224 |
+| core JVM | 951 |
+| core JS | 811 |
+| core WasmJs | 811 |
+| core macOS Arm64 | 811 |
+| CLI JVM | 274 |
 | CLI JS (Node.js) | 10 |
 | CLI macOS Arm64 | 10 |
 | CLI WasmJs (Node.js) | 10 |
