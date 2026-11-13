@@ -543,4 +543,89 @@ class GitConfigTest {
             GitConfig.parse("[x]\n\tover = 9007199254740992k\n").getLong("x", null, "over")
         }
     }
+
+    @Test
+    fun listEntriesKeepsFileOrderDuplicatesAndBareValues() {
+        val config = GitConfig.parse(
+            "[core]\n\ta = 1\n[other \"Sub\"]\n\tflag\n\ta = 2\n"
+        )
+        val entries = config.listEntries()
+
+        assertEquals(
+            listOf("core", "other", "other"),
+            entries.map { it.section }
+        )
+        assertEquals(listOf("a", "flag", "a"), entries.map { it.key })
+        assertEquals(listOf(null, "Sub", "Sub"), entries.map { it.subsection })
+        assertEquals(listOf("1", "true", "2"), entries.map { it.value })
+        assertEquals(listOf(true, false, true), entries.map { it.hasValue })
+    }
+
+    @Test
+    fun getAllReturnsFallbacksBeforeLocalValuesInFileOrder() {
+        val system = GitConfig().apply { setString("user", null, "email", "system@example.com") }
+        val global = GitConfig().apply {
+            addString("user", null, "email", "global-one@example.com")
+            addString("user", null, "email", "global-two@example.com")
+        }
+        val local = GitConfig().apply { setString("user", null, "email", "local@example.com") }
+        local.withFallbacks(listOf(system, global))
+
+        assertEquals(
+            listOf(
+                "system@example.com",
+                "global-one@example.com",
+                "global-two@example.com",
+                "local@example.com"
+            ),
+            local.getAll("USER", null, "EMAIL")
+        )
+        val localOnly = GitConfig()
+        localOnly.setString("user", null, "email", "local@example.com")
+        assertEquals(listOf("local@example.com"), localOnly.getAll("user", null, "email"))
+    }
+
+    @Test
+    fun addStringAppendsInsteadOfReplacing() {
+        val config = GitConfig.parse("[core]\n\ta = 1\n")
+        config.addString("core", null, "a", "2")
+        config.addString("core", null, "a", "3")
+
+        assertEquals(
+            "[core]\n\ta = 1\n\ta = 2\n\ta = 3\n",
+            config.render()
+        )
+        assertEquals(listOf("1", "2", "3"), config.getAll("core", null, "a"))
+    }
+
+    @Test
+    fun renameSectionRerendersHeadersAndKeepsEntryValues() {
+        val config = GitConfig.parse(
+            "[a]\n\tk = 1\n[a \"Sub\"]\n\tx = 2\n[b]\n\ty = 3\n"
+        )
+
+        assertTrue(config.renameSection("A", "Sub", "renamed", "Other"))
+        assertEquals(
+            "[a]\n\tk = 1\n[renamed \"Other\"]\n\tx = 2\n[b]\n\ty = 3\n",
+            config.render()
+        )
+        assertEquals("2", config.getString("renamed", "Other", "x"))
+        assertFalse(config.renameSection("missing", null, "no", null))
+        assertTrue(config.renameSection("A", null, "c", null))
+        assertEquals("1", config.getString("c", null, "k"))
+    }
+
+    @Test
+    fun removeSectionDropsOnlyMatchingSections() {
+        val config = GitConfig.parse(
+            "[a]\n\tk = 1\n[a \"Sub\"]\n\tx = 2\n[b]\n\ty = 3\n[a]\n\tz = 4\n"
+        )
+
+        assertTrue(config.removeSection("a", null))
+        assertEquals("[a \"Sub\"]\n\tx = 2\n[b]\n\ty = 3\n", config.render())
+        assertFalse(config.removeSection("a", null))
+        assertFalse(config.removeSection("a", "sub"))
+        assertTrue(config.removeSection("a", "Sub"))
+        assertEquals("[b]\n\ty = 3\n", config.render())
+    }
 }

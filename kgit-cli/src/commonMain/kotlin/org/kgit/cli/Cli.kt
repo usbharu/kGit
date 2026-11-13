@@ -16,6 +16,7 @@ import org.kgit.core.errors.NoSuchObjectException
 import org.kgit.core.errors.RefUpdateException
 import org.kgit.core.errors.RepositoryNotFoundException
 import org.kgit.core.errors.UnsupportedPackException
+import org.kgit.core.fs.FileStore
 import org.kgit.core.index.DirCacheEntry
 import org.kgit.core.objects.Commit
 import org.kgit.core.objects.FileMode
@@ -39,6 +40,7 @@ import org.kgit.core.repo.CountObjects
 import org.kgit.core.repo.DirectRef
 import org.kgit.core.repo.GcService
 import org.kgit.core.repo.GitConfig
+import org.kgit.core.repo.GitConfigEntry
 import org.kgit.core.repo.IdentityResolver
 import org.kgit.core.repo.MergeConflict
 import org.kgit.core.repo.MergeConflictType
@@ -253,6 +255,7 @@ object Cli {
         return try {
             when (command) {
                 "init" -> commandInit(rest, workDir, gitDirOption, out, host)
+                "config" -> commandConfig(rest, workDir, gitDirOption, out, err, host)
                 "hash-object" -> commandHashObject(rest, workDir, gitDirOption, out, host)
                 "cat-file" -> commandCatFile(rest, workDir, gitDirOption, out, host)
                 "rev-parse" -> commandRevParse(rest, workDir, gitDirOption, out, err, host)
@@ -408,6 +411,810 @@ object Cli {
             out.line("$prefix kGit repository in $display")
         }
         return 0
+    }
+
+    private fun commandConfig(
+        args: List<String>,
+        workDir: String,
+        gitDirOption: String?,
+        out: Output,
+        err: Output,
+        host: CliHost
+    ): Int {
+        var action = ConfigAction.AUTO
+        var scope = ConfigScope.ANY
+        var fileArgument: String? = null
+        var type: ConfigType? = null
+        var defaultValue: String? = null
+        var nameOnly = false
+        var showOrigin = false
+        var showScope = false
+        var nulTerminated = false
+        val positionals = mutableListOf<String>()
+        var index = 0
+        var endOfOptions = false
+
+        fun usageFailure(message: String): Nothing =
+            throw CliFailure(
+                message + "\n" + commandUsage("config"),
+                exitCode = 129,
+                prefix = "error"
+            )
+
+        fun requireValue(option: String): String {
+            val value = args.getOrNull(index + 1)
+                ?: usageFailure("option '$option' requires a value")
+            index++
+            return value
+        }
+
+        fun selectAction(next: ConfigAction) {
+            if (action != ConfigAction.AUTO) {
+                usageFailure("only one action at a time")
+            }
+            action = next
+        }
+
+        fun selectScope(next: ConfigScope) {
+            if (scope != ConfigScope.ANY) {
+                usageFailure("only one config file at a time")
+            }
+            scope = next
+        }
+
+        fun selectType(next: ConfigType) {
+            if (type != null) usageFailure("only one type at a time")
+            type = next
+        }
+
+        fun parseTypeName(value: String): ConfigType = when (value) {
+            "bool" -> ConfigType.BOOL
+            "int" -> ConfigType.INT
+            "path" -> ConfigType.PATH
+            else -> usageFailure("bad config type '$value'")
+        }
+
+        while (index < args.size) {
+            val argument = args[index]
+            if (endOfOptions) {
+                positionals.add(argument)
+                index++
+                continue
+            }
+            when {
+                argument == "--" -> {
+                    endOfOptions = true
+                    index++
+                }
+                argument == "-h" || argument == "--help" ->
+                    throw HelpRequested("config")
+                argument == "--get" -> {
+                    selectAction(ConfigAction.GET)
+                    index++
+                }
+                argument == "--get-all" -> {
+                    selectAction(ConfigAction.GET_ALL)
+                    index++
+                }
+                argument == "--get-regexp" -> {
+                    selectAction(ConfigAction.GET_REGEXP)
+                    index++
+                }
+                argument == "--add" -> {
+                    selectAction(ConfigAction.ADD)
+                    index++
+                }
+                argument == "--unset" -> {
+                    selectAction(ConfigAction.UNSET)
+                    index++
+                }
+                argument == "--unset-all" -> {
+                    selectAction(ConfigAction.UNSET_ALL)
+                    index++
+                }
+                argument == "-l" || argument == "--list" -> {
+                    selectAction(ConfigAction.LIST)
+                    index++
+                }
+                argument == "--rename-section" -> {
+                    selectAction(ConfigAction.RENAME_SECTION)
+                    index++
+                }
+                argument == "--remove-section" -> {
+                    selectAction(ConfigAction.REMOVE_SECTION)
+                    index++
+                }
+                argument == "--local" -> {
+                    selectScope(ConfigScope.LOCAL)
+                    index++
+                }
+                argument == "--global" -> {
+                    selectScope(ConfigScope.GLOBAL)
+                    index++
+                }
+                argument == "--system" -> {
+                    selectScope(ConfigScope.SYSTEM)
+                    index++
+                }
+                argument == "--file" -> {
+                    selectScope(ConfigScope.FILE)
+                    fileArgument = requireValue("--file")
+                    index++
+                }
+                argument.startsWith("--file=") -> {
+                    selectScope(ConfigScope.FILE)
+                    fileArgument = argument.substringAfter('=')
+                    index++
+                }
+                argument == "--bool" -> {
+                    selectType(ConfigType.BOOL)
+                    index++
+                }
+                argument == "--int" -> {
+                    selectType(ConfigType.INT)
+                    index++
+                }
+                argument == "--path" -> {
+                    selectType(ConfigType.PATH)
+                    index++
+                }
+                argument == "--type" -> {
+                    selectType(parseTypeName(requireValue("--type")))
+                    index++
+                }
+                argument.startsWith("--type=") -> {
+                    selectType(parseTypeName(argument.substringAfter('=')))
+                    index++
+                }
+                argument == "--default" -> {
+                    defaultValue = requireValue("--default")
+                    index++
+                }
+                argument.startsWith("--default=") -> {
+                    defaultValue = argument.substringAfter('=')
+                    index++
+                }
+                argument == "--name-only" -> {
+                    nameOnly = true
+                    index++
+                }
+                argument == "--show-origin" -> {
+                    showOrigin = true
+                    index++
+                }
+                argument == "--show-scope" -> {
+                    showScope = true
+                    index++
+                }
+                argument == "-z" -> {
+                    nulTerminated = true
+                    index++
+                }
+                argument.startsWith("-") -> unknownOption("config", argument)
+                else -> {
+                    positionals.add(argument)
+                    index++
+                }
+            }
+        }
+
+        if (action == ConfigAction.AUTO) {
+            action = when (positionals.size) {
+                1 -> ConfigAction.GET
+                2 -> ConfigAction.SET
+                else -> usageFailure("wrong number of arguments")
+            }
+        }
+
+        val expectedArguments = when (action) {
+            ConfigAction.LIST -> 0
+            ConfigAction.GET, ConfigAction.GET_ALL, ConfigAction.GET_REGEXP,
+            ConfigAction.UNSET, ConfigAction.UNSET_ALL, ConfigAction.REMOVE_SECTION -> 1
+            ConfigAction.SET, ConfigAction.ADD, ConfigAction.RENAME_SECTION -> 2
+            ConfigAction.AUTO -> 0
+        }
+        if (positionals.size != expectedArguments) {
+            usageFailure("wrong number of arguments, should be $expectedArguments")
+        }
+        if (nameOnly && action != ConfigAction.LIST && action != ConfigAction.GET_REGEXP) {
+            usageFailure("--name-only is only applicable to --list or --get-regexp")
+        }
+        if (defaultValue != null && action != ConfigAction.GET) {
+            usageFailure("--default is only applicable to --get")
+        }
+        if (nulTerminated &&
+            action != ConfigAction.LIST && action != ConfigAction.GET &&
+            action != ConfigAction.GET_ALL && action != ConfigAction.GET_REGEXP
+        ) {
+            usageFailure(
+                "-z is only applicable to --list, --get, --get-all, or --get-regexp"
+            )
+        }
+        if ((showOrigin || showScope) &&
+            action != ConfigAction.LIST && action != ConfigAction.GET &&
+            action != ConfigAction.GET_ALL && action != ConfigAction.GET_REGEXP
+        ) {
+            usageFailure(
+                "--show-origin and --show-scope are only applicable to --list and --get"
+            )
+        }
+        if (type != null &&
+            action != ConfigAction.LIST && action != ConfigAction.GET &&
+            action != ConfigAction.GET_ALL && action != ConfigAction.GET_REGEXP
+        ) {
+            usageFailure("--type is only applicable to --list and --get")
+        }
+
+        val key = when (action) {
+            ConfigAction.GET, ConfigAction.GET_ALL, ConfigAction.SET,
+            ConfigAction.ADD, ConfigAction.UNSET, ConfigAction.UNSET_ALL ->
+                parseConfigKey(positionals[0])
+            else -> null
+        }
+        val oldSection = when (action) {
+            ConfigAction.RENAME_SECTION, ConfigAction.REMOVE_SECTION ->
+                parseConfigSection(positionals[0])
+            else -> null
+        }
+        val newSection = if (action == ConfigAction.RENAME_SECTION) {
+            parseConfigSection(positionals[1])
+        } else {
+            null
+        }
+        val pattern = if (action == ConfigAction.GET_REGEXP) {
+            try {
+                Regex(positionals[0], RegexOption.IGNORE_CASE)
+            } catch (_: IllegalArgumentException) {
+                throw CliFailure("invalid config regexp: ${positionals[0]}")
+            }
+        } else {
+            null
+        }
+
+        fun homeDirectory(): String? =
+            host.env["HOME"]?.takeIf { it.isNotEmpty() }
+                ?: host.env["USERPROFILE"]?.takeIf { it.isNotEmpty() }
+
+        fun makeLayer(scopeLabel: String, display: String, absolute: String): ConfigLayer {
+            val parent = host.parentPath(absolute)
+                ?: throw CliFailure("unable to resolve config file '$display'")
+            val fileName = host.fileName(absolute)
+                ?: throw CliFailure("unable to resolve config file '$display'")
+            val exists = host.pathExists(absolute) && !host.isDirectory(absolute)
+            val store = host.fileStore(parent)
+            return ConfigLayer(
+                scope = scopeLabel,
+                displayPath = display,
+                store = store,
+                fileName = fileName,
+                exists = exists,
+                config = if (exists) GitConfig.load(store, fileName) else GitConfig()
+            )
+        }
+
+        fun globalLayers(): List<ConfigLayer> {
+            val explicit = host.env["GIT_CONFIG_GLOBAL"]?.takeIf { it.isNotEmpty() }
+            if (explicit != null) {
+                val path = host.resolvePath(workDir, explicit)
+                return listOf(makeLayer("global", path, path))
+            }
+            val layers = mutableListOf<ConfigLayer>()
+            val xdg = host.env["XDG_CONFIG_HOME"]?.takeIf { it.isNotEmpty() }
+                ?: homeDirectory()?.let { host.resolvePath(it, ".config") }
+            if (xdg != null) {
+                val path = host.resolvePath(xdg, "git/config")
+                layers.add(makeLayer("global", path, path))
+            }
+            homeDirectory()?.let { home ->
+                val path = host.resolvePath(home, ".gitconfig")
+                layers.add(makeLayer("global", path, path))
+            }
+            return layers
+        }
+
+        fun globalWriteLayer(): ConfigLayer {
+            val explicit = host.env["GIT_CONFIG_GLOBAL"]?.takeIf { it.isNotEmpty() }
+            val path = if (explicit != null) {
+                host.resolvePath(workDir, explicit)
+            } else {
+                val home = homeDirectory() ?: throw CliFailure("\$HOME not set")
+                host.resolvePath(home, ".gitconfig")
+            }
+            return makeLayer("global", path, path)
+        }
+
+        fun systemLayer(includeWhenDisabled: Boolean): ConfigLayer? {
+            val noSystem = configFlagEnabled(host.env["GIT_CONFIG_NOSYSTEM"])
+            val configured = host.env["GIT_CONFIG_SYSTEM"]?.takeIf { it.isNotEmpty() }
+            // An explicit GIT_CONFIG_SYSTEM always wins. GIT_CONFIG_NOSYSTEM
+            // only suppresses the platform default, so tests and embedders can
+            // isolate the normal read path without losing an explicit file.
+            if (configured != null) {
+                val path = host.resolvePath(workDir, configured)
+                return makeLayer("system", path, path)
+            }
+            if (noSystem && !includeWhenDisabled) return null
+            return makeLayer("system", "/etc/gitconfig", "/etc/gitconfig")
+        }
+
+        var repositoryResolved = false
+        var repository: Repository? = null
+        fun findRepository(): Repository? {
+            if (!repositoryResolved) {
+                repositoryResolved = true
+                repository = try {
+                    host.openRepository(workDir, gitDirOption)
+                } catch (_: RepositoryNotFoundException) {
+                    null
+                } catch (_: NoSuchFileException) {
+                    null
+                }
+            }
+            return repository
+        }
+
+        fun localLayer(required: Boolean): ConfigLayer? {
+            val repository = findRepository()
+            if (repository == null) {
+                if (required) {
+                    // The task and Git's common CLI wording both use this
+                    // message; the explicit --local variant is reported the
+                    // same way so scripts can rely on one fatal line.
+                    throw CliFailure("not in a git directory")
+                }
+                return null
+            }
+            val absolute = host.resolvePath(host.gitDirPath(repository), "config")
+            val workTree = host.workTreePath(repository)
+            val display = if (workTree == null) {
+                absolute
+            } else {
+                try {
+                    host.relativePath(workTree, absolute).replace('\\', '/')
+                } catch (_: IllegalArgumentException) {
+                    absolute
+                }
+            }
+            return makeLayer("local", display, absolute)
+        }
+
+        val fileLayer = if (scope == ConfigScope.FILE) {
+            val argument = fileArgument
+                ?: usageFailure("option '--file' requires a value")
+            val absolute = host.resolvePath(workDir, argument)
+            makeLayer("command", argument, absolute)
+        } else {
+            null
+        }
+
+        val readLayers = when (scope) {
+            ConfigScope.FILE -> listOfNotNull(fileLayer)
+            ConfigScope.LOCAL -> listOfNotNull(localLayer(required = true))
+            ConfigScope.GLOBAL -> globalLayers()
+            ConfigScope.SYSTEM -> listOfNotNull(systemLayer(includeWhenDisabled = true))
+            ConfigScope.ANY -> {
+                val layers = mutableListOf<ConfigLayer>()
+                systemLayer(includeWhenDisabled = false)?.let(layers::add)
+                layers.addAll(globalLayers())
+                localLayer(required = false)?.let(layers::add)
+                layers
+            }
+        }
+
+        fun writeLayer(): ConfigLayer = when (scope) {
+            ConfigScope.FILE -> fileLayer
+                ?: throw CliFailure("option '--file' requires a value")
+            ConfigScope.GLOBAL -> globalWriteLayer()
+            ConfigScope.SYSTEM -> systemLayer(includeWhenDisabled = true)
+                ?: throw CliFailure("system configuration is disabled")
+            ConfigScope.LOCAL -> localLayer(required = true)
+                ?: throw CliFailure("--local can only be used inside a git repository")
+            ConfigScope.ANY -> localLayer(required = true)
+                ?: throw CliFailure("not in a git directory")
+        }
+
+        if (action == ConfigAction.LIST && scope != ConfigScope.ANY &&
+            readLayers.none { it.exists }
+        ) {
+            val display = when (scope) {
+                ConfigScope.GLOBAL -> globalWriteLayer().displayPath
+                else -> readLayers.firstOrNull()?.displayPath ?: "config"
+            }
+            throw CliFailure(
+                "unable to read config file '$display': No such file or directory"
+            )
+        }
+
+        fun canonicalKey(section: String, subsection: String?, key: String): String =
+            buildString {
+                append(section.lowercase())
+                if (subsection != null) {
+                    append('.')
+                    append(subsection)
+                }
+                append('.')
+                append(key.lowercase())
+            }
+
+        fun canonicalKey(key: ConfigKey): String =
+            canonicalKey(key.section, key.subsection, key.key)
+
+        fun canonicalKey(entry: GitConfigEntry): String =
+            canonicalKey(entry.section, entry.subsection, entry.key)
+
+        fun entryMatches(entry: GitConfigEntry, key: ConfigKey): Boolean =
+            entry.section.equals(key.section, ignoreCase = true) &&
+                entry.subsection == key.subsection &&
+                entry.key.equals(key.key, ignoreCase = true)
+
+        fun matchingEntries(layer: ConfigLayer, key: ConfigKey): List<GitConfigEntry> =
+            layer.config.listEntries().filter { entryMatches(it, key) }
+
+        fun expandConfigPath(raw: String): String {
+            val home = homeDirectory() ?: return raw
+            return when {
+                raw == "~" -> home
+                raw.startsWith("~/") ->
+                    host.resolvePath(home, raw.substring(2))
+                else -> raw
+            }
+        }
+
+        fun convertValue(raw: String, type: ConfigType, keyName: String): String = when (type) {
+            ConfigType.BOOL -> try {
+                GitConfig.parseBooleanValue(raw).toString()
+            } catch (_: IllegalArgumentException) {
+                throw CliFailure("bad boolean config value '$raw' for '$keyName'")
+            }
+            ConfigType.INT -> try {
+                GitConfig.parseIntegerValue(raw).toString()
+            } catch (_: IllegalArgumentException) {
+                throw CliFailure("bad numeric config value '$raw' for '$keyName'")
+            }
+            ConfigType.PATH -> expandConfigPath(raw)
+        }
+
+        fun entryValue(entry: GitConfigEntry): String =
+            if (entry.hasValue) entry.value else ""
+
+        fun entryLogicalValue(entry: GitConfigEntry): String =
+            if (entry.hasValue) entry.value else "true"
+
+        /** Converts one entry's value, keeping `--path` stricter than `--list`. */
+        fun convertEntryValue(
+            entry: GitConfigEntry,
+            conversion: ConfigType,
+            keyName: String
+        ): String {
+            if (conversion == ConfigType.PATH && !entry.hasValue) {
+                throw CliFailure("missing value for '$keyName'")
+            }
+            return convertValue(entryLogicalValue(entry), conversion, keyName)
+        }
+
+        /**
+         * `git config --list --type=...` is lenient: entries whose value is
+         * not convertible are omitted instead of failing the whole list.
+         * `--path` additionally reports a bare variable as missing a value.
+         */
+        fun convertListValue(
+            entry: GitConfigEntry,
+            keyName: String
+        ): String? = when (type) {
+            ConfigType.BOOL -> try {
+                GitConfig.parseBooleanValue(entryLogicalValue(entry)).toString()
+            } catch (_: IllegalArgumentException) {
+                null
+            }
+            ConfigType.INT -> try {
+                GitConfig.parseIntegerValue(entryLogicalValue(entry)).toString()
+            } catch (_: IllegalArgumentException) {
+                null
+            }
+            ConfigType.PATH -> if (entry.hasValue) {
+                expandConfigPath(entry.value)
+            } else {
+                err.line("error: missing value for '$keyName'")
+                null
+            }
+            null -> entryValue(entry)
+        }
+
+        fun originOf(layer: ConfigLayer): String = "file:${layer.displayPath}"
+
+        fun writeRecord(scopeLabel: String, origin: String, record: String) {
+            if (nulTerminated) {
+                if (showScope) {
+                    out.bytes(scopeLabel.encodeToByteArray())
+                    out.bytes(byteArrayOf(0))
+                }
+                if (showOrigin) {
+                    out.bytes(origin.encodeToByteArray())
+                    out.bytes(byteArrayOf(0))
+                }
+                out.bytes(record.encodeToByteArray())
+                out.bytes(byteArrayOf(0))
+            } else {
+                if (showScope) out.text(scopeLabel + "\t")
+                if (showOrigin) out.text(origin + "\t")
+                out.line(record)
+            }
+        }
+
+        fun collectMatches(key: ConfigKey): List<Pair<ConfigLayer, GitConfigEntry>> {
+            val result = mutableListOf<Pair<ConfigLayer, GitConfigEntry>>()
+            for (layer in readLayers) {
+                if (!layer.exists) continue
+                for (entry in layer.config.listEntries()) {
+                    if (entryMatches(entry, key)) result.add(layer to entry)
+                }
+            }
+            return result
+        }
+
+        return when (action) {
+            ConfigAction.GET -> {
+                val targetKey = key ?: error("missing key")
+                val matches = collectMatches(targetKey)
+                if (matches.isEmpty()) {
+                    val fallback = defaultValue ?: return 1
+                    val keyName = canonicalKey(targetKey)
+                    val value = if (type == null) {
+                        fallback
+                    } else {
+                        convertValue(fallback, type, keyName)
+                    }
+                    writeRecord("command", "command line:", value)
+                    return 0
+                }
+                val (layer, entry) = matches.last()
+                val keyName = canonicalKey(targetKey)
+                val value = if (type == null) {
+                    entryValue(entry)
+                } else {
+                    convertEntryValue(entry, type, keyName)
+                }
+                writeRecord(layer.scope, originOf(layer), value)
+                0
+            }
+
+            ConfigAction.GET_ALL -> {
+                val targetKey = key ?: error("missing key")
+                val matches = collectMatches(targetKey)
+                if (matches.isEmpty()) return 1
+                val keyName = canonicalKey(targetKey)
+                for ((layer, entry) in matches) {
+                    val value = if (type == null) {
+                        entryValue(entry)
+                    } else {
+                        convertEntryValue(entry, type, keyName)
+                    }
+                    writeRecord(layer.scope, originOf(layer), value)
+                }
+                0
+            }
+
+            ConfigAction.GET_REGEXP -> {
+                val regex = pattern ?: error("missing pattern")
+                var matched = false
+                for (layer in readLayers) {
+                    if (!layer.exists) continue
+                    for (entry in layer.config.listEntries()) {
+                        val keyName = canonicalKey(entry)
+                        if (!regex.containsMatchIn(keyName)) continue
+                        matched = true
+                        val record = if (nameOnly) {
+                            keyName
+                        } else {
+                            val value = if (type == null) {
+                                entryValue(entry)
+                            } else {
+                                convertEntryValue(entry, type, keyName)
+                            }
+                            when {
+                                !entry.hasValue && type == null -> keyName
+                                nulTerminated -> "$keyName\n$value"
+                                else -> "$keyName $value"
+                            }
+                        }
+                        writeRecord(layer.scope, originOf(layer), record)
+                    }
+                }
+                if (matched) 0 else 1
+            }
+
+            ConfigAction.LIST -> {
+                for (layer in readLayers) {
+                    if (!layer.exists) continue
+                    for (entry in layer.config.listEntries()) {
+                        val keyName = canonicalKey(entry)
+                        if (nameOnly) {
+                            writeRecord(layer.scope, originOf(layer), keyName)
+                            continue
+                        }
+                        if (type == null) {
+                            val record = if (!entry.hasValue) {
+                                keyName
+                            } else if (nulTerminated) {
+                                "$keyName\n${entry.value}"
+                            } else {
+                                "$keyName=${entry.value}"
+                            }
+                            writeRecord(layer.scope, originOf(layer), record)
+                            continue
+                        }
+                        val value = convertListValue(entry, keyName) ?: continue
+                        val record = if (nulTerminated) {
+                            "$keyName\n$value"
+                        } else {
+                            "$keyName=$value"
+                        }
+                        writeRecord(layer.scope, originOf(layer), record)
+                    }
+                }
+                0
+            }
+
+            ConfigAction.SET -> {
+                val layer = writeLayer()
+                val targetKey = key ?: error("missing key")
+                val keyName = canonicalKey(targetKey)
+                val existing = matchingEntries(layer, targetKey)
+                if (existing.size > 1) {
+                    err.line("warning: $keyName has multiple values")
+                    err.line("error: cannot overwrite multiple values with a single value")
+                    err.line("       Use a regexp, --add or --replace-all to change $keyName.")
+                    return 128
+                }
+                layer.config.setString(
+                    targetKey.section,
+                    targetKey.subsection,
+                    targetKey.key,
+                    positionals[1]
+                )
+                layer.save()
+                0
+            }
+
+            ConfigAction.ADD -> {
+                val layer = writeLayer()
+                val targetKey = key ?: error("missing key")
+                layer.config.addString(
+                    targetKey.section,
+                    targetKey.subsection,
+                    targetKey.key,
+                    positionals[1]
+                )
+                layer.save()
+                0
+            }
+
+            ConfigAction.UNSET -> {
+                val layer = writeLayer()
+                val targetKey = key ?: error("missing key")
+                val keyName = canonicalKey(targetKey)
+                val existing = matchingEntries(layer, targetKey)
+                if (existing.isEmpty()) return 5
+                if (existing.size > 1) {
+                    err.line("warning: $keyName has multiple values")
+                    return 5
+                }
+                layer.config.remove(targetKey.section, targetKey.subsection, targetKey.key)
+                layer.save()
+                0
+            }
+
+            ConfigAction.UNSET_ALL -> {
+                val layer = writeLayer()
+                val targetKey = key ?: error("missing key")
+                if (matchingEntries(layer, targetKey).isEmpty()) return 5
+                layer.config.remove(targetKey.section, targetKey.subsection, targetKey.key)
+                layer.save()
+                0
+            }
+
+            ConfigAction.RENAME_SECTION -> {
+                val layer = writeLayer()
+                val old = oldSection ?: error("missing section")
+                val new = newSection ?: error("missing section")
+                if (!layer.config.renameSection(
+                        old.name,
+                        old.subsection,
+                        new.name,
+                        new.subsection
+                    )
+                ) {
+                    throw CliFailure("no such section: ${positionals[0]}")
+                }
+                layer.save()
+                0
+            }
+
+            ConfigAction.REMOVE_SECTION -> {
+                val layer = writeLayer()
+                val old = oldSection ?: error("missing section")
+                if (!layer.config.removeSection(old.name, old.subsection)) {
+                    throw CliFailure("no such section: ${positionals[0]}")
+                }
+                layer.save()
+                0
+            }
+
+            ConfigAction.AUTO -> 0
+        }
+    }
+
+    private fun parseConfigKey(raw: String): ConfigKey {
+        val firstDot = raw.indexOf('.')
+        if (firstDot < 0) throw CliFailure("key does not contain a section: $raw")
+        val lastDot = raw.lastIndexOf('.')
+        if (lastDot == raw.length - 1) {
+            throw CliFailure("key does not contain a variable name: $raw")
+        }
+        val section = raw.substring(0, firstDot)
+        val keyName = raw.substring(lastDot + 1)
+        val subsection = if (firstDot == lastDot) {
+            null
+        } else {
+            raw.substring(firstDot + 1, lastDot)
+        }
+        validateConfigSection(section, raw)
+        validateConfigKeyName(keyName, raw)
+        validateConfigSubsection(subsection, raw)
+        return ConfigKey(section, subsection, keyName)
+    }
+
+    private fun parseConfigSection(raw: String): ConfigSection {
+        val dot = raw.indexOf('.')
+        val section = if (dot < 0) raw else raw.substring(0, dot)
+        val subsection = if (dot < 0) null else raw.substring(dot + 1)
+        validateConfigSection(section, raw)
+        validateConfigSubsection(subsection, raw)
+        return ConfigSection(section, subsection)
+    }
+
+    private fun validateConfigSection(section: String, raw: String) {
+        if (section.isEmpty()) throw CliFailure("key does not contain a section: $raw")
+        for (character in section) {
+            if (!isConfigSectionCharacter(character)) {
+                throw CliFailure("invalid key: $raw")
+            }
+        }
+    }
+
+    private fun validateConfigKeyName(key: String, raw: String) {
+        if (key.isEmpty() || !isAsciiLetter(key[0])) {
+            throw CliFailure("invalid key: $raw")
+        }
+        for (character in key) {
+            if (!(isAsciiLetter(character) || character in '0'..'9' || character == '-')) {
+                throw CliFailure("invalid key: $raw")
+            }
+        }
+    }
+
+    private fun validateConfigSubsection(subsection: String?, raw: String) {
+        if (subsection == null) return
+        for (character in subsection) {
+            if (character == '\n' || character == '\r' || character == '\u0000') {
+                throw CliFailure("invalid key: $raw")
+            }
+        }
+    }
+
+    private fun isConfigSectionCharacter(character: Char): Boolean =
+        isAsciiLetter(character) || character in '0'..'9' || character == '-'
+
+    private fun isAsciiLetter(character: Char): Boolean =
+        character in 'a'..'z' || character in 'A'..'Z'
+
+    private fun configFlagEnabled(value: String?): Boolean {
+        if (value == null) return false
+        return try {
+            GitConfig.parseBooleanValue(value)
+        } catch (_: IllegalArgumentException) {
+            false
+        }
     }
 
     private fun commandHashObject(
@@ -6046,6 +6853,61 @@ object Cli {
     /** Thrown when a command parses `-h`/`--help`; caught in [dispatch]. */
     private class HelpRequested(val command: String) : RuntimeException()
 
+    private enum class ConfigAction {
+        AUTO,
+        GET,
+        GET_ALL,
+        GET_REGEXP,
+        SET,
+        ADD,
+        UNSET,
+        UNSET_ALL,
+        LIST,
+        RENAME_SECTION,
+        REMOVE_SECTION
+    }
+
+    private enum class ConfigScope {
+        ANY,
+        LOCAL,
+        GLOBAL,
+        SYSTEM,
+        FILE
+    }
+
+    private enum class ConfigType {
+        BOOL,
+        INT,
+        PATH
+    }
+
+    private data class ConfigKey(
+        val section: String,
+        val subsection: String?,
+        val key: String
+    )
+
+    private data class ConfigSection(val name: String, val subsection: String?)
+
+    /**
+     * One configuration file and the values loaded from it. [displayPath] is
+     * the path Git-style `--show-origin` prints; [exists] records whether the
+     * file was present before any write, so reads and `--list` can distinguish
+     * an absent file from an empty one.
+     */
+    private class ConfigLayer(
+        val scope: String,
+        val displayPath: String,
+        val store: FileStore,
+        val fileName: String,
+        val exists: Boolean,
+        val config: GitConfig
+    ) {
+        fun save() {
+            config.save(store, fileName)
+        }
+    }
+
     private data class CommandSpec(
         val group: String,
         val description: String,
@@ -6089,6 +6951,18 @@ object Cli {
             "Create an empty kGit repository",
             "usage: kgit init [-q|--quiet] [--bare] " +
                 "[-b <branch>|--initial-branch=<branch>] [<directory>]"
+        ),
+        "config" to CommandSpec(
+            "Repository",
+            "Get and set configuration variables",
+            "usage: kgit config [<scope>] [<type>] <key> [<value>]\n" +
+                "   or: kgit config [<scope>] [<type>] --get|--get-all <key>\n" +
+                "   or: kgit config [<scope>] --get-regexp <regexp>\n" +
+                "   or: kgit config [<scope>] --add <key> <value>\n" +
+                "   or: kgit config [<scope>] --unset|--unset-all <key>\n" +
+                "   or: kgit config [<scope>] (-l|--list) [--name-only]\n" +
+                "   or: kgit config [<scope>] --rename-section <old> <new>\n" +
+                "   or: kgit config [<scope>] --remove-section <section>"
         ),
         "hash-object" to CommandSpec(
             "Object inspection",
