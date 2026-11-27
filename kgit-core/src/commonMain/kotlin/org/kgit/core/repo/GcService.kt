@@ -28,7 +28,9 @@ data class GcResult(
     val packSize: Long,
     val indexSize: Long,
     val aggressive: Boolean,
-    val warnings: List<String> = emptyList()
+    val warnings: List<String> = emptyList(),
+    val expiredReflogEntries: Int = 0,
+    val rewrittenReflogs: Int = 0
 )
 
 /**
@@ -75,7 +77,11 @@ class GcService(private val repository: Repository) {
      * @param pruneNow must be false; `true` throws
      * [GcPruneNotSupportedException] without modifying the repository.
      */
-    fun gc(aggressive: Boolean = false, pruneNow: Boolean = false): GcResult {
+    fun gc(
+        aggressive: Boolean = false,
+        pruneNow: Boolean = false,
+        nowEpochSeconds: Long? = null
+    ): GcResult {
         if (pruneNow) {
             throw GcPruneNotSupportedException(
                 "gc --prune=now is not supported: safe concurrent pruning cannot be " +
@@ -86,6 +92,12 @@ class GcService(private val repository: Repository) {
         }
 
         val warnings = ArrayList<String>()
+        val reflogExpiry = nowEpochSeconds?.let {
+            ReflogExpiry(repository).expire(it)
+        }
+        reflogExpiry?.warnings?.let(warnings::addAll)
+        val expiredReflogEntries = reflogExpiry?.expiredEntries ?: 0
+        val rewrittenReflogs = reflogExpiry?.rewrittenReflogs ?: 0
         if (repository.alternateObjectDirectories.isNotEmpty()) {
             warnings.add(
                 "alternate object directories are read-only: kGit reads them but never " +
@@ -114,7 +126,9 @@ class GcService(private val repository: Repository) {
                 packSize = 0L,
                 indexSize = 0L,
                 aggressive = aggressive,
-                warnings = warnings
+                warnings = warnings,
+                expiredReflogEntries = expiredReflogEntries,
+                rewrittenReflogs = rewrittenReflogs
             )
         }
 
@@ -144,7 +158,9 @@ class GcService(private val repository: Repository) {
                 packSize = 0L,
                 indexSize = 0L,
                 aggressive = aggressive,
-                warnings = warnings
+                warnings = warnings,
+                expiredReflogEntries = expiredReflogEntries,
+                rewrittenReflogs = rewrittenReflogs
             )
         }
 
@@ -212,7 +228,9 @@ class GcService(private val repository: Repository) {
             packSize = packed.packSize,
             indexSize = packed.indexSize,
             aggressive = aggressive,
-            warnings = warnings
+            warnings = warnings,
+            expiredReflogEntries = expiredReflogEntries,
+            rewrittenReflogs = rewrittenReflogs
         )
     }
 

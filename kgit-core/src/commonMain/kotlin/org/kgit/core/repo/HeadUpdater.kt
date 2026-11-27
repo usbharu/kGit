@@ -111,23 +111,32 @@ class HeadUpdater(private val repository: Repository) {
     ): RefDatabase.RefTransaction {
         val old = expected.headId ?: ObjectId.ZERO
         return when (val ref = expected.ref) {
-            is SymbolicRef -> beginTransaction(
-                changes = listOf(
-                    RefChange.Direct(ref.target, newId, old)
-                ),
-                reflogEntries = listOf(
-                    ReflogEntry(ref.target, old, newId, ident, message),
-                    ReflogEntry("HEAD", old, newId, ident, message)
-                ),
-                expected = expected
-            )
+            is SymbolicRef -> {
+                val reflogs = ArrayList<ReflogEntry>()
+                // Git updates the branch reflog only when the branch actually
+                // moves, but still records a HEAD reset entry when a reset
+                // targets the current tip.
+                if (old != newId) {
+                    reflogs.add(ReflogEntry(ref.target, old, newId, ident, message))
+                }
+                reflogs.add(ReflogEntry("HEAD", old, newId, ident, message))
+                beginTransaction(
+                    changes = listOf(
+                        RefChange.Direct(ref.target, newId, old)
+                    ),
+                    reflogEntries = reflogs,
+                    expected = expected
+                )
+            }
             is DirectRef -> beginTransaction(
                 changes = listOf(
                     RefChange.Direct("HEAD", newId, ref.objectId)
                 ),
-                reflogEntries = listOf(
-                    ReflogEntry("HEAD", ref.objectId, newId, ident, message)
-                ),
+                reflogEntries = if (ref.objectId == newId) {
+                    emptyList()
+                } else {
+                    listOf(ReflogEntry("HEAD", ref.objectId, newId, ident, message))
+                },
                 expected = expected
             )
             null -> beginTransaction(

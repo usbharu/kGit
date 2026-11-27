@@ -57,8 +57,19 @@ class UnifiedDiffFormatter(
     private fun formatNameStatus(entries: List<DiffEntry>): ByteArray {
         val builder = ByteArrayBuilder()
         for (entry in entries) {
-            builder.writeByte(entry.status.letter.code)
-            builder.writeByte('\t'.code)
+            if (entry.status == DiffStatus.RENAMED) {
+                builder.writeAscii("R${entry.similarity ?: 100}\t")
+                builder.write(
+                    GitPathQuote.quote(
+                        entry.oldPathBytes ?: entry.pathBytes,
+                        options.quotePaths
+                    )
+                )
+                builder.writeByte('\t'.code)
+            } else {
+                builder.writeByte(entry.status.letter.code)
+                builder.writeByte('\t'.code)
+            }
             builder.write(GitPathQuote.quote(entry.pathBytes, options.quotePaths))
             builder.writeByte('\n'.code)
         }
@@ -285,6 +296,10 @@ class UnifiedDiffFormatter(
                 }
                 continue
             }
+            if (entry.status == DiffStatus.RENAMED) {
+                emitRename(builder, entry)
+                continue
+            }
             if (entry.status == DiffStatus.TYPE_CHANGED) {
                 // A type change is two independent half-diffs. Whether one
                 // side is binary says nothing about the other, so each side
@@ -325,6 +340,22 @@ class UnifiedDiffFormatter(
             }
         }
         return builder.toByteArray()
+    }
+
+    private fun emitRename(builder: ByteArrayBuilder, entry: DiffEntry) {
+        val oldPath = entry.oldPathBytes ?: entry.pathBytes
+        builder.writeAscii("diff --git ")
+        builder.write(quotedWithPrefix("a/", oldPath))
+        builder.writeByte(' '.code)
+        builder.write(quotedWithPrefix("b/", entry.pathBytes))
+        builder.writeByte('\n'.code)
+        builder.writeAscii("similarity index ${entry.similarity ?: 100}%\n")
+        builder.writeAscii("rename from ")
+        builder.write(GitPathQuote.quote(oldPath, options.quotePaths))
+        builder.writeByte('\n'.code)
+        builder.writeAscii("rename to ")
+        builder.write(GitPathQuote.quote(entry.pathBytes, options.quotePaths))
+        builder.writeByte('\n'.code)
     }
 
     /**
@@ -668,8 +699,47 @@ class UnifiedDiffFormatter(
 
     private fun combinedRange(start: Int, count: Int): String = "$start,$count"
 
-    private fun quotedPath(entry: DiffEntry): ByteArray =
-        GitPathQuote.quote(entry.pathBytes, options.quotePaths)
+    private fun quotedPath(entry: DiffEntry): ByteArray {
+        val oldPath = entry.oldPathBytes
+        if (entry.status == DiffStatus.RENAMED && oldPath != null) {
+            return GitPathQuote.quote(
+                renameStatPath(oldPath.decodeToString(), entry.path)
+                    .encodeToByteArray(),
+                options.quotePaths
+            )
+        }
+        return GitPathQuote.quote(entry.pathBytes, options.quotePaths)
+    }
+
+    /** Git's `dir/{old => new}` / `{a => b}/file` stat spelling for renames. */
+    private fun renameStatPath(oldPath: String, newPath: String): String {
+        val oldParts = oldPath.split('/')
+        val newParts = newPath.split('/')
+        var prefix = 0
+        while (prefix < oldParts.size && prefix < newParts.size &&
+            oldParts[prefix] == newParts[prefix]
+        ) {
+            prefix++
+        }
+        var suffix = 0
+        while (suffix < oldParts.size - prefix && suffix < newParts.size - prefix &&
+            oldParts[oldParts.size - 1 - suffix] == newParts[newParts.size - 1 - suffix]
+        ) {
+            suffix++
+        }
+        val oldMiddle = oldParts.subList(prefix, oldParts.size - suffix).joinToString("/")
+        val newMiddle = newParts.subList(prefix, newParts.size - suffix).joinToString("/")
+        if (prefix == 0 && suffix == 0) return "$oldPath => $newPath"
+        if (oldMiddle.isEmpty() || newMiddle.isEmpty()) return "$oldPath => $newPath"
+        return buildString {
+            if (prefix > 0) append(oldParts.take(prefix).joinToString("/")).append('/')
+            append('{').append(oldMiddle).append(" => ").append(newMiddle).append('}')
+            if (suffix > 0) {
+                append('/')
+                append(oldParts.takeLast(suffix).joinToString("/"))
+            }
+        }
+    }
 
     private fun quotedWithPrefix(prefix: String, pathBytes: ByteArray): ByteArray =
         GitPathQuote.quote(prefix.encodeToByteArray() + pathBytes, options.quotePaths)

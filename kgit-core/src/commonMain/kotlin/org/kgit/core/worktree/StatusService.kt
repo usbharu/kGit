@@ -168,6 +168,8 @@ class StatusService(private val repository: Repository) {
     private val workTree = repository.workTree
         ?: throw IllegalStateException("this operation must be run in a work tree")
     private val ignoreCase: Boolean = repository.ignoreCase
+    private val renamesEnabled: Boolean =
+        repository.config.getString("status", key = "renames")?.lowercase() != "false"
     private val workingTree = WorkingTree(
         workTree,
         IgnoreRules(
@@ -491,7 +493,7 @@ class StatusService(private val repository: Repository) {
                 val code = stagedCode(head, indexEntry) ?: continue
                 result[path] = StagedInfo(code, null, head, indexEntry)
             }
-            return result
+            return if (renamesEnabled) pairExactRenames(result) else result
         }
 
         // HEAD and the index may spell the same path differently when a
@@ -522,6 +524,37 @@ class StatusService(private val repository: Repository) {
             }
             val code = stagedCode(head, indexEntry) ?: continue
             result[path] = StagedInfo(code, null, head, indexEntry)
+        }
+        return if (renamesEnabled) pairExactRenames(result) else result
+    }
+
+    /**
+     * Pairs an unmodified deletion with an unmodified addition that has the
+     * same blob id. Git calls this a 100%-similarity rename. Modified renames
+     * (similarity below 100%) are outside this implementation.
+     */
+    private fun pairExactRenames(
+        result: LinkedHashMap<String, StagedInfo>
+    ): LinkedHashMap<String, StagedInfo> {
+        val deletions = result.entries.filter { it.value.code == 'D' }
+        val additions = result.entries.filter { it.value.code == 'A' }
+        val used = HashSet<String>()
+        for (deletion in deletions) {
+            val head = deletion.value.head ?: continue
+            val addition = additions.firstOrNull { candidate ->
+                val indexEntry = candidate.value.indexEntry ?: return@firstOrNull false
+                candidate.key !in used &&
+                    indexEntry.objectId == head.id &&
+                    kind(indexEntry.mode) == kind(head.mode)
+            } ?: continue
+            used.add(addition.key)
+            result.remove(deletion.key)
+            result[addition.key] = StagedInfo(
+                'R',
+                deletion.key,
+                head,
+                addition.value.indexEntry!!
+            )
         }
         return result
     }

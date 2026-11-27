@@ -195,4 +195,11 @@ object CommitMessage {
 
     /** Byte-oriented overload for arbitrary commit payloads. */
     fun subject(messageBytes: ByteArray): String = subject(messageBytes.decodeToString())
+
+    /** The first non-empty line, as Git uses for reflog summaries. */
+    fun firstLine(message: String): String =
+        message.lineSequence().firstOrNull { it.isNotBlank() }?.trim().orEmpty()
+
+    /** Byte-oriented overload for arbitrary commit payloads. */
+    fun firstLine(messageBytes: ByteArray): String = firstLine(messageBytes.decodeToString())
 }

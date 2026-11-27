@@ -170,6 +170,8 @@ class MergeService(private val repository: Repository) {
         repository.homeDirectory,
         ignoreCase = repository.ignoreCase
     )
+    private val fileModeTrusted: Boolean =
+        repository.config.getBoolean("core", null, "filemode") ?: true
 
     /**
      * Merges [target] into the current branch.
@@ -304,15 +306,6 @@ class MergeService(private val repository: Repository) {
             // merge-base commit id, never with a path or branch name.
             baseLabel = abbreviate(bases.first(), abbreviationLength())
         )
-        // A merge only rewrites paths where the two sides differ. Unstaged
-        // edits on any other path can be carried across untouched, as Git
-        // does; staging anything is still refused.
-        ensureClean(
-            changedPaths(ourItems, theirItems),
-            fastForward = false,
-            targetTree = targetCommit.tree
-        )
-
         // Renames are folded into the ordinary per-path merge before anything
         // is classified. The plan removes renamed source paths and presents
         // each destination as base/ours/theirs entries at the new path.
@@ -357,6 +350,53 @@ class MergeService(private val repository: Repository) {
                 )
             }
         }
+        val currentIndex = repository.indexFile.read()
+        val mergedIndex: DirCache?
+        val mergedTree: ObjectId?
+        if (conflicts.isEmpty()) {
+            val entries = ArrayList<DirCacheEntry>()
+            for (outcome in outcomes.values) {
+                when (outcome) {
+                    is Outcome.Clean -> entries.add(stageZeroEntry(outcome.item))
+                    is Outcome.Delete -> Unit
+                    is Outcome.Conflict -> error("conflicts were handled above")
+                }
+            }
+            mergedIndex = DirCache(entries)
+            mergedTree = TreeBuilder(objects).writeTree(mergedIndex)
+        } else {
+            mergedIndex = null
+            mergedTree = null
+        }
+        val conflictAutoMerge = if (conflicts.isNotEmpty()) {
+            autoMergeTree(outcomes, currentIndex)
+        } else {
+            mergedTree!!
+        }
+        // A merge only rewrites paths where the two sides differ. Unstaged
+        // edits on any other path can be carried across untouched, as Git
+        // does; staging anything is still refused. Git has already computed
+        // AUTO_MERGE by the time it aborts for local changes, so write it too.
+        try {
+            ensureClean(
+                changedPaths(ourItems, theirItems),
+                fastForward = false,
+                targetTree = targetCommit.tree
+            )
+        } catch (failure: MergeLocalChangesException) {
+            runCatching {
+                val tree = worktreeTreeForAutoMerge()
+                val transaction = state.beginTransaction()
+                try {
+                    transaction.writeAutoMerge(tree)
+                    transaction.commit()
+                } catch (writeFailure: Throwable) {
+                    transaction.abort()
+                    throw writeFailure
+                }
+            }.onFailure(failure::addSuppressed)
+            throw failure
+        }
         if (conflicts.isNotEmpty()) {
             preflightWrites(outcomes, ourItems)
             val messageBytes = messageWithConflicts(
@@ -390,9 +430,7 @@ class MergeService(private val repository: Repository) {
                         val newIndex = applyConflictPlan(plan, currentIndex)
                         // Git records the conflicted working-tree result as a
                         // tree in AUTO_MERGE so `checkout -m` can rebuild it.
-                        stateTransaction.writeAutoMerge(
-                            autoMergeTree(outcomes, currentIndex)
-                        )
+                        stateTransaction.writeAutoMerge(conflictAutoMerge)
                         publish(newIndex)
                     } catch (failure: Throwable) {
                         val rollbackErrors = WorktreeTransactions.rollback(
@@ -435,16 +473,7 @@ class MergeService(private val repository: Repository) {
             )
         }
 
-        val entries = ArrayList<DirCacheEntry>()
-        for ((key, outcome) in outcomes) {
-            when (outcome) {
-                is Outcome.Clean -> entries.add(stageZeroEntry(outcome.item))
-                is Outcome.Delete -> Unit
-                is Outcome.Conflict -> error("conflicts were handled above")
-            }
-        }
-        val mergedIndex = DirCache(entries)
-        val mergedTree = TreeBuilder(objects).writeTree(mergedIndex)
+        val finalTree = mergedTree!!
         val messageBytes = normalizeMergeMessage(message, targetCommitId, targetArg, intoName)
         val parents = listOf(previousHead, targetCommitId)
         val failOnEmptyMessage = commit && emptyMessageRequested
@@ -467,7 +496,7 @@ class MergeService(private val repository: Repository) {
                     messageBytes,
                     mergeMode
                 )
-                val update = updateWorktree(mergedTree, headSnapshot)
+                val update = updateWorktree(finalTree, headSnapshot)
                 warnings.addAll(update)
                 guard.publish()
                 warnings.addAll(stateTransaction.commit())
@@ -491,7 +520,7 @@ class MergeService(private val repository: Repository) {
                 previousHead = previousHead,
                 newHead = previousHead,
                 mergeCommit = null,
-                tree = mergedTree,
+                tree = finalTree,
                 parents = parents,
                 conflicts = emptyList(),
                 autoMerging = autoMerging,
@@ -504,7 +533,7 @@ class MergeService(private val repository: Repository) {
         // worktree step fails, the object is simply unreachable; the branch has
         // not moved.
         val mergeCommit = commitBuilder.createCommit(
-            tree = mergedTree,
+            tree = finalTree,
             parents = parents,
             author = author,
             committer = committer,
@@ -527,7 +556,7 @@ class MergeService(private val repository: Repository) {
         try {
             stateTransaction.writeOrigHead(previousHead)
             stateTransaction.clearMergeFiles()
-            worktreeTransaction = beginWorktreeUpdate(mergedTree, headSnapshot)
+            worktreeTransaction = beginWorktreeUpdate(finalTree, headSnapshot)
             warnings.addAll(worktreeTransaction.result.warnings)
             warnings.addAll(transaction.publish())
             refPublished = true
@@ -554,7 +583,7 @@ class MergeService(private val repository: Repository) {
             previousHead = previousHead,
             newHead = mergeCommit,
             mergeCommit = mergeCommit,
-            tree = mergedTree,
+            tree = finalTree,
             parents = parents,
             conflicts = emptyList(),
             autoMerging = autoMerging,
@@ -919,6 +948,50 @@ class MergeService(private val repository: Repository) {
      * Git only refuses when such an entry is part of what the merge updates;
      * an unrelated flagged edit survives the merge untouched.
      */
+    /**
+     * Git's AUTO_MERGE on a merge aborted for local changes records the current
+     * working-tree state (the "ours" side it used), not the clean merge result.
+     */
+    private fun worktreeTreeForAutoMerge(): ObjectId {
+        val index = repository.indexFile.read()
+        val entries = ArrayList<DirCacheEntry>()
+        for (entry in index.entries) {
+            if (entry.stage != 0 || entry.intentToAdd) continue
+            val path = entry.path
+            if (entry.skipWorktree || entry.assumeValid || entry.mode.isGitlink) {
+                entries.add(entry)
+                continue
+            }
+            if (!workTree.exists(path)) continue
+            if (workTree.isDirectory(path)) continue
+            val symbolicLink = workTree.isSymbolicLink(path)
+            val bytes = try {
+                if (symbolicLink) workTree.readSymbolicLinkBytes(path) else workTree.read(path)
+            } catch (_: Throwable) {
+                entries.add(entry)
+                continue
+            }
+            val cleaned = if (symbolicLink) {
+                bytes
+            } else {
+                runCatching { attributes.clean(path, bytes) }.getOrElse { bytes }
+            }
+            val mode = when {
+                symbolicLink -> FileMode.SYMLINK
+                fileModeTrusted && workTree.isExecutable(path) -> FileMode.EXECUTABLE_FILE
+                else -> FileMode.REGULAR_FILE
+            }
+            entries.add(
+                DirCacheEntry(
+                    pathBytes = entry.pathBytes.copyOf(),
+                    objectId = objects.insert(ObjectType.BLOB, cleaned),
+                    mode = mode
+                )
+            )
+        }
+        return TreeBuilder(objects).writeTree(DirCache(entries))
+    }
+
     private fun ensureClean(
         touched: Set<PathKey>,
         fastForward: Boolean,

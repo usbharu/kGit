@@ -18,6 +18,7 @@ enum class DiffStatus(val letter: Char) {
     MODIFIED('M'),
     DELETED('D'),
     TYPE_CHANGED('T'),
+    RENAMED('R'),
     UNMERGED('U')
 }
 
@@ -40,6 +41,10 @@ class DiffEntry(
     val oldData: ByteArray?,
     val newData: ByteArray?,
     val binary: Boolean,
+    /** Old path for a rename; `null` for every other status. */
+    val oldPathBytes: ByteArray? = null,
+    /** Git's similarity score for a rename (100 for an exact rename). */
+    val similarity: Int? = null,
     /** True for a conflicted index path that has no stage-0 entry. */
     val unmerged: Boolean = false,
     /** Stage 2 (ours) blob when [unmerged]; used for combined diff output. */
@@ -62,6 +67,9 @@ class DiffEntry(
 ) {
     val path: String get() = pathBytes.decodeToString()
 
+    /** Old path for a rename, or `null`. */
+    val oldPath: String? get() = oldPathBytes?.decodeToString()
+
     /** Alias used by formatters and tests that distinguish raw from display paths. */
     val displayPath: String get() = path
 
@@ -80,6 +88,8 @@ class DiffEntry(
  */
 class DiffService(private val repository: Repository) {
     private val objects = repository.objectDatabase
+    private val renamesEnabled: Boolean =
+        repository.config.getString("diff", key = "renames")?.lowercase() != "false"
     private val workTree = repository.workTree
     private val attributes = workTree?.let {
         GitAttributes(
@@ -119,6 +129,7 @@ class DiffService(private val repository: Repository) {
                 newData
             )
         }
+        if (renamesEnabled) pairExactRenames(result)
         return sortEntries(result)
     }
 
@@ -177,6 +188,7 @@ class DiffService(private val repository: Repository) {
             if (!matches(display, pathspecs)) continue
             result.add(unmergedEntry(key.bytes, display, entries, combined = false))
         }
+        if (renamesEnabled) pairExactRenames(result)
         return sortEntries(result)
     }
 
@@ -357,6 +369,7 @@ class DiffService(private val repository: Repository) {
                 newFromWorktree = current != null
             )
         }
+        if (renamesEnabled) pairExactRenames(result)
         return sortEntries(result)
     }
 
@@ -461,6 +474,50 @@ class DiffService(private val repository: Repository) {
             }
         }
         return false
+    }
+
+    /**
+     * Pairs an exact deletion/addition pair (same blob id and mode kind) as a
+     * 100%-similarity rename. Modified renames need content similarity and are
+     * intentionally not guessed here.
+     */
+    private fun pairExactRenames(entries: MutableList<DiffEntry>) {
+        val deletions = entries.filter {
+            it.status == DiffStatus.DELETED && !it.unmerged && it.oldMode?.isGitlink != true
+        }
+        val additions = entries.filter {
+            it.status == DiffStatus.ADDED && !it.unmerged && it.newMode?.isGitlink != true
+        }
+        val paired = HashSet<DiffEntry>()
+        for (deletion in deletions) {
+            val oldId = deletion.oldId ?: continue
+            val oldMode = deletion.oldMode ?: continue
+            val addition = additions.firstOrNull { candidate ->
+                candidate !in paired &&
+                    candidate.newId == oldId &&
+                    candidate.newMode != null &&
+                    kind(candidate.newMode) == kind(oldMode)
+            } ?: continue
+            paired.add(addition)
+            paired.add(deletion)
+            entries.add(
+                DiffEntry(
+                    pathBytes = addition.pathBytes,
+                    status = DiffStatus.RENAMED,
+                    oldMode = oldMode,
+                    newMode = addition.newMode,
+                    oldId = oldId,
+                    newId = addition.newId,
+                    oldData = deletion.oldData,
+                    newData = addition.newData,
+                    binary = deletion.binary || addition.binary,
+                    oldPathBytes = deletion.pathBytes,
+                    similarity = 100,
+                    newFromWorktree = deletion.newFromWorktree || addition.newFromWorktree
+                )
+            )
+        }
+        if (paired.isNotEmpty()) entries.removeAll(paired)
     }
 
     private fun addEntry(

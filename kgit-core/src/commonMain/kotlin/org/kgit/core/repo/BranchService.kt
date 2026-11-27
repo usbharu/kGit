@@ -258,24 +258,27 @@ class BranchService(private val repository: Repository) {
 
         val warnings = ArrayList<String>()
         refs.update(refName, target, previous ?: ObjectId.ZERO)
-        val message = if (previous == null) {
-            "branch: Created from $startDisplay"
-        } else {
-            "branch: Reset to $startDisplay"
-        }
-        try {
-            ReflogWriter(repository.gitDir, repository.config).append(
-                refName,
-                previous ?: ObjectId.ZERO,
-                target,
-                ident,
-                message
-            )
-        } catch (exception: Throwable) {
-            warnings.add(
-                "unable to update reflog for $refName: " +
-                    (exception.message ?: exception::class.simpleName ?: "unknown error")
-            )
+        // A forced update to the same commit does not append a reflog entry.
+        if (previous != target) {
+            val message = if (previous == null) {
+                "branch: Created from $startDisplay"
+            } else {
+                "branch: Reset to $startDisplay"
+            }
+            try {
+                ReflogWriter(repository.gitDir, repository.config).append(
+                    refName,
+                    previous ?: ObjectId.ZERO,
+                    target,
+                    ident,
+                    message
+                )
+            } catch (exception: Throwable) {
+                warnings.add(
+                    "unable to update reflog for $refName: " +
+                        (exception.message ?: exception::class.simpleName ?: "unknown error")
+                )
+            }
         }
         return BranchWriteResult(name, target, previous, previous != null, warnings)
     }

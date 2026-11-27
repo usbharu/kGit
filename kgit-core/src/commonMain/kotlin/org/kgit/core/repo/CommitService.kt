@@ -113,9 +113,9 @@ class CommitService(private val repository: Repository) {
             allowEmpty || mergeHeads.isNotEmpty()
         )
         val defaultReflog = if (mergeHeads.isNotEmpty()) {
-            "commit (merge): ${CommitMessage.subject(messageBytes)}"
+            "commit (merge): ${CommitMessage.firstLine(messageBytes)}"
         } else {
-            "commit: ${CommitMessage.subject(messageBytes)}"
+            "commit: ${CommitMessage.firstLine(messageBytes)}"
         }
         val warnings = updateHead(
             previousHead,
@@ -178,7 +178,7 @@ class CommitService(private val repository: Repository) {
             previousHeadRef,
             created.commitId,
             committer,
-            reflogMessage ?: "commit (amend): ${CommitMessage.subject(messageBytes)}"
+            reflogMessage ?: "commit (amend): ${CommitMessage.firstLine(messageBytes)}"
         )
         return CommitResult(
             id = created.commitId,

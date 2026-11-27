@@ -156,14 +156,17 @@ class ReflogWriter(
             check(!finished) { "reflog transaction is already finished" }
             if (!enabled) return
             staged = false
+            val cleanMessage = sanitize(message)
             val line = buildString {
                 append(oldId.name())
                 append(' ')
                 append(newId.name())
                 append(' ')
                 append(ident.toGitString())
-                append('\t')
-                append(sanitize(message))
+                if (cleanMessage.isNotEmpty()) {
+                    append('\t')
+                    append(cleanMessage)
+                }
                 append('\n')
             }.encodeToByteArray()
             val combined = ByteArray(content.size + line.size)

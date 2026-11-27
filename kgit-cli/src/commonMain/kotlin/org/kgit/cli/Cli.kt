@@ -3815,9 +3815,9 @@ object Cli {
             val root = repository.headCommitId() == null
             val reflogMessage = when {
                 amend -> null
-                mergeInProgress -> "commit (merge): $subject"
-                root -> "commit (initial): $subject"
-                else -> "commit: $subject"
+                mergeInProgress -> "commit (merge): ${CommitMessage.firstLine(message)}"
+                root -> "commit (initial): ${CommitMessage.firstLine(message)}"
+                else -> "commit: ${CommitMessage.firstLine(message)}"
             }
 
             val result = try {
@@ -5762,7 +5762,8 @@ object Cli {
                         force = force,
                         startPoint = null,
                         resetExisting = false,
-                        ident = ident
+                        ident = ident,
+                        writeReflog = false
                     )
                 } else {
                     val commit = repository.headCommitId()
@@ -6807,7 +6808,7 @@ object Cli {
         }
 
         val repository = openRepository(host, workDir, gitDirOption)
-        val result = GcService(repository).gc(aggressive)
+        val result = GcService(repository).gc(aggressive, nowEpochSeconds = host.currentEpochSeconds())
         if (!quiet) {
             if (result.packedObjects == 0) {
                 out.line("Nothing new to pack.")

@@ -71,7 +71,8 @@ class CheckoutService(private val repository: Repository) {
         force: Boolean = false,
         startPoint: String? = null,
         resetExisting: Boolean = false,
-        ident: PersonIdent = DEFAULT_IDENT
+        ident: PersonIdent = DEFAULT_IDENT,
+        writeReflog: Boolean = true
     ): CheckoutResult {
         val branchRef = "refs/heads/$branchName"
         if (!refs.isValidRefName(branchRef)) {
@@ -90,7 +91,9 @@ class CheckoutService(private val repository: Repository) {
             throw BranchAlreadyExistsException("a branch named '$branchName' already exists")
         }
 
-        val startDisplay = startPoint ?: state.branchName ?: "HEAD"
+        // `checkout -b/-B` records "Created from HEAD" when no explicit start
+        // point was supplied; the branch command uses the current branch name.
+        val startDisplay = startPoint ?: "HEAD"
         val targetId: ObjectId? = when {
             !create -> branchOldId
             startPoint != null -> try {
@@ -124,19 +127,32 @@ class CheckoutService(private val repository: Repository) {
             changes.add(
                 RefChange.Direct(branchRef, targetCommit, branchOldId ?: ObjectId.ZERO)
             )
-            reflogs.add(
-                ReflogEntry(
-                    branchRef,
-                    branchOldId ?: ObjectId.ZERO,
-                    targetCommit,
-                    ident,
-                    if (branchOldId == null) {
-                        "branch: Created from $startDisplay"
-                    } else {
-                        "branch: Reset to $startDisplay"
-                    }
+            if (writeReflog && (branchOldId == null || branchOldId != targetCommit)) {
+                reflogs.add(
+                    ReflogEntry(
+                        branchRef,
+                        branchOldId ?: ObjectId.ZERO,
+                        targetCommit,
+                        ident,
+                        if (branchOldId == null) {
+                            "branch: Created from $startDisplay"
+                        } else {
+                            "branch: Reset to $startDisplay"
+                        }
+                    )
                 )
-            )
+            }
+            if (writeReflog && branchOldId != null && state.branchName == branchName) {
+                reflogs.add(
+                    ReflogEntry(
+                        "HEAD",
+                        state.headId ?: ObjectId.ZERO,
+                        targetCommit,
+                        ident,
+                        "branch: Reset to $startDisplay"
+                    )
+                )
+            }
         } else if (branchOldId != null) {
             changes.add(RefChange.Expect(branchRef, DirectRef(branchRef, branchOldId)))
         }
@@ -146,7 +162,7 @@ class CheckoutService(private val repository: Repository) {
             }
         }
         changes.add(RefChange.Symbolic("HEAD", branchRef, expectedCurrent = state.ref))
-        if (targetCommit != null) {
+        if (writeReflog && targetCommit != null) {
             reflogs.add(
                 ReflogEntry(
                     "HEAD",
