@@ -648,7 +648,11 @@ class CliDifferentialFuzzInteropTest {
         // A local Git clone may hardlink *all* objects, including unreachable
         // ones, while kGit copies reachable objects. Reachability is covered by
         // git fsck, the refs and the HEAD tree comparison below.
-        val differences = gitCloneState.differences(kgitCloneState, compareObjects = false)
+        val differences = gitCloneState.differences(
+            kgitCloneState,
+            compareObjects = false,
+            compareReflogs = false
+        )
         if (differences.isNotEmpty()) {
             return "clone state differs\n" + differences.take(12).joinToString("\n") { "  - $it" }
         }
@@ -752,20 +756,11 @@ class CliDifferentialFuzzInteropTest {
         } else {
             listOf("ERROR: ${objectsResult.stderr.trim()}")
         }
+        val reflogs = reflogEntries(repo)
         val gitDir = repo.resolve(".git")
-        val mergeState = buildList {
-            // AUTO_MERGE/MERGE_MSG are only meaningful while MERGE_HEAD marks
-            // an active merge. Git can leave an orphan AUTO_MERGE behind when
-            // a clean merge is later refused for local changes; that artifact
-            // is not observable merge state.
-            if (Files.exists(gitDir.resolve("MERGE_HEAD"))) {
-                addAll(
-                    listOf("MERGE_HEAD", "MERGE_MSG", "MERGE_MODE", "AUTO_MERGE")
-                        .filter { Files.exists(gitDir.resolve(it)) }
-                )
-            }
-            if (Files.exists(gitDir.resolve("ORIG_HEAD"))) add("ORIG_HEAD")
-        }
+        val mergeState = listOf(
+            "MERGE_HEAD", "MERGE_MSG", "MERGE_MODE", "ORIG_HEAD", "AUTO_MERGE"
+        ).filter { Files.exists(gitDir.resolve(it)) }
         return RepoSnapshot(
             headRef = headRef,
             head = head,
@@ -773,9 +768,26 @@ class CliDifferentialFuzzInteropTest {
             index = index,
             status = status,
             objects = objects,
+            reflogs = reflogs,
             worktree = worktreeEntries(repo),
             mergeState = mergeState
         )
+    }
+
+    private fun reflogEntries(repo: Path): Map<String, ByteArray> {
+        val logs = repo.resolve(".git/logs")
+        if (!Files.isDirectory(logs)) return emptyMap()
+        val result = sortedMapOf<String, ByteArray>()
+        Files.walk(logs).use { stream ->
+            stream.forEach { path ->
+                if (!Files.isRegularFile(path) || path.fileName.toString().endsWith(".lock")) {
+                    return@forEach
+                }
+                val relative = logs.relativize(path)
+                result["logs/" + relativeName(relative)] = Files.readAllBytes(path)
+            }
+        }
+        return result
     }
 
     private fun worktreeEntries(repo: Path): Map<String, WorktreeEntry> {
@@ -1101,10 +1113,15 @@ class CliDifferentialFuzzInteropTest {
         val index: ByteArray,
         val status: ByteArray,
         val objects: List<String>,
+        val reflogs: Map<String, ByteArray>,
         val worktree: Map<String, WorktreeEntry>,
         val mergeState: List<String>
     ) {
-        fun differences(other: RepoSnapshot, compareObjects: Boolean = true): List<String> {
+        fun differences(
+            other: RepoSnapshot,
+            compareObjects: Boolean = true,
+            compareReflogs: Boolean = true
+        ): List<String> {
             val out = mutableListOf<String>()
             if (headRef != other.headRef) out += "HEAD ref: $headRef vs ${other.headRef}"
             if (head != other.head) out += "HEAD: $head vs ${other.head}"
@@ -1120,6 +1137,18 @@ class CliDifferentialFuzzInteropTest {
             if (compareObjects && objects != other.objects) {
                 out += "objects: ${objects.size} vs ${other.objects.size} " +
                     "(first difference ${firstDifference(objects, other.objects)})"
+            }
+            if (compareReflogs && !sameBytesMap(reflogs, other.reflogs)) {
+                val keys = (reflogs.keys + other.reflogs.keys).sorted()
+                val first = keys.firstOrNull { key ->
+                    val left = reflogs[key]
+                    val right = other.reflogs[key]
+                    when {
+                        left == null || right == null -> left !== right
+                        else -> !left.contentEquals(right)
+                    }
+                }
+                out += "reflogs differ" + (first?.let { " at $it" } ?: "")
             }
             if (mergeState != other.mergeState) {
                 out += "merge state: $mergeState vs ${other.mergeState}"
@@ -1305,8 +1334,6 @@ class CliDifferentialFuzzInteropTest {
             [gc]
                 auto = 0
                 autoDetach = false
-                reflogExpire = never
-                reflogExpireUnreachable = never
                 pruneExpire = never
             [maintenance]
                 auto = false
@@ -1324,10 +1351,6 @@ class CliDifferentialFuzzInteropTest {
                 version = 2
             [feature]
                 manyFiles = false
-            [diff]
-                renames = false
-            [status]
-                renames = false
         """.trimIndent() + "\n"
 
         val FILE_STEMS = listOf(
@@ -1414,6 +1437,14 @@ private fun quote(bytes: ByteArray): String {
     } else {
         text
     }
+}
+
+private fun sameBytesMap(
+    left: Map<String, ByteArray>,
+    right: Map<String, ByteArray>
+): Boolean {
+    if (left.keys != right.keys) return false
+    return left.all { (key, value) -> value.contentEquals(right.getValue(key)) }
 }
 
 private fun firstDifference(left: List<String>, right: List<String>): String {

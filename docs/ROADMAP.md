@@ -141,13 +141,17 @@ gc prune、clone ownership、ref lock の解放を修正済み。
 
 ## Stage 6: バグハードニング
 
-状態: 実装継続中 (2026-11-27)。core JVM 963 tests + CLI JVM 331 tests。
+状態: 実装継続中 (2026-11-27)。core JVM 963 tests + CLI JVM 336 tests。
 `config` / `ls-tree` / `rev-list` / `cat-file --batch` を追加。
 `scripts/interop-smoke.sh` と `git fsck --strict` も成功。Codex CLI レビューを
 複数回実施し、指摘された pathspec の破壊的マッチ、config の生バイト保持、
 reflog の既存ログ追記、ignorecase の index 綴り、FIFO rollback などを修正済み。
 2026-11-27 にはシード固定の差分 fuzz (`CliDifferentialFuzzInteropTest`) を追加し、
-100 seeds × 50 steps のランダム操作で git 2.56.0 と状態・出力を比較した。
+50 seeds × 40 steps のランダム操作で git 2.56.0 と状態・reflog・出力を比較した
+（reflog と exact rename の比較を有効化したキャンペーン）。
+fuzz で見つかった差分として、`gc` の reflog 期限切れ、exact rename の
+status/diff 表示、失敗した 3-way merge の orphan `AUTO_MERGE`、checkout /
+reset / branch の reflog 追記規則を修正した。
 
 - [x] worktree 破壊防止: `.git` パス拒否、空/末尾 `/` pathspec、basename の
   backslash 規則、submodule の `rm`、transactional `rm`
@@ -165,8 +169,12 @@ reflog の既存ログ追記、ignorecase の index 綴り、FIFO rollback な�
   show、branch、終了コード
 - [x] 差分 fuzz: ランダムなファイル変更・refs・pathspec・config・merge/reset/
   checkout を git と kGit に同じ順序で与え、HEAD/refs/index/worktree/到達可能
-  object/read コマンド出力を毎 step 比較。HOME / XDG / `GIT_CONFIG_GLOBAL` を
-  一時ディレクトリに隔離し、実ユーザーの git config を変更しない
+  object/reflog/merge state/read コマンド出力を毎 step 比較。HOME / XDG /
+  `GIT_CONFIG_GLOBAL` を一時ディレクトリに隔離し、実ユーザーの git config を
+  変更しない
+- [x] 既知差分の解消: `gc.reflogExpire` / `gc.reflogExpireUnreachable`、
+  exact rename の status/diff 表示、orphan `AUTO_MERGE`、checkout/reset/branch の
+  reflog 追記規則
 
 残る制限は [COMPATIBILITY.md](COMPATIBILITY.md) に記載しています。特に
 diff/status の rename detection、linked worktree、SHA-256、index v4 / split index、

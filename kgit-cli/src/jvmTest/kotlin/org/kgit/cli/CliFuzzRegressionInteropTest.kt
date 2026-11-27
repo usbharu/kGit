@@ -386,6 +386,183 @@ class CliFuzzRegressionInteropTest {
     }
 
     @Test
+    fun gcExpiresOldReflogEntriesLikeGit() {
+        requireGit()
+        withTempDir { root ->
+            val (reference, repo) = initPair(root)
+            for (directory in listOf(reference, repo)) {
+                Files.writeString(directory.resolve("a.txt"), "a\n")
+                gitOk(directory, "add", "-A")
+                gitOk(directory, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "one")
+                Files.writeString(directory.resolve("b.txt"), "b\n")
+                gitOk(directory, "add", "-A")
+                gitOk(directory, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "two")
+            }
+            val headLogBefore = Files.readAllBytes(reference.resolve(".git/logs/HEAD"))
+            assertTrue(headLogBefore.isNotEmpty())
+
+            assertEquals(0, gitRun(reference, "gc", "--quiet").exitCode)
+            val kgGc = kg(repo, "gc", "-q")
+            assertEquals(0, kgGc.exitCode, kgGc.stderr)
+            assertContentEquals(
+                Files.readAllBytes(reference.resolve(".git/logs/HEAD")),
+                Files.readAllBytes(repo.resolve(".git/logs/HEAD"))
+            )
+            assertContentEquals(
+                Files.readAllBytes(reference.resolve(".git/logs/refs/heads/main")),
+                Files.readAllBytes(repo.resolve(".git/logs/refs/heads/main"))
+            )
+            assertEquals(0, Files.size(repo.resolve(".git/logs/HEAD")))
+            assertEquals(0, runGit(repo, "fsck", "--strict", "--no-progress", "--no-dangling").exitCode)
+        }
+    }
+
+    @Test
+    fun gcReflogExpireNeverKeepsEntries() {
+        requireGit()
+        withTempDir { root ->
+            val (reference, repo) = initPair(root)
+            for (directory in listOf(reference, repo)) {
+                Files.writeString(directory.resolve("a.txt"), "a\n")
+                gitOk(directory, "add", "-A")
+                gitOk(directory, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "one")
+                gitOk(directory, "config", "gc.reflogExpire", "never")
+                gitOk(directory, "config", "gc.reflogExpireUnreachable", "never")
+            }
+            val before = Files.readAllBytes(repo.resolve(".git/logs/HEAD"))
+
+            assertEquals(0, gitRun(reference, "gc", "--quiet").exitCode)
+            val kgGc = kg(repo, "gc", "-q")
+            assertEquals(0, kgGc.exitCode, kgGc.stderr)
+            assertContentEquals(before, Files.readAllBytes(repo.resolve(".git/logs/HEAD")))
+        }
+    }
+
+    @Test
+    fun exactRenamesMatchGitInStatusAndDiff() {
+        requireGit()
+        withTempDir { root ->
+            val (reference, repo) = initPair(root)
+            for (directory in listOf(reference, repo)) {
+                Files.writeString(directory.resolve("old.txt"), "content\n")
+                Files.writeString(directory.resolve("keep.txt"), "keep\n")
+                Files.createDirectories(directory.resolve("dir"))
+                Files.writeString(directory.resolve("dir/old.txt"), "dir content\n")
+                gitOk(directory, "add", "-A")
+                gitOk(directory, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "base")
+                gitOk(directory, "mv", "old.txt", "new.txt")
+                gitOk(directory, "mv", "dir/old.txt", "dir/new.txt")
+            }
+
+            assertEquals(
+                gitOk(reference, "status", "--porcelain"),
+                kg(repo, "status", "--porcelain").stdoutText()
+            )
+            assertEquals(
+                gitRun(reference, "status", "--porcelain=v2", "-z").stdoutText(),
+                kg(repo, "status", "--porcelain=v2", "-z").stdoutText()
+            )
+            for (args in listOf(
+                listOf("diff", "--cached", "--name-status"),
+                listOf("diff", "--cached", "--stat"),
+                listOf("diff", "--cached")
+            )) {
+                assertEquals(
+                    gitOk(reference, *args.toTypedArray()),
+                    kg(repo, *args.toTypedArray()).stdoutText(),
+                    args.joinToString(" ")
+                )
+            }
+
+            for (directory in listOf(reference, repo)) {
+                gitOk(directory, "config", "diff.renames", "false")
+                gitOk(directory, "config", "status.renames", "false")
+            }
+            assertEquals(
+                gitOk(reference, "status", "--porcelain"),
+                kg(repo, "status", "--porcelain").stdoutText()
+            )
+            assertEquals(
+                gitOk(reference, "diff", "--cached", "--name-status"),
+                kg(repo, "diff", "--cached", "--name-status").stdoutText()
+            )
+        }
+    }
+
+    @Test
+    fun reflogEdgeCasesMatchGit() {
+        requireGit()
+        withTempDir { root ->
+            val (reference, repo) = initPair(root)
+            for (directory in listOf(reference, repo)) {
+                Files.writeString(directory.resolve("a.txt"), "one\n")
+                gitOk(directory, "add", "-A")
+                gitOk(directory, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "one")
+            }
+            assertEquals(0, gitRun(reference, "checkout", "-B", "main").exitCode)
+            assertEquals(0, kg(repo, "checkout", "-B", "main").exitCode)
+            assertEquals(0, gitRun(reference, "checkout", "HEAD").exitCode)
+            assertEquals(0, kg(repo, "checkout", "HEAD").exitCode)
+            assertEquals(0, gitRun(reference, "checkout", "--detach", "HEAD").exitCode)
+            assertEquals(0, kg(repo, "checkout", "--detach", "HEAD").exitCode)
+            assertEquals(0, gitRun(reference, "branch", "-f", "main", "HEAD").exitCode)
+            assertEquals(0, kg(repo, "branch", "-f", "main", "HEAD").exitCode)
+
+            Files.writeString(reference.resolve("a.txt"), "two\n")
+            Files.writeString(repo.resolve("a.txt"), "two\n")
+            gitOk(reference, "add", "a.txt")
+            assertEquals(0, kg(repo, "add", "a.txt").exitCode)
+            gitOk(
+                reference,
+                "-c", "commit.gpgsign=false",
+                "commit", "-q", "--amend", "-m", "subject\nbody"
+            )
+            val amended = kg(repo, "commit", "-q", "--amend", "-m", "subject\nbody")
+            assertEquals(0, amended.exitCode, amended.stderr)
+
+            assertContentEquals(
+                Files.readAllBytes(reference.resolve(".git/logs/HEAD")),
+                Files.readAllBytes(repo.resolve(".git/logs/HEAD"))
+            )
+            assertContentEquals(
+                Files.readAllBytes(reference.resolve(".git/logs/refs/heads/main")),
+                Files.readAllBytes(repo.resolve(".git/logs/refs/heads/main"))
+            )
+        }
+    }
+
+    @Test
+    fun autoMergeLeftByRefusedMergeMatchesGit() {
+        requireGit()
+        withTempDir { root ->
+            val (reference, repo) = initPair(root)
+            for (directory in listOf(reference, repo)) {
+                Files.writeString(directory.resolve("f.txt"), "base\n")
+                gitOk(directory, "add", "-A")
+                gitOk(directory, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "base")
+                gitOk(directory, "checkout", "-q", "-b", "side")
+                Files.writeString(directory.resolve("f.txt"), "side\n")
+                gitOk(directory, "add", "-A")
+                gitOk(directory, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "side")
+                gitOk(directory, "checkout", "-q", "main")
+                Files.writeString(directory.resolve("f.txt"), "main\n")
+                gitOk(directory, "add", "-A")
+                gitOk(directory, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "main")
+                Files.writeString(directory.resolve("f.txt"), "dirty\n")
+            }
+
+            val expected = gitRun(reference, "merge", "side")
+            val actual = kg(repo, "merge", "side")
+            assertEquals(2, expected.exitCode, expected.stderr)
+            assertEquals(expected.exitCode, actual.exitCode, actual.stderr)
+            assertContentEquals(
+                Files.readAllBytes(reference.resolve(".git/AUTO_MERGE")),
+                Files.readAllBytes(repo.resolve(".git/AUTO_MERGE"))
+            )
+        }
+    }
+
+    @Test
     fun addExistingEmptyDirectoryIsASuccessfulNoOp() {
         requireGit()
         withTempDir { root ->
