@@ -1,0 +1,471 @@
+package org.kgit.cli
+
+import java.nio.file.Files
+import java.nio.file.Path
+import java.nio.file.StandardCopyOption
+import kotlin.test.Test
+import kotlin.test.assertContentEquals
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
+
+/**
+ * Focused regressions discovered by [CliDifferentialFuzzInteropTest].
+ *
+ * Each test keeps the fuzz case small and compares the observable Git result
+ * directly, so a failure points at one compatibility rule instead of a random
+ * operation log.
+ */
+class CliFuzzRegressionInteropTest {
+    private val env = mapOf(
+        "GIT_AUTHOR_NAME" to "Fuzz User",
+        "GIT_AUTHOR_EMAIL" to "fuzz@example.com",
+        "GIT_COMMITTER_NAME" to "Fuzz User",
+        "GIT_COMMITTER_EMAIL" to "fuzz@example.com",
+        "GIT_AUTHOR_DATE" to "@1700000000 +0000",
+        "GIT_COMMITTER_DATE" to "@1700000000 +0000"
+    )
+
+    private fun kg(repo: Path, vararg args: String): CliResult =
+        runKg(repo, *args, env = env)
+
+    private fun gitRun(repo: Path, vararg args: String): GitResult =
+        runGit(repo, *args, environment = env)
+
+    private fun gitOk(repo: Path, vararg args: String): String {
+        val result = gitRun(repo, *args)
+        check(result.exitCode == 0) {
+            "git ${args.joinToString(" ")} failed (${result.exitCode}): ${result.stderr}"
+        }
+        return result.stdoutText()
+    }
+
+    private fun initPair(root: Path): Pair<Path, Path> {
+        val reference = root.resolve("git")
+        val repo = root.resolve("kgit")
+        initGitRepository(reference)
+        copyTree(reference, repo)
+        return reference to repo
+    }
+
+    private fun copyTree(from: Path, to: Path) {
+        Files.walk(from).use { stream ->
+            stream.forEach { source ->
+                val target = to.resolve(from.relativize(source).toString())
+                if (Files.isDirectory(source)) {
+                    Files.createDirectories(target)
+                } else {
+                    Files.createDirectories(target.parent)
+                    Files.copy(source, target, StandardCopyOption.REPLACE_EXISTING)
+                }
+            }
+        }
+    }
+
+    private fun commitAll(repo: Path, message: String): String {
+        gitOk(repo, "add", "-A")
+        gitOk(repo, "-c", "commit.gpgsign=false", "commit", "-q", "-m", message)
+        return gitOk(repo, "rev-parse", "HEAD").trim()
+    }
+
+    @Test
+    fun checkoutRejectsTreeAndBlobRevisionsLikeGit() {
+        requireGit()
+        withTempDir { root ->
+            val (reference, repo) = initPair(root)
+            Files.writeString(reference.resolve("a.txt"), "a\n")
+            commitAll(reference, "base")
+            copyTree(reference, repo)
+
+            for (target in listOf("HEAD^{tree}", "HEAD:a.txt")) {
+                val expected = gitRun(reference, "checkout", target)
+                val actual = kg(repo, "checkout", target)
+                assertEquals(expected.exitCode, actual.exitCode, "$target: ${actual.stderr}")
+                assertEquals(128, actual.exitCode, actual.stderr)
+                assertTrue(
+                    actual.stderr.contains(
+                        if (target.endsWith("^{tree}")) {
+                            "Cannot switch branch to a non-commit"
+                        } else {
+                            "unable to read tree"
+                        }
+                    ),
+                    actual.stderr
+                )
+
+                val expectedDetach = gitRun(reference, "checkout", "--detach", target)
+                val actualDetach = kg(repo, "checkout", "--detach", target)
+                assertEquals(expectedDetach.exitCode, actualDetach.exitCode, actualDetach.stderr)
+                assertEquals(128, actualDetach.exitCode, actualDetach.stderr)
+            }
+        }
+    }
+
+    @Test
+    fun ignoredExplicitAndWildcardPathsFailWithExitOne() {
+        requireGit()
+        withTempDir { root ->
+            val (reference, repo) = initPair(root)
+            for (directory in listOf(reference, repo)) {
+                Files.writeString(directory.resolve(".gitignore"), "dir/\n!dir/keep.txt\n")
+                Files.createDirectories(directory.resolve("dir"))
+                Files.writeString(directory.resolve("dir/nested.txt"), "nested\n")
+                Files.writeString(directory.resolve("dir/keep.txt"), "keep\n")
+            }
+            gitOk(reference, "add", "-f", "dir/nested.txt")
+            gitOk(reference, "add", ".gitignore")
+            commitAll(reference, "base")
+            copyTree(reference, repo)
+
+            for (pathspec in listOf("dir/nested.txt", "dir/*", "dir")) {
+                val expected = gitRun(reference, "add", "-A", pathspec)
+                val actual = kg(repo, "add", "-A", pathspec)
+                assertEquals(1, expected.exitCode, "$pathspec: ${expected.stderr}")
+                assertEquals(expected.exitCode, actual.exitCode, "$pathspec: ${actual.stderr}")
+                assertTrue(actual.stderr.contains("ignored"), actual.stderr)
+                assertTrue(actual.stderr.contains("dir"), actual.stderr)
+                assertFalse(actual.stderr.startsWith("fatal:"), actual.stderr)
+            }
+
+            assertEquals(0, gitRun(reference, "add", "-f", "dir/*").exitCode)
+            assertEquals(0, kg(repo, "add", "-f", "dir/*").exitCode)
+        }
+    }
+
+    @Test
+    fun failedCommitAllLeavesTheIndexByteIdentical() {
+        requireGit()
+        withTempDir { root ->
+            val (reference, repo) = initPair(root)
+            Files.writeString(reference.resolve("base.txt"), "base\n")
+            commitAll(reference, "base")
+            copyTree(reference, repo)
+
+            for (directory in listOf(reference, repo)) {
+                Files.writeString(directory.resolve("x.txt"), "x\n")
+                gitOk(directory, "add", "x.txt")
+                Files.delete(directory.resolve("x.txt"))
+            }
+            val indexBefore = Files.readAllBytes(repo.resolve(".git/index"))
+
+            val expected = gitRun(reference, "commit", "-a", "-m", "failed")
+            val actual = kg(repo, "commit", "-a", "-m", "failed")
+            assertEquals(1, expected.exitCode, expected.stderr)
+            assertEquals(expected.exitCode, actual.exitCode, actual.stderr)
+            assertContentEquals(indexBefore, Files.readAllBytes(repo.resolve(".git/index")))
+            assertEquals("AD x.txt\n", gitOk(repo, "status", "--porcelain"))
+        }
+    }
+
+    @Test
+    fun fastForwardCarriesStagedChangesOnUntouchedPaths() {
+        requireGit()
+        withTempDir { root ->
+            val (reference, repo) = initPair(root)
+            for (directory in listOf(reference, repo)) {
+                Files.writeString(directory.resolve("f.txt"), "base\n")
+                Files.writeString(directory.resolve("u.txt"), "base\n")
+                gitOk(directory, "add", "-A")
+                gitOk(directory, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "base")
+                gitOk(directory, "checkout", "-q", "-b", "side")
+                Files.writeString(directory.resolve("f.txt"), "side\n")
+                Files.writeString(directory.resolve("s.txt"), "side\n")
+                gitOk(directory, "add", "-A")
+                gitOk(directory, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "side")
+                gitOk(directory, "checkout", "-q", "main")
+                Files.writeString(directory.resolve("u.txt"), "staged\n")
+                gitOk(directory, "add", "u.txt")
+            }
+
+            val expected = gitRun(reference, "merge", "--ff-only", "side")
+            val actual = kg(repo, "merge", "--ff-only", "side")
+            assertEquals(0, expected.exitCode, expected.stderr)
+            assertEquals(0, actual.exitCode, actual.stderr)
+            assertEquals(gitOk(reference, "rev-parse", "HEAD"), gitOk(repo, "rev-parse", "HEAD"))
+            assertEquals(
+                gitOk(reference, "status", "--porcelain"),
+                gitOk(repo, "status", "--porcelain")
+            )
+        }
+    }
+
+    @Test
+    fun fastForwardAcceptsAStagedDeletionThatTheTargetAlsoDeletes() {
+        requireGit()
+        withTempDir { root ->
+            val (reference, repo) = initPair(root)
+            for (directory in listOf(reference, repo)) {
+                Files.createDirectories(directory.resolve("dir"))
+                Files.writeString(directory.resolve("dir/nested.txt"), "nested\n")
+                Files.writeString(directory.resolve("other.txt"), "other\n")
+                gitOk(directory, "add", "-A")
+                gitOk(directory, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "base")
+                gitOk(directory, "checkout", "-q", "-b", "side")
+                gitOk(directory, "rm", "-q", "dir/nested.txt")
+                gitOk(directory, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "delete")
+                gitOk(directory, "checkout", "-q", "main")
+                gitOk(directory, "rm", "-q", "--cached", "dir/nested.txt")
+                Files.delete(directory.resolve("dir/nested.txt"))
+            }
+
+            val expected = gitRun(reference, "merge", "--ff-only", "side")
+            val actual = kg(repo, "merge", "--ff-only", "side")
+            assertEquals(0, expected.exitCode, expected.stderr)
+            assertEquals(0, actual.exitCode, actual.stderr)
+            assertEquals(gitOk(reference, "rev-parse", "HEAD"), gitOk(repo, "rev-parse", "HEAD"))
+            assertEquals(
+                gitOk(reference, "status", "--porcelain"),
+                gitOk(repo, "status", "--porcelain")
+            )
+        }
+    }
+
+    @Test
+    fun fastForwardAcceptsAnUnstagedDeletionThatTheTargetAlsoDeletes() {
+        requireGit()
+        withTempDir { root ->
+            val (reference, repo) = initPair(root)
+            for (directory in listOf(reference, repo)) {
+                Files.writeString(directory.resolve("f.txt"), "base\n")
+                Files.writeString(directory.resolve("other.txt"), "other\n")
+                gitOk(directory, "add", "-A")
+                gitOk(directory, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "base")
+                gitOk(directory, "checkout", "-q", "-b", "side")
+                gitOk(directory, "rm", "-q", "f.txt")
+                gitOk(directory, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "delete")
+                gitOk(directory, "checkout", "-q", "main")
+                Files.delete(directory.resolve("f.txt"))
+            }
+
+            val expected = gitRun(reference, "merge", "--ff-only", "side")
+            val actual = kg(repo, "merge", "--ff-only", "side")
+            assertEquals(0, expected.exitCode, expected.stderr)
+            assertEquals(0, actual.exitCode, actual.stderr)
+            assertEquals(
+                gitOk(reference, "status", "--porcelain"),
+                gitOk(repo, "status", "--porcelain")
+            )
+        }
+    }
+
+    @Test
+    fun fastForwardRefusesAStagedDeletionWhenTheTargetModifiesThePath() {
+        requireGit()
+        withTempDir { root ->
+            val (reference, repo) = initPair(root)
+            for (directory in listOf(reference, repo)) {
+                Files.writeString(directory.resolve("f.txt"), "base\n")
+                gitOk(directory, "add", "-A")
+                gitOk(directory, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "base")
+                gitOk(directory, "checkout", "-q", "-b", "side")
+                Files.writeString(directory.resolve("f.txt"), "side\n")
+                gitOk(directory, "add", "-A")
+                gitOk(directory, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "side")
+                gitOk(directory, "checkout", "-q", "main")
+                gitOk(directory, "rm", "-q", "--cached", "f.txt")
+                Files.delete(directory.resolve("f.txt"))
+            }
+
+            val expected = gitRun(reference, "merge", "--ff-only", "side")
+            val actual = kg(repo, "merge", "--ff-only", "side")
+            assertEquals(1, expected.exitCode, expected.stderr)
+            assertEquals(expected.exitCode, actual.exitCode, actual.stderr)
+            assertTrue(actual.stderr.contains("local changes"), actual.stderr)
+            assertEquals("D  f.txt\n", gitOk(repo, "status", "--porcelain"))
+            assertFalse(Files.exists(repo.resolve("f.txt")))
+        }
+    }
+
+    @Test
+    fun fastForwardStillRefusesAStagedChangeOnATouchedPath() {
+        requireGit()
+        withTempDir { root ->
+            val (reference, repo) = initPair(root)
+            for (directory in listOf(reference, repo)) {
+                Files.writeString(directory.resolve("f.txt"), "base\n")
+                gitOk(directory, "add", "-A")
+                gitOk(directory, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "base")
+                gitOk(directory, "checkout", "-q", "-b", "side")
+                Files.writeString(directory.resolve("f.txt"), "side\n")
+                gitOk(directory, "add", "-A")
+                gitOk(directory, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "side")
+                gitOk(directory, "checkout", "-q", "main")
+                Files.writeString(directory.resolve("f.txt"), "staged\n")
+                gitOk(directory, "add", "f.txt")
+            }
+
+            val expected = gitRun(reference, "merge", "--ff-only", "side")
+            val actual = kg(repo, "merge", "--ff-only", "side")
+            assertEquals(1, expected.exitCode, expected.stderr)
+            assertEquals(expected.exitCode, actual.exitCode, actual.stderr)
+            assertTrue(actual.stderr.contains("local changes"), actual.stderr)
+            assertEquals("staged\n", Files.readString(repo.resolve("f.txt")))
+        }
+    }
+
+    @Test
+    fun checkoutRefusesToRemoveAnUntrackedFileLeftByAStagedDeletion() {
+        requireGit()
+        withTempDir { root ->
+            val (reference, repo) = initPair(root)
+            for (directory in listOf(reference, repo)) {
+                Files.createDirectories(directory.resolve("a/b"))
+                Files.writeString(directory.resolve("a/b/c.txt"), "tracked\n")
+                gitOk(directory, "add", "-A")
+                gitOk(directory, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "base")
+                gitOk(directory, "checkout", "-q", "-b", "side")
+                gitOk(directory, "rm", "-q", "a/b/c.txt")
+                gitOk(directory, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "delete")
+                gitOk(directory, "checkout", "-q", "main")
+                gitOk(directory, "rm", "-q", "--cached", "a/b/c.txt")
+            }
+
+            val expected = gitRun(reference, "checkout", "side")
+            val actual = kg(repo, "checkout", "side")
+            assertEquals(1, expected.exitCode, expected.stderr)
+            assertEquals(expected.exitCode, actual.exitCode, actual.stderr)
+            assertTrue(actual.stderr.contains("would be removed by checkout"), actual.stderr)
+            assertEquals("tracked\n", Files.readString(repo.resolve("a/b/c.txt")))
+            assertEquals("main\n", gitOk(repo, "branch", "--show-current"))
+        }
+    }
+
+    @Test
+    fun checkoutPreservesAnIgnoredUntrackedFileLeftByAStagedDeletion() {
+        requireGit()
+        withTempDir { root ->
+            val (reference, repo) = initPair(root)
+            for (directory in listOf(reference, repo)) {
+                Files.writeString(directory.resolve(".gitignore"), "ignored/\n")
+                Files.createDirectories(directory.resolve("ignored/a"))
+                Files.writeString(directory.resolve("ignored/a/c.txt"), "tracked\n")
+                gitOk(directory, "add", ".gitignore")
+                gitOk(directory, "add", "-f", "ignored/a/c.txt")
+                gitOk(directory, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "base")
+                gitOk(directory, "checkout", "-q", "-b", "side")
+                gitOk(directory, "rm", "-q", "ignored/a/c.txt")
+                gitOk(directory, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "delete")
+                gitOk(directory, "checkout", "-q", "main")
+                gitOk(directory, "rm", "-q", "--cached", "ignored/a/c.txt")
+            }
+
+            val expected = gitRun(reference, "checkout", "side")
+            val actual = kg(repo, "checkout", "side")
+            assertEquals(0, expected.exitCode, expected.stderr)
+            assertEquals(0, actual.exitCode, actual.stderr)
+            assertEquals("tracked\n", Files.readString(repo.resolve("ignored/a/c.txt")))
+            assertEquals("side\n", gitOk(repo, "branch", "--show-current"))
+        }
+    }
+
+    @Test
+    fun ignoredPathspecStillStagesTrackedFilesBeforeExitingOne() {
+        requireGit()
+        withTempDir { root ->
+            val (reference, repo) = initPair(root)
+            for (directory in listOf(reference, repo)) {
+                Files.writeString(directory.resolve(".gitignore"), "dir/\n!dir/keep.txt\n")
+                Files.createDirectories(directory.resolve("dir"))
+                Files.writeString(directory.resolve("dir/nested.txt"), "base\n")
+                gitOk(directory, "add", "-f", "dir/nested.txt")
+                gitOk(directory, "add", ".gitignore")
+                gitOk(directory, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "base")
+                Files.writeString(directory.resolve("dir/nested.txt"), "changed\n")
+            }
+
+            val expected = gitRun(reference, "add", "dir/*")
+            val actual = kg(repo, "add", "dir/*")
+            assertEquals(1, expected.exitCode, expected.stderr)
+            assertEquals(expected.exitCode, actual.exitCode, actual.stderr)
+            assertTrue(actual.stderr.contains("ignored"), actual.stderr)
+            assertEquals(
+                gitOk(reference, "status", "--porcelain"),
+                gitOk(repo, "status", "--porcelain")
+            )
+        }
+    }
+
+    @Test
+    fun addExistingEmptyDirectoryIsASuccessfulNoOp() {
+        requireGit()
+        withTempDir { root ->
+            val (reference, repo) = initPair(root)
+            Files.createDirectories(reference.resolve("empty"))
+            Files.createDirectories(repo.resolve("empty"))
+
+            val expected = gitRun(reference, "add", "empty")
+            val actual = kg(repo, "add", "empty")
+            assertEquals(0, expected.exitCode, expected.stderr)
+            assertEquals(expected.exitCode, actual.exitCode, actual.stderr)
+            assertEquals(gitOk(reference, "ls-files"), kg(repo, "ls-files").stdoutText())
+        }
+    }
+
+    @Test
+    fun emptyTreeObjectIsSynthesizedLikeGit() {
+        requireGit()
+        withTempDir { repo ->
+            initGitRepository(repo)
+            Files.writeString(repo.resolve("keep.txt"), "keep\n")
+            commitAll(repo, "base")
+            Files.delete(repo.resolve("keep.txt"))
+            gitOk(repo, "rm", "-q", "keep.txt")
+            gitOk(repo, "commit", "-q", "-m", "empty tree")
+
+            val objectPath = repo.resolve(".git/objects/4b/825dc642cb6eb9a060e54bf8d69288fbee4904")
+            Files.deleteIfExists(objectPath)
+
+            val show = gitRun(repo, "show", "--stat", "HEAD")
+            assertEquals(0, show.exitCode, show.stderr)
+            val kgShow = kg(repo, "show", "--stat", "HEAD")
+            assertEquals(0, kgShow.exitCode, kgShow.stderr)
+            assertEquals(show.stdoutText(), kgShow.stdoutText())
+
+            val type = kg(repo, "cat-file", "-t", "4b825dc642cb6eb9a060e54bf8d69288fbee4904")
+            assertEquals(0, type.exitCode, type.stderr)
+            assertEquals("tree\n", type.stdoutText())
+            val pretty = kg(repo, "cat-file", "-p", "4b825dc642cb6eb9a060e54bf8d69288fbee4904")
+            assertEquals(0, pretty.exitCode, pretty.stderr)
+            assertEquals("", pretty.stdoutText())
+        }
+    }
+
+    @Test
+    fun revListObjectsIncludesAnnotatedTagTargetsInGitOrder() {
+        requireGit()
+        withTempDir { root ->
+            val (reference, repo) = initPair(root)
+            Files.writeString(reference.resolve("base.txt"), "base\n")
+            commitAll(reference, "base")
+            Files.writeString(reference.resolve("second.txt"), "second\n")
+            commitAll(reference, "second")
+            gitOk(reference, "tag", "-a", "tree-tag", "-m", "tree tag", "HEAD^{tree}")
+            copyTree(reference, repo)
+
+            val expected = gitOk(reference, "rev-list", "--objects", "--all")
+            val actual = kg(repo, "rev-list", "--objects", "--all")
+            assertEquals(0, actual.exitCode, actual.stderr)
+            assertEquals(expected, actual.stdoutText())
+        }
+    }
+
+    @Test
+    fun detachedHeadWithoutCheckoutReflogPrintsNoBranch() {
+        requireGit()
+        withTempDir { root ->
+            val (reference, repo) = initPair(root)
+            Files.writeString(reference.resolve("a.txt"), "a\n")
+            commitAll(reference, "base")
+            copyTree(reference, repo)
+            gitOk(reference, "checkout", "-q", "--detach", "HEAD")
+            val kgCheckout = kg(repo, "checkout", "-q", "--detach", "HEAD")
+            assertEquals(0, kgCheckout.exitCode, kgCheckout.stderr)
+            for (directory in listOf(reference, repo)) {
+                Files.writeString(directory.resolve(".git/logs/HEAD"), "")
+            }
+
+            assertEquals(gitOk(reference, "branch"), kg(repo, "branch").stdoutText())
+            assertTrue(kg(repo, "branch").stdoutText().contains("(no branch)"))
+        }
+    }
+}

@@ -141,12 +141,13 @@ gc prune、clone ownership、ref lock の解放を修正済み。
 
 ## Stage 6: バグハードニング
 
-状態: 実装継続中 (2026-11-13)。core JVM 962 tests + JS/Wasm/macOS 822 tests、
-CLI JVM 313 tests + JS/Wasm/macOS 10 tests。`config` / `ls-tree` / `rev-list` /
-`cat-file --batch` を追加。`scripts/interop-smoke.sh` と
-`git fsck --strict` も成功。Codex CLI レビューを複数回実施し、指摘された
-pathspec の破壊的マッチ、config の生バイト保持、reflog の既存ログ追記、
-ignorecase の index 綴り、FIFO rollback などを修正済み。
+状態: 実装継続中 (2026-11-27)。core JVM 963 tests + CLI JVM 331 tests。
+`config` / `ls-tree` / `rev-list` / `cat-file --batch` を追加。
+`scripts/interop-smoke.sh` と `git fsck --strict` も成功。Codex CLI レビューを
+複数回実施し、指摘された pathspec の破壊的マッチ、config の生バイト保持、
+reflog の既存ログ追記、ignorecase の index 綴り、FIFO rollback などを修正済み。
+2026-11-27 にはシード固定の差分 fuzz (`CliDifferentialFuzzInteropTest`) を追加し、
+100 seeds × 50 steps のランダム操作で git 2.56.0 と状態・出力を比較した。
 
 - [x] worktree 破壊防止: `.git` パス拒否、空/末尾 `/` pathspec、basename の
   backslash 規則、submodule の `rm`、transactional `rm`
@@ -162,6 +163,10 @@ ignorecase の index 綴り、FIFO rollback などを修正済み。
   alternates、shallow、repository format 1、tree 深さ
 - [x] CLI: clone 既定名/symlink/権限/reflog、status short、log format、
   show、branch、終了コード
+- [x] 差分 fuzz: ランダムなファイル変更・refs・pathspec・config・merge/reset/
+  checkout を git と kGit に同じ順序で与え、HEAD/refs/index/worktree/到達可能
+  object/read コマンド出力を毎 step 比較。HOME / XDG / `GIT_CONFIG_GLOBAL` を
+  一時ディレクトリに隔離し、実ユーザーの git config を変更しない
 
 残る制限は [COMPATIBILITY.md](COMPATIBILITY.md) に記載しています。特に
 diff/status の rename detection、linked worktree、SHA-256、index v4 / split index、

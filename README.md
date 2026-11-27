@@ -273,6 +273,19 @@ git 2.56.0 を基準に、次のような検証を行っています。
 - `git log --oneline` と `kgit-cli log --oneline` が一致する
 - `git diff` と `kgit-cli diff` が代表ケースで一致する
 - `git write-tree` / `git commit-tree` と同一のオブジェクト ID になる
+- シード固定の差分 fuzz が、ランダムなファイル変更・refs・pathspec・config・
+  merge/reset/checkout の各 step で HEAD / refs / index / 作業ツリー / 到達可能
+  object と読み取りコマンド出力を git と比較する
+
+```sh
+# 差分 fuzz (既定 6 seeds × 30 steps、環境変数で延長)
+./gradlew :kgit-cli:jvmTest --tests org.kgit.cli.CliDifferentialFuzzInteropTest
+KGIT_FUZZ_SEEDS=100 KGIT_FUZZ_STEPS=50 \
+  ./gradlew :kgit-cli:jvmTest --tests org.kgit.cli.CliDifferentialFuzzInteropTest
+```
+
+fuzz は git の `HOME` / `XDG_CONFIG_HOME` / `GIT_CONFIG_GLOBAL` を一時ディレクトリに
+隔離し、`GIT_CONFIG_NOSYSTEM=1` を使うため、実ユーザーの git config を変更しません。
 - kGit の clone 結果を git が壊れていないと判定し、ref と作業ツリーを比較する
 
 `scripts/interop-smoke.sh` は、ビルド済み CLI と git を使って
