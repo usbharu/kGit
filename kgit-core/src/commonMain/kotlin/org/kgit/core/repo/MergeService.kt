@@ -5,6 +5,7 @@ import org.kgit.core.ObjectType
 import org.kgit.core.diff.ConflictStyle
 import org.kgit.core.diff.MergeResult as FileMergeResult
 import org.kgit.core.diff.ThreeWayMerge
+import org.kgit.core.errors.RefUpdateException
 import org.kgit.core.index.DirCache
 import org.kgit.core.index.DirCacheEntry
 import org.kgit.core.objects.Commit
@@ -18,6 +19,7 @@ import org.kgit.core.revwalk.MergeBase
 import org.kgit.core.revwalk.RevisionParser
 import org.kgit.core.util.WildMatch
 import org.kgit.core.worktree.GitAttributes
+import org.kgit.core.worktree.IgnoreRules
 import org.kgit.core.worktree.IndexBuilder
 import org.kgit.core.worktree.RemoveRefusedException
 import org.kgit.core.worktree.StatusService
@@ -160,6 +162,14 @@ class MergeService(private val repository: Repository) {
         repository.isWindows,
         gitDir = repository.gitDir
     )
+    private val ignoreRules = IgnoreRules(
+        repository.gitDir,
+        workTree,
+        repository.config,
+        repository.externalFileReader,
+        repository.homeDirectory,
+        ignoreCase = repository.ignoreCase
+    )
 
     /**
      * Merges [target] into the current branch.
@@ -217,8 +227,22 @@ class MergeService(private val repository: Repository) {
             .distinct()
         if (unmergedIndex.isNotEmpty()) throw unmergedIndexFailure()
 
-        // Already up to date is safe even with other local modifications, and
-        // Git does not write ORIG_HEAD or a reflog entry in that case.
+        // Git records ORIG_HEAD as soon as it has resolved a merge target and
+        // ruled out an in-progress merge or unmerged index. It survives every
+        // later failure, including "already up to date", unrelated histories,
+        // --ff-only refusal and local-change refusal. Only an invalid target or
+        // a merge that never reaches this point leaves ORIG_HEAD untouched.
+        try {
+            state.writeOrigHead(previousHead)
+        } catch (failure: Throwable) {
+            throw RefUpdateException(
+                "unable to write merge state: " +
+                    (failure.message ?: failure::class.simpleName ?: "unknown error"),
+                failure
+            )
+        }
+
+        // Already up to date is safe even with other local modifications.
         if (MergeBase.isAncestor(repository, targetCommitId, previousHead)) {
             return MergeResult(
                 status = MergeStatus.UP_TO_DATE,
@@ -240,7 +264,11 @@ class MergeService(private val repository: Repository) {
         }
         val canFastForward = MergeBase.isAncestor(repository, previousHead, targetCommitId)
         if (canFastForward && fastForwardPolicy != FastForwardPolicy.NEVER) {
-            ensureClean(changedPaths(headCommit.tree, targetCommit.tree), fastForward = true)
+            ensureClean(
+                changedPaths(headCommit.tree, targetCommit.tree),
+                fastForward = true,
+                targetTree = targetCommit.tree
+            )
             return fastForward(
                 previousHead,
                 targetCommitId,
@@ -279,7 +307,11 @@ class MergeService(private val repository: Repository) {
         // A merge only rewrites paths where the two sides differ. Unstaged
         // edits on any other path can be carried across untouched, as Git
         // does; staging anything is still refused.
-        ensureClean(changedPaths(ourItems, theirItems), fastForward = false)
+        ensureClean(
+            changedPaths(ourItems, theirItems),
+            fastForward = false,
+            targetTree = targetCommit.tree
+        )
 
         // Renames are folded into the ordinary per-path merge before anything
         // is classified. The plan removes renamed source paths and presents
@@ -887,19 +919,31 @@ class MergeService(private val repository: Repository) {
      * Git only refuses when such an entry is part of what the merge updates;
      * an unrelated flagged edit survives the merge untouched.
      */
-    private fun ensureClean(touched: Set<PathKey>, fastForward: Boolean) {
+    private fun ensureClean(
+        touched: Set<PathKey>,
+        fastForward: Boolean,
+        targetTree: ObjectId
+    ) {
         val status = StatusService(repository).compute(UntrackedFilesMode.NO)
         if (status.unmerged.isNotEmpty()) {
             throw unmergedIndexFailure()
         }
-        val ordinary = status.changed.filter { entry ->
-            entry.indexStatus != ' ' ||
-                (entry.workTreeStatus != ' ' &&
-                    PathKey(entry.pathBytes) in touched)
+        val ordinary = if (fastForward) {
+            // A fast-forward may carry staged/unstaged edits on every path it
+            // is not touching. On a touched path, only a state that differs
+            // from the target is a loss (for example a staged deletion that the
+            // target performs too is already the desired result).
+            fastForwardLocalLosses(touched, targetTree)
+        } else {
+            status.changed.filter { entry ->
+                entry.indexStatus != ' ' ||
+                    (entry.workTreeStatus != ' ' &&
+                        PathKey(entry.pathBytes) in touched)
+            }.map { it.path }
         }
         val flagged = flaggedLocalChanges(touched)
         if (ordinary.isEmpty() && flagged.isEmpty()) return
-        val paths = (ordinary.map { it.path } + flagged)
+        val paths = (ordinary + flagged)
             .distinct()
             .sortedWith(PATH_ORDER_STRINGS)
         val message = buildString {
@@ -908,10 +952,53 @@ class MergeService(private val repository: Repository) {
             append("Please commit your changes or stash them before you merge.\n")
             append("Aborting")
         }
-        if (flagged.isNotEmpty()) {
-            throw MergeLocalChangesException(message, if (fastForward) 1 else 2)
+        throw MergeLocalChangesException(message, if (fastForward) 1 else 2)
+    }
+
+    /**
+     * Paths whose local index/worktree state would be lost by moving HEAD to
+     * [targetTree] for a fast-forward. A local state that already equals the
+     * target (including a matching staged deletion) is not a loss.
+     */
+    private fun fastForwardLocalLosses(
+        touched: Set<PathKey>,
+        targetTree: ObjectId
+    ): List<String> {
+        val target = TreeFlattener(objects).flatten(targetTree).associateBy { it.path }
+        val index = repository.indexFile.read().entries
+            .filter { it.stage == 0 }
+            .associateBy { it.path }
+        val check = IndexWorktreeCheck(repository)
+        val result = ArrayList<String>()
+        for (entry in StatusService(repository).compute(UntrackedFilesMode.NO).changed) {
+            if (PathKey(entry.pathBytes) !in touched) continue
+            val path = entry.path
+            val targetItem = target[path]
+            val indexEntry = index[path]
+            if (targetItem == null) {
+                if (indexEntry == null) {
+                    if (!workTree.exists(path)) continue
+                    if (ignoreRules.isIgnored(path, isDirectory = false)) continue
+                    result.add(path)
+                } else if (entry.indexStatus == ' ' && entry.workTreeStatus == 'D') {
+                    // An unstaged deletion already produces the target state;
+                    // the merge only needs to drop the index entry.
+                    continue
+                } else {
+                    result.add(path)
+                }
+                continue
+            }
+            if (indexEntry != null &&
+                indexEntry.mode == targetItem.mode &&
+                indexEntry.objectId == targetItem.id &&
+                check.matches(indexEntry)
+            ) {
+                continue
+            }
+            result.add(path)
         }
-        throw MergeRefusedException(message)
+        return result
     }
 
     /** Flags entries whose worktree content differs from the index. */

@@ -147,7 +147,10 @@ class MergeServiceTest {
         assertEquals(MergeStatus.UP_TO_DATE, result.status)
         assertEquals(sideCommit, fixture.headId())
         assertFalse(fixture.repository.gitDir.isFile("MERGE_HEAD"))
-        assertFalse(fixture.repository.gitDir.isFile("ORIG_HEAD"))
+        assertEquals(
+            sideCommit,
+            ObjectId.fromString(fixture.gitStore.read("ORIG_HEAD").decodeToString().trim())
+        )
     }
 
     @Test
@@ -644,7 +647,12 @@ class MergeServiceTest {
             assertEquals("local\n", fixture.read("f.txt"))
             assertEquals("ours\n", blobText(fixture, fixture.indexEntry("f.txt")!!.objectId))
             assertFalse(fixture.repository.gitDir.isFile("MERGE_HEAD"))
-            assertFalse(fixture.repository.gitDir.isFile("ORIG_HEAD"))
+            assertEquals(
+                ourCommit,
+                ObjectId.fromString(
+                    fixture.gitStore.read("ORIG_HEAD").decodeToString().trim()
+                )
+            )
             assertEquals(skipWorktree, fixture.indexEntry("f.txt")!!.skipWorktree)
             assertEquals(!skipWorktree, fixture.indexEntry("f.txt")!!.assumeValid)
         }
@@ -690,7 +698,10 @@ class MergeServiceTest {
 
         assertEquals(ourCommit, fixture.headId())
         assertEquals("ours\n", fixture.read("f.txt"))
-        assertFalse(fixture.repository.gitDir.isFile("ORIG_HEAD"))
+        assertEquals(
+            ourCommit,
+            ObjectId.fromString(fixture.gitStore.read("ORIG_HEAD").decodeToString().trim())
+        )
     }
 
     @Test
@@ -1156,7 +1167,10 @@ class MergeServiceTest {
         assertEquals(secondMerge, fixture.headId())
         assertEquals("base\n", fixture.read("base.txt"))
         assertFalse(fixture.repository.gitDir.isFile("MERGE_HEAD"))
-        assertFalse(fixture.repository.gitDir.isFile("ORIG_HEAD"))
+        assertEquals(
+            secondMerge,
+            ObjectId.fromString(fixture.gitStore.read("ORIG_HEAD").decodeToString().trim())
+        )
         assertTrue(fixture.repository.indexFile.read().entries.none { it.stage != 0 })
     }
 
@@ -1181,7 +1195,12 @@ class MergeServiceTest {
             assertEquals(indexBefore, fixture.repository.indexFile.read())
             assertFalse(fixture.gitStore.isFile("MERGE_HEAD"))
             assertFalse(fixture.gitStore.isFile("MERGE_MSG"))
-            assertFalse(fixture.gitStore.isFile("ORIG_HEAD"))
+            assertEquals(
+                ourCommit,
+                ObjectId.fromString(
+                    fixture.gitStore.read("ORIG_HEAD").decodeToString().trim()
+                )
+            )
         } finally {
             fixture.gitStore.delete("index.lock")
         }
@@ -1231,6 +1250,9 @@ class MergeServiceTest {
         assertEquals(ourCommit, fixture.headId())
         assertEquals("ours\n", fixture.read("f.txt"))
         assertFalse(fixture.repository.gitDir.isFile("MERGE_HEAD"))
-        assertFalse(fixture.repository.gitDir.isFile("ORIG_HEAD"))
+        assertEquals(
+            ourCommit,
+            ObjectId.fromString(fixture.gitStore.read("ORIG_HEAD").decodeToString().trim())
+        )
     }
 }

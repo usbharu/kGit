@@ -79,7 +79,8 @@ class BranchService(private val repository: Repository) {
         val sortedLocals = locals.sortedWith { left, right ->
             compareRefNames(left.name, right.name)
         }
-        if (!includeRemotes) return sortedLocals
+        val detached = if (current == null) detachedHead(pattern) else null
+        if (!includeRemotes) return listOfNotNull(detached) + sortedLocals
 
         val remotes = ArrayList<BranchInfo>()
         for (ref in refs.list("refs/remotes/")) {
@@ -103,7 +104,119 @@ class BranchService(private val repository: Repository) {
         val sortedRemotes = remotes.sortedWith { left, right ->
             compareRefNames(left.name, right.name)
         }
-        return sortedLocals + sortedRemotes
+        return listOfNotNull(detached) + sortedLocals + sortedRemotes
+    }
+
+    /**
+     * Builds Git's pseudo-entry for a detached HEAD, e.g.
+     * `(HEAD detached at v1)` or `(HEAD detached from 1234abc)`.
+     *
+     * Git matches the list pattern against the literal name `HEAD` for this
+     * entry, not against the whole parenthesized description. The most recent
+     * checkout entry supplies both the detach point and its display name: HEAD
+     * still at that point is "at", and a later commit/reset is "from". Without
+     * a checkout entry (for example after reflog expiry) Git prints
+     * `(no branch)`.
+     */
+    private fun detachedHead(pattern: String?): BranchInfo? {
+        val head = repository.headCommitId() ?: return null
+        if (pattern != null && !matches(pattern, "HEAD")) return null
+        val reflog = ReflogWriter(repository.gitDir, repository.config).read("HEAD")
+            ?.lineSequence()
+            ?.filter { it.isNotBlank() }
+            ?.toList()
+            .orEmpty()
+        val lastCheckout = reflog.asReversed()
+            .firstOrNull { it.substringAfter('\t', "").startsWith("checkout: moving from ") }
+            // Git prints `(no branch)` when the reflog cannot describe the
+            // detach point (for example after reflog expiry by `gc`).
+            ?: return BranchInfo(
+                name = "(no branch)",
+                refName = "HEAD",
+                objectId = head,
+                current = true,
+                remote = false
+            )
+        val message = lastCheckout.substringAfter('\t', "")
+        val target = checkoutTarget(message)
+        val detachedAt = reflogNewId(lastCheckout)
+            ?: return BranchInfo(
+                name = "(no branch)",
+                refName = "HEAD",
+                objectId = head,
+                current = true,
+                remote = false
+            )
+        val display = if (detachedAt == head) {
+            // HEAD may have moved away and come back (for example a reset to
+            // the branch we detached from); Git still calls that "at".
+            "at " + describeTarget(head, target)
+        } else {
+            "from " + describeTarget(detachedAt, target)
+        }
+        return BranchInfo(
+            name = "(HEAD detached $display)",
+            refName = "HEAD",
+            objectId = head,
+            current = true,
+            remote = false
+        )
+    }
+
+    private fun reflogNewId(line: String): ObjectId? =
+        line.split(' ').getOrNull(1)?.let(ObjectId::fromHexOrNull)
+
+    private fun checkoutTarget(message: String): String? {
+        val rest = message.removePrefix("checkout: moving from ")
+        val marker = rest.indexOf(" to ")
+        if (marker < 0) return null
+        return rest.substring(marker + 4).takeIf { it.isNotEmpty() }
+    }
+
+    private fun describeTarget(id: ObjectId, target: String?): String {
+        if (target != null) {
+            // The checkout target decides the label: `checkout v1` shows the
+            // tag, `checkout main` shows refs/heads/main, and `checkout main~1`
+            // shows the abbreviated commit even when a tag points there.
+            if (isExactTagTarget(target, id)) {
+                return target.removePrefix("refs/tags/")
+            }
+            val branchName = target.removePrefix("refs/heads/")
+            if ((target.startsWith("refs/heads/") || isPlainRefName(target)) &&
+                refs.resolve("refs/heads/$branchName") == id
+            ) {
+                return "refs/heads/$branchName"
+            }
+        }
+        return abbreviate(id)
+    }
+    private fun isExactTagTarget(target: String, id: ObjectId): Boolean {
+        val name = target.removePrefix("refs/tags/")
+        if (name.contains('^') || name.contains('~') || name.contains('@') ||
+            name.contains(':') || name.isEmpty()
+        ) {
+            return false
+        }
+        val tagId = refs.resolve("refs/tags/$name") ?: return false
+        return runCatching { parser.peelToCommit(tagId) }.getOrNull() == id
+    }
+
+    private fun isPlainRefName(target: String): Boolean =
+        target.isNotEmpty() &&
+            !target.contains('^') && !target.contains('~') &&
+            !target.contains('@') && !target.contains(':')
+
+    private fun abbreviate(id: ObjectId): String {
+        val configured = runCatching {
+            repository.config.getInt("core", null, "abbrev")
+        }.getOrNull() ?: 7
+        var length = maxOf(4, minOf(configured, ObjectId.HEX_CHARS))
+        while (length < ObjectId.HEX_CHARS) {
+            val prefix = id.name().substring(0, length)
+            if (objects.resolveAbbrev(prefix).size <= 1) return prefix
+            length++
+        }
+        return id.name()
     }
 
     /**

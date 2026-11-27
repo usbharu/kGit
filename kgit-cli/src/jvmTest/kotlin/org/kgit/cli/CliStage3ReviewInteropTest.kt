@@ -176,7 +176,7 @@ class CliStage3ReviewInteropTest {
 
             for (range in listOf("main..side", "main...side", "..side", "side..")) {
                 val result = kg(repo, 1700000300, "merge", range)
-                assertEquals(128, result.exitCode, "$range: ${result.stderr}")
+                assertEquals(1, result.exitCode, "$range: ${result.stderr}")
                 assertTrue(result.stderr.contains("not something we can merge"), result.stderr)
                 assertEquals(head, gitOk(repo, 1700000300, "rev-parse", "HEAD").trim())
                 assertEquals(index, gitOk(repo, 1700000300, "ls-files", "-s"))

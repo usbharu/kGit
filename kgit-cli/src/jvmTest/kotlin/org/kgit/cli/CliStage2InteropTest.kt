@@ -158,7 +158,7 @@ class CliStage2InteropTest {
 
             Files.writeString(repo.resolve("forced.log"), "forced\n")
             val refused = runKg(repo, "add", "forced.log")
-            assertEquals(128, refused.exitCode)
+            assertEquals(1, refused.exitCode)
             assertTrue(refused.stderr.contains("ignored"))
             assertTrue("forced.log" !in git(repo, "ls-files"))
 

@@ -142,8 +142,9 @@ class CommitService(private val repository: Repository) {
      * The new commit inherits HEAD's parents, so amending a merge keeps every
      * parent. When [author] is omitted the original commit's author identity
      * (including its timestamp) is preserved, matching Git's `--amend` default.
-     * An amendment is always allowed to keep the same tree: unlike an ordinary
-     * commit it is not an empty-change error.
+     * Unless [allowEmpty] is set, an amendment whose tree equals its first
+     * parent is rejected just like an ordinary empty commit. Git distinguishes
+     * this from the non-amend case with a dedicated message at the CLI layer.
      *
      * @throws NothingToAmendException when HEAD does not point at a commit.
      */
@@ -151,6 +152,7 @@ class CommitService(private val repository: Repository) {
         author: PersonIdent? = null,
         committer: PersonIdent,
         messageBytes: ByteArray,
+        allowEmpty: Boolean = false,
         reflogMessage: String? = null
     ): CommitResult {
         val previousHeadRef = repository.refDatabase.head()
@@ -169,7 +171,7 @@ class CommitService(private val repository: Repository) {
             author ?: original.author,
             committer,
             messageBytes,
-            allowEmpty = true
+            allowEmpty = allowEmpty
         )
         val warnings = updateHead(
             previousHead,

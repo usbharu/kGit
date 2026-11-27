@@ -573,4 +573,44 @@ class CliStage3BInteropTest {
             assertFalse(actual.stdoutText().contains("D\tg"), actual.stdoutText())
         }
     }
+    @Test
+    fun detachedHeadAppearsInBranchListingLikeGit() {
+        requireGit()
+        withTempDir { root ->
+            val reference = root.resolve("reference")
+            val repo = root.resolve("repo")
+            initGitRepository(reference)
+            Files.writeString(reference.resolve("a.txt"), "one\n")
+            commitAll(reference, "first")
+            Files.writeString(reference.resolve("a.txt"), "two\n")
+            commitAll(reference, "second")
+            gitOk(reference, "tag", "-a", "v1", "-m", "v1", "HEAD~1")
+            copyTree(reference, repo)
+
+            for (target in listOf("HEAD~1", "v1")) {
+                gitOk(reference, "checkout", "-q", target)
+                kgOk(repo, "checkout", "-q", target)
+                assertEquals(
+                    gitOk(reference, "branch"),
+                    kgOk(repo, "branch").stdoutText(),
+                    "branch listing at $target"
+                )
+                assertEquals(
+                    gitOk(reference, "branch", "-v"),
+                    kgOk(repo, "branch", "-v").stdoutText(),
+                    "verbose branch listing at $target"
+                )
+            }
+
+            // Moving HEAD after detaching changes "at" to "from".
+            gitOk(reference, "reset", "-q", "--hard", "main")
+            kgOk(repo, "reset", "-q", "--hard", "main")
+            assertEquals(
+                gitOk(reference, "branch"),
+                kgOk(repo, "branch").stdoutText(),
+                "branch listing after reset"
+            )
+        }
+    }
+
 }

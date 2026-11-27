@@ -175,11 +175,13 @@ class IndexOperationsTest {
         assertNull(f.index.getEntry("debug.log"))
         assertTrue(f.index.getEntry("kept.txt") != null)
 
-        val failure = assertFailsWith<IllegalArgumentException> {
-            f.operations.add(listOf("debug.log"))
-        }
-        assertTrue(failure.message!!.contains("ignored"))
+        assertEquals(
+            listOf("debug.log"),
+            f.operations.ignoredExplicitPaths(listOf("debug.log"))
+        )
+        assertEquals(0, f.operations.add(listOf("debug.log")))
         assertNull(f.index.getEntry("debug.log"))
+        assertTrue(f.operations.ignoredExplicitPaths(listOf("debug.log"), force = true).isEmpty())
 
         assertEquals(1, f.operations.add(listOf("debug.log"), force = true))
         assertTrue(f.index.getEntry("debug.log") != null)

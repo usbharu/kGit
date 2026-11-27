@@ -79,6 +79,14 @@ class IndexOperations(private val repository: Repository) {
         // `all` is a superset of `update`; if both are supplied, new files are
         // included rather than silently ignored.
         val updateOnlyEffective = updateOnly && !all
+        // Explicit pathspecs that only touch ignored paths are reported by the
+        // CLI, but Git still lets them satisfy the "pathspec matched" check so
+        // tracked files under the same pathspec are staged.
+        val ignoredSpecs = if (force || updateOnlyEffective) {
+            emptySet()
+        } else {
+            specs.filter { ignoredExplicitPaths(listOf(it)).isNotEmpty() }.toSet()
+        }
         var affected = 0
 
         repository.indexFile.update { index ->
@@ -99,7 +107,6 @@ class IndexOperations(private val repository: Repository) {
                     }
                 }
             }
-            rejectExplicitIgnoredPaths(specs, compiledSpecs, index, force)
             val trackedPaths = linkedSetOf<String>()
             for (entry in index.entries) trackedPaths.add(entry.path)
             val indexGitlinks = index.entries
@@ -145,6 +152,14 @@ class IndexOperations(private val repository: Repository) {
                 // file or directory must be selected by the pathspec itself;
                 // merely existing under an unescaped spelling is not enough
                 // (for example `d\*/` must not match the directory `d*`).
+                // `git add <existing-directory>` is a successful no-op when the
+                // directory contains no addable files. The literal directory
+                // itself satisfies the pathspec even though the worktree walk
+                // produces no file record for it.
+                val existingDirectory = !updateOnlyEffective &&
+                    listOf(pathspec.rawPattern).distinct().any { candidate ->
+                        candidate.isNotEmpty() && workTree.isDirectory(candidate)
+                    }
                 val exactSpecial = if (!updateOnlyEffective && !pathspec.directoryOnly) {
                     listOf(pathspec.rawPattern, literal).distinct().any { candidate ->
                         candidate.isNotEmpty() &&
@@ -183,7 +198,9 @@ class IndexOperations(private val repository: Repository) {
                         pathspec.matchesEverything ||
                             workFiles.any { matchesPathspec(it.path, spec) } ||
                             ignoreCaseLiteralMatch ||
-                            exactSpecial
+                            exactSpecial ||
+                            existingDirectory ||
+                            spec in ignoredSpecs
                         ))
                 if (matched) matchedSpecs.add(spec)
             }
@@ -557,33 +574,52 @@ class IndexOperations(private val repository: Repository) {
             .associateBy { it.path }
     }
 
-    private fun rejectExplicitIgnoredPaths(
-        specs: List<String>,
-        compiledSpecs: List<Pathspec>,
-        index: DirCache,
-        force: Boolean
-    ) {
-        if (force) return
+    /**
+     * Returns the explicit pathspecs that select ignored paths, using Git's
+     * `add` warning rules. The CLI prints these after the index update: Git
+     * still stages tracked files selected by the same pathspec and exits 1.
+     */
+    fun ignoredExplicitPaths(pathspecs: List<String>, force: Boolean = false): List<String> {
+        if (force) return emptyList()
+        val specs = pathspecs.map { Pathspec.normalize(it) }.distinct()
+        val compiledSpecs = specs.map { Pathspec.compile(it) }
         val ignored = ArrayList<String>()
         for ((position, spec) in specs.withIndex()) {
             val pathspec = compiledSpecs[position]
-            // Wildcards select what Git's traversal offers; ignored matches are
-            // simply absent, so only literal paths get the explicit warning.
-            if (pathspec.hasWildcard || pathspec.matchesEverything) continue
-            val literal = pathspec.literalPath
-            val actual = workingTree.resolvePath(literal) ?: continue
-            if (pathspec.directoryOnly && !workTree.isDirectory(actual)) continue
-            if (!ignoreRules.isIgnored(literal, workTree.isDirectory(actual))) continue
-            if (index.entries.any { matchesPathspec(it.path, spec) }) continue
-            ignored.add(literal)
+            if (pathspec.matchesEverything) continue
+            val body = pathspec.rawPattern
+            var wildcardAt = -1
+            var cursor = 0
+            while (cursor < body.length) {
+                if (body[cursor] == '\\') {
+                    cursor += 2
+                    continue
+                }
+                if (body[cursor] == '*' || body[cursor] == '?' || body[cursor] == '[') {
+                    wildcardAt = cursor
+                    break
+                }
+                cursor++
+            }
+            if (wildcardAt < 0 && !workTree.exists(body)) continue
+            val literalPrefix = if (wildcardAt >= 0) body.substring(0, wildcardAt) else body
+            val components = literalPrefix.split('/').filter { it.isNotEmpty() }
+            if (components.isEmpty()) continue
+            var current = ""
+            var ignoredPath: String? = null
+            for ((componentIndex, component) in components.withIndex()) {
+                current = if (current.isEmpty()) component else "$current/$component"
+                if (!workTree.exists(current)) break
+                val last = componentIndex == components.lastIndex && wildcardAt < 0
+                val directory = if (last) workTree.isDirectory(current) else true
+                if (ignoreRules.isIgnored(current, directory)) {
+                    ignoredPath = current
+                    break
+                }
+            }
+            if (ignoredPath != null) ignored.add(ignoredPath)
         }
-        if (ignored.isNotEmpty()) {
-            throw IllegalArgumentException(
-                "The following paths are ignored by one of your .gitignore files:\n" +
-                    ignored.joinToString("\n") { "  $it" } +
-                    "\nUse -f if you really want to add them."
-            )
-        }
+        return ignored.distinct()
     }
 
     private fun trackedWorkTreeFile(path: String): WorkTreeFile? {

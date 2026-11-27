@@ -238,12 +238,22 @@ class ResetService(private val repository: Repository) {
         // Prepare the ref/HEAD lock and reflogs before touching the index or
         // working tree. A concurrent HEAD/branch move or an existing lock must
         // fail without changing either.
-        val transaction = updater.beginMoveCurrent(
-            newId = commit,
-            ident = ident,
-            message = "reset: moving to $targetArg",
-            expected = headState
-        )
+        val headMoves = headState.headId != commit
+        // A branch reset always appends the branch/HEAD reflogs, even when the
+        // target is already HEAD. A detached HEAD that does not move has no
+        // ref update at all, so Git writes no reflog entry (ORIG_HEAD is still
+        // refreshed below). Keep the same ref guard for both cases.
+        val detachedNoMove = !headMoves && headState.ref is DirectRef
+        val transaction = if (detachedNoMove) {
+            updater.beginGuard(headState)
+        } else {
+            updater.beginMoveCurrent(
+                newId = commit,
+                ident = ident,
+                message = "reset: moving to $targetArg",
+                expected = headState
+            )
+        }
         val stateTransaction = try {
             mergeState.beginTransaction()
         } catch (failure: Throwable) {

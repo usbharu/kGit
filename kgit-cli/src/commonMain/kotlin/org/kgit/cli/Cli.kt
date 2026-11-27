@@ -267,7 +267,7 @@ object Cli {
                 "update-ref" -> commandUpdateRef(rest, workDir, gitDirOption, err, host)
                 "symbolic-ref" -> commandSymbolicRef(rest, workDir, gitDirOption, out, host)
                 "show-ref" -> commandShowRef(rest, workDir, gitDirOption, out, err, host)
-                "add" -> commandAdd(rest, workDir, gitDirOption, out, host)
+                "add" -> commandAdd(rest, workDir, gitDirOption, out, err, host)
                 "rm" -> commandRemove(rest, workDir, gitDirOption, out, host)
                 "ls-files" -> commandLsFiles(rest, workDir, gitDirOption, out, host)
                 "write-tree" -> commandWriteTree(rest, workDir, gitDirOption, out, host)
@@ -3200,6 +3200,7 @@ object Cli {
         workDir: String,
         gitDirOption: String?,
         out: Output,
+        err: Output,
         host: CliHost
     ): Int {
         var all = false
@@ -3245,12 +3246,31 @@ object Cli {
             return 0
         }
         val prefix = invocationPrefix(host, workDir, repository)
-        IndexOperations(repository).add(
-            pathspecs = resolvePathspecs(pathspecs, prefix),
+        val resolvedPathspecs = resolvePathspecs(pathspecs, prefix)
+        val operations = IndexOperations(repository)
+        val ignored = if (update) {
+            emptyList()
+        } else {
+            operations.ignoredExplicitPaths(resolvedPathspecs, force)
+        }
+        operations.add(
+            pathspecs = resolvedPathspecs,
             updateOnly = update,
             all = all,
             force = force
         )
+        if (ignored.isNotEmpty()) {
+            // Git still applies the index update for tracked files selected by
+            // the same pathspec, then reports the ignored paths and exits 1.
+            err.line("The following paths are ignored by one of your .gitignore files:")
+            for (path in ignored) err.line(path)
+            err.line("hint: Use -f if you really want to add them.")
+            err.line(
+                "hint: Disable this message with " +
+                    "\"git config set advice.addIgnoredFile false\""
+            )
+            return 1
+        }
         return 0
     }
 
@@ -3609,6 +3629,17 @@ object Cli {
         return 0
     }
 
+    private fun readRawIndex(repository: Repository): ByteArray? =
+        if (repository.gitDir.isFile("index")) repository.gitDir.read("index") else null
+
+    private fun restoreRawIndex(repository: Repository, bytes: ByteArray?) {
+        if (bytes == null) {
+            if (repository.gitDir.isFile("index")) repository.gitDir.delete("index")
+        } else {
+            repository.gitDir.write("index", bytes)
+        }
+    }
+
     private fun commandCommit(
         args: List<String>,
         workDir: String,
@@ -3740,115 +3771,135 @@ object Cli {
         // `commit -a` stages tracked files (including resolutions of unmerged
         // paths) before the unmerged check, like Git. Otherwise a resolved
         // conflict would still be rejected merely because the index has not
-        // been updated yet.
-        if (all) {
-            IndexOperations(repository).add(pathspecs = emptyList(), updateOnly = true)
-        }
+        // been updated yet. Git stages through a temporary index, so every
+        // failure path (nothing to commit, empty message, unmerged index, ...)
+        // must leave the real index byte-for-byte untouched.
+        val rawIndexBefore = if (all) readRawIndex(repository) else null
+        var commitCreated = false
+        try {
+            if (all) {
+                IndexOperations(repository).add(pathspecs = emptyList(), updateOnly = true)
+            }
 
-        val unmerged = repository.indexFile.read().entries
-            .filter { it.stage != 0 }
-            .map { it.path }
-            .distinct()
-        if (unmerged.isNotEmpty()) {
-            err.line("error: Committing is not possible because you have unmerged files.")
-            err.line("hint: Fix them up in the work tree, and then use 'git add/rm <file>'")
-            err.line("hint: as appropriate to mark resolution and make a commit.")
-            err.line("fatal: Exiting because of an unresolved conflict.")
-            return 128
-        }
+            val unmerged = repository.indexFile.read().entries
+                .filter { it.stage != 0 }
+                .map { it.path }
+                .distinct()
+            if (unmerged.isNotEmpty()) {
+                err.line("error: Committing is not possible because you have unmerged files.")
+                err.line("hint: Fix them up in the work tree, and then use 'git add/rm <file>'")
+                err.line("hint: as appropriate to mark resolution and make a commit.")
+                err.line("fatal: Exiting because of an unresolved conflict.")
+                return 128
+            }
 
-        val identities = IdentityResolver(
-            repository.config,
-            host.env,
-            host.currentEpochSeconds(),
-            host.currentOffsetMinutes()
-        ).resolveIdentities(author)
-        val message = CommitMessage.cleanupWhitespace(CommitMessage.compose(messageParts))
-        val subject = CommitMessage.subject(message)
-        val currentIndex = repository.indexFile.read()
-        val candidateTree = TreeBuilder(repository.objectDatabase).writeTree(currentIndex)
-        val baseTree = headTreeId(repository) ?: TreeBuilder.EMPTY_TREE_ID
-        if ((candidateTree != baseTree || allowEmpty || mergeInProgress || amend) &&
-            message.isEmpty()
-        ) {
-            // Match git: an empty cleaned message is an error when a commit
-            // would be created, but "nothing to commit" wins over it otherwise.
-            err.line("Aborting commit due to empty commit message.")
-            return 1
-        }
-        val root = repository.headCommitId() == null
-        val reflogMessage = when {
-            amend -> null
-            mergeInProgress -> "commit (merge): $subject"
-            root -> "commit (initial): $subject"
-            else -> "commit: $subject"
-        }
+            val identities = IdentityResolver(
+                repository.config,
+                host.env,
+                host.currentEpochSeconds(),
+                host.currentOffsetMinutes()
+            ).resolveIdentities(author)
+            val message = CommitMessage.cleanupWhitespace(CommitMessage.compose(messageParts))
+            val subject = CommitMessage.subject(message)
+            val currentIndex = repository.indexFile.read()
+            val candidateTree = TreeBuilder(repository.objectDatabase).writeTree(currentIndex)
+            val baseTree = headTreeId(repository) ?: TreeBuilder.EMPTY_TREE_ID
+            if ((candidateTree != baseTree || allowEmpty || mergeInProgress || amend) &&
+                message.isEmpty()
+            ) {
+                // Match git: an empty cleaned message is an error when a commit
+                // would be created, but "nothing to commit" wins over it otherwise.
+                err.line("Aborting commit due to empty commit message.")
+                return 1
+            }
+            val root = repository.headCommitId() == null
+            val reflogMessage = when {
+                amend -> null
+                mergeInProgress -> "commit (merge): $subject"
+                root -> "commit (initial): $subject"
+                else -> "commit: $subject"
+            }
 
-        val result = try {
-            if (amend) {
-                val amendAuthor = if (author == null) {
-                    // Without an explicit --author, --amend keeps the original
-                    // author identity even when GIT_AUTHOR_* is set.
-                    null
+            val result = try {
+                if (amend) {
+                    val amendAuthor = if (author == null) {
+                        // Without an explicit --author, --amend keeps the original
+                        // author identity even when GIT_AUTHOR_* is set.
+                        null
+                    } else {
+                        // --author replaces name/email but keeps the original
+                        // author timestamp unless --reset-author is given.
+                        PersonIdent(
+                            identities.author.name,
+                            identities.author.email,
+                            amendBaseCommit!!.author.whenSeconds,
+                            amendBaseCommit.author.tzOffsetMinutes
+                        )
+                    }
+                    CommitService(repository).amend(
+                        author = amendAuthor,
+                        committer = identities.committer,
+                        messageBytes = message,
+                        allowEmpty = allowEmpty
+                    )
                 } else {
-                    // --author replaces name/email but keeps the original
-                    // author timestamp unless --reset-author is given.
-                    PersonIdent(
-                        identities.author.name,
-                        identities.author.email,
-                        amendBaseCommit!!.author.whenSeconds,
-                        amendBaseCommit.author.tzOffsetMinutes
+                    CommitService(repository).commit(
+                        author = identities.author,
+                        committer = identities.committer,
+                        messageBytes = message,
+                        allowEmpty = allowEmpty,
+                        reflogMessage = reflogMessage
                     )
                 }
-                CommitService(repository).amend(
-                    author = amendAuthor,
-                    committer = identities.committer,
-                    messageBytes = message
+            } catch (_: NothingToCommitException) {
+                if (all) restoreRawIndex(repository, rawIndexBefore)
+                if (amend) {
+                    // Git uses a dedicated three-line message for an amendment
+                    // that would leave the commit empty. It is an ordinary
+                    // command failure (exit 1), not a fatal repository error.
+                    err.line("You asked to amend the most recent commit, but doing so would make")
+                    err.line("it empty. You can repeat your command with --allow-empty, or you can")
+                    err.line("remove the commit entirely with \"git reset HEAD^\".")
+                    return 1
+                }
+                val status = StatusService(repository).compute()
+                val prefix = invocationPrefix(host, workDir, repository)
+                printLongStatus(
+                    out,
+                    repository,
+                    status,
+                    repository.config.getBoolean("core", null, "quotepath") ?: true,
+                    prefix.encodeToByteArray()
                 )
-            } else {
-                CommitService(repository).commit(
-                    author = identities.author,
-                    committer = identities.committer,
-                    messageBytes = message,
-                    allowEmpty = allowEmpty,
-                    reflogMessage = reflogMessage
+                return 1
+            }
+
+            commitCreated = true
+            for (warning in result.warnings) {
+                err.line("warning: $warning")
+            }
+
+            if (!quiet) {
+                val branch = repository.headBranchName() ?: "detached HEAD"
+                val rootMarker = if (result.isRoot && !amend) "(root-commit) " else ""
+                out.line(
+                    "[$branch $rootMarker${abbreviate(repository, result.id, 7)}] $subject"
                 )
+                // An amendment is compared with the new commit's first parent, not
+                // with the old HEAD it replaced.
+                val changed = changedPathCount(
+                    repository,
+                    result.parents.firstOrNull(),
+                    result.tree
+                )
+                if (changed > 0) {
+                    out.line(" $changed file${if (changed == 1) "" else "s"} changed")
+                }
             }
-        } catch (_: NothingToCommitException) {
-            val status = StatusService(repository).compute()
-            val prefix = invocationPrefix(host, workDir, repository)
-            printLongStatus(
-                out,
-                repository,
-                status,
-                repository.config.getBoolean("core", null, "quotepath") ?: true,
-                prefix.encodeToByteArray()
-            )
-            return 1
+            return 0
+        } finally {
+            if (all && !commitCreated) restoreRawIndex(repository, rawIndexBefore)
         }
-
-        for (warning in result.warnings) {
-            err.line("warning: $warning")
-        }
-
-        if (!quiet) {
-            val branch = repository.headBranchName() ?: "detached HEAD"
-            val rootMarker = if (result.isRoot && !amend) "(root-commit) " else ""
-            out.line(
-                "[$branch $rootMarker${abbreviate(repository, result.id, 7)}] $subject"
-            )
-            // An amendment is compared with the new commit's first parent, not
-            // with the old HEAD it replaced.
-            val changed = changedPathCount(
-                repository,
-                result.parents.firstOrNull(),
-                result.tree
-            )
-            if (changed > 0) {
-                out.line(" $changed file${if (changed == 1) "" else "s"} changed")
-            }
-        }
-        return 0
     }
 
     private fun commandLog(
@@ -4269,32 +4320,49 @@ object Cli {
         val starts = LinkedHashSet<ObjectId>()
         val exclusions = LinkedHashSet<ObjectId>()
         val tagObjectLines = LinkedHashSet<Pair<ObjectId, String>>()
-        fun addTagObjects(prefix: String) {
+        val extraRefObjects = LinkedHashMap<ObjectId, String?>()
+        fun addNonCommitRefObjects(prefix: String) {
             for (ref in repository.refDatabase.list(prefix)) {
                 val id = repository.refDatabase.resolve(ref.name) ?: continue
-                if (repository.objectDatabase.readRaw(id).type != ObjectType.TAG) continue
-                tagObjectLines.add(
-                    id to ref.name.removePrefix("refs/tags/")
-                )
+                val raw = repository.objectDatabase.readRaw(id)
+                when (raw.type) {
+                    ObjectType.COMMIT -> Unit
+                    ObjectType.TAG -> {
+                        extraRefObjects[id] = ref.name.removePrefix("refs/tags/")
+                        // An annotated tag's peeled non-commit target is part
+                        // of `--objects` output too, immediately after the tag
+                        // object. Annotated tags to commits are reached by the
+                        // normal commit walk.
+                        val target = Tag.parse(raw.data).objectId
+                        if (target !in extraRefObjects &&
+                            repository.objectDatabase.readRaw(target).type != ObjectType.COMMIT
+                        ) {
+                            extraRefObjects[target] = null
+                        }
+                    }
+                    else -> if (id !in extraRefObjects) extraRefObjects[id] = null
+                }
             }
         }
         var revisionInput = false
         if (allRefs) {
             starts.addAll(parser.allRefCommits())
-            addTagObjects("refs/tags/")
+            addNonCommitRefObjects("refs/")
             revisionInput = true
         }
         if (branches) {
             starts.addAll(parser.refCommits("refs/heads/"))
+            addNonCommitRefObjects("refs/heads/")
             revisionInput = true
         }
         if (tags) {
             starts.addAll(parser.refCommits("refs/tags/"))
-            addTagObjects("refs/tags/")
+            addNonCommitRefObjects("refs/tags/")
             revisionInput = true
         }
         if (remotes) {
             starts.addAll(parser.refCommits("refs/remotes/"))
+            addNonCommitRefObjects("refs/remotes/")
             revisionInput = true
         }
 
@@ -4361,7 +4429,7 @@ object Cli {
         }
 
         if (!revisionInput) usageFailure("rev-list", exitCode = 129)
-        if (starts.isEmpty()) {
+        if (starts.isEmpty() && extraRefObjects.isEmpty() && tagObjectLines.isEmpty()) {
             if (countOnly) out.line("0")
             return 0
         }
@@ -4390,7 +4458,7 @@ object Cli {
             }
             selected.add(commit)
         }
-        if (selected.isEmpty()) {
+        if (selected.isEmpty() && extraRefObjects.isEmpty() && tagObjectLines.isEmpty()) {
             if (countOnly) out.line("0")
             return 0
         }
@@ -4424,6 +4492,26 @@ object Cli {
             val seen = HashSet<ObjectId>()
             for ((id, name) in tagObjectLines) {
                 if (seen.add(id)) objectLines.add("${id.name()} $name")
+            }
+            // Non-commit refs (lightweight tags to trees/blobs, annotated tag
+            // objects, custom refs) are emitted before commit trees. Git walks
+            // refs in sorted order, then queues each commit's root tree.
+            for ((id, name) in extraRefObjects) {
+                if (name != null) {
+                    if (seen.add(id)) objectLines.add("${id.name()} $name")
+                    continue
+                }
+                when (repository.objectDatabase.readRaw(id).type) {
+                    ObjectType.TREE -> collectTreeObjectLines(
+                        repository,
+                        id,
+                        "",
+                        pathspecs,
+                        seen,
+                        objectLines
+                    )
+                    else -> if (seen.add(id)) objectLines.add("${id.name()} ")
+                }
             }
             for (commit in ordered) {
                 collectTreeObjectLines(
@@ -5712,9 +5800,26 @@ object Cli {
                 return 1
             }
         } else {
+            val parser = RevisionParser(repository)
             val commit = try {
-                RevisionParser(repository).resolveCommit(target)
+                parser.resolveCommit(target)
             } catch (_: IllegalArgumentException) {
+                // A revision that resolves to a tree is a fatal checkout
+                // error, not a pathspec. Git distinguishes trees from blobs
+                // (the latter is reported as an unreadable tree).
+                val resolved = runCatching { parser.resolve(target) }.getOrNull()
+                if (resolved != null) {
+                    when (repository.objectDatabase.readRaw(resolved).type) {
+                        ObjectType.BLOB -> {
+                            err.line("fatal: unable to read tree (${resolved.name()})")
+                            return 128
+                        }
+                        else -> {
+                            err.line("fatal: Cannot switch branch to a non-commit '$target'")
+                            return 128
+                        }
+                    }
+                }
                 err.line("error: pathspec '$target' did not match any file(s) known to git")
                 return 1
             }
@@ -5911,10 +6016,18 @@ object Cli {
 
     private fun resolveBranchOrCommit(repository: Repository, target: String): ObjectId {
         repository.refDatabase.resolve("refs/heads/$target")?.let { return it }
+        val parser = RevisionParser(repository)
         return try {
-            RevisionParser(repository).resolveCommit(target)
-        } catch (_: IllegalArgumentException) {
-            throw CliFailure("invalid reference: $target")
+            parser.resolveCommit(target)
+        } catch (failure: IllegalArgumentException) {
+            val resolved = runCatching { parser.resolve(target) }.getOrNull()
+                ?: throw CliFailure("invalid reference: $target")
+            when (repository.objectDatabase.readRaw(resolved).type) {
+                ObjectType.BLOB -> throw CliFailure("unable to read tree (${resolved.name()})")
+                ObjectType.TREE ->
+                    throw CliFailure("Cannot switch branch to a non-commit '$target'")
+                else -> throw CliFailure("invalid reference: $target")
+            }
         }
     }
 
@@ -6310,14 +6423,22 @@ object Cli {
         val target = try {
             if (parser.isRange(spec)) {
                 // A range is not a revision that can be merged. Reject it
-                // before MergeService reads or writes any state.
-                throw CliFailure("'$spec' - not something we can merge")
+                // before MergeService reads or writes any state. Git reports
+                // this as a merge error (exit 1), not as a fatal repository
+                // error (exit 128).
+                err.line("merge: $spec - not something we can merge")
+                return 1
             }
             parser.resolveCommit(spec)
-        } catch (exception: CliFailure) {
-            throw exception
         } catch (_: IllegalArgumentException) {
-            throw CliFailure("'$spec' - not something we can merge")
+            err.line("merge: $spec - not something we can merge")
+            return 1
+        } catch (_: AmbiguousObjectException) {
+            err.line("merge: $spec - not something we can merge")
+            return 1
+        } catch (_: NoSuchObjectException) {
+            err.line("merge: $spec - not something we can merge")
+            return 1
         }
 
         val defaultMessage = "${mergeDescription(repository, spec)}\n"

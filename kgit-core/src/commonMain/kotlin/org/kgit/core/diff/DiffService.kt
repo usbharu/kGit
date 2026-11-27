@@ -51,7 +51,14 @@ class DiffEntry(
     val stage2Data: ByteArray? = null,
     val stage3Data: ByteArray? = null,
     /** True when the worktree contains both sides and a combined diff is possible. */
-    val combined: Boolean = false
+    val combined: Boolean = false,
+    /**
+     * True when [newData]/[newId] came from the working tree rather than a
+     * tree or index entry. `--stat` uses this to keep Git's `Bin N -> M bytes`
+     * display for a work-tree mode-only change, while a tree/index mode-only
+     * change prints just `Bin`.
+     */
+    val newFromWorktree: Boolean = false
 ) {
     val path: String get() = pathBytes.decodeToString()
 
@@ -241,7 +248,8 @@ class DiffService(private val repository: Repository) {
                 oldData,
                 current.mode,
                 current.id,
-                current.data
+                current.data,
+                newFromWorktree = true
             )
         }
         for ((key, entries) in conflictStages) {
@@ -345,7 +353,8 @@ class DiffService(private val repository: Repository) {
                 old?.let { entryData(it) },
                 current?.mode,
                 current?.id,
-                current?.data
+                current?.data,
+                newFromWorktree = current != null
             )
         }
         return sortEntries(result)
@@ -462,7 +471,8 @@ class DiffService(private val repository: Repository) {
         oldData: ByteArray?,
         newMode: FileMode?,
         newId: ObjectId?,
-        newData: ByteArray?
+        newData: ByteArray?,
+        newFromWorktree: Boolean = false
     ) {
         if (oldMode == null && newMode == null) return
         val status = when {
@@ -489,7 +499,8 @@ class DiffService(private val repository: Repository) {
                 newId = newId,
                 oldData = oldData?.copyOf(),
                 newData = newData?.copyOf(),
-                binary = binary
+                binary = binary,
+                newFromWorktree = newFromWorktree
             )
         )
     }

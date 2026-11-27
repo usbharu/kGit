@@ -100,9 +100,13 @@ class UnifiedDiffFormatter(
             if (row.unmergedRow) {
                 binWidth = maxOf(binWidth, 8)
             } else if (row.counts.binary) {
-                val width = 14 +
-                    decimalWidth(row.entry.oldData?.size ?: 0) +
-                    decimalWidth(row.entry.newData?.size ?: 0)
+                val width = if (showBinarySizes(row.entry)) {
+                    14 +
+                        decimalWidth(row.entry.oldData?.size ?: 0) +
+                        decimalWidth(row.entry.newData?.size ?: 0)
+                } else {
+                    3
+                }
                 binWidth = maxOf(binWidth, width)
             }
         }
@@ -140,11 +144,14 @@ class UnifiedDiffFormatter(
             }
             if (row.counts.binary) {
                 builder.writeAscii("Bin".padStart(numberWidth, ' '))
-                builder.writeByte(' '.code)
-                builder.writeAscii((row.entry.oldData?.size ?: 0).toString())
-                builder.writeAscii(" -> ")
-                builder.writeAscii((row.entry.newData?.size ?: 0).toString())
-                builder.writeAscii(" bytes\n")
+                if (showBinarySizes(row.entry)) {
+                    builder.writeByte(' '.code)
+                    builder.writeAscii((row.entry.oldData?.size ?: 0).toString())
+                    builder.writeAscii(" -> ")
+                    builder.writeAscii((row.entry.newData?.size ?: 0).toString())
+                    builder.writeAscii(" bytes")
+                }
+                builder.writeByte('\n'.code)
                 continue
             }
             val count = row.counts.insertions + row.counts.deletions
@@ -674,6 +681,16 @@ class UnifiedDiffFormatter(
         if (id == null) "0000000" else id.name().substring(0, 7)
 
     private fun idOrZero(id: ObjectId?): ObjectId = id ?: ObjectId.ZERO
+
+    /**
+     * Git omits the byte counts for a binary mode-only change when both sides
+     * come from trees or the index (the blob object id is unchanged). A
+     * working-tree side keeps the counts because Git compares the file's
+     * current size.
+     */
+    private fun showBinarySizes(entry: DiffEntry): Boolean =
+        entry.oldId == null || entry.newId == null ||
+            entry.oldId != entry.newId || entry.newFromWorktree
 
     private fun statCounts(entry: DiffEntry): StatCounts {
         if (entry.binary) return StatCounts(0, 0, binary = true)

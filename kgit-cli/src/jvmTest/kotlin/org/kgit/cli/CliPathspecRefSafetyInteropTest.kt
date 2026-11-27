@@ -307,8 +307,16 @@ class CliPathspecRefSafetyInteropTest {
             val gitFeature = git(gitRepo, "rev-parse", "feature").trim()
             val kgitMain = git(kgitRepo, "rev-parse", "main").trim()
             val kgitFeature = git(kgitRepo, "rev-parse", "feature").trim()
-            assertEquals(gitMain, kgitMain)
-            assertEquals(gitFeature, kgitFeature)
+            // Both repositories contain the same content, but their commit
+            // ids need not match: this fixture uses wall-clock commit dates.
+            assertEquals(
+                git(gitRepo, "rev-parse", "main^{tree}"),
+                git(kgitRepo, "rev-parse", "main^{tree}")
+            )
+            assertEquals(
+                git(gitRepo, "rev-parse", "feature^{tree}"),
+                git(kgitRepo, "rev-parse", "feature^{tree}")
+            )
 
             for (flag in listOf("-m", "-M")) {
                 val expected = runGit(gitRepo, "branch", flag, "feature", "main")

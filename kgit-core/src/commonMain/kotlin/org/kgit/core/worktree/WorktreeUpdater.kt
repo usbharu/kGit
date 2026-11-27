@@ -301,9 +301,22 @@ class WorktreeUpdater(private val repository: Repository) {
         val removals = affected
             .filter { it !in targetByFold }
             .mapNotNull { key ->
-                currentByFold[key]?.path
-                    ?: baselineByFold[key]?.path
-                    ?: conflictsByFold[key]?.path
+                val currentPath = currentByFold[key]?.path
+                val baselinePath = baselineByFold[key]?.path
+                // A path staged for deletion but left on disk is untracked.
+                // Git preserves it when it is ignored instead of removing it
+                // during a branch switch.
+                if (!policy.force &&
+                    currentPath == null &&
+                    baselinePath != null &&
+                    !workTree.isDirectory(baselinePath) &&
+                    workTree.exists(baselinePath) &&
+                    ignoreRules.isIgnored(baselinePath, isDirectory = false)
+                ) {
+                    null
+                } else {
+                    currentPath ?: baselinePath ?: conflictsByFold[key]?.path
+                }
             }
             .sortedWith(PATH_COMPARATOR.reversed())
         val writeItems = target.values
@@ -1005,6 +1018,7 @@ class WorktreeUpdater(private val repository: Repository) {
         val local = ArrayList<String>()
         val untrackedFiles = ArrayList<String>()
         val untrackedDirectories = ArrayList<String>()
+        val untrackedRemovals = ArrayList<String>()
 
         for (path in affected.sortedWith(PATH_COMPARATOR)) {
             val targetItem = target[path]
@@ -1017,6 +1031,18 @@ class WorktreeUpdater(private val repository: Repository) {
                     val exists = workingTree.resolvePath(entry.path) != null
                     val localLoss = exists && !worktreeMatches(entry)
                     if (stagedLoss || localLoss) local.add(entry.path)
+                } else if (base != null) {
+                    // HEAD tracked the path but the index stages its deletion.
+                    // Any file left in the worktree is untracked, so checkout
+                    // must not delete it silently.
+                    val actual = workingTree.resolvePath(base.path)
+                    if (actual != null) {
+                        if (workTree.isDirectory(actual)) {
+                            untrackedDirectories.add(base.path)
+                        } else if (!ignoreRules.isIgnored(base.path, isDirectory = false)) {
+                            untrackedRemovals.add(base.path)
+                        }
+                    }
                 }
                 continue
             }
@@ -1068,6 +1094,16 @@ class WorktreeUpdater(private val repository: Repository) {
                     append("error: Updating the following directories would lose untracked files in them:\n")
                     for (path in untrackedDirectories) append("\t").append(path).append('\n')
                     append("\nAborting")
+                }
+            )
+        }
+        if (untrackedRemovals.isNotEmpty()) {
+            throw WorktreeConflictException(
+                buildString {
+                    append("error: The following untracked working tree files would be removed by checkout:\n")
+                    for (path in untrackedRemovals) append("\t").append(path).append('\n')
+                    append("Please move or remove them before you switch branches.\n")
+                    append("Aborting")
                 }
             )
         }

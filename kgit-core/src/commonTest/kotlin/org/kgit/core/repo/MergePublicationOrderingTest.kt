@@ -85,7 +85,12 @@ class MergePublicationOrderingTest {
         commit = commit
     )
 
-    private fun assertOursState(fixture: Fixture, ours: ObjectId, content: String = "ours\n") {
+    private fun assertOursState(
+        fixture: Fixture,
+        ours: ObjectId,
+        content: String = "ours\n",
+        expectOrigHead: Boolean = true
+    ) {
         val base = fixture.base
         assertEquals(ours, base.repository.refDatabase.resolve("refs/heads/main"))
         assertEquals(ours, base.headId())
@@ -96,8 +101,18 @@ class MergePublicationOrderingTest {
             base.indexEntry("f.txt")!!.objectId
         )
         assertTrue(base.repository.indexFile.read().entries.none { it.stage != 0 })
-        for (path in listOf("MERGE_HEAD", "MERGE_MSG", "MERGE_MODE", "ORIG_HEAD")) {
+        for (path in listOf("MERGE_HEAD", "MERGE_MSG", "MERGE_MODE")) {
             assertFalse(base.gitStore.isFile(path), path)
+        }
+        if (expectOrigHead) {
+            assertEquals(
+                ours,
+                ObjectId.fromString(
+                    base.gitStore.read("ORIG_HEAD").decodeToString().trim()
+                )
+            )
+        } else {
+            assertFalse(base.gitStore.isFile("ORIG_HEAD"))
         }
     }
 
@@ -129,7 +144,10 @@ class MergePublicationOrderingTest {
             listOf("a.txt"),
             base.repository.indexFile.read().entries.map { it.path }
         )
-        assertFalse(base.gitStore.isFile("ORIG_HEAD"))
+        assertEquals(
+            baseCommit,
+            ObjectId.fromString(base.gitStore.read("ORIG_HEAD").decodeToString().trim())
+        )
         base.gitStore.delete("refs/heads/main.lock")
     }
 
@@ -167,7 +185,10 @@ class MergePublicationOrderingTest {
         assertFalse(base.exists("side.txt"))
         assertTrue(base.repository.indexFile.read().entries.none { it.stage != 0 })
         assertFalse(git.isFile("refs/heads/main.lock"))
-        assertFalse(git.isFile("ORIG_HEAD"))
+        assertEquals(
+            baseCommit,
+            ObjectId.fromString(git.read("ORIG_HEAD").decodeToString().trim())
+        )
     }
 
     @Test
@@ -229,7 +250,12 @@ class MergePublicationOrderingTest {
                 "$path: ${failure.message}"
             )
 
-            assertOursState(fixture, ours, "a\nOURS\nc\n")
+            assertOursState(
+                fixture,
+                ours,
+                "a\nOURS\nc\n",
+                expectOrigHead = path != "ORIG_HEAD"
+            )
             assertFalse(git.isFile(path))
         }
     }
@@ -267,7 +293,7 @@ class MergePublicationOrderingTest {
                 merge(repository, fixture, side, commit = false)
             }
 
-            assertOursState(fixture, ours)
+            assertOursState(fixture, ours, expectOrigHead = path != "ORIG_HEAD")
             assertFalse(git.isFile(path))
         }
     }

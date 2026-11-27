@@ -346,7 +346,8 @@ class ObjectDatabase(
      * packed copy when one exists.
      */
     override fun has(id: ObjectId): Boolean =
-        objectDirectories.any { it.store.isFile(it.resolve(looseName(id))) } ||
+        id == EMPTY_TREE_ID ||
+            objectDirectories.any { it.store.isFile(it.resolve(looseName(id))) } ||
             packRegistry.has(id)
 
     /**
@@ -357,6 +358,10 @@ class ObjectDatabase(
      * object failure is reported rather than a bare "missing object" error.
      */
     override fun readRaw(id: ObjectId): RawObject {
+        // Git treats the canonical empty tree as always present, even when no
+        // loose/packed copy exists. Several writers (including Git itself for
+        // an empty commit) omit the object.
+        if (id == EMPTY_TREE_ID) return RawObject(id, ObjectType.TREE, ByteArray(0))
         var looseFailure: CorruptObjectException? = null
         try {
             readLooseRawOrNull(id)?.let { return it }
@@ -386,6 +391,7 @@ class ObjectDatabase(
      * a pack that cannot be opened.
      */
     fun readRawStrict(id: ObjectId): RawObject {
+        if (id == EMPTY_TREE_ID) return RawObject(id, ObjectType.TREE, ByteArray(0))
         for (directory in objectDirectories) {
             val path = directory.resolve(looseName(id))
             if (directory.store.isFile(path)) {
@@ -749,6 +755,10 @@ class ObjectDatabase(
         character in '0'..'9' || character in 'a'..'f' || character in 'A'..'F'
 
     companion object {
+        /** Git's canonical empty tree id, synthesized when not stored. */
+        val EMPTY_TREE_ID: ObjectId =
+            ObjectId.fromString("4b825dc642cb6eb9a060e54bf8d69288fbee4904")
+
         /** 256 MiB: large enough for ordinary history, small enough to bound memory. */
         const val DEFAULT_MAX_OBJECT_SIZE_BYTES: Int = 256 * 1024 * 1024
 

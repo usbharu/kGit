@@ -173,6 +173,40 @@ class CliCommitResetCheckoutCompatInteropTest {
     }
 
     @Test
+    fun amendRefusesAnEmptyResultAndAllowEmptyOverridesIt() {
+        requireGit()
+        withTempDir { repo ->
+            initRepo(repo)
+            commitFile(repo, "a.txt", "one\n", "first")
+            gitOk(repo, "commit", "--allow-empty", "-q", "-m", "empty")
+            val emptyHead = head(repo)
+            val emptyTree = gitOk(repo, "rev-parse", "HEAD^{tree}").trim()
+
+            val gitRejected = git(repo, "commit", "--amend", "-m", "amended")
+            assertEquals(1, gitRejected.exitCode, gitRejected.stderr)
+            assertTrue(
+                gitRejected.stderr.contains("would make"),
+                gitRejected.stderr
+            )
+            assertEquals(emptyHead, head(repo))
+
+            val rejected = kg(repo, "commit", "--amend", "-m", "amended")
+            assertEquals(1, rejected.exitCode, rejected.stderr)
+            assertTrue(rejected.stderr.contains("would make"), rejected.stderr)
+            assertTrue(rejected.stderr.contains("--allow-empty"), rejected.stderr)
+            assertEquals(emptyHead, head(repo))
+            assertEquals(emptyTree, gitOk(repo, "rev-parse", "HEAD^{tree}").trim())
+
+            val accepted = kgOk(repo, "commit", "--amend", "--allow-empty", "-m", "amended")
+            assertTrue(accepted.stdoutText().contains("amended"), accepted.stdoutText())
+            assertNotEquals(emptyHead, head(repo))
+            assertEquals("amended", gitOk(repo, "log", "-1", "--format=%s").trim())
+            assertEquals(emptyTree, gitOk(repo, "rev-parse", "HEAD^{tree}").trim())
+            assertEquals(0, git(repo, "fsck", "--no-progress").exitCode)
+        }
+    }
+
+    @Test
     fun amendWithAnExplicitAuthorKeepsTheOriginalAuthorTimestamp() {
         requireGit()
         withTempDir { repo ->

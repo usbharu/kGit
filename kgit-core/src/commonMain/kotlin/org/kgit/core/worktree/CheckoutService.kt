@@ -247,9 +247,13 @@ class CheckoutService(private val repository: Repository) {
                 changes.add(RefChange.Expect(name, expected))
             }
         }
-        val transaction = headUpdater.beginTransaction(
-            changes = changes,
-            reflogEntries = listOf(
+        // Re-checking out the commit HEAD is already detached at is a no-op
+        // for reflog purposes, exactly like `git checkout <same-tag>` (with or
+        // without --force).
+        val reflogEntries = if (alreadyDetachedAtTarget) {
+            emptyList()
+        } else {
+            listOf(
                 ReflogEntry(
                     "HEAD",
                     state.headId ?: ObjectId.ZERO,
@@ -258,7 +262,11 @@ class CheckoutService(private val repository: Repository) {
                     "checkout: moving from ${oldDisplay(state)} to " +
                         (displayArg ?: target.name())
                 )
-            ),
+            )
+        }
+        val transaction = headUpdater.beginTransaction(
+            changes = changes,
+            reflogEntries = reflogEntries,
             expected = state
         )
         val mergeStateTransaction = try {

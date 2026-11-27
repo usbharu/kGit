@@ -122,7 +122,13 @@ class CliMergeCompatInteropTest {
                 assertEquals(indexBefore, gitOk(repo, "ls-files", "-s"))
                 assertEquals("local\n", Files.readString(repo.resolve("f.txt")))
                 assertFalse(Files.exists(repo.resolve(".git/MERGE_HEAD")))
-                assertFalse(Files.exists(repo.resolve(".git/ORIG_HEAD")))
+                // Git records ORIG_HEAD before refusing a merge because of
+                // local changes, even though it leaves HEAD and the work tree
+                // untouched.
+                assertEquals(
+                    headBefore,
+                    Files.readString(repo.resolve(".git/ORIG_HEAD")).trim()
+                )
                 assertEquals("", gitOk(repo, "status", "--porcelain"))
             }
         }

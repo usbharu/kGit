@@ -692,7 +692,7 @@ class CliStage3CInteropTest {
             writeFile(repo, "f.txt", "dirty\n")
 
             val dirty = kg(repo, 1700001000, "merge", "side")
-            assertEquals(128, dirty.exitCode, dirty.stderr)
+            assertEquals(2, dirty.exitCode, dirty.stderr)
             assertTrue(dirty.stderr.contains("local changes"), dirty.stderr)
             assertEquals(headBefore, gitOk(repo, 0, "rev-parse", "HEAD").trim())
             assertEquals("dirty\n", Files.readString(repo.resolve("f.txt")))
@@ -701,7 +701,7 @@ class CliStage3CInteropTest {
             writeFile(repo, "f.txt", "staged\n")
             kgOk(repo, 1700001100, "add", "f.txt")
             val staged = kg(repo, 1700001200, "merge", "side")
-            assertEquals(128, staged.exitCode, staged.stderr)
+            assertEquals(2, staged.exitCode, staged.stderr)
             assertTrue(staged.stderr.contains("local changes"), staged.stderr)
             assertEquals(headBefore, gitOk(repo, 0, "rev-parse", "HEAD").trim())
 

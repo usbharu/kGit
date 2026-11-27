@@ -168,6 +168,32 @@ class CommitServiceTest {
     }
 
     @Test
+    fun amendRefusesAnEmptyResultUnlessExplicitlyAllowed() {
+        val fixture = Fixture()
+        fixture.workTree.write("a.txt", "one\n".encodeToByteArray())
+        fixture.stageAll()
+        fixture.commit("first\n")
+        fixture.commit("empty\n", allowEmpty = true)
+        val emptyHead = fixture.repository.headCommitId()!!
+
+        assertFailsWith<org.kgit.core.repo.NothingToCommitException> {
+            fixture.service.amend(
+                committer = fixture.committer,
+                messageBytes = "amended\n".encodeToByteArray()
+            )
+        }
+        assertEquals(emptyHead, fixture.repository.headCommitId())
+
+        val amended = fixture.service.amend(
+            committer = fixture.committer,
+            messageBytes = "amended\n".encodeToByteArray(),
+            allowEmpty = true
+        )
+        assertNotEquals(emptyHead, amended.id)
+        assertEquals(amended.id, fixture.repository.headCommitId())
+    }
+
+    @Test
     fun amendRefusesAnUnbornHeadOrAnInProgressMerge() {
         val fixture = Fixture()
         assertFailsWith<NothingToAmendException> {
