@@ -720,6 +720,149 @@ class CliFuzzRegressionInteropTest {
     }
 
     @Test
+    fun mergeContinueMatchesGitAfterConflictResolution() {
+        requireGit()
+        withTempDir { root ->
+            val (reference, repo) = initPair(root)
+            for (directory in listOf(reference, repo)) {
+                Files.writeString(directory.resolve("f.txt"), "base\n")
+                Files.writeString(directory.resolve("s.txt"), "side-only\n")
+                gitOk(directory, "add", "-A")
+                gitOk(directory, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "base")
+                gitOk(directory, "checkout", "-q", "-b", "side")
+                Files.writeString(directory.resolve("f.txt"), "side\n")
+                gitOk(directory, "add", "-A")
+                gitOk(directory, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "side")
+                gitOk(directory, "checkout", "-q", "main")
+                Files.writeString(directory.resolve("f.txt"), "main\n")
+                gitOk(directory, "add", "-A")
+                gitOk(directory, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "main")
+            }
+            val mergeEnv = env + mapOf("GIT_EDITOR" to "true")
+            assertEquals(1, gitRun(reference, "merge", "side").exitCode)
+            assertEquals(1, kg(repo, "merge", "side").exitCode)
+
+            val unresolvedGit = runGit(
+                reference,
+                "merge",
+                "--continue",
+                environment = mergeEnv
+            )
+            val unresolvedKg = kg(repo, "merge", "--continue")
+            assertEquals(128, unresolvedGit.exitCode)
+            assertEquals(unresolvedGit.exitCode, unresolvedKg.exitCode)
+            assertEquals(unresolvedGit.stdoutText(), unresolvedKg.stdoutText())
+
+            for (directory in listOf(reference, repo)) {
+                Files.writeString(directory.resolve("f.txt"), "resolved\n")
+                gitOk(directory, "add", "-A")
+            }
+            val continuedGit = runGit(
+                reference,
+                "merge",
+                "--continue",
+                environment = mergeEnv
+            )
+            val continuedKg = kg(repo, "merge", "--continue")
+            assertEquals(continuedGit.exitCode, continuedKg.exitCode)
+            assertEquals(continuedGit.stdoutText(), continuedKg.stdoutText())
+            assertEquals(
+                gitOk(reference, "for-each-ref", "--format=%(refname) %(objectname)"),
+                gitOk(repo, "for-each-ref", "--format=%(refname) %(objectname)")
+            )
+            assertContentEquals(
+                Files.readAllBytes(reference.resolve(".git/logs/HEAD")),
+                Files.readAllBytes(repo.resolve(".git/logs/HEAD"))
+            )
+            assertEquals(
+                gitOk(reference, "status", "--porcelain"),
+                gitOk(repo, "status", "--porcelain")
+            )
+            for (name in listOf("MERGE_HEAD", "MERGE_MSG", "MERGE_MODE", "AUTO_MERGE")) {
+                assertFalse(Files.exists(repo.resolve(".git/$name")), name)
+            }
+        }
+    }
+
+    @Test
+    fun mergeContinueCommitsACleanNoCommitMerge() {
+        requireGit()
+        withTempDir { root ->
+            val (reference, repo) = initPair(root)
+            for (directory in listOf(reference, repo)) {
+                Files.writeString(directory.resolve("f.txt"), "base\n")
+                gitOk(directory, "add", "-A")
+                gitOk(directory, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "base")
+                gitOk(directory, "checkout", "-q", "-b", "side")
+                Files.writeString(directory.resolve("s.txt"), "side\n")
+                gitOk(directory, "add", "-A")
+                gitOk(directory, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "side")
+                gitOk(directory, "checkout", "-q", "main")
+                Files.writeString(directory.resolve("m.txt"), "main\n")
+                gitOk(directory, "add", "-A")
+                gitOk(directory, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "main")
+            }
+            val mergeEnv = env + mapOf("GIT_EDITOR" to "true")
+            assertEquals(0, gitRun(reference, "merge", "--no-commit", "side").exitCode)
+            assertEquals(0, kg(repo, "merge", "--no-commit", "side").exitCode)
+            val continuedGit = runGit(
+                reference,
+                "merge",
+                "--continue",
+                environment = mergeEnv
+            )
+            val continuedKg = kg(repo, "merge", "--continue")
+            assertEquals(continuedGit.exitCode, continuedKg.exitCode)
+            assertEquals(continuedGit.stdoutText(), continuedKg.stdoutText())
+            assertEquals(
+                gitOk(reference, "log", "-1", "--pretty=%P"),
+                gitOk(repo, "log", "-1", "--pretty=%P")
+            )
+            assertContentEquals(
+                Files.readAllBytes(reference.resolve(".git/logs/HEAD")),
+                Files.readAllBytes(repo.resolve(".git/logs/HEAD"))
+            )
+            assertFalse(Files.exists(repo.resolve(".git/MERGE_HEAD")))
+        }
+    }
+
+    @Test
+    fun mergeContinueWithoutMergeAndWithArgumentsFails() {
+        requireGit()
+        withTempDir { root ->
+            val (reference, repo) = initPair(root)
+            Files.writeString(reference.resolve("a.txt"), "a\n")
+            Files.writeString(repo.resolve("a.txt"), "a\n")
+            for (directory in listOf(reference, repo)) {
+                gitOk(directory, "add", "-A")
+                gitOk(directory, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "base")
+            }
+            val missingGit = runGit(
+                reference,
+                "merge",
+                "--continue",
+                environment = env + mapOf("GIT_EDITOR" to "true")
+            )
+            val missingKg = kg(repo, "merge", "--continue")
+            assertEquals(128, missingGit.exitCode)
+            assertEquals(missingGit.exitCode, missingKg.exitCode)
+            assertEquals(missingGit.stdoutText(), missingKg.stdoutText())
+
+            val argumentsGit = runGit(
+                reference,
+                "merge",
+                "--continue",
+                "-m",
+                "message",
+                environment = env + mapOf("GIT_EDITOR" to "true")
+            )
+            val argumentsKg = kg(repo, "merge", "--continue", "-m", "message")
+            assertEquals(129, argumentsGit.exitCode)
+            assertEquals(argumentsGit.exitCode, argumentsKg.exitCode)
+        }
+    }
+
+    @Test
     fun cloneOfDetachedSourcePrefersConfiguredDefaultBranch() {
         requireGit()
         withTempDir { root ->

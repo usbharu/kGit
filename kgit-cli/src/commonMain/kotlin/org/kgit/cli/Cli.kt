@@ -4167,6 +4167,7 @@ object Cli {
                 .map { it.path }
                 .distinct()
             if (unmerged.isNotEmpty()) {
+                for (path in unmerged) out.line("U\t$path")
                 err.line("error: Committing is not possible because you have unmerged files.")
                 err.line("hint: Fix them up in the work tree, and then use 'git add/rm <file>'")
                 err.line("hint: as appropriate to mark resolution and make a commit.")
@@ -4273,7 +4274,7 @@ object Cli {
                     result.parents.firstOrNull(),
                     result.tree
                 )
-                if (changed > 0) {
+                if (changed > 0 && !mergeInProgress) {
                     out.line(" $changed file${if (changed == 1) "" else "s"} changed")
                 }
             }
@@ -6744,6 +6745,7 @@ object Cli {
         var intoName: String? = null
         var abort = false
         var quit = false
+        var continueMerge = false
         var noCommit = false
         var targetSpec: String? = null
         val messageParts = mutableListOf<CommitMessage.Input>()
@@ -6784,6 +6786,7 @@ object Cli {
                     intoName = argument.substringAfter('=')
                 argument == "--abort" -> abort = true
                 argument == "--quit" -> quit = true
+                argument == "--continue" -> continueMerge = true
                 argument == "--no-commit" -> noCommit = true
                 argument == "-m" || argument == "--message" -> {
                     messageParts.add(
@@ -6806,6 +6809,59 @@ object Cli {
 
         if (sawNoFf && sawFfOnly) {
             throw CliFailure("options '--no-ff' and '--ff-only' cannot be used together")
+        }
+        if (continueMerge) {
+            if (targetSpec != null || abort || quit || noFf || ffOnly || ff ||
+                intoName != null || noCommit || messageParts.isNotEmpty()
+            ) {
+                throw CliFailure(
+                    "--continue expects no arguments\n\n" + commandUsage("merge"),
+                    exitCode = 129
+                )
+            }
+            val repository = openWorkTreeRepository(host, workDir, gitDirOption)
+            val mergeState = MergeState(repository.gitDir)
+            if (!mergeState.isMergeInProgress()) {
+                err.line("fatal: There is no merge in progress (MERGE_HEAD missing).")
+                return 128
+            }
+            val unmerged = repository.indexFile.read().entries
+                .filter { it.stage != 0 }
+                .map { it.path }
+                .distinct()
+            if (unmerged.isNotEmpty()) {
+                for (path in unmerged) out.line("U\t$path")
+                err.line("error: Committing is not possible because you have unmerged files.")
+                err.line("hint: Fix them up in the work tree, and then use 'git add/rm <file>'")
+                err.line("hint: as appropriate to mark resolution and make a commit.")
+                err.line("fatal: Exiting because of an unresolved conflict.")
+                return 128
+            }
+            val rawMessage = mergeState.mergeMessage()
+                ?: throw CliFailure("MERGE_MSG is missing")
+            val message = CommitMessage.cleanupWhitespace(rawMessage)
+            if (message.isEmpty()) {
+                err.line("Aborting commit due to empty commit message.")
+                return 1
+            }
+            val subject = CommitMessage.subject(message)
+            val identities = IdentityResolver(
+                repository.config,
+                host.env,
+                host.currentEpochSeconds(),
+                host.currentOffsetMinutes()
+            ).resolveIdentities()
+            val result = CommitService(repository).commit(
+                author = identities.author,
+                committer = identities.committer,
+                messageBytes = message
+            )
+            for (warning in result.warnings) err.line("warning: $warning")
+            val branch = repository.headBranchName() ?: "detached HEAD"
+            out.line(
+                "[$branch ${abbreviate(repository, result.id, 7)}] $subject"
+            )
+            return 0
         }
         if (quit) {
             if (targetSpec != null || abort || noFf || ffOnly || ff || intoName != null ||
@@ -9418,7 +9474,7 @@ object Cli {
             "Branches & merging",
             "Join another branch into the current branch",
             "usage: kgit merge [--ff|--no-ff|--ff-only] [-m <message>] [--into-name <name>] " +
-                "[--no-commit] <commit>\n   or: kgit merge --abort|--quit"
+                "[--no-commit] <commit>\n   or: kgit merge --abort|--quit|--continue"
         ),
         "tag" to CommandSpec(
             "Branches & merging",
