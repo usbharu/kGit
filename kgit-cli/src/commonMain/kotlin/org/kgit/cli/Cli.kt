@@ -7633,6 +7633,11 @@ object Cli {
         var count: Int? = null
         var shell = false
         var omitEmpty = false
+        var mergedFilter: String? = null
+        var noMergedFilter: String? = null
+        var containsFilter: String? = null
+        var noContainsFilter: String? = null
+        var pointsAtFilter: String? = null
         val sortSpecs = mutableListOf<String>()
         val patterns = mutableListOf<String>()
         var afterTerminator = false
@@ -7668,14 +7673,25 @@ object Cli {
                     sortSpecs.add(argument.substringAfter('='))
                 argument == "--shell" -> shell = true
                 argument == "--omit-empty" -> omitEmpty = true
-                argument == "--merged" || argument == "--no-merged" ||
-                    argument == "--contains" || argument == "--no-contains" ||
-                    argument == "--points-at" || argument.startsWith("--merged=") ||
-                    argument.startsWith("--no-merged=") ||
-                    argument.startsWith("--contains=") ||
-                    argument.startsWith("--no-contains=") ||
-                    argument.startsWith("--points-at=") ->
-                    throw CliFailure("$argument is not supported")
+                argument == "--merged" -> mergedFilter = "HEAD"
+                argument.startsWith("--merged=") ->
+                    mergedFilter = argument.substringAfter('=')
+                argument == "--no-merged" -> noMergedFilter = "HEAD"
+                argument.startsWith("--no-merged=") ->
+                    noMergedFilter = argument.substringAfter('=')
+                argument == "--contains" -> containsFilter = "HEAD"
+                argument.startsWith("--contains=") ->
+                    containsFilter = argument.substringAfter('=')
+                argument == "--no-contains" -> noContainsFilter = "HEAD"
+                argument.startsWith("--no-contains=") ->
+                    noContainsFilter = argument.substringAfter('=')
+                argument == "--points-at" -> throw CliFailure(
+                    "option `points-at' requires a value",
+                    exitCode = 129,
+                    prefix = "error"
+                )
+                argument.startsWith("--points-at=") ->
+                    pointsAtFilter = argument.substringAfter('=')
                 argument == "-h" || argument == "--help" ->
                     throw HelpRequested("for-each-ref")
                 argument.startsWith("-") -> unknownOption("for-each-ref", argument)
@@ -7698,6 +7714,65 @@ object Cli {
             val index: Int
         )
 
+        fun peelToCommit(id: ObjectId): ObjectId? {
+            var current = id
+            repeat(16) {
+                if (!repository.objectDatabase.has(current)) return null
+                val raw = repository.objectDatabase.readRaw(current)
+                when (raw.type) {
+                    ObjectType.COMMIT -> return current
+                    ObjectType.TAG -> current = Tag.parse(raw.data).objectId
+                    else -> return null
+                }
+            }
+            return null
+        }
+
+        fun resolveFilter(
+            value: String,
+            label: String,
+            exitCode: Int = 128,
+            prefix: String = "fatal"
+        ): ObjectId = try {
+            RevisionParser(repository).resolve(value)
+        } catch (_: Exception) {
+            throw CliFailure(
+                "malformed object name $label",
+                exitCode = exitCode,
+                prefix = prefix
+            )
+        }
+
+        val mergedTarget = mergedFilter?.let {
+            peelToCommit(resolveFilter(it, it))
+                ?: throw CliFailure("malformed object name $it", exitCode = 128)
+        }
+        val noMergedTarget = noMergedFilter?.let {
+            peelToCommit(resolveFilter(it, it))
+                ?: throw CliFailure("malformed object name $it", exitCode = 128)
+        }
+        val containsTarget = containsFilter?.let {
+            peelToCommit(
+                resolveFilter(it, it, exitCode = 129, prefix = "error")
+            ) ?: throw CliFailure(
+                "malformed object name $it",
+                exitCode = 129,
+                prefix = "error"
+            )
+        }
+        val noContainsTarget = noContainsFilter?.let {
+            peelToCommit(
+                resolveFilter(it, it, exitCode = 129, prefix = "error")
+            ) ?: throw CliFailure(
+                "malformed object name $it",
+                exitCode = 129,
+                prefix = "error"
+            )
+        }
+        val pointsAtTarget = pointsAtFilter?.let {
+            resolveFilter(it, "'$it'", exitCode = 129, prefix = "error")
+        }
+
         val views = database.list("refs/")
             .filter { ref ->
                 compiledPatterns.isEmpty() ||
@@ -7706,10 +7781,37 @@ object Cli {
             .mapNotNull { ref ->
                 val id = database.resolve(ref.name) ?: return@mapNotNull null
                 if (!repository.objectDatabase.has(id)) return@mapNotNull null
+                val raw = repository.objectDatabase.readRaw(id)
+                val tip = peelToCommit(id)
+                if (mergedTarget != null &&
+                    (tip == null || !MergeBase.isAncestor(repository, tip, mergedTarget))
+                ) {
+                    return@mapNotNull null
+                }
+                if (noMergedTarget != null &&
+                    (tip == null || MergeBase.isAncestor(repository, tip, noMergedTarget))
+                ) {
+                    return@mapNotNull null
+                }
+                if (containsTarget != null &&
+                    (tip == null || !MergeBase.isAncestor(repository, containsTarget, tip))
+                ) {
+                    return@mapNotNull null
+                }
+                if (noContainsTarget != null &&
+                    tip != null && MergeBase.isAncestor(repository, noContainsTarget, tip)
+                ) {
+                    return@mapNotNull null
+                }
+                if (pointsAtTarget != null &&
+                    id != pointsAtTarget && tip != pointsAtTarget
+                ) {
+                    return@mapNotNull null
+                }
                 View(
                     name = ref.name,
                     id = id,
-                    raw = repository.objectDatabase.readRaw(id),
+                    raw = raw,
                     symref = (ref as? SymbolicRef)?.target,
                     index = 0
                 )
