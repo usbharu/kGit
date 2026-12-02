@@ -172,14 +172,18 @@ class CliStage2BUnitTest {
     }
 
     @Test
-    fun commitRejectsPathspecsClearlyAndSupportsAuthorOverride() {
+    fun commitSupportsPathspecAndAuthorOverride() {
         withTempDir { repo ->
             assertEquals(0, runKg(repo, "init", "-q").exitCode)
             Files.writeString(repo.resolve("a.txt"), "a\n")
+            Files.writeString(repo.resolve("b.txt"), "b\n")
             assertEquals(0, runKg(repo, "add", ".").exitCode)
-            val rejected = runKg(repo, "commit", "-m", "x", "a.txt", env = identityEnv)
-            assertEquals(128, rejected.exitCode)
-            assertTrue(rejected.stderr.contains("pathspec"))
+            val partial = runKg(repo, "commit", "-m", "x", "a.txt", env = identityEnv)
+            assertEquals(0, partial.exitCode, partial.stderr)
+            val first = runKg(repo, "rev-parse", "HEAD").stdoutText().trim()
+            val firstTree = runKg(repo, "ls-tree", "--name-only", first).stdoutText()
+            assertTrue(firstTree.contains("a.txt"), firstTree)
+            assertTrue(!firstTree.contains("b.txt"), firstTree)
 
             val commit = runKg(
                 repo, "commit", "-m", "authored",

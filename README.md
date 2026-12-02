@@ -345,7 +345,7 @@ KGIT=/path/to/kgit-cli ./scripts/interop-smoke.sh
   `--single-branch` で新規 shallow clone を作る機能はない
 - linked worktree (`commondir` / per-worktree ref) は未対応
 - コミットメッセージの対話的エディタは起動しない (`-m` / `-F` が必要)。
-  `commit --amend`、`commit` の pathspec、`log --graph` は未対応
+  `log --graph` は未対応
 - Wasm/Node の CLI ホストは Node.js 専用。Node の `fs` を直接呼ぶため、ブラウザや
   WASI では動作しない。実行ビットは Node の `chmod`、symlink は Node の `symlink`
   に依存し、Windows では実行ビットが常に false、symlink は権限・設定に依存する

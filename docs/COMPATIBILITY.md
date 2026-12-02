@@ -50,7 +50,7 @@ JS / Native / Wasm の CLI コマンドロジックは JVM と同じ commonMain 
 | `ls-files` | 対応 | はい | `--stage` / `-o` / `-d` / `-m` / `-z` / `--exclude-standard` |
 | `write-tree` | 対応 | はい | tree ID が git と一致 |
 | `commit-tree` | 対応 | はい | tree / parent / message から同一の commit ID |
-| `commit` | 対応 | はい | `-a` / `--allow-empty` / `--amend` / `--no-edit` / `-q` / `-m` / `-F` / `--author`。`-m` と `-F` の併用は拒否。グローバル config と `EMAIL` fallback。`--amend` で空になる場合は `--allow-empty` なしで拒否。`-a` は失敗時に index を byte 単位で変更しない。エディタと pathspec は未対応 |
+| `commit` | 対応 | はい | `-a` / `--allow-empty` / `--amend` / `--no-edit` / `-q` / `-m` / `-F` / `--author`。`-m` と `-F` の併用は拒否。グローバル config と `EMAIL` fallback。`--amend` で空になる場合は `--allow-empty` なしで拒否。`-a` は失敗時に index を byte 単位で変更しない。pathspec 付き commit は HEAD tree を土台に worktree の内容を選び、未選択の staged 変更を保持する。`-a` との併用・merge 中の partial commit は拒否。エディタは未対応 |
 | `log` | 対応 | はい | 既定、`--oneline`、`--pretty` の主要プリセット、`--format` / `format:` / `tformat:`、`-<n>`、`-n`、`--first-parent`、`--date`、`-p` / `--stat` / `--name-only` / `--name-status`、`%t/%p/%ad/%ai/%aI/%cd/%cI/%b/%B/%D/%d`、`-- <path>`。`--graph` / topo-order 指定は未対応 |
 | `diff` | 対応 | はい | xdiff 互換の change compaction。`--cached` / `--stat` / `--name-only` / `--name-status` / `--exit-code` / `--quiet`。exact (100%) rename detection に対応。similarity rename と binary patch は未対応 |
 | `show` | 対応 | はい | commit / annotated tag / tree / blob。`--stat` / `--name-only` / `--format` / `-s` / `--no-patch` / `--oneline`。binary の mode-only change は `Bin`、worktree 比較は `Bin N -> M bytes` |
@@ -304,7 +304,7 @@ KGIT_FUZZ_SEED=17 KGIT_FUZZ_STEPS=50 \
   パスのみです。
 - **SHA-256**: SHA-1 前提です。`extensions.objectFormat=sha256` は拒否します。
 - **index**: v2 / v3 / v4 を読み書きします。split index (`link`) と
-  sparse index は未対応です。`commit` の pathspec も未対応です。
+  sparse index は未対応です。
 - **pack の読み込み**: `multi-pack-index` の内容は読みません (存在しても無視します)。
   `.rev`、`.bitmap`、`.keep`、cruft pack の `*.mtimes` も無視します。alternates は
   loose / pack とも読みます。
@@ -335,8 +335,8 @@ KGIT_FUZZ_SEED=17 KGIT_FUZZ_STEPS=50 \
 - **linked worktree**: `commondir` / per-worktree ref / config は未対応です。
 - **CLI**: コミットメッセージの対話的エディタは起動しません。`-m` / `-F` /
   `--no-edit` が必要です。`merge --continue` は `MERGE_MSG` をそのまま使い、
-  エディタを起動しません。`commit` の pathspec、`log --graph`、
-  diff/status の similarity rename、binary patch は未対応です。
+  エディタを起動しません。`log --graph`、diff/status の similarity rename、
+  binary patch は未対応です。
 - **count-objects**: loose の `size` は論理ファイルサイズの合計で、git の割り当て
   ブロック数とは一致しないことがあります。
 - **verify-pack**: delta entry の `size` 列は、git が delta データのサイズを出すのに対し、
@@ -392,7 +392,7 @@ KGIT_FUZZ_SEED=17 KGIT_FUZZ_STEPS=50 \
 | core JS | 823 |
 | core WasmJs | 823 |
 | core macOS Arm64 | 823 |
-| CLI JVM | 347 |
+| CLI JVM | 349 |
 | CLI JS (Node.js) | 10 |
 | CLI macOS Arm64 | 10 |
 | CLI WasmJs (Node.js) | 10 |

@@ -863,6 +863,168 @@ class CliFuzzRegressionInteropTest {
     }
 
     @Test
+    fun partialCommitUsesWorktreeContentAndKeepsOtherStagedChanges() {
+        requireGit()
+        withTempDir { root ->
+            val (reference, repo) = initPair(root)
+            for (directory in listOf(reference, repo)) {
+                Files.writeString(directory.resolve("a.txt"), "a1\n")
+                Files.writeString(directory.resolve("b.txt"), "b1\n")
+                gitOk(directory, "add", "-A")
+                gitOk(directory, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "base")
+                Files.writeString(directory.resolve("a.txt"), "a-worktree\n")
+                Files.writeString(directory.resolve("b.txt"), "b-staged\n")
+                gitOk(directory, "add", "b.txt")
+            }
+            val gitCommit = runGit(
+                reference,
+                "commit",
+                "-m",
+                "partial",
+                "--",
+                "a.txt",
+                environment = env
+            )
+            val kgCommit = kg(repo, "commit", "-m", "partial", "--", "a.txt")
+            assertEquals(gitCommit.exitCode, kgCommit.exitCode)
+            assertEquals(
+                gitCommit.stdoutText().lineSequence().first(),
+                kgCommit.stdoutText().lineSequence().first()
+            )
+            assertEquals(
+                gitOk(reference, "rev-parse", "HEAD"),
+                gitOk(repo, "rev-parse", "HEAD")
+            )
+            assertEquals(
+                gitOk(reference, "cat-file", "-p", "HEAD"),
+                gitOk(repo, "cat-file", "-p", "HEAD")
+            )
+            assertEquals(
+                gitOk(reference, "ls-files", "-s"),
+                gitOk(repo, "ls-files", "-s")
+            )
+            assertEquals(
+                gitOk(reference, "status", "--porcelain"),
+                gitOk(repo, "status", "--porcelain")
+            )
+            assertEquals("M  b.txt", gitOk(repo, "status", "--porcelain").trim())
+            assertEquals("a-worktree\n", Files.readString(repo.resolve("a.txt")))
+            assertEquals(
+                Files.readString(reference.resolve("a.txt")),
+                Files.readString(repo.resolve("a.txt"))
+            )
+        }
+    }
+
+    @Test
+    fun partialCommitEdgeCasesMatchGit() {
+        requireGit()
+        withTempDir { root ->
+            val base = root.resolve("base")
+            initGitRepository(base)
+            Files.writeString(base.resolve("a.txt"), "a1\n")
+            Files.writeString(base.resolve("b.txt"), "b1\n")
+            Files.createDirectories(base.resolve("dir"))
+            Files.writeString(base.resolve("dir/d.txt"), "d1\n")
+            Files.writeString(base.resolve("x.txt"), "x1\n")
+            gitOk(base, "add", "-A")
+            gitOk(base, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "base")
+
+            data class Scenario(
+                val name: String,
+                val prepare: (Path) -> Unit,
+                val args: List<String>,
+                val expectSuccess: Boolean
+            )
+
+            val scenarios = listOf(
+                Scenario(
+                    "untracked",
+                    { Files.writeString(it.resolve("new.txt"), "new\n") },
+                    listOf("commit", "-m", "new", "new.txt"),
+                    false
+                ),
+                Scenario(
+                    "deleted",
+                    { Files.delete(it.resolve("a.txt")) },
+                    listOf("commit", "-m", "delete", "a.txt"),
+                    true
+                ),
+                Scenario(
+                    "directory with other unstaged change",
+                    {
+                        Files.writeString(it.resolve("a.txt"), "a2\n")
+                        Files.writeString(it.resolve("dir/d.txt"), "d2\n")
+                    },
+                    listOf("commit", "-m", "dir", "dir"),
+                    true
+                ),
+                Scenario(
+                    "nothing to commit",
+                    {
+                        Files.writeString(it.resolve("b.txt"), "b2\n")
+                        runGit(it, "add", "b.txt", environment = env)
+                    },
+                    listOf("commit", "-m", "nothing", "a.txt"),
+                    false
+                ),
+                Scenario(
+                    "-a with pathspec",
+                    { Files.writeString(it.resolve("a.txt"), "a2\n") },
+                    listOf("commit", "-a", "-m", "mixed", "a.txt"),
+                    false
+                )
+            )
+
+            for ((index, scenario) in scenarios.withIndex()) {
+                val reference = root.resolve("git-$index")
+                val repo = root.resolve("kgit-$index")
+                copyTree(base, reference)
+                copyTree(base, repo)
+                scenario.prepare(reference)
+                scenario.prepare(repo)
+                val gitResult = runGit(
+                    reference,
+                    *scenario.args.toTypedArray(),
+                    environment = env
+                )
+                val kgResult = kg(repo, *scenario.args.toTypedArray())
+                assertEquals(gitResult.exitCode, kgResult.exitCode, scenario.name)
+                assertEquals(gitResult.stderr, kgResult.stderr, scenario.name)
+                if (scenario.expectSuccess) {
+                    assertEquals(
+                        gitResult.stdoutText().lineSequence().first(),
+                        kgResult.stdoutText().lineSequence().first(),
+                        scenario.name
+                    )
+                } else {
+                    assertEquals(gitResult.stdoutText(), kgResult.stdoutText(), scenario.name)
+                }
+                assertEquals(
+                    gitOk(reference, "rev-parse", "HEAD"),
+                    gitOk(repo, "rev-parse", "HEAD"),
+                    scenario.name
+                )
+                assertEquals(
+                    gitOk(reference, "cat-file", "-p", "HEAD"),
+                    gitOk(repo, "cat-file", "-p", "HEAD"),
+                    scenario.name
+                )
+                assertEquals(
+                    gitOk(reference, "ls-files", "-s"),
+                    gitOk(repo, "ls-files", "-s"),
+                    scenario.name
+                )
+                assertEquals(
+                    gitOk(reference, "status", "--porcelain"),
+                    gitOk(repo, "status", "--porcelain"),
+                    scenario.name
+                )
+            }
+        }
+    }
+
+    @Test
     fun mergeSquashMatchesGitForFastForwardAndThreeWay() {
         requireGit()
         withTempDir { root ->

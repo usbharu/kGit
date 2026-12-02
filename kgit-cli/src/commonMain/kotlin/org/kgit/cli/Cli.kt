@@ -18,6 +18,8 @@ import org.kgit.core.errors.RefUpdateException
 import org.kgit.core.errors.RepositoryNotFoundException
 import org.kgit.core.errors.UnsupportedPackException
 import org.kgit.core.fs.FileStore
+import org.kgit.core.index.DirCache
+import org.kgit.core.index.DirCacheBuilder
 import org.kgit.core.index.DirCacheEntry
 import org.kgit.core.objects.Commit
 import org.kgit.core.objects.FileMode
@@ -86,6 +88,7 @@ import org.kgit.core.worktree.CheckoutUnmergedIndexException
 import org.kgit.core.worktree.GitAttributes
 import org.kgit.core.worktree.IgnoreRules
 import org.kgit.core.worktree.IgnoredFilesMode
+import org.kgit.core.worktree.IndexBuilder
 import org.kgit.core.worktree.IndexOperations
 import org.kgit.core.worktree.Pathspec
 import org.kgit.core.worktree.PathspecNotMatchedException
@@ -4105,13 +4108,19 @@ object Cli {
             throw CliFailure("options '-m' and '-F' cannot be used together")
         }
 
-        if (pathspecs.isNotEmpty()) {
-            throw CliFailure("partial commits with a pathspec are not supported yet")
+        if (pathspecs.isNotEmpty() && all) {
+            throw CliFailure(
+                "paths '${pathspecs.joinToString(" ")} ...' with -a does not make sense"
+            )
         }
 
         val repository = openWorkTreeRepository(host, workDir, gitDirOption)
         val mergeState = MergeState(repository.gitDir)
         val mergeInProgress = mergeState.isMergeInProgress()
+        if (pathspecs.isNotEmpty() && mergeInProgress) {
+            err.line("fatal: cannot do a partial commit during a merge.")
+            return 128
+        }
         val amendBaseCommit = if (amend) {
             if (mergeInProgress) {
                 err.line("fatal: You are in the middle of a merge -- cannot amend.")
@@ -4125,6 +4134,32 @@ object Cli {
             Commit.parse(repository.objectDatabase.readRaw(headId).data)
         } else {
             null
+        }
+        val partialSpecs = if (pathspecs.isNotEmpty()) {
+            pathspecs.map { Pathspec.compile(Pathspec.normalize(it)) }
+        } else {
+            emptyList()
+        }
+        val originalIndex = if (pathspecs.isNotEmpty()) repository.indexFile.read() else null
+        if (originalIndex != null) {
+            val known = LinkedHashSet<String>()
+            originalIndex.entries.forEach { known.add(it.path) }
+            val headTree = headTreeId(repository)
+            if (headTree != null) {
+                TreeFlattener(repository.objectDatabase)
+                    .flatten(headTree)
+                    .forEach { known.add(it.path) }
+            }
+            val unmatched = partialSpecs.filter { spec -> known.none { spec.matches(it) } }
+            if (unmatched.isNotEmpty()) {
+                for (spec in unmatched) {
+                    err.line(
+                        "error: pathspec '${spec.pattern}' did not match any file(s) " +
+                            "known to git"
+                    )
+                }
+                return 1
+            }
         }
         if (messageParts.isEmpty()) {
             if (noEdit && amendBaseCommit != null) {
@@ -4168,9 +4203,40 @@ object Cli {
         // been updated yet. Git stages through a temporary index, so every
         // failure path (nothing to commit, empty message, unmerged index, ...)
         // must leave the real index byte-for-byte untouched.
-        val rawIndexBefore = if (all) readRawIndex(repository) else null
+        val rawIndexBefore = if (all || pathspecs.isNotEmpty()) {
+            readRawIndex(repository)
+        } else {
+            null
+        }
         var commitCreated = false
+        var partialCandidate: DirCache? = null
         try {
+            if (pathspecs.isNotEmpty()) {
+                val headTree = headTreeId(repository)
+                val base = if (headTree != null) {
+                    IndexBuilder.fromTree(repository.objectDatabase, headTree)
+                } else {
+                    DirCache(emptyList())
+                }
+                // The temporary index starts from HEAD, but selected paths
+                // that only exist in the real index (a staged new file) must
+                // still be known to `add` so a missing worktree file stages a
+                // deletion instead of failing the pathspec match.
+                val builder = DirCacheBuilder(base.version, base.extensions)
+                builder.addAll(base.entries)
+                if (originalIndex != null) {
+                    for (entry in originalIndex.entries) {
+                        if (entry.stage == 0 &&
+                            partialSpecs.any { it.matches(entry.path) }
+                        ) {
+                            builder.add(entry)
+                        }
+                    }
+                }
+                repository.indexFile.update { builder.build() }
+                IndexOperations(repository).add(pathspecs)
+                partialCandidate = repository.indexFile.read()
+            }
             if (all) {
                 IndexOperations(repository).add(pathspecs = emptyList(), updateOnly = true)
             }
@@ -4270,6 +4336,25 @@ object Cli {
             }
 
             commitCreated = true
+            if (originalIndex != null && partialCandidate != null) {
+                val builder = DirCacheBuilder(
+                    originalIndex.version,
+                    originalIndex.extensions
+                )
+                for (entry in originalIndex.entries) {
+                    if (partialSpecs.none { it.matches(entry.path) }) {
+                        // Unselected paths keep their index content. Clearing
+                        // the stat data makes the next status hash them instead
+                        // of trusting a same-second/size coincidence after the
+                        // partial commit rewrote the index.
+                        builder.add(entry.withStat(0, 0))
+                    }
+                }
+                for (entry in partialCandidate.entries) {
+                    if (partialSpecs.any { it.matches(entry.path) }) builder.add(entry)
+                }
+                repository.indexFile.update { builder.build() }
+            }
             for (warning in result.warnings) {
                 err.line("warning: $warning")
             }
@@ -4293,7 +4378,9 @@ object Cli {
             }
             return 0
         } finally {
-            if (all && !commitCreated) restoreRawIndex(repository, rawIndexBefore)
+            if ((all || pathspecs.isNotEmpty()) && !commitCreated) {
+                restoreRawIndex(repository, rawIndexBefore)
+            }
         }
     }
 
