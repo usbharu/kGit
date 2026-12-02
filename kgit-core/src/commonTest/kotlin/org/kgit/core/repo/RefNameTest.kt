@@ -17,7 +17,8 @@ class RefNameTest {
             "refs/remotes/origin/main",
             "refs/heads/日本語",
             "refs/heads/a.b",
-            "refs/heads/foo-"
+            "refs/heads/foo-",
+            "refs/heads/x./y"
         )
         for (name in valid) {
             assertTrue(database.isValidRefName(name), "expected '$name' to be valid")

@@ -484,7 +484,8 @@ class RefDatabase(
         for (component in name.split('/')) {
             if (component.isEmpty()) return false
             if (component.startsWith(".")) return false
-            if (component.endsWith(".")) return false
+            // Git only rejects a trailing dot at the end of the whole ref
+            // name, so intermediate components like `refs/heads/x./y` pass.
             if (component.endsWith(".lock")) return false
         }
         return true
