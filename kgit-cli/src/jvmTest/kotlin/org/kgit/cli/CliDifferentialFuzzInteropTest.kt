@@ -321,7 +321,8 @@ class CliDifferentialFuzzInteropTest {
         when (random.nextInt(10)) {
             0 -> args += "--no-ff"
             1 -> args += "--ff-only"
-            2 -> args += "--no-commit"
+            2 -> args += "--squash"
+            3 -> args += "--no-commit"
             else -> Unit
         }
         if (random.nextInt(100) < 30) {

@@ -4141,10 +4141,23 @@ object Cli {
                     // verbatim.
                     messageParts.add(CommitMessage.fileContent(mergeMessage))
                 } else {
-                    throw CliFailure(
-                        "no commit message was given (use -m or -F; interactive editors " +
-                            "are not supported)"
-                    )
+                    val squashMessage = mergeState.squashMessage()
+                    if (squashMessage != null) {
+                        // A squashed merge uses SQUASH_MSG and appends the
+                        // conflict comments Git keeps in MERGE_MSG verbatim.
+                        val conflictMessage = mergeState.rawMergeMessage()
+                        val combined = if (conflictMessage != null) {
+                            squashMessage + conflictMessage
+                        } else {
+                            squashMessage
+                        }
+                        messageParts.add(CommitMessage.fileContent(combined))
+                    } else {
+                        throw CliFailure(
+                            "no commit message was given (use -m or -F; interactive " +
+                                "editors are not supported)"
+                        )
+                    }
                 }
             }
         }
@@ -6746,6 +6759,7 @@ object Cli {
         var abort = false
         var quit = false
         var continueMerge = false
+        var squash = false
         var noCommit = false
         var targetSpec: String? = null
         val messageParts = mutableListOf<CommitMessage.Input>()
@@ -6787,6 +6801,7 @@ object Cli {
                 argument == "--abort" -> abort = true
                 argument == "--quit" -> quit = true
                 argument == "--continue" -> continueMerge = true
+                argument == "--squash" -> squash = true
                 argument == "--no-commit" -> noCommit = true
                 argument == "-m" || argument == "--message" -> {
                     messageParts.add(
@@ -6812,7 +6827,7 @@ object Cli {
         }
         if (continueMerge) {
             if (targetSpec != null || abort || quit || noFf || ffOnly || ff ||
-                intoName != null || noCommit || messageParts.isNotEmpty()
+                intoName != null || noCommit || squash || messageParts.isNotEmpty()
             ) {
                 throw CliFailure(
                     "--continue expects no arguments\n\n" + commandUsage("merge"),
@@ -6865,21 +6880,25 @@ object Cli {
         }
         if (quit) {
             if (targetSpec != null || abort || noFf || ffOnly || ff || intoName != null ||
-                noCommit || messageParts.isNotEmpty()
+                noCommit || squash || messageParts.isNotEmpty()
             ) {
                 throw CliFailure("--quit cannot be combined with other merge arguments")
             }
             val repository = openWorkTreeRepository(host, workDir, gitDirOption)
-            MergeState(repository.gitDir).clearMergeFiles()
+            MergeState(repository.gitDir).clearMergeFiles(keepSquashMessage = true)
             return 0
         }
         if (abort) {
             if (targetSpec != null || noFf || ffOnly || ff || intoName != null ||
-                noCommit || messageParts.isNotEmpty()
+                noCommit || squash || messageParts.isNotEmpty()
             ) {
                 throw CliFailure("--abort cannot be combined with other merge arguments")
             }
             val repository = openWorkTreeRepository(host, workDir, gitDirOption)
+            if (!MergeState(repository.gitDir).isMergeInProgress()) {
+                err.line("fatal: There is no merge to abort (MERGE_HEAD missing).")
+                return 128
+            }
             val result = MergeService(repository).abort(reflogIdentity(host, repository))
             for (warning in result.warnings) err.line("warning: $warning")
             return 0
@@ -6936,7 +6955,8 @@ object Cli {
                 targetLabel = spec,
                 commit = !noCommit,
                 ff = ff,
-                intoName = intoName
+                intoName = intoName,
+                squash = squash
             )
         } catch (exception: MergeLocalChangesException) {
             err.text((exception.message ?: "merge refused") + "\n")
@@ -6950,15 +6970,23 @@ object Cli {
         val quotePaths = repository.config.getBoolean("core", null, "quotepath") ?: true
         when (result.status) {
             MergeStatus.UP_TO_DATE -> out.line("Already up to date.")
-            MergeStatus.FAST_FORWARD -> out.line("Fast-forward")
+            MergeStatus.FAST_FORWARD -> {
+                out.line("Fast-forward")
+                if (result.squash) out.line("Squash commit -- not updating HEAD")
+            }
             MergeStatus.MERGED -> {
                 for (path in result.autoMerging) {
                     out.line("Auto-merging ${displayMergePath(path, quotePaths)}")
                 }
-                if (result.committed) {
+                if (result.squash) {
+                    out.line("Squash commit -- not updating HEAD")
+                    err.line(
+                        "Automatic merge went well; stopped before committing as requested"
+                    )
+                } else if (result.committed) {
                     out.line("Merge made by the 'ort' strategy.")
                 } else {
-                    out.line(
+                    err.line(
                         "Automatic merge went well; stopped before committing as requested"
                     )
                 }
@@ -6978,6 +7006,7 @@ object Cli {
                         out.line(mergeConflictLine(conflict, spec, quotePaths))
                     }
                 }
+                if (result.squash) out.line("Squash commit -- not updating HEAD")
                 out.line(
                     "Automatic merge failed; fix conflicts and then commit the result."
                 )
@@ -9473,8 +9502,9 @@ object Cli {
         "merge" to CommandSpec(
             "Branches & merging",
             "Join another branch into the current branch",
-            "usage: kgit merge [--ff|--no-ff|--ff-only] [-m <message>] [--into-name <name>] " +
-                "[--no-commit] <commit>\n   or: kgit merge --abort|--quit|--continue"
+            "usage: kgit merge [--ff|--no-ff|--ff-only] [--squash] [-m <message>] " +
+                "[--into-name <name>] [--no-commit] <commit>\n" +
+                "   or: kgit merge --abort|--quit|--continue"
         ),
         "tag" to CommandSpec(
             "Branches & merging",

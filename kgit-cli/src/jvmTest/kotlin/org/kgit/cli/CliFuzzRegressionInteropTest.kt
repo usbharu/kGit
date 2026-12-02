@@ -863,6 +863,149 @@ class CliFuzzRegressionInteropTest {
     }
 
     @Test
+    fun mergeSquashMatchesGitForFastForwardAndThreeWay() {
+        requireGit()
+        withTempDir { root ->
+            fun prepare(directory: Path, diverge: Boolean) {
+                Files.writeString(directory.resolve("f.txt"), "base\n")
+                gitOk(directory, "add", "-A")
+                gitOk(directory, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "base")
+                gitOk(directory, "checkout", "-q", "-b", "side")
+                Files.writeString(directory.resolve("s.txt"), "side\n")
+                gitOk(directory, "add", "-A")
+                gitOk(directory, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "side")
+                gitOk(directory, "checkout", "-q", "main")
+                if (diverge) {
+                    Files.writeString(directory.resolve("m.txt"), "main\n")
+                    gitOk(directory, "add", "-A")
+                    gitOk(directory, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "main")
+                }
+            }
+
+            for (diverge in listOf(false, true)) {
+                val caseRoot = root.resolve(if (diverge) "diverge" else "fast-forward")
+                val (reference, repo) = initPair(caseRoot)
+                prepare(reference, diverge)
+                prepare(repo, diverge)
+                val beforeHead = gitOk(reference, "rev-parse", "HEAD")
+
+                val gitSquash = runGit(reference, "merge", "--squash", "side")
+                val kgSquash = kg(repo, "merge", "--squash", "side")
+                assertEquals(gitSquash.exitCode, kgSquash.exitCode, "squash exit ($diverge)")
+                assertEquals(gitSquash.stderr, kgSquash.stderr, "squash stderr ($diverge)")
+                assertContentEquals(
+                    Files.readAllBytes(reference.resolve(".git/SQUASH_MSG")),
+                    Files.readAllBytes(repo.resolve(".git/SQUASH_MSG")),
+                    "SQUASH_MSG ($diverge)"
+                )
+                assertEquals(beforeHead, gitOk(repo, "rev-parse", "HEAD"))
+                assertEquals(
+                    gitOk(reference, "ls-files", "-s"),
+                    gitOk(repo, "ls-files", "-s")
+                )
+                assertEquals(
+                    gitOk(reference, "status", "--porcelain"),
+                    gitOk(repo, "status", "--porcelain")
+                )
+                assertFalse(Files.exists(repo.resolve(".git/MERGE_HEAD")))
+                if (diverge) {
+                    assertContentEquals(
+                        Files.readAllBytes(reference.resolve(".git/AUTO_MERGE")),
+                        Files.readAllBytes(repo.resolve(".git/AUTO_MERGE"))
+                    )
+                }
+
+                val gitCommit = runGit(
+                    reference,
+                    "commit",
+                    "--no-edit",
+                    environment = env
+                )
+                val kgCommit = kg(repo, "commit", "--no-edit")
+                assertEquals(gitCommit.exitCode, kgCommit.exitCode, "commit exit ($diverge)")
+                assertEquals(
+                    gitCommit.stdoutText().lineSequence().first(),
+                    kgCommit.stdoutText().lineSequence().first(),
+                    "commit summary ($diverge)"
+                )
+                assertContentEquals(
+                    Files.readAllBytes(reference.resolve(".git/logs/HEAD")),
+                    Files.readAllBytes(repo.resolve(".git/logs/HEAD")),
+                    "commit reflog ($diverge)"
+                )
+                assertFalse(Files.exists(repo.resolve(".git/SQUASH_MSG")))
+            }
+        }
+    }
+
+    @Test
+    fun mergeSquashConflictMatchesGitAndKeepsTheConflictMessage() {
+        requireGit()
+        withTempDir { root ->
+            val (reference, repo) = initPair(root)
+            for (directory in listOf(reference, repo)) {
+                Files.writeString(directory.resolve("f.txt"), "base\n")
+                gitOk(directory, "add", "-A")
+                gitOk(directory, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "base")
+                gitOk(directory, "checkout", "-q", "-b", "side")
+                Files.writeString(directory.resolve("f.txt"), "side\n")
+                Files.writeString(directory.resolve("s.txt"), "side\n")
+                gitOk(directory, "add", "-A")
+                gitOk(directory, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "side")
+                gitOk(directory, "checkout", "-q", "main")
+                Files.writeString(directory.resolve("f.txt"), "main\n")
+                gitOk(directory, "add", "-A")
+                gitOk(directory, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "main")
+            }
+            val gitSquash = runGit(reference, "merge", "--squash", "side")
+            val kgSquash = kg(repo, "merge", "--squash", "side")
+            assertEquals(gitSquash.exitCode, kgSquash.exitCode)
+            assertEquals(gitSquash.stdoutText(), kgSquash.stdoutText())
+            for (name in listOf("SQUASH_MSG", "MERGE_MSG", "AUTO_MERGE")) {
+                assertContentEquals(
+                    Files.readAllBytes(reference.resolve(".git/$name")),
+                    Files.readAllBytes(repo.resolve(".git/$name")),
+                    name
+                )
+            }
+            assertFalse(Files.exists(repo.resolve(".git/MERGE_HEAD")))
+            assertEquals(
+                gitOk(reference, "status", "--porcelain"),
+                gitOk(repo, "status", "--porcelain")
+            )
+
+            for (directory in listOf(reference, repo)) {
+                Files.writeString(directory.resolve("f.txt"), "resolved\n")
+                gitOk(directory, "add", "-A")
+            }
+            val gitCommit = runGit(
+                reference,
+                "commit",
+                "--no-edit",
+                environment = env
+            )
+            val kgCommit = kg(repo, "commit", "--no-edit")
+            assertEquals(gitCommit.exitCode, kgCommit.exitCode)
+            assertEquals(
+                gitCommit.stdoutText().lineSequence().first(),
+                kgCommit.stdoutText().lineSequence().first()
+            )
+            assertEquals(
+                gitOk(reference, "rev-parse", "HEAD"),
+                gitOk(repo, "rev-parse", "HEAD")
+            )
+            assertEquals(
+                gitOk(reference, "log", "-1", "--pretty=%B"),
+                gitOk(repo, "log", "-1", "--pretty=%B")
+            )
+            assertContentEquals(
+                Files.readAllBytes(reference.resolve(".git/logs/HEAD")),
+                Files.readAllBytes(repo.resolve(".git/logs/HEAD"))
+            )
+        }
+    }
+
+    @Test
     fun cloneOfDetachedSourcePrefersConfiguredDefaultBranch() {
         requireGit()
         withTempDir { root ->

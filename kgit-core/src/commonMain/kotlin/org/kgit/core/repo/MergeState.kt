@@ -33,6 +33,17 @@ class MergeState(private val gitDir: FileStore) {
         return result
     }
 
+    /** True when `SQUASH_MSG` records a squashed merge awaiting commit. */
+    fun hasSquashMessage(): Boolean = gitDir.isFile(SQUASH_MSG)
+
+    /** Returns `SQUASH_MSG` verbatim, or `null` when absent. */
+    fun squashMessage(): ByteArray? =
+        if (gitDir.isFile(SQUASH_MSG)) gitDir.read(SQUASH_MSG) else null
+
+    /** Returns `MERGE_MSG` verbatim (comments included), or `null` when absent. */
+    fun rawMergeMessage(): ByteArray? =
+        if (gitDir.isFile(MERGE_MSG)) gitDir.read(MERGE_MSG) else null
+
     /**
      * Returns `MERGE_MSG` as a commit message, or `null` when no merge is in
      * progress.
@@ -76,9 +87,14 @@ class MergeState(private val gitDir: FileStore) {
         gitDir.write(MERGE_HEAD, (mergeHead.name() + "\n").encodeToByteArray())
     }
 
-    /** Removes `MERGE_HEAD`, `MERGE_MSG`, the optional `MERGE_MODE` and `AUTO_MERGE`. */
-    fun clearMergeFiles() {
+    /**
+     * Removes `MERGE_HEAD`, `MERGE_MSG`, the optional `MERGE_MODE`,
+     * `AUTO_MERGE` and `SQUASH_MSG`. `merge --quit` passes
+     * [keepSquashMessage] so a pending squash message survives, matching Git.
+     */
+    fun clearMergeFiles(keepSquashMessage: Boolean = false) {
         for (path in MERGE_FILES) {
+            if (keepSquashMessage && path == SQUASH_MSG) continue
             if (gitDir.isFile(path)) gitDir.delete(path)
         }
     }
@@ -139,6 +155,30 @@ class MergeState(private val gitDir: FileStore) {
                 gitDir.write(MERGE_MSG, ensureTrailingNewline(message))
                 gitDir.write(MERGE_MODE, mergeMode)
                 gitDir.write(MERGE_HEAD, (mergeHead.name() + "\n").encodeToByteArray())
+            }
+        }
+
+        /**
+         * Records a `--squash` result: `ORIG_HEAD` and `SQUASH_MSG` always,
+         * `MERGE_MSG` for conflicted results and `AUTO_MERGE` for the staged
+         * result tree. `MERGE_HEAD` is deliberately absent because a squash
+         * is not a merge in progress.
+         */
+        fun writeSquashState(
+            origHead: ObjectId,
+            squashMessage: ByteArray,
+            conflictMessage: ByteArray? = null,
+            autoMerge: ObjectId? = null
+        ) {
+            writeOrRestore {
+                gitDir.write(ORIG_HEAD, (origHead.name() + "\n").encodeToByteArray())
+                gitDir.write(SQUASH_MSG, ensureTrailingNewline(squashMessage))
+                if (conflictMessage != null) {
+                    gitDir.write(MERGE_MSG, ensureTrailingNewline(conflictMessage))
+                }
+                if (autoMerge != null) {
+                    gitDir.write(AUTO_MERGE, (autoMerge.name() + "\n").encodeToByteArray())
+                }
             }
         }
 

@@ -60,10 +60,10 @@ class CliStage3CUnitTest {
             val merged = runKg(repo, "merge", "--no-commit", "side")
             assertEquals(0, merged.exitCode, merged.stderr)
             assertTrue(
-                merged.stdoutText().contains(
+                merged.stderr.contains(
                     "Automatic merge went well; stopped before committing as requested"
                 ),
-                merged.stdoutText()
+                merged.stderr
             )
             assertTrue(java.nio.file.Files.exists(repo.resolve(".git/MERGE_HEAD")))
             assertEquals("A\nb\nC\n", java.nio.file.Files.readString(repo.resolve("f.txt")))

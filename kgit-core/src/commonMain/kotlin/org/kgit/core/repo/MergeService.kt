@@ -23,6 +23,7 @@ import org.kgit.core.worktree.IgnoreRules
 import org.kgit.core.worktree.IndexBuilder
 import org.kgit.core.worktree.RemoveRefusedException
 import org.kgit.core.worktree.StatusService
+import org.kgit.core.util.GitDate
 import org.kgit.core.worktree.TreeBuilder
 import org.kgit.core.worktree.UntrackedFilesMode
 import org.kgit.core.worktree.WorktreeConflictException
@@ -97,8 +98,9 @@ data class MergeResult(
     /** Paths whose content was run through a three-way merge. */
     val autoMerging: List<String> = emptyList(),
     val warnings: List<String> = emptyList(),
-    /** False only for `--no-commit`, where the merge state is left in place. */
-    val committed: Boolean = true
+    /** False only for `--no-commit` and `--squash`, where no commit is made. */
+    val committed: Boolean = true,
+    val squash: Boolean = false
 ) {
     val hasConflicts: Boolean get() = status == MergeStatus.CONFLICT
     val conflictCount: Int get() = conflicts.size
@@ -198,7 +200,8 @@ class MergeService(private val repository: Repository) {
         targetLabel: String? = null,
         commit: Boolean = true,
         ff: Boolean = false,
-        intoName: String? = null
+        intoName: String? = null,
+        squash: Boolean = false
     ): MergeResult {
         val targetName = targetArg ?: target.name()
         val label = targetLabel ?: targetName
@@ -277,7 +280,8 @@ class MergeService(private val repository: Repository) {
                 targetCommit.tree,
                 targetName,
                 committer,
-                headSnapshot
+                headSnapshot,
+                squash
             )
         }
         if (fastForwardPolicy == FastForwardPolicy.ONLY) {
@@ -399,8 +403,13 @@ class MergeService(private val repository: Repository) {
         }
         if (conflicts.isNotEmpty()) {
             preflightWrites(outcomes, ourItems)
+            val squashMessage = if (squash) {
+                buildSquashMessage(targetCommitId, previousHead)
+            } else {
+                null
+            }
             val messageBytes = messageWithConflicts(
-                message,
+                if (squash) "" else message,
                 targetCommitId,
                 conflicts,
                 targetArg,
@@ -418,19 +427,30 @@ class MergeService(private val repository: Repository) {
                 // the index or working tree. A failure at any point restores the
                 // pre-merge state and leaves no half-recorded merge.
                 repository.indexFile.updateTransaction { currentIndex, publish ->
-                    stateTransaction.writeMergeState(
-                        previousHead,
-                        targetCommitId,
-                        messageBytes,
-                        mergeMode
-                    )
+                    if (squash) {
+                        stateTransaction.writeSquashState(
+                            previousHead,
+                            squashMessage!!,
+                            conflictMessage = messageBytes,
+                            autoMerge = conflictAutoMerge
+                        )
+                    } else {
+                        stateTransaction.writeMergeState(
+                            previousHead,
+                            targetCommitId,
+                            messageBytes,
+                            mergeMode
+                        )
+                    }
                     val plan = prepareConflictPlan(outcomes, ourItems)
                     val snapshots = WorktreeTransactions.capture(workTree, plan.mutationRoots, repository.isWindows)
                     try {
                         val newIndex = applyConflictPlan(plan, currentIndex)
-                        // Git records the conflicted working-tree result as a
-                        // tree in AUTO_MERGE so `checkout -m` can rebuild it.
-                        stateTransaction.writeAutoMerge(conflictAutoMerge)
+                        if (!squash) {
+                            // Git records the conflicted working-tree result as a
+                            // tree in AUTO_MERGE so `checkout -m` can rebuild it.
+                            stateTransaction.writeAutoMerge(conflictAutoMerge)
+                        }
                         publish(newIndex)
                     } catch (failure: Throwable) {
                         val rollbackErrors = WorktreeTransactions.rollback(
@@ -469,7 +489,8 @@ class MergeService(private val repository: Repository) {
                 conflicts = conflicts,
                 autoMerging = autoMerging,
                 warnings = warnings,
-                committed = false
+                committed = false,
+                squash = squash
             )
         }
 
@@ -477,6 +498,53 @@ class MergeService(private val repository: Repository) {
         val messageBytes = normalizeMergeMessage(message, targetCommitId, targetArg, intoName)
         val parents = listOf(previousHead, targetCommitId)
         val failOnEmptyMessage = commit && emptyMessageRequested
+
+        if (squash) {
+            val guard = headUpdater.beginGuard(headSnapshot)
+            val stateTransaction = try {
+                state.beginTransaction()
+            } catch (failure: Throwable) {
+                guard.abort()
+                throw failure
+            }
+            var worktreeTransaction: WorktreeUpdateTransaction? = null
+            try {
+                stateTransaction.writeSquashState(
+                    previousHead,
+                    buildSquashMessage(targetCommitId, previousHead),
+                    autoMerge = finalTree
+                )
+                worktreeTransaction = beginWorktreeUpdate(finalTree, headSnapshot)
+                warnings.addAll(worktreeTransaction.result.warnings)
+                guard.publish()
+                worktreeTransaction.commit()
+                warnings.addAll(stateTransaction.commit())
+            } catch (failure: Throwable) {
+                guard.abort()
+                val stateErrors = stateTransaction.abort()
+                val rollbackFailure = rollbackMergeTransaction(worktreeTransaction)
+                throw mergeFailure(
+                    "unable to publish the squashed merge",
+                    failure,
+                    stateErrors,
+                    rollbackFailure
+                )
+            }
+            return MergeResult(
+                status = MergeStatus.MERGED,
+                target = targetCommitId,
+                previousHead = previousHead,
+                newHead = previousHead,
+                mergeCommit = null,
+                tree = finalTree,
+                parents = parents,
+                conflicts = emptyList(),
+                autoMerging = autoMerging,
+                warnings = warnings,
+                committed = false,
+                squash = true
+            )
+        }
 
         if (!commit || failOnEmptyMessage) {
             val guard = headUpdater.beginGuard(headSnapshot)
@@ -782,9 +850,46 @@ class MergeService(private val repository: Repository) {
         targetTree: ObjectId,
         targetName: String,
         committer: PersonIdent,
-        headSnapshot: HeadUpdater.State
+        headSnapshot: HeadUpdater.State,
+        squash: Boolean
     ): MergeResult {
         val warnings = ArrayList<String>()
+        if (squash) {
+            val stateTransaction = state.beginTransaction()
+            var worktreeTransaction: WorktreeUpdateTransaction? = null
+            try {
+                stateTransaction.writeSquashState(
+                    previousHead,
+                    buildSquashMessage(targetCommitId, previousHead)
+                )
+                worktreeTransaction = beginWorktreeUpdate(targetTree, headSnapshot)
+                warnings.addAll(worktreeTransaction.result.warnings)
+                worktreeTransaction.commit()
+                warnings.addAll(stateTransaction.commit())
+            } catch (failure: Throwable) {
+                val stateErrors = stateTransaction.abort()
+                val rollbackFailure = rollbackMergeTransaction(worktreeTransaction)
+                throw mergeFailure(
+                    "fast-forward squash failed after preparing its result",
+                    failure,
+                    stateErrors,
+                    rollbackFailure
+                )
+            }
+            return MergeResult(
+                status = MergeStatus.FAST_FORWARD,
+                target = targetCommitId,
+                previousHead = previousHead,
+                newHead = previousHead,
+                mergeCommit = null,
+                tree = targetTree,
+                parents = listOf(targetCommitId),
+                conflicts = emptyList(),
+                warnings = warnings,
+                committed = false,
+                squash = true
+            )
+        }
         val transaction = HeadUpdater(repository).beginMoveCurrent(
             targetCommitId,
             committer,
@@ -2223,6 +2328,65 @@ class MergeService(private val repository: Repository) {
         return if (message.isBlank()) "" else message
     }
 
+    /**
+     * Builds `SQUASH_MSG` in the same shape as `git log --pretty=medium`:
+     * commits reachable from the target but not from HEAD, newest first,
+     * including merge commits with their `Merge:` parent line.
+     */
+    private fun buildSquashMessage(target: ObjectId, head: ObjectId): ByteArray {
+        val excluded = HashSet<ObjectId>()
+        val pendingExcluded = ArrayList<ObjectId>()
+        pendingExcluded.add(head)
+        while (pendingExcluded.isNotEmpty()) {
+            val id = pendingExcluded.removeAt(pendingExcluded.lastIndex)
+            if (!excluded.add(id)) continue
+            for (parent in readCommit(id).parents) pendingExcluded.add(parent)
+        }
+
+        val commits = LinkedHashMap<ObjectId, Commit>()
+        val pending = ArrayList<ObjectId>()
+        pending.add(target)
+        while (pending.isNotEmpty()) {
+            val id = pending.removeAt(pending.lastIndex)
+            if (id in excluded || id in commits) continue
+            val commit = readCommit(id)
+            commits[id] = commit
+            for (parent in commit.parents) pending.add(parent)
+        }
+        val ordered = commits.entries.sortedByDescending { it.value.committer.whenSeconds }
+
+        val builder = StringBuilder("Squashed commit of the following:\n\n")
+        ordered.forEachIndexed { index, (id, commit) ->
+            builder.append("commit ").append(id.name()).append('\n')
+            if (commit.parents.size > 1) {
+                builder.append("Merge:")
+                for (parent in commit.parents) {
+                    builder.append(' ').append(abbreviate(parent))
+                }
+                builder.append('\n')
+            }
+            builder.append("Author: ")
+                .append(commit.author.name)
+                .append(" <")
+                .append(commit.author.email)
+                .append(">\n")
+            builder.append("Date:   ")
+                .append(
+                    GitDate.formatDefault(
+                        commit.author.whenSeconds,
+                        commit.author.tzOffsetMinutes
+                    )
+                )
+                .append("\n\n")
+            val message = commit.messageBytes.decodeToString().trimEnd('\n')
+            for (line in message.split('\n')) {
+                builder.append("    ").append(line).append('\n')
+            }
+            if (index != ordered.lastIndex) builder.append('\n')
+        }
+        return builder.toString().encodeToByteArray()
+    }
+
     private fun messageWithConflicts(
         message: String?,
         target: ObjectId,
@@ -2234,7 +2398,14 @@ class MergeService(private val repository: Repository) {
         val text = base.decodeToString().trimEnd('\r', '\n')
         return buildString {
             append(text)
-            append("\n\n# Conflicts:\n")
+            // Git separates a non-empty message from the conflict list with a
+            // blank line; an empty squash message starts directly with one.
+            if (text.isEmpty()) {
+                append('\n')
+            } else {
+                append("\n\n")
+            }
+            append("# Conflicts:\n")
             for (conflict in conflicts) {
                 append("#\t").append(conflict.path).append('\n')
             }

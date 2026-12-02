@@ -102,6 +102,7 @@ class CommitService(private val repository: Repository) {
             null -> null
         }
         val mergeState = MergeState(repository.gitDir)
+        val hadSquashMessage = mergeState.hasSquashMessage()
         val mergeHeads = mergeState.mergeHeads().filter { it != previousHead }
         val parents = listOfNotNull(previousHead) + mergeHeads
         val created = create(
@@ -124,7 +125,7 @@ class CommitService(private val repository: Repository) {
             committer,
             reflogMessage ?: defaultReflog
         )
-        if (mergeHeads.isNotEmpty()) {
+        if (mergeHeads.isNotEmpty() || hadSquashMessage) {
             mergeState.clearMergeFiles()
         }
         return CommitResult(
