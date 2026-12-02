@@ -7372,6 +7372,9 @@ object Cli {
         val repository = openRepository(host, workDir, gitDirOption)
         val writer = ReflogWriter(repository.gitDir, repository.config)
         var expire = false
+        var delete = false
+        var dryRun = false
+        var updateRef = false
         var all = false
         var oneline = false
         var maxCount: Int? = null
@@ -7383,8 +7386,16 @@ object Cli {
         while (index < args.size) {
             val argument = args[index]
             when {
-                argument == "expire" && positional.isEmpty() && !expire -> expire = true
-                argument == "show" && positional.isEmpty() && !expire -> Unit
+                argument == "expire" && positional.isEmpty() && !expire && !delete ->
+                    expire = true
+                argument == "delete" && positional.isEmpty() && !expire && !delete ->
+                    delete = true
+                argument == "show" && positional.isEmpty() && !expire && !delete -> Unit
+                delete && (argument == "-n" || argument == "--dry-run") -> dryRun = true
+                delete && argument == "--updateref" -> updateRef = true
+                delete && argument == "--rewrite" -> throw CliFailure(
+                    "--rewrite is not supported"
+                )
                 argument == "--all" -> all = true
                 argument == "--oneline" -> oneline = true
                 argument == "-n" || argument == "--max-count" -> {
@@ -7408,6 +7419,63 @@ object Cli {
                 else -> positional.add(argument)
             }
             index++
+        }
+        if (delete) {
+            if (all) throw CliFailure("--all cannot be combined with delete")
+            if (positional.isEmpty()) {
+                err.line("error: no reflog specified to delete")
+                return 255
+            }
+            for (spec in positional) {
+                val at = spec.lastIndexOf("@{")
+                if (at <= 0 || !spec.endsWith("}")) {
+                    err.line("error: not a reflog: $spec")
+                    return 255
+                }
+                val rawSelector = spec.substring(at + 2, spec.length - 1).trim()
+                val selector = if (rawSelector.isEmpty()) {
+                    0
+                } else {
+                    rawSelector.toIntOrNull() ?: continue
+                }
+                if (selector < 0) continue
+                val refPart = spec.substring(0, at)
+                val ref = when {
+                    refPart == "HEAD" -> "HEAD"
+                    refPart.startsWith("refs/") -> refPart
+                    else -> listOf(
+                        "refs/heads/$refPart",
+                        "refs/tags/$refPart",
+                        "refs/remotes/$refPart"
+                    ).firstOrNull { writer.read(it) != null }
+                }
+                val text = ref?.let { writer.read(it) }
+                if (ref == null || text == null) {
+                    err.line("error: no reflog for '$spec'")
+                    return 255
+                }
+                val entries = text.lineSequence().filter { it.isNotBlank() }.toList()
+                val lineIndex = entries.size - 1 - selector
+                if (lineIndex !in entries.indices) continue
+                if (dryRun) continue
+                val remaining = entries.toMutableList()
+                remaining.removeAt(lineIndex)
+                writer.replace(ref, remaining)
+                if (updateRef && selector == 0 && ref != "HEAD" &&
+                    remaining.isNotEmpty()
+                ) {
+                    val top = parseReflogLine(remaining.last())
+                    val current = repository.refDatabase.get(ref)
+                    if (top != null && current is DirectRef) {
+                        if (top.newId == ObjectId.ZERO) {
+                            repository.refDatabase.delete(ref)
+                        } else {
+                            repository.refDatabase.update(ref, top.newId)
+                        }
+                    }
+                }
+            }
+            return 0
         }
         if (expire) {
             val result = ReflogExpiry(repository).expire(

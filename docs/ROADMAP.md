@@ -141,7 +141,7 @@ gc prune、clone ownership、ref lock の解放を修正済み。
 
 ## Stage 6: バグハードニング
 
-状態: 実装継続中 (2026-12-02)。core JVM 964 tests + CLI JVM 350 tests。
+状態: 実装継続中 (2026-12-02)。core JVM 964 tests + CLI JVM 351 tests。
 `config` / `ls-tree` / `rev-list` / `cat-file --batch` を追加。
 `scripts/interop-smoke.sh` と `git fsck --strict` も成功。Codex CLI レビューを
 複数回実施し、指摘された pathspec の破壊的マッチ、config の生バイト保持、
@@ -189,6 +189,7 @@ reset / branch の reflog 追記規則を修正した。
   index、未選択の staged 変更の保持、削除・ディレクトリ・glob・amend）
 - [x] `remote`（一覧 / `-v` / add / remove / rename / get-url / set-url、
   tracking ref と branch config の追従）
+- [x] `reflog delete`（`@{n}` 指定、dry-run、`--updateref`）
 
 残る制限は [COMPATIBILITY.md](COMPATIBILITY.md) に記載しています。特に
 diff/status の similarity rename、linked worktree、SHA-256、split index、

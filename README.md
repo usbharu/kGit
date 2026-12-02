@@ -101,7 +101,7 @@ CLI の実行ファイル名は `kgit-cli` です。以下のコマンドはす�
 | `count-objects` | オブジェクトデータベースの統計を表示する |
 | `verify-pack` | pack index と pack ファイルを検証する |
 | `clone` | ローカルパスからリポジトリを clone する |
-| `reflog` | reflog を表示・期限切れ処理する |
+| `reflog` | reflog を表示・削除・期限切れ処理する |
 | `remote` | remote の一覧・追加・削除・rename・URL 操作を行う |
 | `help` | トップレベルまたはコマンドのヘルプを表示する |
 

@@ -863,6 +863,61 @@ class CliFuzzRegressionInteropTest {
     }
 
     @Test
+    fun reflogDeleteMatchesGit() {
+        requireGit()
+        withTempDir { root ->
+            val (reference, repo) = initPair(root)
+            for (directory in listOf(reference, repo)) {
+                Files.writeString(directory.resolve("a.txt"), "a\n")
+                gitOk(directory, "add", "-A")
+                gitOk(directory, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "one")
+                gitOk(directory, "-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "two")
+                gitOk(directory, "-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "three")
+                gitOk(directory, "checkout", "-q", "-b", "side")
+                gitOk(directory, "-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "side")
+                gitOk(directory, "reset", "-q", "--hard", "HEAD~1")
+                gitOk(directory, "checkout", "-q", "main")
+            }
+
+            fun runDelete(vararg args: String) {
+                val gitResult = runGit(reference, "reflog", "delete", *args, environment = env)
+                val kgResult = kg(repo, "reflog", "delete", *args)
+                assertEquals(gitResult.exitCode, kgResult.exitCode, args.joinToString(" "))
+                assertEquals(gitResult.stdoutText(), kgResult.stdoutText(), args.joinToString(" "))
+                assertEquals(gitResult.stderr, kgResult.stderr, args.joinToString(" "))
+                assertContentEquals(
+                    Files.readAllBytes(reference.resolve(".git/logs/HEAD")),
+                    Files.readAllBytes(repo.resolve(".git/logs/HEAD")),
+                    args.joinToString(" ")
+                )
+                assertEquals(
+                    gitOk(reference, "rev-parse", "HEAD"),
+                    gitOk(repo, "rev-parse", "HEAD"),
+                    args.joinToString(" ")
+                )
+                assertEquals(
+                    gitOk(reference, "rev-parse", "side"),
+                    gitOk(repo, "rev-parse", "side"),
+                    args.joinToString(" ")
+                )
+            }
+
+            runDelete("HEAD@{1}")
+            runDelete("HEAD@{0}")
+            runDelete("HEAD@{99}")
+            runDelete("-n", "HEAD@{0}")
+            runDelete("side@{0}")
+            runDelete("--updateref", "side@{0}")
+            runDelete("nope@{0}")
+            runDelete("HEAD")
+            assertContentEquals(
+                Files.readAllBytes(reference.resolve(".git/logs/refs/heads/side")),
+                Files.readAllBytes(repo.resolve(".git/logs/refs/heads/side"))
+            )
+        }
+    }
+
+    @Test
     fun remoteCommandMatchesGitConfigAndTrackingRefs() {
         requireGit()
         withTempDir { root ->

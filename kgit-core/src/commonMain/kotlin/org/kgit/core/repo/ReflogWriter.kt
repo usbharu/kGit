@@ -124,6 +124,38 @@ class ReflogWriter(
         return ReflogTransaction(logPath, lockPath, existing)
     }
 
+    /**
+     * Replaces the whole reflog for [refName] with [lines], or leaves an empty
+     * (but existing) file when [lines] is empty. Used by `reflog delete`;
+     * [shouldLog] is intentionally not consulted because removing entries must
+     * work even when new logging is disabled.
+     */
+    fun replace(refName: String, lines: List<String>) {
+        validateRefName(refName)
+        val path = pathFor(refName)
+        val lockPath = "$path.lock"
+        val content = if (lines.isEmpty()) {
+            ByteArray(0)
+        } else {
+            (lines.joinToString("\n") + "\n").encodeToByteArray()
+        }
+        if (!gitDir.createNew(lockPath, content)) {
+            throw RefUpdateException(
+                "cannot lock reflog '$path': lock file already exists"
+            )
+        }
+        try {
+            gitDir.move(lockPath, path)
+        } catch (failure: Throwable) {
+            try {
+                if (gitDir.isFile(lockPath)) gitDir.delete(lockPath)
+            } catch (_: Throwable) {
+                // Preserve the original failure.
+            }
+            throw failure
+        }
+    }
+
     /** Reads the current reflog text for [refName], or `null` when absent. */
     fun read(refName: String): String? {
         val path = pathFor(refName)
