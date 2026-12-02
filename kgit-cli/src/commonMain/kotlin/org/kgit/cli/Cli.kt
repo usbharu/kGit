@@ -2838,6 +2838,21 @@ object Cli {
         return 0
     }
 
+    private sealed class StdinRefOp {
+        data class Update(
+            val requested: String,
+            val refName: String,
+            val newValue: String,
+            val oldValue: String?,
+            val create: Boolean,
+            val noDeref: Boolean
+        ) : StdinRefOp()
+
+        data class Delete(val refName: String, val oldValue: String?) : StdinRefOp()
+
+        data class Verify(val refName: String, val oldValue: String?) : StdinRefOp()
+    }
+
     private fun commandUpdateRef(
         args: List<String>,
         workDir: String,
@@ -2847,6 +2862,8 @@ object Cli {
     ): Int {
         var delete = false
         var noDeref = false
+        var stdinMode = false
+        var zeroTerminated = false
         var reason: String? = null
         var afterTerminator = false
         val positional = mutableListOf<String>()
@@ -2861,6 +2878,8 @@ object Cli {
             when {
                 argument == "--" -> afterTerminator = true
                 argument == "-d" -> delete = true
+                argument == "--stdin" -> stdinMode = true
+                argument == "-z" -> zeroTerminated = true
                 argument == "--no-deref" -> noDeref = true
                 argument == "-m" -> {
                     reason = requiredOptionValue(args, index, argument)
@@ -2873,8 +2892,338 @@ object Cli {
             }
             index++
         }
+        if (zeroTerminated && !stdinMode) {
+            return usageFailure("update-ref", exitCode = 129)
+        }
+        if (stdinMode && (delete || positional.isNotEmpty())) {
+            return usageFailure("update-ref", exitCode = 129)
+        }
+        if (stdinMode) {
+            val repository = openRepository(host, workDir, gitDirOption)
+            val database = repository.refDatabase
+            val parser = RevisionParser(repository)
+            val ident = reflogIdentity(host, repository)
+            val message = reason.orEmpty()
+            val pending = ArrayList<StdinRefOp>()
+            var inTransaction = false
+
+            fun applyPending() {
+                if (pending.isEmpty()) return
+                val changes = ArrayList<RefChange>()
+                val reflogEntries = ArrayList<ReflogEntry>()
+                val seen = HashSet<String>()
+                val deletes = ArrayList<StdinRefOp.Delete>()
+                val headTarget = headTargetName(database)
+                for (op in pending) {
+                    when (op) {
+                        is StdinRefOp.Update -> {
+                            if (!seen.add(op.refName)) {
+                                throw CliFailure(
+                                    "multiple updates for ref '${op.refName}' not allowed"
+                                )
+                            }
+                            if (isZeroId(op.newValue)) {
+                                if (op.create) {
+                                    throw CliFailure(
+                                        "create ${op.refName}: zero <new-oid>"
+                                    )
+                                }
+                                deletes.add(StdinRefOp.Delete(op.refName, op.oldValue))
+                                continue
+                            }
+                            val newId = parser.resolve(op.newValue)
+                            if (!repository.objectDatabase.has(newId)) {
+                                throw CliFailure(
+                                    "trying to write ref '${op.refName}' with nonexistent " +
+                                        "object ${newId.name()}"
+                                )
+                            }
+                            if ((op.refName == "HEAD" || op.refName.startsWith("refs/heads/")) &&
+                                repository.objectDatabase.readRaw(newId).type != ObjectType.COMMIT
+                            ) {
+                                throw CliFailure(
+                                    "trying to write non-commit object ${newId.name()} to " +
+                                        "branch '${op.refName}'"
+                                )
+                            }
+                            val expected = if (op.create) {
+                                ObjectId.ZERO
+                            } else {
+                                op.oldValue?.let { resolveExpected(parser, it) }
+                            }
+                            val oldId = database.resolve(op.refName)
+                            changes.add(RefChange.Direct(op.refName, newId, expected))
+                            if ((oldId != newId || op.refName == "HEAD") &&
+                                reflogEnabled(repository, op.refName) &&
+                                (op.refName == "HEAD" || op.refName.startsWith("refs/"))
+                            ) {
+                                reflogEntries.add(
+                                    ReflogEntry(
+                                        op.refName,
+                                        oldId ?: ObjectId.ZERO,
+                                        newId,
+                                        ident,
+                                        message
+                                    )
+                                )
+                            }
+                            // Moving the branch HEAD points at also advances
+                            // HEAD's own reflog.
+                            if (op.refName == headTarget && op.refName != "HEAD" &&
+                                reflogEnabled(repository, "HEAD")
+                            ) {
+                                val headOld = database.resolve("HEAD") ?: ObjectId.ZERO
+                                reflogEntries.add(
+                                    ReflogEntry("HEAD", headOld, newId, ident, message)
+                                )
+                            }
+                        }
+
+                        is StdinRefOp.Delete -> {
+                            if (!seen.add(op.refName)) {
+                                throw CliFailure(
+                                    "multiple updates for ref '${op.refName}' not allowed"
+                                )
+                            }
+                            deletes.add(op)
+                        }
+
+                        is StdinRefOp.Verify -> {
+                            if (!seen.add(op.refName)) {
+                                throw CliFailure(
+                                    "multiple updates for ref '${op.refName}' not allowed"
+                                )
+                            }
+                            val expected = op.oldValue?.let { resolveExpected(parser, it) }
+                                ?: ObjectId.ZERO
+                            val current = database.resolve(op.refName)
+                            if (current == null) {
+                                if (expected != ObjectId.ZERO) {
+                                    throw CliFailure(
+                                        "cannot lock ref '${op.refName}': unable to resolve " +
+                                            "reference '${op.refName}'"
+                                    )
+                                }
+                            } else if (current != expected) {
+                                if (expected == ObjectId.ZERO) {
+                                    throw CliFailure(
+                                        "cannot lock ref '${op.refName}': reference already exists"
+                                    )
+                                }
+                                throw CliFailure(
+                                    "cannot lock ref '${op.refName}': is at ${current.name()} " +
+                                        "but expected ${expected.name()}"
+                                )
+                            } else {
+                                changes.add(
+                                    RefChange.Expect(op.refName, database.get(op.refName))
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Verify deletions before touching any ref so a failed
+                // expectation leaves earlier updates unapplied.
+                val deleteExpectations =
+                    ArrayList<Triple<StdinRefOp.Delete, ObjectId?, ObjectId?>>()
+                for (op in deletes) {
+                    val expected = op.oldValue?.let { resolveExpected(parser, it) }
+                    val current = database.resolve(op.refName)
+                    if (expected != null) {
+                        if (current != expected) {
+                            if (expected == ObjectId.ZERO) {
+                                throw CliFailure(
+                                    "cannot lock ref '${op.refName}': reference already exists"
+                                )
+                            }
+                            throw CliFailure(
+                                "cannot lock ref '${op.refName}': is at " +
+                                    "${current?.name() ?: "(missing)"} but expected " +
+                                    expected.name()
+                            )
+                        }
+                    }
+                    val headOld = if (op.refName == headTarget && current != null) {
+                        current
+                    } else {
+                        null
+                    }
+                    deleteExpectations.add(Triple(op, expected, headOld))
+                }
+
+                if (changes.isNotEmpty()) {
+                    val transaction = database.beginTransaction(changes, reflogEntries)
+                    for (warning in transaction.publish()) err.line("warning: $warning")
+                }
+                for ((op, expected, headOld) in deleteExpectations) {
+                    database.delete(op.refName, expected)
+                    if (headOld != null && reflogEnabled(repository, "HEAD")) {
+                        ReflogWriter(repository.gitDir, repository.config).append(
+                            "HEAD",
+                            headOld,
+                            ObjectId.ZERO,
+                            ident,
+                            message
+                        )
+                    }
+                }
+                pending.clear()
+            }
+
+            if (zeroTerminated) {
+                val records = ArrayList<String>()
+                host.readStdinRecords(0) { records.add(it.decodeToString()) }
+                var recordIndex = 0
+
+                fun nextField(command: String, ref: String, field: String): String {
+                    if (recordIndex >= records.size) {
+                        throw CliFailure(
+                            "$command $ref: unexpected end of input when reading <$field>"
+                        )
+                    }
+                    return records[recordIndex++]
+                }
+
+                while (recordIndex < records.size) {
+                    val header = records[recordIndex++]
+                    if (header.isEmpty()) continue
+                    val command = header.substringBefore(' ')
+                    val ref = header.substringAfter(' ', "")
+                    when (command) {
+                        "option" -> when (ref) {
+                            "no-deref" -> noDeref = true
+                            else -> throw CliFailure("option: unknown option '$ref'")
+                        }
+                        "start" -> {
+                            if (inTransaction || pending.isNotEmpty()) {
+                                throw CliFailure("start: already a transaction in progress")
+                            }
+                            inTransaction = true
+                        }
+                        "prepare" -> applyPending()
+                        "commit" -> {
+                            applyPending()
+                            inTransaction = false
+                        }
+                        "abort" -> {
+                            pending.clear()
+                            inTransaction = false
+                        }
+                        "update", "create" -> {
+                            if (ref.isEmpty()) throw CliFailure("$command: missing <ref>")
+                            val newValue = nextField(command, ref, "new-oid")
+                            val oldValue = if (command == "update") {
+                                nextField(command, ref, "old-oid").ifEmpty { null }
+                            } else {
+                                null
+                            }
+                            val refName =
+                                if (noDeref) ref else dereference(database, ref)
+                            pending.add(
+                                StdinRefOp.Update(
+                                    requested = ref,
+                                    refName = refName,
+                                    newValue = newValue,
+                                    oldValue = oldValue,
+                                    create = command == "create",
+                                    noDeref = noDeref
+                                )
+                            )
+                        }
+                        "delete", "verify" -> {
+                            if (ref.isEmpty()) throw CliFailure("$command: missing <ref>")
+                            val oldValue = nextField(command, ref, "old-oid").ifEmpty { null }
+                            val refName =
+                                if (noDeref) ref else dereference(database, ref)
+                            pending.add(
+                                if (command == "delete") {
+                                    StdinRefOp.Delete(refName, oldValue)
+                                } else {
+                                    StdinRefOp.Verify(refName, oldValue)
+                                }
+                            )
+                        }
+                        else -> throw CliFailure("unknown command: $command")
+                    }
+                }
+                applyPending()
+                return 0
+            }
+            host.readStdinRecords('\n'.code.toByte()) { record ->
+                val line = record.decodeToString().trim()
+                if (line.isEmpty()) return@readStdinRecords
+                val parts = line.split(Regex("[ \\t]+"))
+                when (val command = parts[0]) {
+                    "option" -> when (val option = parts.getOrNull(1)) {
+                        "no-deref" -> noDeref = true
+                        else -> throw CliFailure("option: unknown option '${option ?: ""}'")
+                    }
+                    "start" -> {
+                        if (inTransaction || pending.isNotEmpty()) {
+                            throw CliFailure("start: already a transaction in progress")
+                        }
+                        inTransaction = true
+                    }
+                    "prepare" -> applyPending()
+                    "commit" -> {
+                        applyPending()
+                        inTransaction = false
+                    }
+                    "abort" -> {
+                        pending.clear()
+                        inTransaction = false
+                    }
+                    "update", "create" -> {
+                        val requested = parts.getOrNull(1)
+                            ?: throw CliFailure("$command: missing <ref>")
+                        val newValue = parts.getOrNull(2)
+                            ?: throw CliFailure("$command $requested: missing <new-oid>")
+                        val oldValue = if (command == "update") parts.getOrNull(3) else null
+                        val maximumParts = if (command == "update") 4 else 3
+                        if (parts.size > maximumParts) {
+                            throw CliFailure(
+                                "$command $requested: invalid <old-oid>: ${parts.last()}"
+                            )
+                        }
+                        val refName = if (noDeref) requested else dereference(database, requested)
+                        pending.add(
+                            StdinRefOp.Update(
+                                requested = requested,
+                                refName = refName,
+                                newValue = newValue,
+                                oldValue = oldValue,
+                                create = command == "create",
+                                noDeref = noDeref
+                            )
+                        )
+                    }
+                    "delete", "verify" -> {
+                        val requested = parts.getOrNull(1)
+                            ?: throw CliFailure("$command: missing <ref>")
+                        if (parts.size > 3) {
+                            throw CliFailure(
+                                "$command $requested: invalid <old-oid>: ${parts.last()}"
+                            )
+                        }
+                        val refName = if (noDeref) requested else dereference(database, requested)
+                        val oldValue = parts.getOrNull(2)
+                        pending.add(
+                            if (command == "delete") {
+                                StdinRefOp.Delete(refName, oldValue)
+                            } else {
+                                StdinRefOp.Verify(refName, oldValue)
+                            }
+                        )
+                    }
+                    else -> throw CliFailure("unknown command: $command")
+                }
+            }
+            applyPending()
+            return 0
+        }
         if (positional.isEmpty()) {
-            return usageFailure("update-ref")
+            return usageFailure("update-ref", exitCode = 129)
         }
         if (delete && positional.size > 2) throw CliFailure("too many arguments")
         if (!delete && positional.size > 3) throw CliFailure("too many arguments")
@@ -2902,7 +3251,14 @@ object Cli {
 
         if (delete) {
             val expected = positional.getOrNull(1)?.let { resolveExpected(parser, it) }
-            database.delete(refName, expected)
+            deleteRefAndRetireHeadReflog(
+                repository,
+                database,
+                refName,
+                expected,
+                reflogIdentity(host, repository),
+                reason.orEmpty()
+            )
             return 0
         }
 
@@ -2911,7 +3267,14 @@ object Cli {
         val expected = positional.getOrNull(2)?.let { resolveExpected(parser, it) }
 
         if (isZeroId(newValue)) {
-            database.delete(refName, expected)
+            deleteRefAndRetireHeadReflog(
+                repository,
+                database,
+                refName,
+                expected,
+                reflogIdentity(host, repository),
+                reason.orEmpty()
+            )
             return 0
         }
 
@@ -2938,43 +3301,27 @@ object Cli {
             newId
         }
 
-        val existingRef = database.get(refName)
         val oldId = database.resolve(refName)
-        // A symbolic ref must still be replaced by --no-deref even when it
-        // already resolves to the requested id. An unchanged ref is a no-op,
-        // but an explicit expected-old value must still be verified.
-        if (existingRef !is SymbolicRef && oldId == targetId) {
-            if (expected != null) {
-                if (noDeref) {
-                    database.writeDirect(refName, targetId, expected)
-                } else {
-                    database.update(refName, targetId, expected)
-                }
-            }
-            return 0
-        }
-
         val ident = reflogIdentity(host, repository)
         val message = reason.orEmpty()
         val reflogEntries = ArrayList<ReflogEntry>()
-        if (reflogEnabled(repository, refName) &&
+        if ((oldId != targetId || refName == "HEAD") &&
+            reflogEnabled(repository, refName) &&
             (refName == "HEAD" || refName.startsWith("refs/"))
         ) {
             reflogEntries.add(
                 ReflogEntry(refName, oldId ?: ObjectId.ZERO, targetId, ident, message)
             )
         }
-        // Updating HEAD through a symbolic ref also appends to HEAD's reflog,
-        // while a direct update of the branch it points at does not.
-        if (!noDeref && requestedName == "HEAD" && refName != "HEAD" &&
+        // Moving the branch HEAD points at also advances HEAD's own reflog,
+        // whether the caller named HEAD or the branch directly.
+        if (refName == headTargetName(database) && refName != "HEAD" &&
             reflogEnabled(repository, "HEAD")
         ) {
             val headOld = database.resolve("HEAD") ?: ObjectId.ZERO
-            if (headOld != targetId) {
-                reflogEntries.add(
-                    ReflogEntry("HEAD", headOld, targetId, ident, message)
-                )
-            }
+            reflogEntries.add(
+                ReflogEntry("HEAD", headOld, targetId, ident, message)
+            )
         }
 
         if (reflogEntries.isEmpty()) {
@@ -2991,6 +3338,37 @@ object Cli {
             for (warning in transaction.publish()) err.line("warning: $warning")
         }
         return 0
+    }
+
+    /** Full name of the ref HEAD currently points at, or null when detached. */
+    private fun headTargetName(database: RefDatabase): String? =
+        (database.get("HEAD") as? SymbolicRef)?.let { dereference(database, it.target) }
+
+    /**
+     * Deletes [refName] and records the deletion on HEAD when HEAD was
+     * pointing at it. HEAD itself stays symbolic, exactly like Git, so a
+     * later commit reports the branch as unborn.
+     */
+    private fun deleteRefAndRetireHeadReflog(
+        repository: Repository,
+        database: RefDatabase,
+        refName: String,
+        expected: ObjectId?,
+        ident: PersonIdent,
+        message: String
+    ) {
+        val headTarget = headTargetName(database)
+        val oldId = if (refName == headTarget) database.resolve(refName) else null
+        database.delete(refName, expected)
+        if (oldId != null && reflogEnabled(repository, "HEAD")) {
+            ReflogWriter(repository.gitDir, repository.config).append(
+                "HEAD",
+                oldId,
+                ObjectId.ZERO,
+                ident,
+                message
+            )
+        }
     }
 
     private fun commandSymbolicRef(
@@ -7300,7 +7678,12 @@ object Cli {
                 ident = reflogIdentity(host, source),
                 ownsDestination = true,
                 branch = branch,
-                noCheckout = noCheckout
+                noCheckout = noCheckout,
+                defaultBranch = source.config.getString(
+                    "init",
+                    null,
+                    "defaultBranch"
+                )
             )
             host.atomicMove(staging, target, replaceExisting = destinationExisted)
             published = true

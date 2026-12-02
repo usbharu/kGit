@@ -78,7 +78,7 @@ CLI の実行ファイル名は `kgit-cli` です。以下のコマンドはす�
 | `rev-parse` | リビジョンを解決し、リポジトリのパス情報を表示する |
 | `rev-list` | コミットとオブジェクトを列挙する |
 | `ls-tree` | tree オブジェクトの内容を表示する |
-| `update-ref` | ref を作成・更新・削除する |
+| `update-ref` | ref を作成・更新・削除する（`--stdin` 対応） |
 | `symbolic-ref` | シンボリック ref を読み書き・削除する |
 | `show-ref` | ref とオブジェクト ID を一覧表示する |
 | `write-tree` | 現在の index から tree オブジェクトを作成する |
@@ -170,7 +170,7 @@ fun main() {
     // RefDatabase: HEAD や refs/heads/* の解決。
     println("HEAD: ${repository.refDatabase.resolve("HEAD")?.name()}")
 
-    // DirCacheFile: index v2/v3 の読み書き。
+    // DirCacheFile: index v2/v3/v4 の読み書き。
     println("index entries: ${repository.indexFile.read().entries.size}")
 
     // RevisionParser / DiffService: リビジョン解決と差分。
@@ -324,15 +324,15 @@ KGIT=/path/to/kgit-cli ./scripts/interop-smoke.sh
 - `CloneService` の既定 (`ownsDestination = false`) は失敗時に宛先を削除しない。
   部分的な内容が残るため、呼び出し元が後始末する必要がある
 - SHA-256 リポジトリは未対応 (SHA-1 前提)
-- index v4、split index (`link` 拡張)、`status --porcelain=v2` は未対応
+- split index (`link` 拡張) は未対応
 - `multi-pack-index` の内容、cruft pack、`.rev` / `.bitmap` / `.keep` は未対応
   (`objects/info/alternates` は読み込みに対応)
 - criss-cross 履歴で merge base が複数ある場合は recursive merge base を作らず、
   明示的に拒否する
 - file/directory conflict (`p` と `p/...`) は互換な index を構成できないため拒否する
 - merge の rename 検出は exact blob と類似度 50% 以上の基本対応。rename/rename、
-  rename/delete、rename/add は変更前に拒否する。diff / status の rename detection は
-  未対応
+  rename/delete、rename/add は変更前に拒否する。diff / status は exact rename のみ
+  対応し、similarity rename は未対応
 - `gitattributes` の merge driver (`merge=...`)、`filter`、`working-tree-encoding`、
   `core.safecrlf`、`$GIT_DIR/info/attributes` は未対応
 - `core.precomposeunicode` (NFC/NFD 正規化) は未対応
@@ -345,7 +345,7 @@ KGIT=/path/to/kgit-cli ./scripts/interop-smoke.sh
   `--single-branch` で新規 shallow clone を作る機能はない
 - linked worktree (`commondir` / per-worktree ref) は未対応
 - コミットメッセージの対話的エディタは起動しない (`-m` / `-F` が必要)。
-  `commit --amend`、`status` / `commit` の pathspec、`log --graph` / `-p` は未対応
+  `commit --amend`、`commit` の pathspec、`log --graph` は未対応
 - Wasm/Node の CLI ホストは Node.js 専用。Node の `fs` を直接呼ぶため、ブラウザや
   WASI では動作しない。実行ビットは Node の `chmod`、symlink は Node の `symlink`
   に依存し、Windows では実行ビットが常に false、symlink は権限・設定に依存する

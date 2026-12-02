@@ -720,6 +720,212 @@ class CliFuzzRegressionInteropTest {
     }
 
     @Test
+    fun cloneOfDetachedSourcePrefersConfiguredDefaultBranch() {
+        requireGit()
+        withTempDir { root ->
+            val source = root.resolve("source")
+            initGitRepository(source)
+            Files.writeString(source.resolve("a.txt"), "a\n")
+            gitOk(source, "add", "-A")
+            gitOk(source, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "one")
+            gitOk(source, "branch", "aaa")
+            gitOk(source, "branch", "trunk")
+            gitOk(source, "checkout", "-q", "--detach", "HEAD")
+
+            val global = root.resolve("global.gitconfig")
+            Files.writeString(global, "[init]\n\tdefaultBranch = trunk\n")
+            val cloneEnv = env + mapOf(
+                "GIT_CONFIG_GLOBAL" to global.toString(),
+                "GIT_CONFIG_NOSYSTEM" to "1"
+            )
+            val gitClone = root.resolve("git-clone")
+            val kgClone = root.resolve("kg-clone")
+            assertEquals(
+                0,
+                runGit(
+                    root,
+                    "clone",
+                    "-q",
+                    source.toString(),
+                    gitClone.toString(),
+                    environment = cloneEnv
+                ).exitCode
+            )
+            assertEquals(
+                0,
+                runKg(
+                    root,
+                    "clone",
+                    "-q",
+                    source.toString(),
+                    kgClone.toString(),
+                    env = cloneEnv
+                ).exitCode
+            )
+            assertEquals(
+                gitOk(gitClone, "symbolic-ref", "--short", "HEAD"),
+                gitOk(kgClone, "symbolic-ref", "--short", "HEAD")
+            )
+            assertEquals("trunk", gitOk(kgClone, "symbolic-ref", "--short", "HEAD").trim())
+            assertEquals(
+                gitOk(gitClone, "for-each-ref", "--format=%(refname) %(objectname)"),
+                gitOk(kgClone, "for-each-ref", "--format=%(refname) %(objectname)")
+            )
+            assertEquals(
+                gitOk(gitClone, "status", "--porcelain"),
+                gitOk(kgClone, "status", "--porcelain")
+            )
+        }
+    }
+
+    @Test
+    fun updateRefStdinMatchesGitAtomically() {
+        requireGit()
+        withTempDir { root ->
+            val base = root.resolve("base")
+            initGitRepository(base)
+            Files.writeString(base.resolve("a.txt"), "one\n")
+            gitOk(base, "add", "-A")
+            gitOk(base, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "one")
+            gitOk(base, "checkout", "-q", "-b", "side")
+            Files.writeString(base.resolve("b.txt"), "two\n")
+            gitOk(base, "add", "-A")
+            gitOk(base, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "two")
+            gitOk(base, "checkout", "-q", "main")
+            Files.writeString(base.resolve("c.txt"), "three\n")
+            gitOk(base, "add", "-A")
+            gitOk(base, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "three")
+            val main = gitOk(base, "rev-parse", "refs/heads/main").trim()
+            val side = gitOk(base, "rev-parse", "refs/heads/side").trim()
+
+            fun snapshot(directory: Path): List<String> {
+                val refs = gitOk(
+                    directory,
+                    "for-each-ref",
+                    "--format=%(refname) %(objectname)"
+                )
+                val head = Files.readString(directory.resolve(".git/HEAD"))
+                val logs = ArrayList<String>()
+                val logsDirectory = directory.resolve(".git/logs")
+                if (Files.isDirectory(logsDirectory)) {
+                    Files.walk(logsDirectory).use { stream ->
+                        stream.filter { Files.isRegularFile(it) }
+                            .sorted()
+                            .forEach { path ->
+                                logs.add(
+                                    directory.relativize(path).toString() + ":" +
+                                        Files.readAllBytes(path).decodeToString()
+                                )
+                            }
+                    }
+                }
+                return listOf(refs, head) + logs
+            }
+
+            data class Scenario(val name: String, val args: List<String>, val input: String?)
+
+            val scenarios = listOf(
+                Scenario(
+                    "same current branch",
+                    listOf("update-ref", "--stdin", "-m", "same"),
+                    "update refs/heads/main $main\n"
+                ),
+                Scenario(
+                    "move current branch",
+                    listOf("update-ref", "--stdin"),
+                    "update refs/heads/main $side $main\n"
+                ),
+                Scenario(
+                    "create and delete",
+                    listOf("update-ref", "--stdin"),
+                    "create refs/heads/created $main\ndelete refs/heads/side\n"
+                ),
+                Scenario(
+                    "verify missing",
+                    listOf("update-ref", "--stdin"),
+                    "verify refs/heads/missing\n"
+                ),
+                Scenario(
+                    "verify existing without old",
+                    listOf("update-ref", "--stdin"),
+                    "verify refs/heads/main\n"
+                ),
+                Scenario(
+                    "atomic rollback",
+                    listOf("update-ref", "--stdin"),
+                    "update refs/heads/main $side\n" +
+                        "update refs/heads/side " + "deadbeef".repeat(5) + "\n"
+                ),
+                Scenario(
+                    "delete current branch",
+                    listOf("update-ref", "--stdin", "-m", "drop"),
+                    "delete refs/heads/main\n"
+                ),
+                Scenario(
+                    "no deref HEAD",
+                    listOf("update-ref", "--stdin"),
+                    "option no-deref\nupdate HEAD $side\n"
+                ),
+                Scenario(
+                    "nul separated",
+                    listOf("update-ref", "--stdin", "-z"),
+                    "create refs/heads/zed\u0000$main\u0000" +
+                        "verify refs/heads/missing\u0000\u0000"
+                ),
+                Scenario(
+                    "positional same value",
+                    listOf("update-ref", "-m", "possame", "refs/heads/main", main),
+                    null
+                ),
+                Scenario(
+                    "-z requires stdin",
+                    listOf("update-ref", "-z"),
+                    null
+                ),
+                Scenario(
+                    "stdin cannot delete positionally",
+                    listOf("update-ref", "--stdin", "-d"),
+                    ""
+                )
+            )
+
+            scenarios.forEachIndexed { index, scenario ->
+                val reference = root.resolve("git-$index")
+                val repo = root.resolve("kgit-$index")
+                copyTree(base, reference)
+                copyTree(base, repo)
+                val beforeGit = snapshot(reference)
+                val beforeKg = snapshot(repo)
+                assertEquals(beforeGit, beforeKg, "${scenario.name}: initial snapshots")
+
+                val input = scenario.input?.toByteArray()
+                val gitExit = runGit(
+                    reference,
+                    *scenario.args.toTypedArray(),
+                    input = input,
+                    environment = env
+                ).exitCode
+                val kgExit = runKg(
+                    repo,
+                    *scenario.args.toTypedArray(),
+                    stdin = input ?: ByteArray(0),
+                    env = env
+                ).exitCode
+                assertEquals(gitExit, kgExit, "${scenario.name}: exit code")
+                assertEquals(
+                    snapshot(reference),
+                    snapshot(repo),
+                    "${scenario.name}: repository state"
+                )
+                if (scenario.name == "atomic rollback") {
+                    assertEquals(beforeGit, snapshot(reference), "${scenario.name}: git rolled back")
+                    assertEquals(beforeKg, snapshot(repo), "${scenario.name}: kGit rolled back")
+                }
+            }
+        }
+    }
+
+    @Test
     fun addExistingEmptyDirectoryIsASuccessfulNoOp() {
         requireGit()
         withTempDir { root ->

@@ -42,7 +42,7 @@ JS / Native / Wasm の CLI コマンドロジックは JVM と同じ commonMain 
 | `ls-tree` | 対応 | はい | `-r` / `-t` / `-d` / `-l` / `-z` / `--name-only` / `--name-status` / `--object-only` / `--full-tree` / `--abbrev` / `--format` / path / subdir / tag・tree・commit |
 | `config` | 対応 | はい | get / set / `--get` / `--get-all` / `--get-regexp` / `--add` / `--unset` / `--unset-all` / `--list` / `--local` / `--global` / `--system` / `--file` / `--bool` / `--int` / `--path` / `--rename-section` / `--remove-section` / `--show-origin` / `--show-scope` / `-z` |
 | `rev-parse` | 対応 | はい | `^` / `~n` / `^{}` / `^{commit}` / `^{tree}` / `^{blob}` / range、`HEAD@{n}` / `@{u}`、`--show-prefix` / `--show-cdup` / `--is-inside-git-dir` / `--is-bare-repository` / `--git-common-dir` / `--absolute-git-dir`。index の `:path` と `^{/regex}` は未対応 |
-| `update-ref` | 対応 | はい | expected-old 付き更新、`--no-deref`、削除、`-m`、reflog 追記。削除時は reflog も削除。存在しない object と branch への非 commit 書き込みを拒否 |
+| `update-ref` | 対応 | はい | expected-old 付き更新、`--no-deref`、削除、`-m`、reflog 追記。`--stdin` / `-z` の update / create / delete / verify / option / start / prepare / commit / abort に対応し、入力全体を 1 トランザクションとして検証してから適用する。zero new-oid は削除。削除時は reflog も削除。存在しない object と branch への非 commit 書き込みを拒否 |
 | `symbolic-ref` | 対応 | はい | 読み書き、`--short`、`-d`。`HEAD` の削除は拒否 |
 | `show-ref` | 対応 | はい | `--head` / `--heads` / `--tags` / `--branches` / `--verify` / `--hash` / `--exists` / `-d`。pattern は git の exact / `/` suffix 規則 |
 | `add` | 対応 | はい | 実行ビット、symlink、`.gitignore`、pathspec、`-A` / `-u`。空 pathspec・末尾 `/` の誤マッチを拒否。FIFO/socket は無視、tracked FIFO への add は拒否。明示 pathspec が ignored directory を指す場合は、同じ pathspec で selected された tracked file を index に反映したうえで exit 1 と git 形式の警告を出す |
@@ -59,13 +59,13 @@ JS / Native / Wasm の CLI コマンドロジックは JVM と同じ commonMain 
 | `switch` | 部分対応 | はい | `-c` / `-C` / `--detach`。checkout と同じ公開順序 |
 | `branch` | 対応 | はい | 一覧、作成、削除、`-d` / `-D`、`-a` / `-v`、`-m` / `-M`、`--show-current`。detached HEAD は `(HEAD detached at/from ...)`、reflog に checkout entry が無い場合は `(no branch)` を表示する。現在ブランチを rename 先に指定した `-M` は拒否。upstream ref 消失時は HEAD への merge 判定にフォールバック |
 | `reset` | 部分対応 | はい | `--soft` / `--mixed` / `--hard`、pathspec reset（ファイル/ディレクトリ置換を含む）。skip-worktree を materialize しない。dirty な assume-unchanged / skip-worktree は拒否。ref 公開失敗時は index bytes / 作業ツリーを操作前の状態へ復元 |
-| `merge` | 部分対応 | はい (単一 merge base) | ff / 3-way / conflict / `--abort` / `--quit` / `--no-commit`。`merge.ff` の true/false/only、` into <branch>` 既定メッセージ、skip-worktree / assume-unchanged のローカル変更保護、`merge.conflictStyle`、`AUTO_MERGE`、`MERGE_MSG` の conflict 一覧、rename の基本検出に対応。ORIG_HEAD は target 解決後、unmerged index 以外の失敗でも git 同様に残す。fast-forward は未変更 path の staged/unstaged 変更を保持し、touched path のみ検査する。ローカル変更の exit code は 3-way 2 / ff 1。`--squash` / `--continue` / `--quit` は未対応 |
+| `merge` | 部分対応 | はい (単一 merge base) | ff / 3-way / conflict / `--abort` / `--quit` / `--no-commit`。`merge.ff` の true/false/only、` into <branch>` 既定メッセージ、skip-worktree / assume-unchanged のローカル変更保護、`merge.conflictStyle`、`AUTO_MERGE`、`MERGE_MSG` の conflict 一覧、rename の基本検出に対応。ORIG_HEAD は target 解決後、unmerged index 以外の失敗でも git 同様に残す。fast-forward は未変更 path の staged/unstaged 変更を保持し、touched path のみ検査する。ローカル変更の exit code は 3-way 2 / ff 1。`--squash` / `--continue` は未対応 |
 | `tag` | 対応 | はい | lightweight / annotated、一覧、削除、`-f`。`show` は tag header を表示 |
 | `reflog` | 部分対応 | はい | `show`（既定）/ `--oneline` / `-n` / `--format` / `--all`、`expire --expire=<time> --expire-unreachable=<time> --all`。`delete` と絶対日付/approxidate は未対応 |
 | `gc` | 部分対応 | はい | `git verify-pack` / `git fsck` が受理。既存 pack に含まれる object を新しい pack に重複させない。非 delta、古い pack は削除しない。到達不能オブジェクトは削除しない。`--prune=now` は exit 128 で拒否 |
 | `count-objects` | 対応 | はい | `-v` / `-H` / `--human-readable`。loose `size` は割り当てブロックではなく論理サイズ |
 | `verify-pack` | 部分対応 | はい | delta chain の depth / base は一致。`kgit.*` の上限を使用。delta entry の `size` 列は解決後サイズで git と異なる |
-| `clone` | 部分対応 | はい (ローカル) | ローカルパスのみ。通常 / bare、`-b` / `--branch`、`--no-checkout`、ref 配置と worktree を git と比較。bare の既定ディレクトリ名、symlink 宛先、権限、reflog を git に合わせる。`--depth` / `--shared` / `--mirror` は未対応。CLI は一時ディレクトリを排他的に所有 |
+| `clone` | 部分対応 | はい (ローカル) | ローカルパスのみ。通常 / bare、`-b` / `--branch`、`--no-checkout`、ref 配置と worktree を git と比較。detached source は `init.defaultBranch`（未設定時は `master`）→ 同一 commit の branch 名順で選ぶ。bare の既定ディレクトリ名、symlink 宛先、権限、reflog を git に合わせる。`--depth` / `--shared` / `--mirror` は未対応。CLI は一時ディレクトリを排他的に所有 |
 | `help` | 対応 | 対象外 | `-h` / `--help` / `help <command>`。git のコマンドではない |
 
 ## オブジェクト・refs・index・pack
@@ -90,7 +90,7 @@ JS / Native / Wasm の CLI コマンドロジックは JVM と同じ commonMain 
 | reflog の追記 | 対応 | はい | commit / branch / checkout / merge / reset / tag / update-ref が追記。`core.logAllRefUpdates` の `true` / `false` / `always` を尊重し、`false` でも既存 reflog には追記する（新規作成のみ抑止）。`gc` は `gc.reflogExpire` / `gc.reflogExpireUnreachable` に従って古い entry を削除する |
 | linked worktree (`commondir`) | 未対応 | 対象外 | `.git` ファイルの `gitdir:` は追うが per-worktree 管理は未対応 |
 | index v2 / v3 / v4 の読み書き | 対応 | はい | エントリ順、stat、stage、checksum、拡張を検証。v4 は varint の prefix strip + suffix 形式で、8-byte padding なし |
-| index 拡張の保持 | 部分対応 | はい | 未知の optional 拡張は保持。TREE は更新時に破棄。v4 / split index は未対応 |
+| index 拡張の保持 | 部分対応 | はい | 未知の optional 拡張は保持。TREE は更新時に破棄。split index は未対応 |
 | skip-worktree | 対応 | はい | status / diff / add / rm に加え、checkout / reset / path checkout でも materialize せず flag を保持 |
 | intent-to-add | 対応 | いいえ (単体テスト) | index flag、status、diff、tree からの除外を検証 |
 | gitlink (submodule) エントリ | 部分対応 | はい (index / diff / add / checkout) | gitlink の保持、add -u / add -A / commit -a、diff の `Subproject commit`、checkout / reset / clone の空ディレクトリ作成に対応。submodule の初期化・更新自体は未対応 |
@@ -216,7 +216,7 @@ git がある環境で実行され、git が無い環境ではスキップされ
 | テスト | 内容 |
 | --- | --- |
 | `kgit-core` `GitCliInteropTest` / `GitValidityInteropTest` | kGit と git の双方向オブジェクト読み書き、`git fsck`、git が受理する commit/tag/config |
-| `kgit-core` `IndexInteropTest` | index v2/v3、checksum、stage、git との round-trip |
+| `kgit-core` `IndexInteropTest` | index v2/v3/v4、checksum、stage、git との round-trip |
 | `kgit-core` `TreeBuilderInteropTest` | tree ID と並び順を git と比較 |
 | `kgit-core` `PackInteropTest` / `Stage4BPackInteropTest` | `git gc --aggressive` の pack、複数 pack、破損検出、kGit pack の受理、任意名 pack |
 | `kgit-core` `MergeBaseInteropTest` | merge-base を git と比較 |
@@ -334,13 +334,14 @@ KGIT_FUZZ_SEED=17 KGIT_FUZZ_STEPS=50 \
   `clone --depth` / `--single-branch` で新しい shallow clone を作る機能はありません。
 - **linked worktree**: `commondir` / per-worktree ref / config は未対応です。
 - **CLI**: コミットメッセージの対話的エディタは起動しません。`-m` / `-F` /
-  `--no-edit` が必要です。`commit` の pathspec、`merge --squash` / `--continue` /
-  `--squash` / `--continue`、`log --graph`、diff/status の similarity rename、
-  binary patch、`update-ref --stdin` は未対応です。
+  `--no-edit` が必要です。`commit` の pathspec、`merge --squash` / `--continue`、
+  `log --graph`、diff/status の similarity rename、binary patch は未対応です。
 - **count-objects**: loose の `size` は論理ファイルサイズの合計で、git の割り当て
   ブロック数とは一致しないことがあります。
 - **verify-pack**: delta entry の `size` 列は、git が delta データのサイズを出すのに対し、
   kGit は解決後のオブジェクトサイズを出します。
+- **update-ref --stdin**: `prepare` は検証と適用を同時に行うため、`prepare` 後の
+  `abort` では変更を戻せません（`start` / コマンド列 / `abort` は対応）。
 - **reflog**: 書き込み、`core.logAllRefUpdates`、`gc` による期限切れ
   (`gc.reflogExpire` / `gc.reflogExpireUnreachable`) に対応します。期限値は
   `never` / `now` / `<n> <unit>` 形式に対応し、絶対日付や approxidate の全構文は
@@ -358,8 +359,8 @@ KGIT_FUZZ_SEED=17 KGIT_FUZZ_STEPS=50 \
   復旧は上記の crash window の範囲に限られます。
 - **`gc --prune=now`**: 未対応です。安全な並行 prune を保証できないため、リポジトリを
   変更せず exit 128 で拒否します。通常の `gc` も到達不能な loose object を削除しません。
-- **clone**: ローカルパスのみです。`-b` / `--branch`、`--depth`、`--single-branch`、
-  `--shared`、`--mirror`、`--no-checkout`、`-o` は未対応です。CLI は一時ディレクトリを排他的に所有し、失敗時は
+- **clone**: ローカルパスのみです。`--depth`、`--single-branch`、
+  `--shared`、`--mirror`、`-o` は未対応です。CLI は一時ディレクトリを排他的に所有し、失敗時は
   そのディレクトリだけを削除します。コア `CloneService` は既定で宛先を所有せず、
   失敗時に部分的な内容を残して報告します。SIGKILL 時は一時ディレクトリが残る可能性が
   あります。
@@ -390,7 +391,7 @@ KGIT_FUZZ_SEED=17 KGIT_FUZZ_STEPS=50 \
 | core JS | 823 |
 | core WasmJs | 823 |
 | core macOS Arm64 | 823 |
-| CLI JVM | 340 |
+| CLI JVM | 342 |
 | CLI JS (Node.js) | 10 |
 | CLI macOS Arm64 | 10 |
 | CLI WasmJs (Node.js) | 10 |

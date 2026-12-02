@@ -408,7 +408,7 @@ class CliDifferentialFuzzInteropTest {
     private fun randomPlumbing(random: Random, state: OracleState): FuzzStep {
         val revision = chooseRevision(random, state)
         val file = chooseFile(random, state)
-        return when (random.nextInt(10)) {
+        return when (random.nextInt(13)) {
             0 -> FuzzStep.Cli(
                 listOf("hash-object", "-t", "blob", file),
                 compareStdout = true,
@@ -446,11 +446,33 @@ class CliDifferentialFuzzInteropTest {
                 description = "symbolic-ref --short HEAD"
             )
             7 -> FuzzStep.Cli(
+                listOf("update-ref", "--stdin"),
+                compareStdout = false,
+                input = "update refs/heads/fuzz-stdin $revision\n".encodeToByteArray(),
+                description = "update-ref --stdin update $revision"
+            )
+            8 -> FuzzStep.Cli(
+                listOf("update-ref", "--stdin"),
+                compareStdout = false,
+                input = (
+                    "create refs/heads/fuzz-stdin $revision\n" +
+                        "delete refs/heads/fuzz-deleted\n"
+                    ).encodeToByteArray(),
+                description = "update-ref --stdin create/delete"
+            )
+            9 -> FuzzStep.Cli(
+                listOf("update-ref", "--stdin", "-z"),
+                compareStdout = false,
+                input = "update refs/heads/fuzz-stdin\u0000$revision\u0000\u0000"
+                    .encodeToByteArray(),
+                description = "update-ref --stdin -z update $revision"
+            )
+            10 -> FuzzStep.Cli(
                 listOf("show-ref", "--head", "--dereference"),
                 compareStdout = true,
                 description = "show-ref --head --dereference"
             )
-            8 -> FuzzStep.Cli(
+            11 -> FuzzStep.Cli(
                 listOf("cat-file", "-e", revision),
                 compareStdout = true,
                 description = "cat-file -e $revision"

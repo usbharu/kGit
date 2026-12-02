@@ -62,8 +62,9 @@ class CloneDestinationNotOwnedException(
  * A non-bare target mirrors Git's local clone layout:
  *
  * - only the source `HEAD` branch becomes a local branch (a detached source is
- *   attached to the alphabetically first branch at the same commit, when one
- *   exists);
+ *   attached to the configured default branch when it points at the same
+ *   commit, otherwise to the alphabetically first branch at that commit, when
+ *   one exists);
  * - every source head becomes `refs/remotes/origin/<name>` and `origin/HEAD`
  *   points at the same branch as the target `HEAD`;
  * - tags are copied verbatim and source `refs/remotes/...` are not copied;
@@ -89,7 +90,8 @@ class CloneService(
     private val ident: PersonIdent = PersonIdent("kGit", "kgit@localhost", 0, 0),
     val ownsDestination: Boolean = false,
     private val requestedBranch: String? = null,
-    private val noCheckout: Boolean = false
+    private val noCheckout: Boolean = false,
+    private val defaultBranch: String? = null
 ) {
     init {
         require(sourceUrl.isNotEmpty()) { "source URL must not be empty" }
@@ -115,10 +117,11 @@ class CloneService(
                 ?.removePrefix("refs/heads/")
                 ?.takeIf { isValidBranch(it) }
             val matchingBranch = if (sourceHead is DirectRef) {
-                sourceRefs.heads.entries
-                    .sortedBy { it.key }
-                    .firstOrNull { it.value == sourceHead.objectId }
-                    ?.key
+                val matches = sourceRefs.heads.entries
+                    .filter { it.value == sourceHead.objectId }
+                val preferred = defaultBranch ?: LEGACY_DEFAULT_BRANCH
+                (matches.firstOrNull { it.key == preferred }
+                    ?: matches.sortedBy { it.key }.firstOrNull())?.key
             } else {
                 null
             }
@@ -138,6 +141,7 @@ class CloneService(
             }
             val initialBranch = finalHeadBranch
                 ?: sourceHeadBranch
+                ?: defaultBranch
                 ?: DEFAULT_BRANCH
 
             val target = Repository.init(
@@ -474,6 +478,9 @@ class CloneService(
 
     companion object {
         private const val DEFAULT_BRANCH = "main"
+
+        /** Git's built-in `init.defaultBranch` used when none is configured. */
+        private const val LEGACY_DEFAULT_BRANCH = "master"
         private const val SHALLOW_FILE = "shallow"
 
         /** Convenience wrapper matching the service-style call shape. */
@@ -486,7 +493,8 @@ class CloneService(
             ident: PersonIdent = PersonIdent("kGit", "kgit@localhost", 0, 0),
             ownsDestination: Boolean = false,
             branch: String? = null,
-            noCheckout: Boolean = false
+            noCheckout: Boolean = false,
+            defaultBranch: String? = null
         ): CloneResult = CloneService(
             source = source,
             targetGitDir = targetGitDir,
@@ -496,7 +504,8 @@ class CloneService(
             ident = ident,
             ownsDestination = ownsDestination,
             requestedBranch = branch,
-            noCheckout = noCheckout
+            noCheckout = noCheckout,
+            defaultBranch = defaultBranch
         ).clone()
     }
 }
