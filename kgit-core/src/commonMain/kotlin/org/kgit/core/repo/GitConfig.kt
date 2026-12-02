@@ -397,6 +397,12 @@ class GitConfig(private var fallbacks: List<GitConfig> = emptyList()) {
         return removed
     }
 
+    /** Returns the distinct subsections of [section], in configuration order. */
+    fun subsections(section: String): List<String> = sections
+        .filter { it.name.equals(section, ignoreCase = true) && it.subsection != null }
+        .mapNotNull { it.subsection }
+        .distinct()
+
     /**
      * Renames every section matching [section]/[subsection] to [newSection] /
      * [newSubsection]. Section names are compared case-insensitively and

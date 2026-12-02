@@ -863,6 +863,63 @@ class CliFuzzRegressionInteropTest {
     }
 
     @Test
+    fun remoteCommandMatchesGitConfigAndTrackingRefs() {
+        requireGit()
+        withTempDir { root ->
+            val (reference, repo) = initPair(root)
+            Files.writeString(reference.resolve("a.txt"), "a\n")
+            Files.writeString(repo.resolve("a.txt"), "a\n")
+            for (directory in listOf(reference, repo)) {
+                gitOk(directory, "add", "-A")
+                gitOk(directory, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "base")
+            }
+
+            fun runRemote(vararg args: String) {
+                val gitResult = runGit(reference, "remote", *args, environment = env)
+                val kgResult = kg(repo, "remote", *args)
+                assertEquals(gitResult.exitCode, kgResult.exitCode, args.joinToString(" "))
+                assertEquals(gitResult.stdoutText(), kgResult.stdoutText(), args.joinToString(" "))
+                assertEquals(gitResult.stderr, kgResult.stderr, args.joinToString(" "))
+                assertEquals(
+                    gitOk(reference, "config", "--local", "--list").lines().sorted(),
+                    gitOk(repo, "config", "--local", "--list").lines().sorted(),
+                    args.joinToString(" ")
+                )
+                assertEquals(
+                    gitOk(reference, "for-each-ref", "--format=%(refname) %(objectname)"),
+                    gitOk(repo, "for-each-ref", "--format=%(refname) %(objectname)"),
+                    args.joinToString(" ")
+                )
+            }
+
+            runRemote("add", "origin", "/tmp/upstream")
+            runRemote("-v")
+            runRemote("get-url", "origin")
+            runRemote("set-url", "origin", "/tmp/moved")
+            runRemote("set-url", "--push", "origin", "/tmp/push")
+            runRemote("get-url", "--push", "origin")
+            runRemote("add", "other", "/tmp/other")
+            runRemote()
+
+            for (directory in listOf(reference, repo)) {
+                gitOk(directory, "update-ref", "refs/remotes/origin/main", "HEAD")
+                gitOk(
+                    directory,
+                    "symbolic-ref",
+                    "refs/remotes/origin/HEAD",
+                    "refs/remotes/origin/main"
+                )
+                gitOk(directory, "config", "branch.main.remote", "origin")
+                gitOk(directory, "config", "branch.main.merge", "refs/heads/main")
+            }
+            runRemote("rename", "origin", "upstream")
+            runRemote("get-url", "upstream")
+            runRemote("remove", "upstream")
+            runRemote("remove", "upstream")
+        }
+    }
+
+    @Test
     fun partialCommitUsesWorktreeContentAndKeepsOtherStagedChanges() {
         requireGit()
         withTempDir { root ->

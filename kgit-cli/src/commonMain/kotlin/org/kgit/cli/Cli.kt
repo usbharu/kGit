@@ -294,6 +294,7 @@ object Cli {
                 "gc" -> commandGc(rest, workDir, gitDirOption, out, host)
                 "count-objects" -> commandCountObjects(rest, workDir, gitDirOption, out, host)
                 "reflog" -> commandReflog(rest, workDir, gitDirOption, out, err, host)
+                "remote" -> commandRemote(rest, workDir, gitDirOption, out, err, host)
                 "verify-pack" -> commandVerifyPack(
                     rest, workDir, gitDirOption, out, err, host
                 )
@@ -7551,6 +7552,225 @@ object Cli {
         else -> ref
     }
 
+    private fun commandRemote(
+        args: List<String>,
+        workDir: String,
+        gitDirOption: String?,
+        out: Output,
+        err: Output,
+        host: CliHost
+    ): Int {
+        var verbose = false
+        var index = 0
+        while (index < args.size) {
+            val argument = args[index]
+            when {
+                argument == "-v" || argument == "--verbose" -> {
+                    verbose = true
+                    index++
+                }
+                argument == "-h" || argument == "--help" ->
+                    throw HelpRequested("remote")
+                argument == "--" -> {
+                    index++
+                    break
+                }
+                argument.startsWith("-") -> unknownOption("remote", argument)
+                else -> break
+            }
+        }
+        val positional = args.drop(index)
+        val repository = openRepository(host, workDir, gitDirOption)
+        val database = repository.refDatabase
+        val config = repository.config
+
+        fun requireRemoteName(name: String) {
+            if (!database.isValidRefName("refs/remotes/$name/HEAD")) {
+                throw CliFailure("'$name' is not a valid remote name")
+            }
+        }
+
+        fun exists(name: String): Boolean = config.subsections("remote").contains(name)
+
+        fun list() {
+            for (name in config.subsections("remote").sorted()) {
+                if (!verbose) {
+                    out.line(name)
+                    continue
+                }
+                val url = config.getString("remote", name, "url").orEmpty()
+                out.line("$name\t$url (fetch)")
+                val push = config.getString("remote", name, "pushurl") ?: url
+                out.line("$name\t$push (push)")
+            }
+        }
+
+        val command = positional.firstOrNull()
+        when (command) {
+            null -> {
+                list()
+                return 0
+            }
+            "add" -> {
+                if (positional.size != 3) return usageFailure("remote", exitCode = 129)
+                val name = positional[1]
+                val url = positional[2]
+                requireRemoteName(name)
+                if (exists(name)) {
+                    err.line("error: remote $name already exists.")
+                    return 3
+                }
+                config.setString("remote", name, "url", url)
+                config.setString(
+                    "remote",
+                    name,
+                    "fetch",
+                    "+refs/heads/*:refs/remotes/$name/*"
+                )
+                repository.saveConfig()
+                return 0
+            }
+            "remove", "rm" -> {
+                if (positional.size != 2) return usageFailure("remote", exitCode = 129)
+                val name = positional[1]
+                if (!exists(name)) {
+                    err.line("error: No such remote: '$name'")
+                    return 2
+                }
+                config.removeSection("remote", name)
+                for (branch in config.subsections("branch")) {
+                    if (config.getString("branch", branch, "remote") != name) continue
+                    config.remove("branch", branch, "remote")
+                    config.remove("branch", branch, "merge")
+                }
+                repository.saveConfig()
+                for (ref in database.list("refs/remotes/$name/")) {
+                    database.delete(ref.name)
+                }
+                if (database.get("refs/remotes/$name/HEAD") != null) {
+                    database.delete("refs/remotes/$name/HEAD")
+                }
+                return 0
+            }
+            "rename" -> {
+                if (positional.size != 3) return usageFailure("remote", exitCode = 129)
+                val old = positional[1]
+                val new = positional[2]
+                if (!exists(old)) {
+                    err.line("error: No such remote: '$old'")
+                    return 2
+                }
+                requireRemoteName(new)
+                if (exists(new)) {
+                    err.line("error: remote $new already exists.")
+                    return 3
+                }
+                config.renameSection("remote", old, "remote", new)
+                for (key in listOf("fetch", "push")) {
+                    val values = config.getAll("remote", new, key)
+                    if (values.isEmpty()) continue
+                    config.remove("remote", new, key)
+                    values.forEachIndexed { valueIndex, value ->
+                        val rewritten = value.replace(
+                            "refs/remotes/$old/",
+                            "refs/remotes/$new/"
+                        )
+                        if (valueIndex == 0) {
+                            config.setString("remote", new, key, rewritten)
+                        } else {
+                            config.addString("remote", new, key, rewritten)
+                        }
+                    }
+                }
+                for (branch in config.subsections("branch")) {
+                    if (config.getString("branch", branch, "remote") == old) {
+                        config.setString("branch", branch, "remote", new)
+                    }
+                }
+                repository.saveConfig()
+
+                val prefix = "refs/remotes/$old/"
+                for (ref in database.list(prefix)) {
+                    val suffix = ref.name.removePrefix(prefix)
+                    val target = "refs/remotes/$new/$suffix"
+                    when (ref) {
+                        is SymbolicRef -> {
+                            val rewritten = ref.target.replace(
+                                "refs/remotes/$old/",
+                                "refs/remotes/$new/"
+                            )
+                            database.link(target, rewritten)
+                        }
+                        is DirectRef -> database.update(target, ref.objectId, ObjectId.ZERO)
+                    }
+                    database.delete(ref.name)
+                }
+                return 0
+            }
+            "get-url" -> {
+                var push = false
+                var all = false
+                val values = mutableListOf<String>()
+                for (argument in positional.drop(1)) {
+                    when (argument) {
+                        "--push" -> push = true
+                        "--all" -> all = true
+                        else -> values.add(argument)
+                    }
+                }
+                if (values.size != 1) return usageFailure("remote", exitCode = 129)
+                val name = values[0]
+                if (!exists(name)) {
+                    err.line("error: No such remote '$name'")
+                    return 2
+                }
+                val key = if (push) "pushurl" else "url"
+                val urls = config.getAll("remote", name, key).ifEmpty {
+                    if (push) config.getAll("remote", name, "url") else emptyList()
+                }
+                if (urls.isEmpty()) {
+                    err.line("error: No such remote '$name'")
+                    return 2
+                }
+                for (url in if (all) urls else urls.take(1)) out.line(url)
+                return 0
+            }
+            "set-url" -> {
+                var push = false
+                val values = mutableListOf<String>()
+                for (argument in positional.drop(1)) {
+                    when (argument) {
+                        "--push" -> push = true
+                        "--add", "--delete" -> throw CliFailure(
+                            "remote set-url '$argument' is not supported"
+                        )
+                        else -> values.add(argument)
+                    }
+                }
+                if (values.size != 2) return usageFailure("remote", exitCode = 129)
+                val name = values[0]
+                val url = values[1]
+                if (!exists(name)) {
+                    err.line("error: No such remote '$name'")
+                    return 2
+                }
+                config.setString(
+                    "remote",
+                    name,
+                    if (push) "pushurl" else "url",
+                    url
+                )
+                repository.saveConfig()
+                return 0
+            }
+            else -> {
+                err.line("error: unknown subcommand: `$command'")
+                err.line(commandUsage("remote"))
+                return 129
+            }
+        }
+    }
+
     private fun commandGc(
         args: List<String>,
         workDir: String,
@@ -9629,6 +9849,16 @@ object Cli {
             "Clone a repository from a local path",
             "usage: kgit clone [--bare] [-q|--quiet] [-b <branch>] " +
                 "[--no-checkout] <source> [<directory>]"
+        ),
+        "remote" to CommandSpec(
+            "Repository",
+            "Manage the set of tracked repositories",
+            "usage: kgit remote [-v|--verbose]\n" +
+                "   or: kgit remote add <name> <url>\n" +
+                "   or: kgit remote remove <name>\n" +
+                "   or: kgit remote rename <old> <new>\n" +
+                "   or: kgit remote get-url [--push] <name>\n" +
+                "   or: kgit remote set-url [--push] <name> <url>"
         )
     )
 
