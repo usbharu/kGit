@@ -59,6 +59,7 @@ import org.kgit.core.repo.Ref
 import org.kgit.core.repo.RefChange
 import org.kgit.core.repo.RefDatabase
 import org.kgit.core.repo.ReflogEntry
+import org.kgit.core.repo.ReflogExpiry
 import org.kgit.core.repo.ReflogWriter
 import org.kgit.core.repo.Repository
 import org.kgit.core.repo.ResetMode
@@ -84,6 +85,7 @@ import org.kgit.core.worktree.CheckoutService
 import org.kgit.core.worktree.CheckoutUnmergedIndexException
 import org.kgit.core.worktree.GitAttributes
 import org.kgit.core.worktree.IgnoreRules
+import org.kgit.core.worktree.IgnoredFilesMode
 import org.kgit.core.worktree.IndexOperations
 import org.kgit.core.worktree.Pathspec
 import org.kgit.core.worktree.PathspecNotMatchedException
@@ -288,6 +290,7 @@ object Cli {
                 "tag" -> commandTag(rest, workDir, gitDirOption, out, err, host)
                 "gc" -> commandGc(rest, workDir, gitDirOption, out, host)
                 "count-objects" -> commandCountObjects(rest, workDir, gitDirOption, out, host)
+                "reflog" -> commandReflog(rest, workDir, gitDirOption, out, err, host)
                 "verify-pack" -> commandVerifyPack(
                     rest, workDir, gitDirOption, out, err, host
                 )
@@ -5247,6 +5250,7 @@ object Cli {
         var zeroTerminated = false
         var showBranch = false
         var untrackedMode = UntrackedFilesMode.NORMAL
+        var ignoredMode = IgnoredFilesMode.NO
         var afterTerminator = false
         val rawPathspecs = mutableListOf<String>()
         var index = 0
@@ -5279,6 +5283,12 @@ object Cli {
                 argument == "-unormal" -> untrackedMode = UntrackedFilesMode.NORMAL
                 argument == "-u" || argument == "-uall" ->
                     untrackedMode = UntrackedFilesMode.ALL
+                argument == "--ignored" -> ignoredMode = IgnoredFilesMode.TRADITIONAL
+                argument.startsWith("--ignored=") -> {
+                    val value = argument.substringAfter('=')
+                    ignoredMode = IgnoredFilesMode.parse(value)
+                        ?: throw CliFailure("invalid ignored mode: $value")
+                }
                 argument == "-h" || argument == "--help" ->
                     throw HelpRequested("status")
                 argument.startsWith("--") -> unknownOption("status", argument)
@@ -5319,7 +5329,8 @@ object Cli {
         val status = StatusService(repository).compute(
             untrackedMode,
             pathspecs,
-            trackUpstream = showBranch && format == StatusFormat.PORCELAIN_V2
+            trackUpstream = showBranch && format == StatusFormat.PORCELAIN_V2,
+            ignoredFiles = ignoredMode
         )
         val quotePaths = repository.config.getBoolean("core", null, "quotepath") ?: true
 
@@ -5461,6 +5472,17 @@ object Cli {
             }
 
         for (entry in status.entries) {
+            if (entry.indexStatus == '!' && entry.workTreeStatus == '!') {
+                writeStatusRecord(
+                    out,
+                    "! ".encodeToByteArray(),
+                    pathBytes(entry.path),
+                    zeroTerminated,
+                    quotePaths,
+                    quoteSpaces = false
+                )
+                continue
+            }
             if (entry.isUnmerged) {
                 val stages = entry.conflictEntries.associateBy { it.stage }
                 val sub = if (entry.conflictEntries.any { it.mode.isGitlink }) {
@@ -6343,6 +6365,7 @@ object Cli {
         var sawFfOnly = false
         var intoName: String? = null
         var abort = false
+        var quit = false
         var noCommit = false
         var targetSpec: String? = null
         val messageParts = mutableListOf<CommitMessage.Input>()
@@ -6382,6 +6405,7 @@ object Cli {
                 argument.startsWith("--into-name=") ->
                     intoName = argument.substringAfter('=')
                 argument == "--abort" -> abort = true
+                argument == "--quit" -> quit = true
                 argument == "--no-commit" -> noCommit = true
                 argument == "-m" || argument == "--message" -> {
                     messageParts.add(
@@ -6404,6 +6428,16 @@ object Cli {
 
         if (sawNoFf && sawFfOnly) {
             throw CliFailure("options '--no-ff' and '--ff-only' cannot be used together")
+        }
+        if (quit) {
+            if (targetSpec != null || abort || noFf || ffOnly || ff || intoName != null ||
+                noCommit || messageParts.isNotEmpty()
+            ) {
+                throw CliFailure("--quit cannot be combined with other merge arguments")
+            }
+            val repository = openWorkTreeRepository(host, workDir, gitDirOption)
+            MergeState(repository.gitDir).clearMergeFiles()
+            return 0
         }
         if (abort) {
             if (targetSpec != null || noFf || ffOnly || ff || intoName != null ||
@@ -6776,6 +6810,197 @@ object Cli {
         return 0
     }
 
+    private fun commandReflog(
+        args: List<String>,
+        workDir: String,
+        gitDirOption: String?,
+        out: Output,
+        err: Output,
+        host: CliHost
+    ): Int {
+        val repository = openRepository(host, workDir, gitDirOption)
+        val writer = ReflogWriter(repository.gitDir, repository.config)
+        var expire = false
+        var all = false
+        var oneline = false
+        var maxCount: Int? = null
+        var format: String? = null
+        var expireValue: String? = null
+        var expireUnreachable: String? = null
+        val positional = mutableListOf<String>()
+        var index = 0
+        while (index < args.size) {
+            val argument = args[index]
+            when {
+                argument == "expire" && positional.isEmpty() && !expire -> expire = true
+                argument == "show" && positional.isEmpty() && !expire -> Unit
+                argument == "--all" -> all = true
+                argument == "--oneline" -> oneline = true
+                argument == "-n" || argument == "--max-count" -> {
+                    maxCount = requiredOptionValue(args, index, argument).toIntOrNull()
+                        ?: throw CliFailure("invalid max count")
+                    index++
+                }
+                argument.startsWith("-n") && argument.length > 2 ->
+                    maxCount = argument.substring(2).toIntOrNull()
+                        ?: throw CliFailure("invalid max count")
+                argument.startsWith("--max-count=") ->
+                    maxCount = argument.substringAfter('=').toIntOrNull()
+                        ?: throw CliFailure("invalid max count")
+                argument.startsWith("--format=") -> format = argument.substringAfter('=')
+                argument.startsWith("--expire=") -> expireValue = argument.substringAfter('=')
+                argument.startsWith("--expire-unreachable=") ->
+                    expireUnreachable = argument.substringAfter('=')
+                argument == "-h" || argument == "--help" ->
+                    throw HelpRequested("reflog")
+                argument.startsWith("-") -> unknownOption("reflog", argument)
+                else -> positional.add(argument)
+            }
+            index++
+        }
+        if (expire) {
+            val result = ReflogExpiry(repository).expire(
+                host.currentEpochSeconds(),
+                reachableExpire = expireValue,
+                unreachableExpire = expireUnreachable
+            )
+            for (warning in result.warnings) err.line("warning: $warning")
+            return 0
+        }
+        if (all && positional.isNotEmpty()) {
+            throw CliFailure("--all cannot be combined with a ref")
+        }
+        val refs = if (all) {
+            listOf("HEAD") + repository.refDatabase.list("")
+                .map { it.name }
+                .filter { writer.read(it) != null }
+        } else {
+            listOf(resolveReflogName(repository, positional.firstOrNull() ?: "HEAD"))
+        }
+        val limit = maxCount ?: Int.MAX_VALUE
+        for (ref in refs) {
+            val text = writer.read(ref) ?: continue
+            val entries = text.lineSequence().filter { it.isNotBlank() }.toList()
+            val display = reflogDisplayName(ref)
+            var displayed = 0
+            val reversed = entries.asReversed().toList()
+            for ((reverseIndex, line) in reversed.withIndex()) {
+                if (displayed >= limit) break
+                val entry = parseReflogLine(line) ?: continue
+                // Git's reflog walk does not print entries that delete the ref
+                // (new id is all zero), but keeps their original selector index.
+                if (entry.newId == ObjectId.ZERO) continue
+                val originalIndex = reverseIndex
+                val selector = "$display@{$originalIndex}"
+                val rendered = if (format != null) {
+                    renderReflogFormat(repository, format!!, entry, selector)
+                } else {
+                    buildString {
+                        append(abbreviate(repository, entry.newId, 7))
+                        append(' ')
+                        append(selector)
+                        append(": ")
+                        append(entry.message)
+                    }
+                }
+                out.line(rendered)
+                displayed++
+            }
+        }
+        return 0
+    }
+
+    private data class ReflogLine(
+        val oldId: ObjectId,
+        val newId: ObjectId,
+        val name: String,
+        val email: String,
+        val timestamp: Long,
+        val message: String
+    )
+
+    private fun parseReflogLine(line: String): ReflogLine? {
+        val header = line.substringBefore('\t')
+        val parts = header.split(' ')
+        if (parts.size < 5) return null
+        val oldId = ObjectId.fromHexOrNull(parts[0]) ?: return null
+        val newId = ObjectId.fromHexOrNull(parts[1]) ?: return null
+        val timestamp = parts[parts.size - 2].toLongOrNull() ?: return null
+        val ident = parts.subList(2, parts.size - 2).joinToString(" ")
+        val open = ident.indexOf('<')
+        val close = ident.lastIndexOf('>')
+        val name = if (open >= 0) ident.substring(0, open).trim() else ident.trim()
+        val email = if (open >= 0 && close > open) ident.substring(open + 1, close) else ""
+        return ReflogLine(oldId, newId, name, email, timestamp, line.substringAfter('\t', ""))
+    }
+
+    private fun renderReflogFormat(
+        repository: Repository,
+        format: String,
+        entry: ReflogLine,
+        selector: String
+    ): String = buildString {
+        var index = 0
+        while (index < format.length) {
+            val character = format[index]
+            if (character != '%' || index + 1 >= format.length) {
+                append(character)
+                index++
+                continue
+            }
+            when (format[index + 1]) {
+                'h' -> append(abbreviate(repository, entry.newId, 7))
+                'H' -> append(entry.newId.name())
+                'g' -> {
+                    when (format.getOrNull(index + 2)) {
+                        'D' -> { append(selector); index++ }
+                        'd' -> { append(selector); index++ }
+                        's' -> { append(entry.message); index++ }
+                        'n' -> { append(entry.name); index++ }
+                        'e' -> { append(entry.email); index++ }
+                        else -> append('%')
+                    }
+                }
+                's' -> append(entry.message)
+                'a' -> append(entry.name)
+                'e' -> append(entry.email)
+                'c' -> {
+                    if (format.getOrNull(index + 2) == 't') {
+                        append(entry.timestamp)
+                        index++
+                    } else {
+                        append('%')
+                    }
+                }
+                '%' -> append('%')
+                else -> {
+                    append('%')
+                    append(format[index + 1])
+                }
+            }
+            index += 2
+        }
+    }
+
+    private fun resolveReflogName(repository: Repository, value: String): String {
+        if (value == "HEAD") return "HEAD"
+        val candidates = if (value.startsWith("refs/")) {
+            listOf(value)
+        } else {
+            listOf("refs/heads/$value", "refs/tags/$value", "refs/remotes/$value")
+        }
+        return candidates.firstOrNull { repository.refDatabase.resolve(it) != null }
+            ?: throw CliFailure("unknown ref: $value")
+    }
+
+    private fun reflogDisplayName(ref: String): String = when {
+        ref == "HEAD" -> "HEAD"
+        ref.startsWith("refs/heads/") -> ref.removePrefix("refs/heads/")
+        ref.startsWith("refs/tags/") -> ref.removePrefix("refs/tags/")
+        ref.startsWith("refs/remotes/") -> ref.removePrefix("refs/remotes/")
+        else -> ref
+    }
+
     private fun commandGc(
         args: List<String>,
         workDir: String,
@@ -6981,22 +7206,34 @@ object Cli {
     ): Int {
         var bare = false
         var quiet = false
+        var noCheckout = false
+        var branch: String? = null
         var afterTerminator = false
         val positional = mutableListOf<String>()
-        for (argument in args) {
+        var index = 0
+        while (index < args.size) {
+            val argument = args[index]
             if (afterTerminator) {
                 positional.add(argument)
+                index++
                 continue
             }
             when {
                 argument == "--" -> afterTerminator = true
                 argument == "--bare" -> bare = true
                 argument == "-q" || argument == "--quiet" -> quiet = true
+                argument == "--no-checkout" || argument == "-n" -> noCheckout = true
+                argument == "-b" || argument == "--branch" -> {
+                    branch = requiredOptionValue(args, index, argument)
+                    index++
+                }
+                argument.startsWith("--branch=") -> branch = argument.substringAfter('=')
                 argument == "-h" || argument == "--help" ->
                     throw HelpRequested("clone")
                 argument.startsWith("-") -> unknownOption("clone", argument)
                 else -> positional.add(argument)
             }
+            index++
         }
         if (positional.isEmpty() || positional.size > 2) {
             return usageFailure("clone")
@@ -7061,7 +7298,9 @@ object Cli {
                 bare = bare,
                 sourceUrl = sourcePath.replace('\\', '/'),
                 ident = reflogIdentity(host, source),
-                ownsDestination = true
+                ownsDestination = true,
+                branch = branch,
+                noCheckout = noCheckout
             )
             host.atomicMove(staging, target, replaceExisting = destinationExisted)
             published = true
@@ -8268,6 +8507,14 @@ object Cli {
             for (entry in status.untracked) line(entry, null)
             printedSection = true
         }
+        if (status.ignored.isNotEmpty()) {
+            if (!firstContent || !branch.hasCommits) out.line()
+            firstContent = false
+            out.line("Ignored files:")
+            out.line("  (use \"git add -f <file>...\" to include in what will be committed)")
+            for (entry in status.ignored) line(entry, null)
+            printedSection = true
+        }
 
         if (printedSection) out.line()
         if (!printedSection) {
@@ -8716,7 +8963,8 @@ object Cli {
             "Working tree",
             "Show the working tree status",
             "usage: kgit status [--porcelain[=v1|v2]] [-s|--short] [-z] [-b|--branch] " +
-                "[-u|--untracked-files[=no|normal|all]] [--] [<pathspec>...]"
+                "[-u|--untracked-files[=no|normal|all]] " +
+                "[--ignored[=no|traditional|matching]] [--] [<pathspec>...]"
         ),
         "commit" to CommandSpec(
             "Commit history",
@@ -8787,7 +9035,7 @@ object Cli {
             "Branches & merging",
             "Join another branch into the current branch",
             "usage: kgit merge [--ff|--no-ff|--ff-only] [-m <message>] [--into-name <name>] " +
-                "[--no-commit] <commit>\n   or: kgit merge --abort"
+                "[--no-commit] <commit>\n   or: kgit merge --abort|--quit"
         ),
         "tag" to CommandSpec(
             "Branches & merging",
@@ -8796,6 +9044,14 @@ object Cli {
                 "<name> [<rev>]\n" +
                 "   or: kgit tag -d <name>...\n" +
                 "   or: kgit tag [-l [<pattern>]]"
+        ),
+        "reflog" to CommandSpec(
+            "Maintenance",
+            "Show or expire reflog entries",
+            "usage: kgit reflog [show] [--oneline] [-n <n>] [--format=<fmt>] " +
+                "[<ref>]\n" +
+                "   or: kgit reflog expire [--expire=<time>] " +
+                "[--expire-unreachable=<time>] [--all]"
         ),
         "gc" to CommandSpec(
             "Maintenance",
@@ -8815,7 +9071,8 @@ object Cli {
         "clone" to CommandSpec(
             "Clone",
             "Clone a repository from a local path",
-            "usage: kgit clone [--bare] [-q|--quiet] <source> [<directory>]"
+            "usage: kgit clone [--bare] [-q|--quiet] [-b <branch>] " +
+                "[--no-checkout] <source> [<directory>]"
         )
     )
 

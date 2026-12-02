@@ -229,15 +229,21 @@ class DirCacheTest {
     }
 
     @Test
-    fun versionFourIsRejectedWithAClearMessage() {
-        val payload = byteArrayOf(
-            'D'.code.toByte(), 'I'.code.toByte(), 'R'.code.toByte(), 'C'.code.toByte(),
-            0, 0, 0, 4,
-            0, 0, 0, 0
-        )
-        val raw = payload + Sha1.digest(payload)
-        val failure = assertFailsWith<CorruptIndexException> { DirCache.read(raw) }
-        assertEquals("index version 4 is not supported", failure.message)
+    fun versionFourRoundTripsPrefixCompressedPaths() {
+        val longPrefix = "a".repeat(100)
+        val entries = listOf(
+            entry("dir/one.txt", value = 1),
+            entry("dir/sub/three.txt", value = 2),
+            entry("dir/two.txt", value = 3),
+            entry("$longPrefix/one.txt", value = 4),
+            entry("$longPrefix/two.txt", value = 5)
+        ).sortedBy { it.path }
+        val cache = DirCache(entries, version = 4)
+        val encoded = cache.encode()
+        assertEquals(4, encoded[7].toInt() and 0xFF)
+        val decoded = DirCache.read(encoded)
+        assertEquals(4, decoded.version)
+        assertEquals(cache, decoded)
     }
 
     @Test

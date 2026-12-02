@@ -22,12 +22,22 @@ data class ReflogExpiryResult(
 class ReflogExpiry(private val repository: Repository) {
     private val gitDir: FileStore = repository.gitDir
 
-    fun expire(nowEpochSeconds: Long): ReflogExpiryResult {
+    fun expire(
+        nowEpochSeconds: Long,
+        reachableExpire: String? = null,
+        unreachableExpire: String? = null
+    ): ReflogExpiryResult {
         val warnings = ArrayList<String>()
-        val reachableCutoff = expiryCutoff("reflogExpire", DEFAULT_REACHABLE, warnings)
+        val reachableCutoff = expiryCutoff(
+            "reflogExpire",
+            reachableExpire ?: DEFAULT_REACHABLE,
+            reachableExpire,
+            warnings
+        )
         val unreachableCutoff = expiryCutoff(
             "reflogExpireUnreachable",
-            DEFAULT_UNREACHABLE,
+            unreachableExpire ?: DEFAULT_UNREACHABLE,
+            unreachableExpire,
             warnings
         )
         var expired = 0
@@ -105,9 +115,10 @@ class ReflogExpiry(private val repository: Repository) {
     private fun expiryCutoff(
         key: String,
         default: String,
+        override: String?,
         warnings: MutableList<String>
     ): Long? {
-        val value = repository.config.getString("gc", key = key) ?: default
+        val value = override ?: repository.config.getString("gc", key = key) ?: default
         return parseExpiry(value) ?: run {
             warnings.add("ignoring invalid gc.$key value '$value'")
             null

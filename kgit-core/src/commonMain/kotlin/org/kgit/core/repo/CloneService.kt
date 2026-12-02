@@ -87,7 +87,9 @@ class CloneService(
     private val bare: Boolean,
     private val sourceUrl: String,
     private val ident: PersonIdent = PersonIdent("kGit", "kgit@localhost", 0, 0),
-    val ownsDestination: Boolean = false
+    val ownsDestination: Boolean = false,
+    private val requestedBranch: String? = null,
+    private val noCheckout: Boolean = false
 ) {
     init {
         require(sourceUrl.isNotEmpty()) { "source URL must not be empty" }
@@ -120,10 +122,19 @@ class CloneService(
             } else {
                 null
             }
-            val finalHeadBranch = when (sourceHead) {
-                is SymbolicRef -> sourceHeadBranch
-                is DirectRef -> matchingBranch
-                null -> sourceHeadBranch
+            val finalHeadBranch = if (requestedBranch != null) {
+                if (!sourceRefs.heads.containsKey(requestedBranch)) {
+                    throw IllegalArgumentException(
+                        "Remote branch '$requestedBranch' not found in upstream origin"
+                    )
+                }
+                requestedBranch
+            } else {
+                when (sourceHead) {
+                    is SymbolicRef -> sourceHeadBranch
+                    is DirectRef -> matchingBranch
+                    null -> sourceHeadBranch
+                }
             }
             val initialBranch = finalHeadBranch
                 ?: sourceHeadBranch
@@ -181,7 +192,7 @@ class CloneService(
 
             val headCommit = target.refDatabase.resolve("HEAD")
             var checkoutUpdated = 0
-            if (!bare && headCommit != null) {
+            if (!bare && !noCheckout && headCommit != null) {
                 val raw = target.objectDatabase.readRaw(headCommit)
                 if (raw.type != ObjectType.COMMIT) {
                     throw CorruptObjectException(
@@ -473,7 +484,9 @@ class CloneService(
             bare: Boolean,
             sourceUrl: String,
             ident: PersonIdent = PersonIdent("kGit", "kgit@localhost", 0, 0),
-            ownsDestination: Boolean = false
+            ownsDestination: Boolean = false,
+            branch: String? = null,
+            noCheckout: Boolean = false
         ): CloneResult = CloneService(
             source = source,
             targetGitDir = targetGitDir,
@@ -481,7 +494,9 @@ class CloneService(
             bare = bare,
             sourceUrl = sourceUrl,
             ident = ident,
-            ownsDestination = ownsDestination
+            ownsDestination = ownsDestination,
+            requestedBranch = branch,
+            noCheckout = noCheckout
         ).clone()
     }
 }

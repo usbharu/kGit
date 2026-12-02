@@ -6,13 +6,15 @@ import org.kgit.core.util.ByteArrayBuilder
 import org.kgit.core.util.Sha1
 
 /**
- * An in-memory Git index (dircache), version 2 or 3.
+ * An in-memory Git index (dircache), version 2, 3 or 4.
  *
  * Entries are sorted by raw path bytes and then by stage, exactly like the
  * on-disk format. The constructor copies and validates its inputs, so a
  * [DirCache] instance is immutable and can be shared freely.
  *
- * Version 4 (prefix-compressed paths) is intentionally unsupported.
+ * Version 4 stores each path as a varint prefix-strip count plus a suffix,
+ * sharing the common prefix with the previous entry. It has no 8-byte entry
+ * padding.
  */
 class DirCache(
     entries: List<DirCacheEntry>,
@@ -20,8 +22,8 @@ class DirCache(
     extensions: List<IndexExtension> = emptyList()
 ) {
     init {
-        require(version == 2 || version == 3) {
-            "index version must be 2 or 3, was $version"
+        require(version == 2 || version == 3 || version == 4) {
+            "index version must be 2, 3 or 4, was $version"
         }
     }
 
@@ -71,8 +73,10 @@ class DirCache(
         writer.writeInt32Be(version)
         writer.writeInt32Be(entries.size)
 
+        var previousPath = ByteArray(0)
         for (entry in entries) {
-            encodeEntry(writer, entry)
+            encodeEntry(writer, entry, previousPath)
+            previousPath = entry.rawPathBytes()
         }
 
         for (extension in extensions) {
@@ -110,7 +114,11 @@ class DirCache(
 
     override fun toString(): String = "DirCache(v$version, $size entries)"
 
-    private fun encodeEntry(writer: ByteArrayBuilder, entry: DirCacheEntry) {
+    private fun encodeEntry(
+        writer: ByteArrayBuilder,
+        entry: DirCacheEntry,
+        previousPath: ByteArray
+    ) {
         val extended = entry.skipWorktree || entry.intentToAdd
         if (extended && version < 3) {
             throw IllegalArgumentException(
@@ -145,12 +153,35 @@ class DirCache(
             writeUInt16(writer, extendedFlags)
         }
 
-        val baseLength = if (extended) EXTENDED_ENTRY_HEADER_BYTES else ENTRY_HEADER_BYTES
         val pathBytes = entry.rawPathBytes()
+        if (version == 4) {
+            val common = commonPrefixLength(previousPath, pathBytes)
+            writeVarint(writer, previousPath.size - common)
+            writer.write(pathBytes, common, pathBytes.size - common)
+            writer.writeByte(0)
+            return
+        }
+        val baseLength = if (extended) EXTENDED_ENTRY_HEADER_BYTES else ENTRY_HEADER_BYTES
         writer.write(pathBytes)
         val total = (baseLength + pathBytes.size + 8) and 0x7FFFFFF8
         val padding = total - baseLength - pathBytes.size
         repeat(padding) { writer.writeByte(0) }
+    }
+
+    private fun commonPrefixLength(left: ByteArray, right: ByteArray): Int {
+        val limit = minOf(left.size, right.size)
+        var index = 0
+        while (index < limit && left[index] == right[index]) index++
+        return index
+    }
+
+    private fun writeVarint(writer: ByteArrayBuilder, input: Int) {
+        var value = input
+        while (value >= 0x80) {
+            writer.writeByte((value and 0x7F) or 0x80)
+            value = value ushr 7
+        }
+        writer.writeByte(value)
     }
 
     private fun writeUInt16(writer: ByteArrayBuilder, value: Int) {
@@ -216,8 +247,7 @@ class DirCache(
 
             val version = readInt32(bytes, 4)
             when (version) {
-                2, 3 -> Unit
-                4 -> throw CorruptIndexException("index version 4 is not supported")
+                2, 3, 4 -> Unit
                 else -> throw CorruptIndexException("unsupported index version: $version")
             }
 
@@ -233,9 +263,11 @@ class DirCache(
             val entries = ArrayList<DirCacheEntry>(count)
             var offset = 12
             var entryIndex = 0
+            var previousPath = ByteArray(0)
             while (entryIndex < count) {
-                val entry = readEntry(bytes, offset, checksumOffset, version)
+                val entry = readEntry(bytes, offset, checksumOffset, version, previousPath)
                 entries.add(entry.entry)
+                previousPath = entry.pathBytes
                 offset = entry.nextOffset
                 entryIndex++
             }
@@ -315,7 +347,8 @@ class DirCache(
             bytes: ByteArray,
             offset: Int,
             checksumOffset: Int,
-            version: Int
+            version: Int,
+            previousPath: ByteArray
         ): ParsedEntry {
             if (checksumOffset - offset < ENTRY_HEADER_BYTES) {
                 throw CorruptIndexException(
@@ -365,56 +398,96 @@ class DirCache(
             }
 
             val nameStart = offset + baseLength
-            val nameLengthField = flags and NAME_LENGTH_MASK
-            val nameLength: Int
-            if (nameLengthField < NAME_LENGTH_MASK) {
-                nameLength = nameLengthField
-                if (nameStart + nameLength >= checksumOffset) {
+            val pathBytes: ByteArray
+            val entryEnd: Int
+            if (version == 4) {
+                var cursor = nameStart
+                var remove = 0
+                var shift = 0
+                while (true) {
+                    if (cursor >= checksumOffset) {
+                        throw CorruptIndexException(
+                            "truncated version-4 index path at offset $offset"
+                        )
+                    }
+                    val byte = bytes[cursor].toInt() and 0xFF
+                    remove = remove or ((byte and 0x7F) shl shift)
+                    cursor++
+                    if (byte and 0x80 == 0) break
+                    shift += 7
+                    if (shift > 28) {
+                        throw CorruptIndexException(
+                            "version-4 index path prefix at offset $offset is too large"
+                        )
+                    }
+                }
+                if (remove > previousPath.size) {
                     throw CorruptIndexException(
-                        "index entry path at offset $offset is not followed by a NUL terminator"
+                        "version-4 index entry at offset $offset removes $remove bytes " +
+                            "from a ${previousPath.size}-byte previous path"
                     )
                 }
-                if (bytes[nameStart + nameLength] != 0.toByte()) {
-                    throw CorruptIndexException(
-                        "index entry path at offset $offset is not NUL-terminated"
-                    )
-                }
-            } else {
-                var nul = nameStart
+                var nul = cursor
                 while (nul < checksumOffset && bytes[nul] != 0.toByte()) nul++
                 if (nul >= checksumOffset) {
                     throw CorruptIndexException(
-                        "index entry path at offset $offset is not NUL-terminated"
+                        "version-4 index entry path at offset $offset is not NUL-terminated"
                     )
                 }
-                nameLength = nul - nameStart
-                if (nameLength < NAME_LENGTH_MASK) {
-                    throw CorruptIndexException(
-                        "index entry at offset $offset stores the long-name marker for a " +
-                            "$nameLength-byte path"
-                    )
+                val suffix = bytes.copyOfRange(cursor, nul)
+                pathBytes = previousPath.copyOf(previousPath.size - remove) + suffix
+                entryEnd = nul + 1
+            } else {
+                val nameLengthField = flags and NAME_LENGTH_MASK
+                val nameLength: Int
+                if (nameLengthField < NAME_LENGTH_MASK) {
+                    nameLength = nameLengthField
+                    if (nameStart + nameLength >= checksumOffset) {
+                        throw CorruptIndexException(
+                            "index entry path at offset $offset is not followed by a NUL terminator"
+                        )
+                    }
+                    if (bytes[nameStart + nameLength] != 0.toByte()) {
+                        throw CorruptIndexException(
+                            "index entry path at offset $offset is not NUL-terminated"
+                        )
+                    }
+                } else {
+                    var nul = nameStart
+                    while (nul < checksumOffset && bytes[nul] != 0.toByte()) nul++
+                    if (nul >= checksumOffset) {
+                        throw CorruptIndexException(
+                            "index entry path at offset $offset is not NUL-terminated"
+                        )
+                    }
+                    nameLength = nul - nameStart
+                    if (nameLength < NAME_LENGTH_MASK) {
+                        throw CorruptIndexException(
+                            "index entry at offset $offset stores the long-name marker for a " +
+                                "$nameLength-byte path"
+                        )
+                    }
                 }
-            }
 
-            val totalLong = (baseLength.toLong() + nameLength + 8L) and 0x7FFFFFF8L
-            if (totalLong > checksumOffset - offset) {
-                throw CorruptIndexException(
-                    "index entry at offset $offset declares $nameLength path bytes but is truncated"
-                )
-            }
-            val total = totalLong.toInt()
-            var padding = nameStart + nameLength + 1
-            val entryEnd = offset + total
-            while (padding < entryEnd) {
-                if (bytes[padding] != 0.toByte()) {
+                val totalLong = (baseLength.toLong() + nameLength + 8L) and 0x7FFFFFF8L
+                if (totalLong > checksumOffset - offset) {
                     throw CorruptIndexException(
-                        "index entry at offset $offset has non-zero padding at offset $padding"
+                        "index entry at offset $offset declares $nameLength path bytes but is truncated"
                     )
                 }
-                padding++
+                val total = totalLong.toInt()
+                var padding = nameStart + nameLength + 1
+                entryEnd = offset + total
+                while (padding < entryEnd) {
+                    if (bytes[padding] != 0.toByte()) {
+                        throw CorruptIndexException(
+                            "index entry at offset $offset has non-zero padding at offset $padding"
+                        )
+                    }
+                    padding++
+                }
+                pathBytes = bytes.copyOfRange(nameStart, nameStart + nameLength)
             }
-
-            val pathBytes = bytes.copyOfRange(nameStart, nameStart + nameLength)
             val mode = try {
                 org.kgit.core.objects.FileMode.fromBits(modeBits)
             } catch (exception: IllegalArgumentException) {
@@ -454,7 +527,7 @@ class DirCache(
                     exception
                 )
             }
-            return ParsedEntry(entry, offset + total)
+            return ParsedEntry(entry, entryEnd, pathBytes)
         }
 
         private fun validateExtensionSignature(signature: String) {
@@ -573,7 +646,11 @@ class DirCache(
         }
     }
 
-    private class ParsedEntry(val entry: DirCacheEntry, val nextOffset: Int)
+    private class ParsedEntry(
+        val entry: DirCacheEntry,
+        val nextOffset: Int,
+        val pathBytes: ByteArray
+    )
 
     /**
      * Wrapper that gives [ByteArray] content equality for the stage-0

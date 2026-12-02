@@ -245,10 +245,13 @@ class MergeState(private val gitDir: FileStore) {
         const val MERGE_MSG = "MERGE_MSG"
         const val MERGE_MODE = "MERGE_MODE"
         const val ORIG_HEAD = "ORIG_HEAD"
+        const val SQUASH_MSG = "SQUASH_MSG"
         const val AUTO_MERGE = "AUTO_MERGE"
         const val MERGE_STATE_LOCK = "MERGE_HEAD.lock"
 
-        val MERGE_FILES = listOf(MERGE_HEAD, MERGE_MSG, MERGE_MODE, AUTO_MERGE)
-        val SNAPSHOT_PATHS = listOf(ORIG_HEAD, MERGE_HEAD, MERGE_MSG, MERGE_MODE, AUTO_MERGE)
+        val MERGE_FILES = listOf(MERGE_HEAD, MERGE_MSG, MERGE_MODE, AUTO_MERGE, SQUASH_MSG)
+        val SNAPSHOT_PATHS = listOf(
+            ORIG_HEAD, MERGE_HEAD, MERGE_MSG, MERGE_MODE, AUTO_MERGE, SQUASH_MSG
+        )
     }
 }

@@ -15,8 +15,8 @@ class DirCacheBuilder(
     private val entries = LinkedHashMap<EntryKey, DirCacheEntry>()
 
     init {
-        require(version == 2 || version == 3) {
-            "index version must be 2 or 3, was $version"
+        require(version == 2 || version == 3 || version == 4) {
+            "index version must be 2, 3 or 4, was $version"
         }
     }
 

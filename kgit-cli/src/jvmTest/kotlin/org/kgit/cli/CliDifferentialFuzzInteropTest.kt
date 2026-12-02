@@ -1394,6 +1394,9 @@ class CliDifferentialFuzzInteropTest {
             listOf("status", "--porcelain=v1", "-z"),
             listOf("status", "--porcelain=v2", "-z"),
             listOf("status", "--short", "-b"),
+            listOf("status", "--porcelain", "--ignored"),
+            listOf("status", "--porcelain=v2", "--ignored"),
+            listOf("status", "--porcelain", "--ignored", "-uall"),
             listOf("ls-files", "--stage", "-z"),
             listOf("ls-files", "-o", "--exclude-standard", "-z"),
             listOf("ls-files", "-d", "-z"),
@@ -1425,7 +1428,8 @@ class CliDifferentialFuzzInteropTest {
             listOf("show", "HEAD", "--stat"),
             listOf("branch", "--list"),
             listOf("tag", "-l"),
-            listOf("config", "--local", "--list")
+            listOf("config", "--local", "--list"),
+            listOf("reflog", "-n", "5")
         )
     }
 }

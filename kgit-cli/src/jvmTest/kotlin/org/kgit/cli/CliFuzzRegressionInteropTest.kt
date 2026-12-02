@@ -563,6 +563,163 @@ class CliFuzzRegressionInteropTest {
     }
 
     @Test
+    fun statusIgnoredMatchesGit() {
+        requireGit()
+        withTempDir { root ->
+            val (reference, repo) = initPair(root)
+            for (directory in listOf(reference, repo)) {
+                Files.writeString(directory.resolve(".gitignore"), "*.log\nignored-dir/\nbuild/\n!keep.log\n")
+                Files.createDirectories(directory.resolve("ignored-dir/sub"))
+                Files.createDirectories(directory.resolve("build"))
+                Files.writeString(directory.resolve("ignored.log"), "ignored\n")
+                Files.writeString(directory.resolve("keep.log"), "keep\n")
+                Files.writeString(directory.resolve("ignored-dir/x"), "x\n")
+                Files.writeString(directory.resolve("ignored-dir/sub/y"), "y\n")
+                Files.writeString(directory.resolve("build/out"), "out\n")
+                Files.writeString(directory.resolve("untracked.txt"), "u\n")
+                gitOk(directory, "add", ".gitignore")
+                gitOk(directory, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "base")
+            }
+
+            for (args in listOf(
+                listOf("status", "--porcelain", "--ignored"),
+                listOf("status", "--porcelain", "--ignored", "-uall"),
+                listOf("status", "--porcelain", "--ignored=matching", "-uall"),
+                listOf("status", "--porcelain=v2", "--ignored"),
+                listOf("status", "--short", "--ignored"),
+                listOf("status", "--ignored")
+            )) {
+                assertEquals(
+                    gitOk(reference, *args.toTypedArray()),
+                    kg(repo, *args.toTypedArray()).stdoutText(),
+                    args.joinToString(" ")
+                )
+            }
+        }
+    }
+
+    @Test
+    fun reflogShowAndExpireMatchGit() {
+        requireGit()
+        withTempDir { root ->
+            val (reference, repo) = initPair(root)
+            for (directory in listOf(reference, repo)) {
+                Files.writeString(directory.resolve("a.txt"), "one\n")
+                gitOk(directory, "add", "-A")
+                gitOk(directory, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "one")
+                gitOk(directory, "checkout", "-q", "-b", "side")
+                Files.writeString(directory.resolve("b.txt"), "two\n")
+                gitOk(directory, "add", "-A")
+                gitOk(directory, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "two")
+                gitOk(directory, "checkout", "-q", "main")
+            }
+            for (args in listOf(
+                listOf("reflog"),
+                listOf("reflog", "side", "-n", "2"),
+                listOf("reflog", "--format=%h|%gD|%gs|%gn|%ge|%ct")
+            )) {
+                assertEquals(
+                    gitOk(reference, *args.toTypedArray()),
+                    kg(repo, *args.toTypedArray()).stdoutText(),
+                    args.joinToString(" ")
+                )
+            }
+            assertEquals(0, gitRun(reference, "reflog", "expire", "--expire=now", "--all").exitCode)
+            assertEquals(0, kg(repo, "reflog", "expire", "--expire=now", "--all").exitCode)
+            assertContentEquals(
+                Files.readAllBytes(reference.resolve(".git/logs/HEAD")),
+                Files.readAllBytes(repo.resolve(".git/logs/HEAD"))
+            )
+        }
+    }
+
+    @Test
+    fun cloneBranchAndNoCheckoutMatchGit() {
+        requireGit()
+        withTempDir { root ->
+            val source = root.resolve("source")
+            initGitRepository(source)
+            Files.writeString(source.resolve("a.txt"), "a\n")
+            gitOk(source, "add", "-A")
+            gitOk(source, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "one")
+            gitOk(source, "branch", "side")
+            Files.writeString(source.resolve("b.txt"), "b\n")
+            gitOk(source, "add", "-A")
+            gitOk(source, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "two")
+
+            val gitBranch = root.resolve("git-branch")
+            val kgBranch = root.resolve("kg-branch")
+            assertEquals(0, gitRun(root, "clone", "-q", "-b", "side", source.toString(), gitBranch.toString()).exitCode)
+            assertEquals(0, kg(root, "clone", "-q", "-b", "side", source.toString(), kgBranch.toString()).exitCode)
+            assertEquals(
+                gitOk(gitBranch, "branch", "--show-current"),
+                gitOk(kgBranch, "branch", "--show-current")
+            )
+            assertEquals(
+                gitOk(gitBranch, "status", "--porcelain"),
+                gitOk(kgBranch, "status", "--porcelain")
+            )
+            assertEquals(
+                gitOk(gitBranch, "rev-parse", "HEAD"),
+                gitOk(kgBranch, "rev-parse", "HEAD")
+            )
+
+            val gitNoCheckout = root.resolve("git-no-checkout")
+            val kgNoCheckout = root.resolve("kg-no-checkout")
+            assertEquals(
+                0,
+                gitRun(root, "clone", "-q", "--no-checkout", source.toString(), gitNoCheckout.toString()).exitCode
+            )
+            assertEquals(
+                0,
+                kg(root, "clone", "-q", "--no-checkout", source.toString(), kgNoCheckout.toString()).exitCode
+            )
+            assertEquals(
+                gitOk(gitNoCheckout, "status", "--porcelain"),
+                gitOk(kgNoCheckout, "status", "--porcelain")
+            )
+            assertFalse(Files.exists(kgNoCheckout.resolve(".git/index")))
+            assertFalse(Files.exists(kgNoCheckout.resolve("a.txt")))
+        }
+    }
+
+    @Test
+    fun mergeQuitClearsMergeStateWithoutTouchingTheWorktree() {
+        requireGit()
+        withTempDir { root ->
+            val (reference, repo) = initPair(root)
+            for (directory in listOf(reference, repo)) {
+                Files.writeString(directory.resolve("f.txt"), "base\n")
+                gitOk(directory, "add", "-A")
+                gitOk(directory, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "base")
+                gitOk(directory, "checkout", "-q", "-b", "side")
+                Files.writeString(directory.resolve("f.txt"), "side\n")
+                gitOk(directory, "add", "-A")
+                gitOk(directory, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "side")
+                gitOk(directory, "checkout", "-q", "main")
+                Files.writeString(directory.resolve("f.txt"), "main\n")
+                gitOk(directory, "add", "-A")
+                gitOk(directory, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "main")
+            }
+            assertEquals(1, gitRun(reference, "merge", "side").exitCode)
+            assertEquals(1, kg(repo, "merge", "side").exitCode)
+            assertEquals(0, gitRun(reference, "merge", "--quit").exitCode)
+            assertEquals(0, kg(repo, "merge", "--quit").exitCode)
+            for (name in listOf("MERGE_HEAD", "MERGE_MSG", "MERGE_MODE", "AUTO_MERGE", "SQUASH_MSG")) {
+                assertFalse(Files.exists(repo.resolve(".git/$name")), name)
+            }
+            assertEquals(
+                gitOk(reference, "status", "--porcelain"),
+                gitOk(repo, "status", "--porcelain")
+            )
+            assertEquals(
+                Files.readString(reference.resolve("f.txt")),
+                Files.readString(repo.resolve("f.txt"))
+            )
+        }
+    }
+
+    @Test
     fun addExistingEmptyDirectoryIsASuccessfulNoOp() {
         requireGit()
         withTempDir { root ->

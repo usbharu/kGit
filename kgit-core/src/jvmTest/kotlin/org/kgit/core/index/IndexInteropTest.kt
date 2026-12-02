@@ -67,6 +67,56 @@ class IndexInteropTest {
     }
 
     @Test
+    fun readsGitVersionFourIndexAndWritesGitReadableIndex() {
+        requireGit()
+        withTempDir { directory ->
+            git(directory, "init", "-q", "-b", "main")
+            git(directory, "config", "user.name", "Alice")
+            git(directory, "config", "user.email", "alice@example.com")
+            Files.createDirectories(directory.resolve("dir/sub"))
+            Files.writeString(directory.resolve("dir/one.txt"), "one\n")
+            Files.writeString(directory.resolve("dir/sub/three.txt"), "three\n")
+            Files.writeString(directory.resolve("dir/two.txt"), "two\n")
+            git(directory, "add", "-A")
+            git(directory, "update-index", "--index-version", "4")
+            git(directory, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "baseline")
+
+            val repository = JvmRepository.open(directory)
+            val before = repository.indexFile.read()
+            assertEquals(4, before.version)
+            assertEquals(
+                listOf("dir/one.txt", "dir/sub/three.txt", "dir/two.txt"),
+                before.entries.map { it.path }
+            )
+
+            Files.writeString(directory.resolve("dir/sub/four.txt"), "four\n")
+            assertEquals(1, IndexOperations(repository).add(listOf("dir/sub/four.txt")))
+
+            val after = repository.indexFile.read()
+            assertEquals(4, after.version)
+            assertTrue(after.getEntry("dir/sub/four.txt") != null)
+            assertEquals(
+                after,
+                DirCache.read(NioFileStore(directory.resolve(".git")), "index")
+            )
+            assertEquals(
+                listOf(
+                    "100644 5626abf0f72e58d7a153368ba57db4c673c0e171 0\tdir/one.txt",
+                    "100644 8510665149157c2bc901848c3e0b746954e9cbd9 0\tdir/sub/four.txt",
+                    "100644 2bdf67abb163a4ffb2d7f3f0880c9fe5068ce782 0\tdir/sub/three.txt",
+                    "100644 f719efd430d52bcfc8566a43b2eb655688d38871 0\tdir/two.txt"
+                ),
+                git(directory, "ls-files", "-s").lineSequence().filter { it.isNotEmpty() }.toList()
+            )
+            assertEquals(
+                listOf("A  dir/sub/four.txt"),
+                git(directory, "status", "--porcelain").lineSequence()
+                    .filter { it.isNotEmpty() }.toList()
+            )
+        }
+    }
+
+    @Test
     fun readsGitIndexWithChecksumAndDropsStaleCacheTreeOnWrite() {
         requireGit()
         withTempDir { directory ->

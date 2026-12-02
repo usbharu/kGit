@@ -21,7 +21,7 @@ DirCache / RevWalk / Diff / Pack) を参考にしていますが、実装は Git
   隔離、`objects/info/alternates`、shallow 境界
 - **refs**: loose ref、`packed-refs`、シンボリック `HEAD`、one-level / pseudo-ref、
   reflog の追記と `core.logAllRefUpdates`、ロックファイルによる更新
-- **index**: dircache v2/v3 の読み書き、拡張の保持、stage エントリ、チェックサム検証、
+- **index**: dircache v2/v3/v4 の読み書き、拡張の保持、stage エントリ、チェックサム検証、
   skip-worktree / assume-unchanged、intent-to-add
 - **作業ツリー**: `status`、`add`、`rm`、`ls-files`、`.gitignore`、実行ビット・
   symlink・gitlink の保持、`core.ignorecase`、`core.autocrlf` / `.gitattributes`、
@@ -101,6 +101,7 @@ CLI の実行ファイル名は `kgit-cli` です。以下のコマンドはす�
 | `count-objects` | オブジェクトデータベースの統計を表示する |
 | `verify-pack` | pack index と pack ファイルを検証する |
 | `clone` | ローカルパスからリポジトリを clone する |
+| `reflog` | reflog を表示・期限切れ処理する |
 | `help` | トップレベルまたはコマンドのヘルプを表示する |
 
 ## クイックスタート

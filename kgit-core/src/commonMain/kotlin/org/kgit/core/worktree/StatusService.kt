@@ -32,6 +32,22 @@ enum class UntrackedFilesMode {
     }
 }
 
+/** Values accepted by `status --ignored=<mode>`. */
+enum class IgnoredFilesMode {
+    NO,
+    TRADITIONAL,
+    MATCHING;
+
+    companion object {
+        fun parse(value: String): IgnoredFilesMode? = when (value.lowercase()) {
+            "no" -> NO
+            "traditional" -> TRADITIONAL
+            "matching" -> MATCHING
+            else -> null
+        }
+    }
+}
+
 /** Branch/detached information included in `status` headers. */
 data class StatusBranch(
     val name: String?,
@@ -125,10 +141,12 @@ data class Status(
     /** Staged/unstaged/conflicted paths, sorted by path bytes. */
     val changed: List<StatusEntry>,
     /** Untracked paths, sorted by path bytes; directories end in `/`. */
-    val untracked: List<StatusEntry>
+    val untracked: List<StatusEntry>,
+    /** Ignored paths when `--ignored` is active; directories end in `/`. */
+    val ignored: List<StatusEntry> = emptyList()
 ) {
-    /** All porcelain lines in Git's output order: changed first, then untracked. */
-    val entries: List<StatusEntry> get() = changed + untracked
+    /** All porcelain lines in Git's output order: changed, untracked, ignored. */
+    val entries: List<StatusEntry> get() = changed + untracked + ignored
 
     /** Entries with a HEAD-tree vs index change. */
     val staged: List<StatusEntry>
@@ -170,16 +188,17 @@ class StatusService(private val repository: Repository) {
     private val ignoreCase: Boolean = repository.ignoreCase
     private val renamesEnabled: Boolean =
         repository.config.getString("status", key = "renames")?.lowercase() != "false"
+    private val ignoreRules = IgnoreRules(
+        repository.gitDir,
+        workTree,
+        repository.config,
+        repository.externalFileReader,
+        repository.homeDirectory,
+        ignoreCase = repository.ignoreCase
+    )
     private val workingTree = WorkingTree(
         workTree,
-        IgnoreRules(
-            repository.gitDir,
-            workTree,
-            repository.config,
-            repository.externalFileReader,
-            repository.homeDirectory,
-            ignoreCase = repository.ignoreCase
-        ),
+        ignoreRules,
         ignoreCase = repository.ignoreCase
     )
     private val attributes = GitAttributes(
@@ -213,7 +232,8 @@ class StatusService(private val repository: Repository) {
     fun compute(
         untrackedFiles: UntrackedFilesMode,
         pathspecs: List<Pathspec> = emptyList(),
-        trackUpstream: Boolean = false
+        trackUpstream: Boolean = false,
+        ignoredFiles: IgnoredFilesMode = IgnoredFilesMode.NO
     ): Status {
         val index: DirCache = repository.indexFile.read()
         val fileModeTrusted: Boolean =
@@ -304,7 +324,18 @@ class StatusService(private val repository: Repository) {
         } else {
             untrackedStatus(indexPaths, gitlinks, untrackedFiles, pathspecs)
         }
-        return Status(branch, changed, untracked)
+        val ignored = if (ignoredFiles == IgnoredFilesMode.NO) {
+            emptyList()
+        } else {
+            ignoredStatus(
+                indexPaths,
+                gitlinks,
+                untrackedFiles,
+                ignoredFiles,
+                pathspecs
+            )
+        }
+        return Status(branch, changed, untracked, ignored)
     }
 
     /**
@@ -689,6 +720,54 @@ class StatusService(private val repository: Repository) {
             return 'M'
         }
         return null
+    }
+
+    private fun ignoredStatus(
+        indexPaths: Set<String>,
+        indexGitlinks: Set<String>,
+        untrackedFiles: UntrackedFilesMode,
+        mode: IgnoredFilesMode,
+        pathspecs: List<Pathspec>
+    ): List<StatusEntry> {
+        val tracked = indexPaths.mapTo(HashSet()) { foldPath(it) }
+        val gitlinks = indexGitlinks.mapTo(HashSet()) { foldPath(it) }
+        val walkPathspecs = if (pathspecs.isEmpty()) listOf(".") else pathspecs.map { it.pattern }
+        val files = workingTree.walk(
+            walkPathspecs,
+            includeIgnored = true,
+            includeNestedRepositories = true
+        )
+        val paths = LinkedHashSet<String>()
+        for (file in files) {
+            val folded = foldPath(file.path.removeSuffix("/"))
+            if (folded in tracked) continue
+            if (gitlinks.any { folded == it || folded.startsWith("$it/") }) continue
+            if (!ignoreRules.isIgnored(file.path.removeSuffix("/"), file.nestedRepository)) {
+                continue
+            }
+            // `--ignored=traditional -uall` lists individual ignored files.
+            // Every other form collapses an ignored directory to `dir/`, as
+            // Git's normal untracked traversal does.
+            if (mode == IgnoredFilesMode.TRADITIONAL &&
+                untrackedFiles == UntrackedFilesMode.ALL &&
+                !file.nestedRepository
+            ) {
+                paths.add(file.path)
+            } else {
+                paths.add(collapseIgnored(file.path.removeSuffix("/")))
+            }
+        }
+        return paths.map { StatusEntry(it, '!', '!') }.sortedWith(PATH_ORDER)
+    }
+
+    private fun collapseIgnored(path: String): String {
+        val components = path.split('/')
+        var prefix = ""
+        for (index in 0 until components.size - 1) {
+            prefix = if (prefix.isEmpty()) components[index] else "$prefix/${components[index]}"
+            if (ignoreRules.isIgnored(prefix, isDirectory = true)) return "$prefix/"
+        }
+        return path
     }
 
     private fun untrackedStatus(
