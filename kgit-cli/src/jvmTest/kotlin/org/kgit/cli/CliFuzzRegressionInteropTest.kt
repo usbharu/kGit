@@ -863,6 +863,73 @@ class CliFuzzRegressionInteropTest {
     }
 
     @Test
+    fun forEachRefMatchesGitFormatsAndSorting() {
+        requireGit()
+        withTempDir { root ->
+            val (reference, repo) = initPair(root)
+            for (directory in listOf(reference, repo)) {
+                Files.writeString(directory.resolve("a.txt"), "a\n")
+                gitOk(directory, "add", "-A")
+                gitOk(
+                    directory,
+                    "-c",
+                    "commit.gpgsign=false",
+                    "commit",
+                    "-q",
+                    "-m",
+                    "one subject\n\nbody line"
+                )
+                gitOk(directory, "tag", "v1")
+                gitOk(
+                    directory,
+                    "-c",
+                    "tag.gpgsign=false",
+                    "tag",
+                    "-a",
+                    "-m",
+                    "tag subject\n\ntag body",
+                    "v2"
+                )
+                gitOk(directory, "branch", "topic")
+                gitOk(directory, "update-ref", "refs/remotes/origin/main", "HEAD")
+                gitOk(
+                    directory,
+                    "symbolic-ref",
+                    "refs/remotes/origin/HEAD",
+                    "refs/remotes/origin/main"
+                )
+            }
+
+            fun runFormat(vararg args: String) {
+                val gitResult = runGit(reference, "for-each-ref", *args, environment = env)
+                val kgResult = kg(repo, "for-each-ref", *args)
+                assertEquals(gitResult.exitCode, kgResult.exitCode, args.joinToString(" "))
+                assertEquals(gitResult.stdoutText(), kgResult.stdoutText(), args.joinToString(" "))
+                assertEquals(gitResult.stderr, kgResult.stderr, args.joinToString(" "))
+            }
+
+            runFormat()
+            runFormat(
+                "--format=%(refname) %(objectname) %(objectname:short) %(objecttype) " +
+                    "%(subject) %(authorname) %(authoremail) %(HEAD) %(symref)"
+            )
+            runFormat(
+                "--format=%(refname) A=%(authordate) C=%(committerdate) " +
+                    "CR=%(creatordate) T=%(taggerdate)"
+            )
+            runFormat("--format=%(refname:short) %(objectname:short)")
+            runFormat("--format=--- %(refname) body=[%(body)] contents=[%(contents)]")
+            runFormat("--sort=-refname", "--format=%(refname)")
+            runFormat("--count=2", "--format=%(refname)")
+            runFormat("--format=%(refname)", "refs/tags/*")
+            runFormat("--format=%(refname)", "refs/heads/*", "refs/tags/v1")
+            runFormat("--format=%(refname) %(subject)", "--shell")
+            runFormat("--format=%(nope)")
+            runFormat("--sort=nope")
+        }
+    }
+
+    @Test
     fun reflogDeleteMatchesGit() {
         requireGit()
         withTempDir { root ->

@@ -82,6 +82,7 @@ import org.kgit.core.storage.RawObject
 import org.kgit.core.util.ByteArrayBuilder
 import org.kgit.core.util.GitDate
 import org.kgit.core.util.GitPathQuote
+import org.kgit.core.util.WildMatch
 import org.kgit.core.worktree.CheckoutResult
 import org.kgit.core.worktree.CheckoutService
 import org.kgit.core.worktree.CheckoutUnmergedIndexException
@@ -295,6 +296,7 @@ object Cli {
                 "count-objects" -> commandCountObjects(rest, workDir, gitDirOption, out, host)
                 "reflog" -> commandReflog(rest, workDir, gitDirOption, out, err, host)
                 "remote" -> commandRemote(rest, workDir, gitDirOption, out, err, host)
+                "for-each-ref" -> commandForEachRef(rest, workDir, gitDirOption, out, host)
                 "verify-pack" -> commandVerifyPack(
                     rest, workDir, gitDirOption, out, err, host
                 )
@@ -7620,6 +7622,249 @@ object Cli {
         else -> ref
     }
 
+    private fun commandForEachRef(
+        args: List<String>,
+        workDir: String,
+        gitDirOption: String?,
+        out: Output,
+        host: CliHost
+    ): Int {
+        var format: String? = null
+        var count: Int? = null
+        var shell = false
+        var omitEmpty = false
+        val sortSpecs = mutableListOf<String>()
+        val patterns = mutableListOf<String>()
+        var afterTerminator = false
+        var index = 0
+        while (index < args.size) {
+            val argument = args[index]
+            if (afterTerminator) {
+                patterns.add(argument)
+                index++
+                continue
+            }
+            when {
+                argument == "--" -> afterTerminator = true
+                argument == "--format" -> {
+                    format = requiredOptionValue(args, index, argument)
+                    index++
+                }
+                argument.startsWith("--format=") ->
+                    format = argument.substringAfter('=')
+                argument == "--count" -> {
+                    count = requiredOptionValue(args, index, argument).toIntOrNull()
+                        ?: throw CliFailure("invalid count")
+                    index++
+                }
+                argument.startsWith("--count=") ->
+                    count = argument.substringAfter('=').toIntOrNull()
+                        ?: throw CliFailure("invalid count")
+                argument == "--sort" -> {
+                    sortSpecs.add(requiredOptionValue(args, index, argument))
+                    index++
+                }
+                argument.startsWith("--sort=") ->
+                    sortSpecs.add(argument.substringAfter('='))
+                argument == "--shell" -> shell = true
+                argument == "--omit-empty" -> omitEmpty = true
+                argument == "--merged" || argument == "--no-merged" ||
+                    argument == "--contains" || argument == "--no-contains" ||
+                    argument == "--points-at" || argument.startsWith("--merged=") ||
+                    argument.startsWith("--no-merged=") ||
+                    argument.startsWith("--contains=") ||
+                    argument.startsWith("--no-contains=") ||
+                    argument.startsWith("--points-at=") ->
+                    throw CliFailure("$argument is not supported")
+                argument == "-h" || argument == "--help" ->
+                    throw HelpRequested("for-each-ref")
+                argument.startsWith("-") -> unknownOption("for-each-ref", argument)
+                else -> patterns.add(argument)
+            }
+            index++
+        }
+
+        val repository = openRepository(host, workDir, gitDirOption)
+        val database = repository.refDatabase
+        val compiledPatterns = patterns
+        val headTarget = (database.get("HEAD") as? SymbolicRef)
+            ?.let { dereference(database, it.target) }
+
+        data class View(
+            val name: String,
+            val id: ObjectId,
+            val raw: RawObject,
+            val symref: String?,
+            val index: Int
+        )
+
+        val views = database.list("refs/")
+            .filter { ref ->
+                compiledPatterns.isEmpty() ||
+                    compiledPatterns.any { WildMatch.matches(it, ref.name, pathname = true) }
+            }
+            .mapNotNull { ref ->
+                val id = database.resolve(ref.name) ?: return@mapNotNull null
+                if (!repository.objectDatabase.has(id)) return@mapNotNull null
+                View(
+                    name = ref.name,
+                    id = id,
+                    raw = repository.objectDatabase.readRaw(id),
+                    symref = (ref as? SymbolicRef)?.target,
+                    index = 0
+                )
+            }
+            .mapIndexed { position, view -> view.copy(index = position) }
+
+        fun commit(view: View): Commit? =
+            if (view.raw.type == ObjectType.COMMIT) Commit.parse(view.raw.data) else null
+
+        fun tag(view: View): Tag? =
+            if (view.raw.type == ObjectType.TAG) Tag.parse(view.raw.data) else null
+
+        fun message(view: View): ByteArray = when (view.raw.type) {
+            ObjectType.COMMIT -> Commit.parse(view.raw.data).messageBytes
+            ObjectType.TAG -> Tag.parse(view.raw.data).messageBytes
+            else -> ByteArray(0)
+        }
+
+        fun dateValue(view: View, atom: String): String {
+            val commit = commit(view)
+            val tag = tag(view)
+            val ident = when (atom) {
+                "authordate" -> commit?.author
+                "committerdate" -> commit?.committer
+                "taggerdate" -> tag?.tagger
+                "creatordate" -> tag?.tagger ?: commit?.committer
+                else -> null
+            } ?: return ""
+            return GitDate.formatDefault(ident.whenSeconds, ident.tzOffsetMinutes)
+        }
+
+        fun atomValue(view: View, atomExpression: String): String {
+            val base = atomExpression.substringBefore(':')
+            val modifier = atomExpression.substringAfter(':', "")
+            return when (base) {
+                "refname" -> if (modifier == "short") {
+                    val short = shortenRef(view.name)
+                    if (view.name.startsWith("refs/remotes/") && short.endsWith("/HEAD")) {
+                        short.removeSuffix("/HEAD")
+                    } else {
+                        short
+                    }
+                } else {
+                    view.name
+                }
+                "objectname" -> if (modifier == "short") {
+                    abbreviate(repository, view.id, 7)
+                } else {
+                    view.id.name()
+                }
+                "objecttype" -> view.raw.type.label
+                "objectsize" -> view.raw.data.size.toString()
+                "subject" -> message(view).decodeToString().lineSequence()
+                    .firstOrNull().orEmpty()
+                "body" -> {
+                    val text = message(view).decodeToString()
+                    val separator = text.indexOf("\n\n")
+                    if (separator >= 0) text.substring(separator + 2) else ""
+                }
+                "contents" -> message(view).decodeToString()
+                "authorname" -> commit(view)?.author?.name.orEmpty()
+                "authoremail" -> commit(view)?.author?.let { "<${it.email}>" }.orEmpty()
+                "authordate" -> dateValue(view, "authordate")
+                "committername" -> commit(view)?.committer?.name.orEmpty()
+                "committeremail" ->
+                    commit(view)?.committer?.let { "<${it.email}>" }.orEmpty()
+                "committerdate" -> dateValue(view, "committerdate")
+                "taggername" -> tag(view)?.tagger?.name.orEmpty()
+                "taggeremail" -> tag(view)?.tagger?.let { "<${it.email}>" }.orEmpty()
+                "taggerdate" -> dateValue(view, "taggerdate")
+                "creatordate" -> dateValue(view, "creatordate")
+                "creator" -> {
+                    val ident = tag(view)?.tagger ?: commit(view)?.committer
+                    if (ident == null) {
+                        ""
+                    } else {
+                        "${ident.name} <${ident.email}> ${ident.whenSeconds} " +
+                            GitDate.formatOffset(ident.tzOffsetMinutes)
+                    }
+                }
+                "HEAD" -> if (view.name == headTarget) "*" else " "
+                "symref" -> view.symref.orEmpty()
+                else -> throw CliFailure("unknown field name: $atomExpression")
+            }
+        }
+
+        fun quote(value: String): String = "'" + value.replace("'", "'\\''") + "'"
+        fun render(view: View, template: String): String = buildString {
+            var position = 0
+            while (position < template.length) {
+                val character = template[position]
+                if (character != '%' || position + 1 >= template.length) {
+                    append(character)
+                    position++
+                    continue
+                }
+                if (template[position + 1] == '%') {
+                    append('%')
+                    position += 2
+                    continue
+                }
+                if (template[position + 1] != '(') {
+                    append('%')
+                    position++
+                    continue
+                }
+                val close = template.indexOf(')', position + 2)
+                if (close < 0) {
+                    throw CliFailure("malformed format string: $template")
+                }
+                val atom = template.substring(position + 2, close)
+                val value = atomValue(view, atom)
+                if (shell) append(quote(value)) else append(value)
+                position = close + 1
+            }
+        }
+
+        val effectiveFormat = format ?: "%(objectname) %(objecttype)\t%(refname)"
+        val keys = if (sortSpecs.isEmpty()) listOf("refname") else sortSpecs
+        val comparators = keys.map { key ->
+            val descending = key.startsWith("-")
+            val atom = key.removePrefix("-")
+            val value: (View) -> String = when (atom) {
+                "refname" -> { view -> view.name }
+                "objectname" -> { view -> view.id.name() }
+                "objecttype" -> { view -> view.raw.type.label }
+                "objectsize" -> { view -> view.raw.data.size.toString().padStart(20, '0') }
+                "authordate" -> { view -> dateValue(view, "authordate") }
+                "committerdate" -> { view -> dateValue(view, "committerdate") }
+                "taggerdate" -> { view -> dateValue(view, "taggerdate") }
+                "creatordate" -> { view -> dateValue(view, "creatordate") }
+                else -> throw CliFailure("unknown field name: $atom")
+            }
+            if (descending) {
+                compareByDescending<View> { value(it) }.thenBy { it.index }
+            } else {
+                compareBy<View> { value(it) }.thenBy { it.index }
+            }
+        }
+        val comparator = comparators.reduceOrNull { left, right -> left.then(right) }
+            ?: compareBy { it.index }
+        val selected = views.sortedWith(comparator).let { sorted ->
+            if (count == null) sorted else sorted.take(count!!)
+        }
+
+        var emitted = 0
+        for (view in selected) {
+            val rendered = render(view, effectiveFormat)
+            if (omitEmpty && rendered.isEmpty()) continue
+            out.line(rendered)
+            emitted++
+        }
+        return 0
+    }
+
     private fun commandRemote(
         args: List<String>,
         workDir: String,
@@ -9917,6 +10162,12 @@ object Cli {
             "Clone a repository from a local path",
             "usage: kgit clone [--bare] [-q|--quiet] [-b <branch>] " +
                 "[--no-checkout] <source> [<directory>]"
+        ),
+        "for-each-ref" to CommandSpec(
+            "Refs",
+            "List references with formatted fields",
+            "usage: kgit for-each-ref [--format=<format>] [--sort=<key>] " +
+                "[--count=<n>] [--shell] [<pattern>...]"
         ),
         "remote" to CommandSpec(
             "Repository",

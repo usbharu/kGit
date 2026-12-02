@@ -103,6 +103,7 @@ CLI の実行ファイル名は `kgit-cli` です。以下のコマンドはす�
 | `clone` | ローカルパスからリポジトリを clone する |
 | `reflog` | reflog を表示・削除・期限切れ処理する |
 | `remote` | remote の一覧・追加・削除・rename・URL 操作を行う |
+| `for-each-ref` | ref を指定形式で一覧表示する |
 | `help` | トップレベルまたはコマンドのヘルプを表示する |
 
 ## クイックスタート
