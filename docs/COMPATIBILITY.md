@@ -405,9 +405,9 @@ KGIT_FUZZ_SEED=17 KGIT_FUZZ_STEPS=50 \
 | ターゲット | テスト数 |
 | --- | ---: |
 | core JVM | 970 |
-| core JS | 823 |
-| core WasmJs | 823 |
-| core macOS Arm64 | 823 |
+| core JS | 829 |
+| core WasmJs | 829 |
+| core macOS Arm64 | 829 |
 | CLI JVM | 361 |
 | CLI JS (Node.js) | 10 |
 | CLI macOS Arm64 | 10 |
