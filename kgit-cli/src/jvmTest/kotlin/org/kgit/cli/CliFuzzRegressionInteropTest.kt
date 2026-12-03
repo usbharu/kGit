@@ -863,6 +863,112 @@ class CliFuzzRegressionInteropTest {
     }
 
     @Test
+    fun fsckMatchesGitForObjectsRefsAndIndex() {
+        requireGit()
+        withTempDir { root ->
+            fun prepare(directory: Path) {
+                initGitRepository(directory)
+                Files.writeString(directory.resolve("a.txt"), "a\n")
+                gitOk(directory, "add", "-A")
+                gitOk(directory, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "base")
+            }
+
+            fun addDanglingObjects(directory: Path) {
+                val tree = gitOk(directory, "mktree").trim()
+                runGit(
+                    directory,
+                    "commit-tree",
+                    tree,
+                    input = "dangling\n".encodeToByteArray(),
+                    environment = env
+                )
+                runGit(
+                    directory,
+                    "hash-object",
+                    "-w",
+                    "--stdin",
+                    input = "dangling blob\n".encodeToByteArray(),
+                    environment = env
+                )
+            }
+
+            fun compare(
+                name: String,
+                configure: (Path) -> Unit = {},
+                vararg args: String
+            ) {
+                val reference = root.resolve("git-$name")
+                val repo = root.resolve("kgit-$name")
+                prepare(reference)
+                prepare(repo)
+                configure(reference)
+                configure(repo)
+                val gitResult = runGit(reference, "fsck", *args, environment = env)
+                val kgResult = kg(repo, "fsck", *args)
+                assertEquals(gitResult.exitCode, kgResult.exitCode, name)
+                assertEquals(
+                    gitResult.stdoutText().lines().filter { it.isNotEmpty() }.sorted(),
+                    kgResult.stdoutText().lines().filter { it.isNotEmpty() }.sorted(),
+                    name
+                )
+                assertEquals(gitResult.stderr, kgResult.stderr, name)
+            }
+
+            compare("healthy")
+            compare("no-dangling", args = arrayOf("--no-dangling"))
+            compare("strict", args = arrayOf("--strict"))
+            compare("connectivity", args = arrayOf("--connectivity-only"))
+            compare("dangling", ::addDanglingObjects)
+            compare("dangling-unreachable", ::addDanglingObjects, "--unreachable")
+            compare("dangling-root", ::addDanglingObjects, "--root")
+
+            compare(
+                "missing-blob",
+                { directory ->
+                    val blob = gitOk(directory, "rev-parse", "HEAD:a.txt").trim()
+                    Files.delete(
+                        directory.resolve(".git/objects/${blob.take(2)}/${blob.drop(2)}")
+                    )
+                }
+            )
+            compare(
+                "bad-ref",
+                { directory ->
+                    Files.writeString(
+                        directory.resolve(".git/refs/heads/broken"),
+                        "1111111111111111111111111111111111111111\n"
+                    )
+                }
+            )
+            compare(
+                "bad-index",
+                { directory ->
+                    Files.write(directory.resolve(".git/index"), "garbage".encodeToByteArray())
+                }
+            )
+
+            val corruptReference = root.resolve("git-corrupt-blob")
+            val corruptRepo = root.resolve("kgit-corrupt-blob")
+            prepare(corruptReference)
+            prepare(corruptRepo)
+            for (directory in listOf(corruptReference, corruptRepo)) {
+                val blob = gitOk(directory, "rev-parse", "HEAD:a.txt").trim()
+                val file = directory.resolve(".git/objects/${blob.take(2)}/${blob.drop(2)}")
+                file.toFile().setWritable(true)
+                Files.write(file, "garbage".encodeToByteArray())
+            }
+            val gitCorrupt = runGit(corruptReference, "fsck", environment = env)
+            val kgCorrupt = kg(corruptRepo, "fsck")
+            assertEquals(gitCorrupt.exitCode, kgCorrupt.exitCode)
+            assertEquals(
+                gitCorrupt.stdoutText().lines().filter { it.isNotEmpty() }.sorted(),
+                kgCorrupt.stdoutText().lines().filter { it.isNotEmpty() }.sorted()
+            )
+            assertTrue(kgCorrupt.stderr.contains("object corrupt"), kgCorrupt.stderr)
+        }
+    }
+
+    @Test
     fun logGraphMatchesGitForLinearBranchAndMergeHistories() {
         requireGit()
         withTempDir { root ->

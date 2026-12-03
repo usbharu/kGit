@@ -66,6 +66,7 @@ JS / Native / Wasm の CLI コマンドロジックは JVM と同じ commonMain 
 | `tag` | 対応 | はい | lightweight / annotated、一覧、削除、`-f`。`show` は tag header を表示 |
 | `reflog` | 部分対応 | はい | `show`（既定）/ `--oneline` / `-n` / `--format` / `--all`、`expire --expire=<time> --expire-unreachable=<time> --all`、`delete <ref>@{n}`（`-n` dry-run、`--updateref`）。`--rewrite` と絶対日付/approxidate は未対応 |
 | `remote` | 部分対応 | はい | 引数なし / `-v` の一覧、`add`、`remove` / `rm`、`rename`（fetch refspec・`refs/remotes/<name>/*`・`branch.<b>.remote` を追従）、`get-url [--push]`、`set-url [--push]`。`show` / `prune` / `update` / `set-head` / `set-branches` と複数 URL は未対応 |
+| `fsck` | 部分対応 | はい | object の strict 読み込み、commit / tree / tag のリンク、ref / reflog / index の参照、missing / broken link / dangling / unreachable / root / tags、exit code の bit mask。`--verbose` の詳細出力、cache-tree 検証、strict 警告、pack index 単体の破損検出は未対応 |
 | `gc` | 部分対応 | はい | `git verify-pack` / `git fsck` が受理。既存 pack に含まれる object を新しい pack に重複させない。非 delta、古い pack は削除しない。到達不能オブジェクトは削除しない。`--prune=now` は exit 128 で拒否 |
 | `count-objects` | 対応 | はい | `-v` / `-H` / `--human-readable`。loose `size` は割り当てブロックではなく論理サイズ |
 | `verify-pack` | 部分対応 | はい | delta chain の depth / base は一致。`kgit.*` の上限を使用。delta entry の `size` 列は解決後サイズで git と異なる |
@@ -143,6 +144,7 @@ JS / Native / Wasm の CLI コマンドロジックは JVM と同じ commonMain 
 | `reflog` | 部分対応 | はい | `show`（既定）/ `--oneline` / `-n` / `--format` / `--all`、`expire --expire=<time> --expire-unreachable=<time> --all`、`delete <ref>@{n}`（`-n` dry-run、`--updateref`）。`--rewrite` と絶対日付/approxidate は未対応 |
 | `remote` | 部分対応 | はい | 一覧 / `-v` / add / remove / rename / get-url / set-url の config と tracking ref を git と比較 |
 | `for-each-ref` | 部分対応 | はい | 既定形式、主要 format atom、sort、count、shell、pattern を git と比較 |
+| `fsck` | 部分対応 | はい | object / ref / reflog / index の検証、missing / dangling / unreachable / root を git と比較 |
 | `describe` | 部分対応 | はい | tag 距離、`--tags` / `--always` / `--long` / `--match` / `--exclude` / `--all` / `--first-parent` / dirty を git と比較 |
 | `clean` | 部分対応 | はい | dry-run / force / ディレクトリ / ignored / exclude / pathspec / nested repo を git と比較 |
 | `gc` | 部分対応 | はい | 到達可能 object を 1 pack に。非 delta、メモリ上、古い pack は残す。alternates 先は変更しない。`gc.reflogExpire` / `gc.reflogExpireUnreachable` に従う reflog 期限切れに対応 |
@@ -373,11 +375,11 @@ KGIT_FUZZ_SEED=17 KGIT_FUZZ_STEPS=50 \
   そのディレクトリだけを削除します。コア `CloneService` は既定で宛先を所有せず、
   失敗時に部分的な内容を残して報告します。SIGKILL 時は一時ディレクトリが残る可能性が
   あります。
-- **未実装コマンド**: `fsck`、
-  `fetch`、`push`、`pull`、`stash`、`worktree`、`submodule`、`blame`、
+- **未実装コマンド**: `fetch`、`push`、`pull`、`stash`、`worktree`、
+  `submodule`、`blame`、
   `grep`、`archive`、`apply`、`format-patch`、`cherry-pick`、`revert`、`rebase`、
-  `bisect`、`sparse-checkout` などはありません。`fsck` /
-  `diff-tree` / `read-tree` / `update-index` などの plumbing もありません。
+  `bisect`、`sparse-checkout` などはありません。`diff-tree` / `read-tree` /
+  `update-index` などの plumbing もありません。
 - **環境変数**: `GIT_DIR` / `GIT_WORK_TREE` / `GIT_INDEX_FILE` / `--work-tree` は
   未対応です。スクリプトは通常の cwd と `.git/config` を使ってください。
 - **プラットフォーム**: JS / Native / Wasm の CLI は JVM と同じコマンド実装を
@@ -400,7 +402,7 @@ KGIT_FUZZ_SEED=17 KGIT_FUZZ_STEPS=50 \
 | core JS | 823 |
 | core WasmJs | 823 |
 | core macOS Arm64 | 823 |
-| CLI JVM | 356 |
+| CLI JVM | 357 |
 | CLI JS (Node.js) | 10 |
 | CLI macOS Arm64 | 10 |
 | CLI WasmJs (Node.js) | 10 |

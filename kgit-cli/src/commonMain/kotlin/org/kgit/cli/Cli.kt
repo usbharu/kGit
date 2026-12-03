@@ -42,10 +42,13 @@ import org.kgit.core.repo.CommitService
 import org.kgit.core.repo.CloneService
 import org.kgit.core.repo.CountObjects
 import org.kgit.core.repo.DirectRef
+import org.kgit.core.repo.FsckOptions
+import org.kgit.core.repo.FsckService
 import org.kgit.core.repo.GcService
 import org.kgit.core.repo.GitConfig
 import org.kgit.core.repo.GitConfigEntry
 import org.kgit.core.repo.IdentityResolver
+import org.kgit.core.repo.IndexCorruptException
 import org.kgit.core.repo.MergeConflict
 import org.kgit.core.repo.MergeConflictType
 import org.kgit.core.repo.MergeLocalChangesException
@@ -301,6 +304,7 @@ object Cli {
                 "for-each-ref" -> commandForEachRef(rest, workDir, gitDirOption, out, host)
                 "clean" -> commandClean(rest, workDir, gitDirOption, out, err, host)
                 "describe" -> commandDescribe(rest, workDir, gitDirOption, out, host)
+                "fsck" -> commandFsck(rest, workDir, gitDirOption, out, err, host)
                 "verify-pack" -> commandVerifyPack(
                     rest, workDir, gitDirOption, out, err, host
                 )
@@ -7696,6 +7700,88 @@ object Cli {
         else -> ref
     }
 
+    private fun commandFsck(
+        args: List<String>,
+        workDir: String,
+        gitDirOption: String?,
+        out: Output,
+        err: Output,
+        host: CliHost
+    ): Int {
+        var showRoot = false
+        var showTags = false
+        var showUnreachable = false
+        var showDangling = true
+        var includeReflogs = true
+        var lostFound = false
+        var checkReferences = true
+        var afterTerminator = false
+        val objectArguments = mutableListOf<String>()
+        for (argument in args) {
+            if (afterTerminator) {
+                objectArguments.add(argument)
+                continue
+            }
+            when {
+                argument == "--" -> afterTerminator = true
+                argument == "--root" -> showRoot = true
+                argument == "--tags" -> showTags = true
+                argument == "--unreachable" -> showUnreachable = true
+                argument == "--dangling" -> showDangling = true
+                argument == "--no-dangling" -> showDangling = false
+                argument == "--reflogs" -> includeReflogs = true
+                argument == "--no-reflogs" -> includeReflogs = false
+                argument == "--lost-found" -> {
+                    lostFound = true
+                    includeReflogs = false
+                }
+                argument == "--references" -> checkReferences = true
+                argument == "--no-references" -> checkReferences = false
+                argument == "--strict" || argument == "--full" ||
+                    argument == "--no-full" || argument == "--no-progress" ||
+                    argument == "--progress" || argument == "--cache" ||
+                    argument == "--connectivity-only" ||
+                    argument == "--name-objects" || argument == "--no-name-objects" ->
+                    Unit
+                argument == "-h" || argument == "--help" ->
+                    throw HelpRequested("fsck")
+                argument.startsWith("-") -> unknownOption("fsck", argument)
+                else -> objectArguments.add(argument)
+            }
+        }
+        val repository = openRepository(host, workDir, gitDirOption)
+        val parser = RevisionParser(repository)
+        val resolvedObjects = ArrayList<ObjectId>()
+        for (argument in objectArguments) {
+            val id = try {
+                parser.resolve(argument)
+            } catch (_: Exception) {
+                err.line("error: invalid parameter: expected sha1, got '$argument'")
+                return 1
+            }
+            resolvedObjects.add(id)
+        }
+        val result = try {
+            FsckService(repository).check(
+                FsckOptions(
+                    showRoot = showRoot,
+                    showTags = showTags,
+                    showUnreachable = showUnreachable,
+                    showDangling = showDangling,
+                    includeReflogs = includeReflogs,
+                    lostFound = lostFound,
+                    objectArguments = resolvedObjects
+                )
+            )
+        } catch (failure: IndexCorruptException) {
+            err.line("fatal: .git/index: ${failure.message}")
+            return 128
+        }
+        for (line in result.stdout) out.line(line)
+        for (line in result.stderr) err.line(line)
+        return result.exitCode
+    }
+
     private fun commandDescribe(
         args: List<String>,
         workDir: String,
@@ -10734,6 +10820,13 @@ object Cli {
             "Clone a repository from a local path",
             "usage: kgit clone [--bare] [-q|--quiet] [-b <branch>] " +
                 "[--no-checkout] <source> [<directory>]"
+        ),
+        "fsck" to CommandSpec(
+            "Repository",
+            "Verify the connectivity and validity of objects and refs",
+            "usage: kgit fsck [--root] [--tags] [--unreachable] " +
+                "[--[no-]dangling] [--[no-]reflogs] [--lost-found] [--strict] " +
+                "[--connectivity-only] [<object>...]"
         ),
         "describe" to CommandSpec(
             "Refs",
