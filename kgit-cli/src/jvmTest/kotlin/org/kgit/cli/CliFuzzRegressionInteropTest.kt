@@ -1132,6 +1132,398 @@ class CliFuzzRegressionInteropTest {
     }
 
     @Test
+    fun worktreeMoveRepairMatchesGit() {
+        requireGit()
+        withTempDir { temporary ->
+            val root = temporary.toRealPath()
+            val gitBaseRoot = root.resolve("git")
+            val kgitBaseRoot = root.resolve("kgit")
+
+            fun makeWorld(name: String): Triple<Path, Path, List<Path>> {
+                val source = root.resolve("$name-source")
+                initGitRepository(source)
+                Files.writeString(source.resolve("a.txt"), "a\n")
+                commitAll(source, "one")
+                gitOk(source, "branch", "side")
+                val gitBase = gitBaseRoot.resolve(name)
+                val kgitBase = kgitBaseRoot.resolve(name)
+                copyTree(source, gitBase.resolve("repo"))
+                copyTree(source, kgitBase.resolve("repo"))
+                val worktrees = ArrayList<Path>()
+                for (base in listOf(gitBase, kgitBase)) {
+                    val main = base.resolve("repo")
+                    val first = base.resolve("wt1")
+                    val second = base.resolve("wt2")
+                    gitOk(main, "worktree", "add", "-q", first.toString())
+                    gitOk(main, "worktree", "add", "-q", second.toString(), "side")
+                    if (base == gitBase) {
+                        worktrees.add(first)
+                        worktrees.add(second)
+                    }
+                }
+                return Triple(gitBase, gitBase.resolve("repo"), worktrees)
+            }
+
+            fun normalize(text: String, base: Path): String =
+                text.replace(base.toString(), "<root>")
+                    .replace(gitBaseRoot.toString(), "<root>")
+                    .replace(kgitBaseRoot.toString(), "<root>")
+                    .replace(root.toString(), "<root>")
+
+            fun metadata(base: Path, main: Path): Map<String, String> {
+                val directory = main.resolve(".git/worktrees")
+                if (!Files.isDirectory(directory)) return emptyMap()
+                val result = LinkedHashMap<String, String>()
+                Files.walk(directory).use { stream ->
+                    stream.filter { Files.isRegularFile(it) }
+                        .filter { it.fileName.toString() != "index" }
+                        .sorted()
+                        .forEach {
+                            result[directory.relativize(it).toString()] =
+                                normalize(Files.readString(it), base)
+                        }
+                }
+                return result
+            }
+
+            fun dotGitFiles(base: Path): Map<String, String> {
+                val result = LinkedHashMap<String, String>()
+                Files.list(base).use { stream ->
+                    stream.filter { Files.isDirectory(it) }
+                        .sorted()
+                        .forEach { directory ->
+                            val dotGit = directory.resolve(".git")
+                            if (Files.isRegularFile(dotGit)) {
+                                result[directory.fileName.toString()] =
+                                    normalize(Files.readString(dotGit), base)
+                            }
+                        }
+                }
+                return result
+            }
+
+            fun state(base: Path, main: Path): String = buildString {
+                appendLine(normalize(gitOk(main, "worktree", "list"), base))
+                appendLine(
+                    normalize(gitOk(main, "worktree", "list", "--porcelain"), base)
+                )
+                appendLine(gitOk(main, "for-each-ref", "--format=%(refname) %(objectname)"))
+                for ((name, value) in metadata(base, main)) {
+                    appendLine("$name\n$value")
+                }
+                for ((name, value) in dotGitFiles(base)) {
+                    appendLine("$name\n$value")
+                }
+            }
+
+            fun assertSameState(
+                label: String,
+                gitBase: Path,
+                gitMain: Path,
+                kgitBase: Path,
+                kgitMain: Path
+            ) {
+                assertEquals(
+                    state(gitBase, gitMain),
+                    state(kgitBase, kgitMain),
+                    label
+                )
+            }
+
+            fun runPair(
+                label: String,
+                gitRepo: Path,
+                kgitRepo: Path,
+                gitArgs: List<String>,
+                kgitArgs: List<String>,
+                gitBase: Path,
+                kgitBase: Path,
+                gitMain: Path,
+                kgitMain: Path,
+                sortStderr: Boolean = false
+            ) {
+                val gitResult = runGit(
+                    gitRepo,
+                    "worktree",
+                    *gitArgs.toTypedArray(),
+                    environment = env
+                )
+                val kgitResult = kg(
+                    kgitRepo,
+                    "worktree",
+                    *kgitArgs.toTypedArray()
+                )
+                assertEquals(gitResult.exitCode, kgitResult.exitCode, label)
+                assertEquals(
+                    normalize(gitResult.stdoutText(), gitBase),
+                    normalize(kgitResult.stdoutText(), kgitBase),
+                    label
+                )
+                val gitError = normalize(gitResult.stderr, gitBase)
+                val kgitError = normalize(kgitResult.stderr, kgitBase)
+                if (sortStderr) {
+                    assertEquals(
+                        gitError.lines().sorted(),
+                        kgitError.lines().sorted(),
+                        label
+                    )
+                } else {
+                    assertEquals(gitError, kgitError, label)
+                }
+                assertSameState(label, gitBase, gitMain, kgitBase, kgitMain)
+            }
+
+            fun moveWorld(name: String): Pair<Triple<Path, Path, List<Path>>, Triple<Path, Path, List<Path>>> {
+                val (gitBase, gitMain, _) = makeWorld("$name-git")
+                val (kgitBase, kgitMain, _) = makeWorld("$name-kgit")
+                return Triple(gitBase, gitMain, emptyList<Path>()) to
+                    Triple(kgitBase, kgitMain, emptyList<Path>())
+            }
+
+            val (gitWorld, kgitWorld) = moveWorld("move")
+            val gitMoveBase = gitWorld.first
+            val kgitMoveBase = kgitWorld.first
+            val gitMoveMain = gitWorld.second
+            val kgitMoveMain = kgitWorld.second
+
+            runPair(
+                "move-basic",
+                gitMoveMain,
+                kgitMoveMain,
+                listOf("move", gitMoveBase.resolve("wt1").toString(),
+                    gitMoveBase.resolve("moved1").toString()),
+                listOf("move", kgitMoveBase.resolve("wt1").toString(),
+                    kgitMoveBase.resolve("moved1").toString()),
+                gitMoveBase,
+                kgitMoveBase,
+                gitMoveMain,
+                kgitMoveMain
+            )
+
+            Files.createDirectories(gitMoveBase.resolve("dest"))
+            Files.createDirectories(kgitMoveBase.resolve("dest"))
+            runPair(
+                "move-into-directory",
+                gitMoveMain,
+                kgitMoveMain,
+                listOf("move", gitMoveBase.resolve("wt2").toString(),
+                    gitMoveBase.resolve("dest").toString()),
+                listOf("move", kgitMoveBase.resolve("wt2").toString(),
+                    kgitMoveBase.resolve("dest").toString()),
+                gitMoveBase,
+                kgitMoveBase,
+                gitMoveMain,
+                kgitMoveMain
+            )
+
+            gitOk(
+                gitMoveMain,
+                "worktree",
+                "lock",
+                "--reason",
+                "hold",
+                gitMoveBase.resolve("moved1").toString()
+            )
+            kg(
+                kgitMoveMain,
+                "worktree",
+                "lock",
+                "--reason",
+                "hold",
+                kgitMoveBase.resolve("moved1").toString()
+            )
+            runPair(
+                "move-locked",
+                gitMoveMain,
+                kgitMoveMain,
+                listOf("move", "-f", gitMoveBase.resolve("moved1").toString(),
+                    gitMoveBase.resolve("moved1b").toString()),
+                listOf("move", "-f", kgitMoveBase.resolve("moved1").toString(),
+                    kgitMoveBase.resolve("moved1b").toString()),
+                gitMoveBase,
+                kgitMoveBase,
+                gitMoveMain,
+                kgitMoveMain
+            )
+            runPair(
+                "move-locked-force-force",
+                gitMoveMain,
+                kgitMoveMain,
+                listOf("move", "-f", "-f", gitMoveBase.resolve("moved1").toString(),
+                    gitMoveBase.resolve("moved1b").toString()),
+                listOf("move", "-f", "-f", kgitMoveBase.resolve("moved1").toString(),
+                    kgitMoveBase.resolve("moved1b").toString()),
+                gitMoveBase,
+                kgitMoveBase,
+                gitMoveMain,
+                kgitMoveMain
+            )
+
+            Files.writeString(gitMoveBase.resolve("moved1b/u.txt"), "u\n")
+            Files.writeString(kgitMoveBase.resolve("moved1b/u.txt"), "u\n")
+            Files.writeString(gitMoveBase.resolve("moved1b/a.txt"), "dirty\n")
+            Files.writeString(kgitMoveBase.resolve("moved1b/a.txt"), "dirty\n")
+            runPair(
+                "move-dirty",
+                gitMoveMain,
+                kgitMoveMain,
+                listOf("move", gitMoveBase.resolve("moved1b").toString(),
+                    gitMoveBase.resolve("dirty-wt").toString()),
+                listOf("move", kgitMoveBase.resolve("moved1b").toString(),
+                    kgitMoveBase.resolve("dirty-wt").toString()),
+                gitMoveBase,
+                kgitMoveBase,
+                gitMoveMain,
+                kgitMoveMain
+            )
+
+            runPair(
+                "move-main",
+                gitMoveMain,
+                kgitMoveMain,
+                listOf("move", gitMoveMain.toString(),
+                    gitMoveBase.resolve("main-moved").toString()),
+                listOf("move", kgitMoveMain.toString(),
+                    kgitMoveBase.resolve("main-moved").toString()),
+                gitMoveBase,
+                kgitMoveBase,
+                gitMoveMain,
+                kgitMoveMain
+            )
+            runPair(
+                "move-missing-parent",
+                gitMoveMain,
+                kgitMoveMain,
+                listOf("move", gitMoveBase.resolve("dirty-wt").toString(),
+                    gitMoveBase.resolve("missing/parent/wt").toString()),
+                listOf("move", kgitMoveBase.resolve("dirty-wt").toString(),
+                    kgitMoveBase.resolve("missing/parent/wt").toString()),
+                gitMoveBase,
+                kgitMoveBase,
+                gitMoveMain,
+                kgitMoveMain
+            )
+
+            // A manually moved worktree is repaired from the main worktree.
+            val repairWorld = moveWorld("repair-linked")
+            val repairGitBase = repairWorld.first.first
+            val repairKgBase = repairWorld.second.first
+            val repairGitMain = repairWorld.first.second
+            val repairKgMain = repairWorld.second.second
+            Files.move(
+                repairGitBase.resolve("wt1"),
+                repairGitBase.resolve("moved-wt")
+            )
+            Files.move(
+                repairKgBase.resolve("wt1"),
+                repairKgBase.resolve("moved-wt")
+            )
+            runPair(
+                "repair-moved-worktree",
+                repairGitMain,
+                repairKgMain,
+                listOf("repair", repairGitBase.resolve("moved-wt").toString()),
+                listOf("repair", repairKgBase.resolve("moved-wt").toString()),
+                repairGitBase,
+                repairKgBase,
+                repairGitMain,
+                repairKgMain
+            )
+            runPair(
+                "repair-noargs-after-move",
+                repairGitMain,
+                repairKgMain,
+                listOf("repair"),
+                listOf("repair"),
+                repairGitBase,
+                repairKgBase,
+                repairGitMain,
+                repairKgMain
+            )
+
+            // Moving the common repository breaks linked worktree .git files;
+            // repair from the new main location. Message order follows the
+            // filesystem, so compare sorted diagnostics.
+            val mainWorld = moveWorld("repair-main")
+            val mainGitBase = mainWorld.first.first
+            val mainKgBase = mainWorld.second.first
+            val mainGit = mainWorld.first.second
+            val mainKg = mainWorld.second.second
+            val movedGitMain = mainGitBase.resolve("moved-repo")
+            val movedKgMain = mainKgBase.resolve("moved-repo")
+            Files.move(mainGit, movedGitMain)
+            Files.move(mainKg, movedKgMain)
+            runPair(
+                "repair-moved-main",
+                movedGitMain,
+                movedKgMain,
+                listOf("repair"),
+                listOf("repair"),
+                mainGitBase,
+                mainKgBase,
+                movedGitMain,
+                movedKgMain,
+                sortStderr = true
+            )
+
+            val brokenWorld = moveWorld("repair-broken")
+            val brokenGitBase = brokenWorld.first.first
+            val brokenKgBase = brokenWorld.second.first
+            val brokenGitMain = brokenWorld.first.second
+            val brokenKgMain = brokenWorld.second.second
+            Files.delete(brokenGitBase.resolve("wt1/.git"))
+            Files.delete(brokenKgBase.resolve("wt1/.git"))
+            runPair(
+                "repair-missing-gitfile",
+                brokenGitMain,
+                brokenKgMain,
+                listOf("repair", brokenGitBase.resolve("wt1").toString()),
+                listOf("repair", brokenKgBase.resolve("wt1").toString()),
+                brokenGitBase,
+                brokenKgBase,
+                brokenGitMain,
+                brokenKgMain
+            )
+
+            val corruptWorld = moveWorld("repair-corrupt")
+            val corruptGitBase = corruptWorld.first.first
+            val corruptKgBase = corruptWorld.second.first
+            val corruptGitMain = corruptWorld.first.second
+            val corruptKgMain = corruptWorld.second.second
+            Files.writeString(
+                corruptGitBase.resolve("wt1/.git"),
+                "gitdir: /nonexistent/worktrees/other\n"
+            )
+            Files.writeString(
+                corruptKgBase.resolve("wt1/.git"),
+                "gitdir: /nonexistent/worktrees/other\n"
+            )
+            runPair(
+                "repair-corrupt-gitfile",
+                corruptGitMain,
+                corruptKgMain,
+                listOf("repair", corruptGitBase.resolve("wt1").toString()),
+                listOf("repair", corruptKgBase.resolve("wt1").toString()),
+                corruptGitBase,
+                corruptKgBase,
+                corruptGitMain,
+                corruptKgMain
+            )
+            runPair(
+                "repair-invalid-path",
+                corruptGitMain,
+                corruptKgMain,
+                listOf("repair", corruptGitBase.resolve("missing").toString()),
+                listOf("repair", corruptKgBase.resolve("missing").toString()),
+                corruptGitBase,
+                corruptKgBase,
+                corruptGitMain,
+                corruptKgMain
+            )
+        }
+    }
+
+    @Test
     fun worktreeAddListRemoveMatchesGit() {
         requireGit()
         withTempDir { temporary ->

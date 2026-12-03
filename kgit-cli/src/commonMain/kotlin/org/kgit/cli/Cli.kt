@@ -8066,6 +8066,8 @@ object Cli {
             "add" -> worktreeAdd(rest, workDir, gitDirOption, out, err, host)
             "list" -> worktreeList(rest, workDir, gitDirOption, out, err, host)
             "remove" -> worktreeRemove(rest, workDir, gitDirOption, err, host)
+            "move" -> worktreeMove(rest, workDir, gitDirOption, err, host)
+            "repair" -> worktreeRepair(rest, workDir, gitDirOption, err, host)
             "prune" -> worktreePrune(rest, workDir, gitDirOption, err, host)
             "lock" -> worktreeLock(rest, workDir, gitDirOption, err, host, lock = true)
             "unlock" -> worktreeLock(rest, workDir, gitDirOption, err, host, lock = false)
@@ -8073,6 +8075,8 @@ object Cli {
                 err.line("usage: kgit worktree add <path> [<commit-ish>]")
                 err.line("   or: kgit worktree list [--porcelain]")
                 err.line("   or: kgit worktree remove [-f] <path>")
+                err.line("   or: kgit worktree move [-f -f] <path> <new-path>")
+                err.line("   or: kgit worktree repair [<path>...]")
                 err.line("   or: kgit worktree prune")
                 err.line("   or: kgit worktree lock [--reason <string>] <path>")
                 err.line("   or: kgit worktree unlock <path>")
@@ -8471,6 +8475,267 @@ object Cli {
             }
         }
         return 0
+    }
+
+    private fun readGitDirFileTarget(host: CliHost, dotGitPath: String): String? {
+        if (!host.isRegularFile(dotGitPath)) return null
+        val line = try {
+            host.readText(dotGitPath).lineSequence().firstOrNull()?.trim()
+        } catch (_: Exception) {
+            null
+        } ?: return null
+        if (!line.startsWith("gitdir:")) return null
+        val value = line.substring("gitdir:".length).trim()
+        if (value.isEmpty()) return null
+        val parent = host.parentPath(dotGitPath) ?: return null
+        return host.normalizePath(host.resolvePath(parent, value))
+    }
+
+    private fun repairAllWorktrees(
+        host: CliHost,
+        repository: Repository,
+        err: Output
+    ) {
+        val root = worktreesRoot(host, repository)
+        if (!host.isDirectory(root)) return
+        for (name in host.listDirectory(root)) {
+            val metadata = "$root/$name"
+            val gitdirFile = "$metadata/gitdir"
+            if (!host.isRegularFile(gitdirFile)) continue
+            val dotGitPath = try {
+                host.readText(gitdirFile).trim()
+            } catch (_: Exception) {
+                continue
+            }
+            if (dotGitPath.isEmpty()) continue
+            val worktreePath = host.parentPath(dotGitPath) ?: continue
+            if (!host.isDirectory(worktreePath)) continue
+            val expected = host.normalizePath(dotGitPath)
+            val current = readGitDirFileTarget(host, dotGitPath)
+            if (current == null || !host.isSamePath(current, metadata)) {
+                host.writeText(dotGitPath, "gitdir: $metadata\n")
+                err.line("repair: .git file broken: $worktreePath")
+            }
+        }
+    }
+
+    private fun worktreeMove(
+        args: List<String>,
+        workDir: String,
+        gitDirOption: String?,
+        err: Output,
+        host: CliHost
+    ): Int {
+        var force = 0
+        val positional = mutableListOf<String>()
+        for (argument in args) {
+            when {
+                argument == "-f" || argument == "--force" -> force++
+                argument == "-h" || argument == "--help" ->
+                    throw HelpRequested("worktree")
+                argument.startsWith("-") -> unknownOption("worktree move", argument)
+                else -> positional.add(argument)
+            }
+        }
+        if (positional.size != 2) throw CliFailure("you must specify exactly two paths")
+        val sourceArg = positional[0]
+        val destinationArg = positional[1]
+        val source = host.normalizePath(host.resolvePath(workDir, sourceArg))
+        val destination = host.normalizePath(host.resolvePath(workDir, destinationArg))
+        val repository = openRepository(host, workDir, gitDirOption)
+        val records = worktreeRecords(host, repository)
+        val mainRecord = records.firstOrNull { it.first }?.second
+        if (mainRecord?.path != null && host.isSamePath(mainRecord.path, source)) {
+            err.line("fatal: '$sourceArg' is a main working tree")
+            return 128
+        }
+        val record = records.firstOrNull { !it.first && it.second.path != null &&
+            host.isSamePath(it.second.path!!, source) }?.second
+        if (record == null) {
+            err.line("fatal: '$sourceArg' is not a working tree")
+            return 128
+        }
+        if (!host.pathExists(source) || !host.isRegularFile("$source/.git")) {
+            err.line(
+                "fatal: validation failed, cannot move working tree: " +
+                    "'$source/.git' does not exist"
+            )
+            return 128
+        }
+        if (record.locked != null && force < 2) {
+            if (record.locked.isNotEmpty()) {
+                err.line(
+                    "fatal: cannot move a locked working tree, " +
+                        "lock reason: ${record.locked}"
+                )
+            } else {
+                err.line("fatal: cannot move a locked working tree;")
+            }
+            err.line("use 'move -f -f' to override or unlock first")
+            return 128
+        }
+        val finalDestination = if (host.isDirectory(destination)) {
+            "$destination/${host.fileName(source)}"
+        } else {
+            destination
+        }
+        if (host.pathExists(finalDestination)) {
+            err.line("fatal: '$finalDestination' already exists")
+            return 128
+        }
+        if (host.pathStartsWith(finalDestination, source)) {
+            err.line(
+                "fatal: failed to move '$source' to '$finalDestination': Invalid argument"
+            )
+            return 128
+        }
+        val parent = host.parentPath(finalDestination)
+        if (parent != null && !host.isDirectory(parent)) {
+            err.line(
+                "fatal: failed to move '$source' to '$finalDestination': " +
+                    "No such file or directory"
+            )
+            return 128
+        }
+        try {
+            host.atomicMove(source, finalDestination, replaceExisting = false)
+        } catch (failure: Exception) {
+            err.line(
+                "fatal: failed to move '$source' to '$finalDestination': " +
+                    (failure.message ?: "move failed")
+            )
+            return 128
+        }
+        try {
+            host.writeText(
+                "${record.metadataPath}/gitdir",
+                "$finalDestination/.git\n"
+            )
+        } catch (failure: Exception) {
+            runCatching { host.atomicMove(finalDestination, source, false) }
+            err.line("fatal: failed to update worktree metadata: ${failure.message}")
+            return 128
+        }
+        return 0
+    }
+
+    private fun worktreeRepair(
+        args: List<String>,
+        workDir: String,
+        gitDirOption: String?,
+        err: Output,
+        host: CliHost
+    ): Int {
+        val paths = mutableListOf<String>()
+        var afterTerminator = false
+        for (argument in args) {
+            when {
+                afterTerminator -> paths.add(argument)
+                argument == "--" -> afterTerminator = true
+                argument == "-h" || argument == "--help" ->
+                    throw HelpRequested("worktree")
+                argument.startsWith("-") -> unknownOption("worktree repair", argument)
+                else -> paths.add(argument)
+            }
+        }
+        val repository = openRepository(host, workDir, gitDirOption)
+        if (paths.isEmpty()) {
+            repairAllWorktrees(host, repository, err)
+            return 0
+        }
+        val root = worktreesRoot(host, repository)
+        val metadataEntries = if (!host.isDirectory(root)) {
+            emptyList()
+        } else {
+            host.listDirectory(root).sorted().mapNotNull { name ->
+                val metadata = "$root/$name"
+                if (!host.isDirectory(metadata)) return@mapNotNull null
+                val target = try {
+                    host.readText("$metadata/gitdir").trim()
+                } catch (_: Exception) {
+                    null
+                }
+                metadata to target
+            }
+        }
+        val mainPath = mainWorktreePath(host, repository)
+        val common = commonDirPath(host, repository)
+        val commonMoved = metadataEntries.any { (metadata, target) ->
+            if (target == null || !host.isRegularFile(target)) return@any false
+            val actual = readGitDirFileTarget(host, target) ?: return@any false
+            host.fileName(actual) == host.fileName(metadata) &&
+                actual.replace('\\', '/').contains("/worktrees/") &&
+                !host.pathStartsWith(actual, root)
+        }
+        if (commonMoved) repairAllWorktrees(host, repository, err)
+        var exitCode = 0
+        for (rawPath in paths) {
+            val path = host.normalizePath(host.resolvePath(workDir, rawPath))
+            if (host.isSamePath(path, mainPath) || host.isSamePath(path, common)) {
+                repairAllWorktrees(host, repository, err)
+                continue
+            }
+            if (!host.isDirectory(path)) {
+                err.line("error: not a valid path: $path")
+                exitCode = 1
+                continue
+            }
+            val dotGitPath = "$path/.git"
+            val dotGitTarget = readGitDirFileTarget(host, dotGitPath)
+            var metadata = dotGitTarget?.takeIf {
+                host.isDirectory(it) && host.pathStartsWith(it, root)
+            }
+            if (metadata == null) {
+                metadata = metadataEntries.firstOrNull { (_, target) ->
+                    target != null && host.parentPath(target)?.let {
+                        host.isSamePath(it, path)
+                    } == true
+                }?.first
+            }
+            if (metadata == null) {
+                metadata = metadataEntries.firstOrNull { (meta, _) ->
+                    host.fileName(meta) == host.fileName(path)
+                }?.first
+            }
+            if (metadata == null && dotGitTarget != null) {
+                val name = host.fileName(dotGitTarget)
+                if (name != null && host.isDirectory("$root/$name")) {
+                    metadata = "$root/$name"
+                }
+            }
+            if (metadata == null) {
+                err.line("error: not a valid path: $path")
+                exitCode = 1
+                continue
+            }
+
+            val metadataGitdir = "$metadata/gitdir"
+            val expected = "$path/.git"
+            val recorded = try {
+                host.readText(metadataGitdir).trim()
+            } catch (_: Exception) {
+                null
+            }
+            if (recorded == null || !host.isSamePath(recorded, expected)) {
+                host.writeText(metadataGitdir, "$expected\n")
+                err.line("repair: gitdir incorrect: $metadataGitdir")
+            }
+
+            var brokenReason: String? = null
+            val currentTarget = readGitDirFileTarget(host, dotGitPath)
+            if (!host.isRegularFile(dotGitPath)) {
+                brokenReason = ".git file broken"
+            } else if (currentTarget == null || !host.isSamePath(currentTarget, metadata)) {
+                brokenReason = ".git file does not reference a repository"
+            }
+            if (brokenReason != null) {
+                err.line("error: unable to locate repository; $brokenReason: $dotGitPath")
+                host.writeText(dotGitPath, "gitdir: $metadata\n")
+                err.line("repair: .git file broken: $path")
+                exitCode = 1
+            }
+        }
+        return exitCode
     }
 
     private fun findWorktree(
@@ -11884,6 +12149,8 @@ object Cli {
             "usage: kgit worktree add [<options>] <path> [<commit-ish>]\n" +
                 "   or: kgit worktree list [--porcelain]\n" +
                 "   or: kgit worktree remove [-f] <path>\n" +
+                "   or: kgit worktree move [-f -f] <path> <new-path>\n" +
+                "   or: kgit worktree repair [<path>...]\n" +
                 "   or: kgit worktree prune\n" +
                 "   or: kgit worktree lock [--reason <string>] <path>\n" +
                 "   or: kgit worktree unlock <path>"
