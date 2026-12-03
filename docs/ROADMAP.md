@@ -210,7 +210,8 @@ reset / branch の reflog 追記規則を修正した。
   `unlock`、per-worktree HEAD / index / reflog、common の object / ref /
   config、bare / unborn common repo、`move` / `repair`）
 - [x] 非衝突 octopus merge（2 個以上の head、redundant head の縮約、
-  `--no-ff` / `--no-commit`、複数 parent の merge commit）
+  `--no-ff` / `--no-commit` / `--squash`、複数 parent の merge commit、
+  複数 head の `SQUASH_MSG`）
 
 残る制限は [COMPATIBILITY.md](COMPATIBILITY.md) に記載しています。特に
 SHA-256、split index、network transport、`clone --depth` / `--single-branch`、

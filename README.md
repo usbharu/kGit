@@ -353,8 +353,8 @@ KGIT=/path/to/kgit-cli ./scripts/interop-smoke.sh
   `--single-branch` で新規 shallow clone を作る機能はない
 - linked worktree は `add` / `list` / `remove` / `move` / `repair` / `prune` /
   `lock` / `unlock` に対応。`extensions.worktreeConfig` は未対応
-- octopus merge は非衝突の複数 head に対応するが、conflict を含む octopus と
-  複数 head の `--squash` は未対応
+- octopus merge は非衝突の複数 head（`--squash` を含む）に対応するが、
+  conflict を含む octopus は未対応
 - コミットメッセージの対話的エディタは起動しない (`-m` / `-F` が必要)
 - Wasm/Node の CLI ホストは Node.js 専用。Node の `fs` を直接呼ぶため、ブラウザや
   WASI では動作しない。実行ビットは Node の `chmod`、symlink は Node の `symlink`

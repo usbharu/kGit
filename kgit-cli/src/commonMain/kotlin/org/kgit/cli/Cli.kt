@@ -7021,6 +7021,10 @@ object Cli {
         if (sawNoFf && sawFfOnly) {
             throw CliFailure("options '--no-ff' and '--ff-only' cannot be used together")
         }
+        if (squash && noFf) {
+            err.line("fatal: options '--squash' and '--no-ff.' cannot be used together")
+            return 128
+        }
         if (continueMerge) {
             if (targetSpecs.isNotEmpty() || abort || quit || noFf || ffOnly || ff ||
                 intoName != null || noCommit || squash || messageParts.isNotEmpty()
@@ -7148,12 +7152,6 @@ object Cli {
         } else {
             effective.map { it to deduplicated.getValue(it) }
         }
-        if (chosen.size > 1 && squash) {
-            throw MergeRefusedException(
-                "octopus merge with --squash is not supported"
-            )
-        }
-
         val identities = IdentityResolver(
             repository.config,
             host.env,
@@ -7202,7 +7200,8 @@ object Cli {
                     ffOnly = ffOnly,
                     commit = !noCommit,
                     ff = ff,
-                    intoName = intoName
+                    intoName = intoName,
+                    squash = squash
                 )
             }
         } catch (exception: OctopusMergeConflictException) {
@@ -7226,9 +7225,12 @@ object Cli {
             for (path in result.autoMerging) {
                 out.line("Auto-merging ${displayMergePath(path, quotePaths)}")
             }
-            if (result.committed) {
+            if (result.squash) {
+                out.line("Squash commit -- not updating HEAD")
+            } else if (result.committed) {
                 out.line("Merge made by the 'octopus' strategy.")
-            } else {
+            }
+            if (!result.committed) {
                 err.line(
                     "Automatic merge went well; stopped before committing as requested"
                 )

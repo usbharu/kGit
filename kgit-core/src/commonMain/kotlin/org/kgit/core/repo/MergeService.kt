@@ -689,7 +689,8 @@ class MergeService(private val repository: Repository) {
         ffOnly: Boolean = false,
         commit: Boolean = true,
         ff: Boolean = false,
-        intoName: String? = null
+        intoName: String? = null,
+        squash: Boolean = false
     ): MergeResult {
         require(targets.size >= 2) { "octopus merge needs at least two targets" }
         require(targets.size == targetArgs.size) { "every target needs a spelling" }
@@ -811,6 +812,55 @@ class MergeService(private val repository: Repository) {
         val messageBytes = octopusMessage(message, targetArgs, intoName)
         val reflog = "merge ${targetArgs.joinToString(" ")}: " +
             "Merge made by the 'octopus' strategy."
+
+        if (squash) {
+            val guard = headUpdater.beginGuard(headSnapshot)
+            val stateTransaction = try {
+                state.beginTransaction()
+            } catch (failure: Throwable) {
+                guard.abort()
+                throw failure
+            }
+            var worktreeTransaction: WorktreeUpdateTransaction? = null
+            try {
+                stateTransaction.writeSquashState(
+                    previousHead,
+                    buildSquashMessage(targets, previousHead)
+                )
+                worktreeTransaction = beginWorktreeUpdate(currentTree, headSnapshot)
+                warnings.addAll(worktreeTransaction.result.warnings)
+                guard.publish()
+                worktreeTransaction.commit()
+                warnings.addAll(stateTransaction.commit())
+            } catch (failure: Throwable) {
+                guard.abort()
+                val stateErrors = stateTransaction.abort()
+                val rollbackFailure = rollbackMergeTransaction(worktreeTransaction)
+                throw mergeFailure(
+                    "unable to publish the squashed octopus merge",
+                    failure,
+                    stateErrors,
+                    rollbackFailure
+                )
+            }
+            return MergeResult(
+                status = MergeStatus.MERGED,
+                target = targets.last(),
+                previousHead = previousHead,
+                newHead = previousHead,
+                mergeCommit = null,
+                tree = currentTree,
+                parents = parents,
+                conflicts = emptyList(),
+                autoMerging = autoMerging,
+                warnings = warnings,
+                committed = false,
+                squash = true,
+                octopus = true,
+                fastForwardedTo = if (startFromFirst) targetArgs.first() else null,
+                simpleMergeTargets = mergeTargetArgs
+            )
+        }
 
         if (!commit) {
             val mergeMode = if (noFf) "no-ff".encodeToByteArray() else ByteArray(0)
@@ -2620,7 +2670,21 @@ class MergeService(private val repository: Repository) {
      * commits reachable from the target but not from HEAD, newest first,
      * including merge commits with their `Merge:` parent line.
      */
-    private fun buildSquashMessage(target: ObjectId, head: ObjectId): ByteArray {
+    private fun buildSquashMessage(target: ObjectId, head: ObjectId): ByteArray =
+        buildSquashMessageInternal(listOf(target), head, breadthFirst = false)
+
+    private fun buildSquashMessage(targets: List<ObjectId>, head: ObjectId): ByteArray =
+        buildSquashMessageInternal(
+            targets,
+            head,
+            breadthFirst = targets.size > 1
+        )
+
+    private fun buildSquashMessageInternal(
+        targets: List<ObjectId>,
+        head: ObjectId,
+        breadthFirst: Boolean
+    ): ByteArray {
         val excluded = HashSet<ObjectId>()
         val pendingExcluded = ArrayList<ObjectId>()
         pendingExcluded.add(head)
@@ -2632,9 +2696,9 @@ class MergeService(private val repository: Repository) {
 
         val commits = LinkedHashMap<ObjectId, Commit>()
         val pending = ArrayList<ObjectId>()
-        pending.add(target)
+        pending.addAll(targets)
         while (pending.isNotEmpty()) {
-            val id = pending.removeAt(pending.lastIndex)
+            val id = if (breadthFirst) pending.removeAt(0) else pending.removeAt(pending.lastIndex)
             if (id in excluded || id in commits) continue
             val commit = readCommit(id)
             commits[id] = commit

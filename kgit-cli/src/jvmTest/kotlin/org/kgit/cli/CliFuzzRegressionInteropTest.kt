@@ -1068,6 +1068,76 @@ class CliFuzzRegressionInteropTest {
                 commitAfter = true
             )
 
+            scenario(
+                "squash-two-heads",
+                setupWorld("squash-two", diverge = true),
+                "--squash",
+                "b",
+                "c",
+                commitAfter = true
+            )
+            scenario(
+                "squash-three-heads",
+                setupWorld("squash-three", diverge = true),
+                "--squash",
+                "b",
+                "c",
+                "d",
+                commitAfter = true
+            )
+            scenario(
+                "squash-fast-forward-first",
+                setupWorld("squash-ff", diverge = false),
+                "--squash",
+                "b",
+                "c",
+                commitAfter = true
+            )
+            scenario(
+                "squash-no-commit",
+                setupWorld("squash-nocommit", diverge = true),
+                "--squash",
+                "--no-commit",
+                "b",
+                "c",
+                commitAfter = true
+            )
+            scenario(
+                "squash-custom-message",
+                setupWorld("squash-message", diverge = true),
+                "--squash",
+                "-m",
+                "custom squash",
+                "b",
+                "c",
+                commitAfter = true
+            )
+            scenario(
+                "squash-duplicate-head",
+                setupWorld("squash-duplicate", diverge = true),
+                "--squash",
+                "b",
+                "b",
+                commitAfter = true
+            )
+            scenario(
+                "squash-no-ff-error",
+                setupWorld("squash-noff", diverge = true),
+                "--squash",
+                "--no-ff",
+                "b",
+                "c"
+            )
+            scenario(
+                "squash-ff-only-refusal",
+                setupWorld("squash-ffonly", diverge = true),
+                "--squash",
+                "--ff-only",
+                "b",
+                "c",
+                ignoreStderr = true
+            )
+
             // A second merge of the same heads is a no-op but still refreshes
             // ORIG_HEAD.
             val already = setupWorld("already", diverge = true)
