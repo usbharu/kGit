@@ -6,6 +6,7 @@ import org.kgit.core.errors.RefUpdateException
 import org.kgit.core.index.DirCache
 import org.kgit.core.objects.Commit
 import org.kgit.core.objects.PersonIdent
+import org.kgit.core.revwalk.MergeBase
 import org.kgit.core.worktree.TreeBuilder
 
 /** Thrown when a commit would have no changes relative to its first parent. */
@@ -104,7 +105,19 @@ class CommitService(private val repository: Repository) {
         val mergeState = MergeState(repository.gitDir)
         val hadSquashMessage = mergeState.hasSquashMessage()
         val mergeHeads = mergeState.mergeHeads().filter { it != previousHead }
-        val parents = listOfNotNull(previousHead) + mergeHeads
+        // Octopus merges that started with a fast-forward leave HEAD at the old
+        // tip and record every named head in MERGE_HEAD. Git drops that first
+        // parent when the merge command was allowed to fast-forward; --no-ff
+        // records its intent in MERGE_MODE and keeps HEAD.
+        val fastForwardedOctopus = mergeHeads.size > 1 &&
+            mergeState.mergeMode()?.equals("no-ff", ignoreCase = true) != true &&
+            previousHead != null &&
+            mergeHeads.all { MergeBase.isAncestor(repository, previousHead, it) }
+        val parents = if (fastForwardedOctopus) {
+            mergeHeads
+        } else {
+            listOfNotNull(previousHead) + mergeHeads
+        }
         val created = create(
             repository.indexFile.read(),
             parents,

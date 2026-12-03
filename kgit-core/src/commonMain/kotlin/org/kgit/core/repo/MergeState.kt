@@ -61,6 +61,12 @@ class MergeState(private val gitDir: FileStore) {
             .encodeToByteArray()
     }
 
+    /** Returns `MERGE_MODE` text (`no-ff`) or null when absent. */
+    fun mergeMode(): String? {
+        if (!gitDir.isFile(MERGE_MODE)) return null
+        return gitDir.read(MERGE_MODE).decodeToString().trim()
+    }
+
     /** Returns `ORIG_HEAD` when it exists and is a valid object id. */
     fun origHead(): ObjectId? {
         if (!gitDir.isFile(ORIG_HEAD)) return null
@@ -81,10 +87,19 @@ class MergeState(private val gitDir: FileStore) {
      * responsibility so it can be written before worktree changes begin.
      */
     fun writeMergeFiles(mergeHead: ObjectId, message: ByteArray) {
+        writeMergeFiles(listOf(mergeHead), message)
+    }
+
+    /** Writes one `MERGE_HEAD` line per parent for an octopus merge. */
+    fun writeMergeFiles(mergeHeads: List<ObjectId>, message: ByteArray) {
+        require(mergeHeads.isNotEmpty()) { "MERGE_HEAD must contain at least one commit" }
         // Write MERGE_MSG first: MERGE_HEAD is the marker that a merge is in
         // progress, so it is published last after the conflict index exists.
         gitDir.write(MERGE_MSG, ensureTrailingNewline(message))
-        gitDir.write(MERGE_HEAD, (mergeHead.name() + "\n").encodeToByteArray())
+        gitDir.write(
+            MERGE_HEAD,
+            mergeHeads.joinToString("") { it.name() + "\n" }.encodeToByteArray()
+        )
     }
 
     /**
@@ -150,11 +165,26 @@ class MergeState(private val gitDir: FileStore) {
             message: ByteArray,
             mergeMode: ByteArray = ByteArray(0)
         ) {
+            writeMergeState(origHead, listOf(mergeHead), message, mergeMode)
+        }
+
+        fun writeMergeState(
+            origHead: ObjectId,
+            mergeHeads: List<ObjectId>,
+            message: ByteArray,
+            mergeMode: ByteArray = ByteArray(0)
+        ) {
+            require(mergeHeads.isNotEmpty()) {
+                "MERGE_HEAD must contain at least one commit"
+            }
             writeOrRestore {
                 gitDir.write(ORIG_HEAD, (origHead.name() + "\n").encodeToByteArray())
                 gitDir.write(MERGE_MSG, ensureTrailingNewline(message))
                 gitDir.write(MERGE_MODE, mergeMode)
-                gitDir.write(MERGE_HEAD, (mergeHead.name() + "\n").encodeToByteArray())
+                gitDir.write(
+                    MERGE_HEAD,
+                    mergeHeads.joinToString("") { it.name() + "\n" }.encodeToByteArray()
+                )
             }
         }
 

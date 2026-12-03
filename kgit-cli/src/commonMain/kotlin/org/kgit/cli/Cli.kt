@@ -62,6 +62,7 @@ import org.kgit.core.repo.MergeStatus
 import org.kgit.core.repo.PushOptions
 import org.kgit.core.repo.PushService
 import org.kgit.core.repo.MergeNotFastForwardException
+import org.kgit.core.repo.OctopusMergeConflictException
 import org.kgit.core.repo.MergePathConflictException
 import org.kgit.core.repo.MergeRefusedException
 import org.kgit.core.repo.NothingToCommitException
@@ -6960,15 +6961,14 @@ object Cli {
         var continueMerge = false
         var squash = false
         var noCommit = false
-        var targetSpec: String? = null
+        val targetSpecs = mutableListOf<String>()
         val messageParts = mutableListOf<CommitMessage.Input>()
         var afterTerminator = false
         var index = 0
         while (index < args.size) {
             val argument = args[index]
             if (afterTerminator) {
-                if (targetSpec != null) throw CliFailure("octopus merges are not supported")
-                targetSpec = argument
+                targetSpecs.add(argument)
                 index++
                 continue
             }
@@ -7013,10 +7013,7 @@ object Cli {
                 argument == "-h" || argument == "--help" ->
                     throw HelpRequested("merge")
                 argument.startsWith("-") -> unknownOption("merge", argument)
-                else -> {
-                    if (targetSpec != null) throw CliFailure("octopus merges are not supported")
-                    targetSpec = argument
-                }
+                else -> targetSpecs.add(argument)
             }
             index++
         }
@@ -7025,7 +7022,7 @@ object Cli {
             throw CliFailure("options '--no-ff' and '--ff-only' cannot be used together")
         }
         if (continueMerge) {
-            if (targetSpec != null || abort || quit || noFf || ffOnly || ff ||
+            if (targetSpecs.isNotEmpty() || abort || quit || noFf || ffOnly || ff ||
                 intoName != null || noCommit || squash || messageParts.isNotEmpty()
             ) {
                 throw CliFailure(
@@ -7078,7 +7075,7 @@ object Cli {
             return 0
         }
         if (quit) {
-            if (targetSpec != null || abort || noFf || ffOnly || ff || intoName != null ||
+            if (targetSpecs.isNotEmpty() || abort || noFf || ffOnly || ff || intoName != null ||
                 noCommit || squash || messageParts.isNotEmpty()
             ) {
                 throw CliFailure("--quit cannot be combined with other merge arguments")
@@ -7088,7 +7085,7 @@ object Cli {
             return 0
         }
         if (abort) {
-            if (targetSpec != null || noFf || ffOnly || ff || intoName != null ||
+            if (targetSpecs.isNotEmpty() || noFf || ffOnly || ff || intoName != null ||
                 noCommit || squash || messageParts.isNotEmpty()
             ) {
                 throw CliFailure("--abort cannot be combined with other merge arguments")
@@ -7103,38 +7100,60 @@ object Cli {
             return 0
         }
 
-        val spec = targetSpec
-            ?: usageFailure("merge", exitCode = 129)
+        if (targetSpecs.isEmpty()) usageFailure("merge", exitCode = 129)
         val repository = openWorkTreeRepository(host, workDir, gitDirOption)
         val parser = RevisionParser(repository)
-        val target = try {
+        val resolved = ArrayList<Pair<String, ObjectId>>()
+        for (spec in targetSpecs) {
             if (parser.isRange(spec)) {
-                // A range is not a revision that can be merged. Reject it
-                // before MergeService reads or writes any state. Git reports
-                // this as a merge error (exit 1), not as a fatal repository
-                // error (exit 128).
                 err.line("merge: $spec - not something we can merge")
                 return 1
             }
-            parser.resolveCommit(spec)
-        } catch (_: IllegalArgumentException) {
-            err.line("merge: $spec - not something we can merge")
-            return 1
-        } catch (_: AmbiguousObjectException) {
-            err.line("merge: $spec - not something we can merge")
-            return 1
-        } catch (_: NoSuchObjectException) {
-            err.line("merge: $spec - not something we can merge")
-            return 1
+            val target = try {
+                parser.resolveCommit(spec)
+            } catch (_: IllegalArgumentException) {
+                err.line("merge: $spec - not something we can merge")
+                return 1
+            } catch (_: AmbiguousObjectException) {
+                err.line("merge: $spec - not something we can merge")
+                return 1
+            } catch (_: NoSuchObjectException) {
+                err.line("merge: $spec - not something we can merge")
+                return 1
+            }
+            resolved.add(spec to target)
         }
 
-        val defaultMessage = "${mergeDescription(repository, spec)}\n"
-        val message = if (messageParts.isEmpty()) {
-            defaultMessage
-        } else {
-            CommitMessage.cleanupWhitespace(CommitMessage.compose(messageParts))
-                .decodeToString()
+        // Git's reduce_heads removes duplicate ids and any head that is an
+        // ancestor of another named head. Heads already contained in HEAD are
+        // then dropped as no-ops. What survives decides between the ordinary
+        // single-target merge and the octopus strategy.
+        val deduplicated = LinkedHashMap<ObjectId, String>()
+        for ((spec, id) in resolved) {
+            if (!deduplicated.containsKey(id)) deduplicated[id] = spec
         }
+        val ids = deduplicated.keys.toList()
+        val reduced = ids.filter { candidate ->
+            ids.none { other ->
+                other != candidate && MergeBase.isAncestor(repository, candidate, other)
+            }
+        }
+        val headId = repository.headCommitId()
+        val effective = reduced.filter { id ->
+            headId == null || !MergeBase.isAncestor(repository, id, headId)
+        }
+        val chosen = if (effective.isEmpty()) {
+            val first = deduplicated.entries.first()
+            listOf(first.key to first.value)
+        } else {
+            effective.map { it to deduplicated.getValue(it) }
+        }
+        if (chosen.size > 1 && squash) {
+            throw MergeRefusedException(
+                "octopus merge with --squash is not supported"
+            )
+        }
+
         val identities = IdentityResolver(
             repository.config,
             host.env,
@@ -7143,20 +7162,52 @@ object Cli {
         ).resolveIdentities()
 
         val result = try {
-            MergeService(repository).merge(
-                target = target,
-                author = identities.author,
-                committer = identities.committer,
-                message = message,
-                noFf = noFf,
-                ffOnly = ffOnly,
-                targetArg = spec,
-                targetLabel = spec,
-                commit = !noCommit,
-                ff = ff,
-                intoName = intoName,
-                squash = squash
-            )
+            if (chosen.size == 1) {
+                val (target, spec) = chosen.first()
+                val defaultMessage = "${mergeDescription(repository, spec)}\n"
+                val message = if (messageParts.isEmpty()) {
+                    defaultMessage
+                } else {
+                    CommitMessage.cleanupWhitespace(CommitMessage.compose(messageParts))
+                        .decodeToString()
+                }
+                MergeService(repository).merge(
+                    target = target,
+                    author = identities.author,
+                    committer = identities.committer,
+                    message = message,
+                    noFf = noFf,
+                    ffOnly = ffOnly,
+                    targetArg = spec,
+                    targetLabel = spec,
+                    commit = !noCommit,
+                    ff = ff,
+                    intoName = intoName,
+                    squash = squash
+                )
+            } else {
+                val message = if (messageParts.isEmpty()) {
+                    null
+                } else {
+                    CommitMessage.cleanupWhitespace(CommitMessage.compose(messageParts))
+                        .decodeToString()
+                }
+                MergeService(repository).octopusMerge(
+                    targets = chosen.map { it.first },
+                    targetArgs = chosen.map { it.second },
+                    author = identities.author,
+                    committer = identities.committer,
+                    message = message,
+                    noFf = noFf,
+                    ffOnly = ffOnly,
+                    commit = !noCommit,
+                    ff = ff,
+                    intoName = intoName
+                )
+            }
+        } catch (exception: OctopusMergeConflictException) {
+            err.line("fatal: octopus merge conflicts are not supported")
+            return 1
         } catch (exception: MergeLocalChangesException) {
             err.text((exception.message ?: "merge refused") + "\n")
             return exception.exitCode
@@ -7167,6 +7218,23 @@ object Cli {
 
         for (warning in result.warnings) out.line("warning: $warning")
         val quotePaths = repository.config.getBoolean("core", null, "quotepath") ?: true
+        if (result.octopus) {
+            result.fastForwardedTo?.let { out.line("Fast-forwarding to: $it") }
+            for (target in result.simpleMergeTargets) {
+                out.line("Trying simple merge with $target")
+            }
+            for (path in result.autoMerging) {
+                out.line("Auto-merging ${displayMergePath(path, quotePaths)}")
+            }
+            if (result.committed) {
+                out.line("Merge made by the 'octopus' strategy.")
+            } else {
+                err.line(
+                    "Automatic merge went well; stopped before committing as requested"
+                )
+            }
+            return 0
+        }
         when (result.status) {
             MergeStatus.UP_TO_DATE -> out.line("Already up to date.")
             MergeStatus.FAST_FORWARD -> {
@@ -7202,7 +7270,13 @@ object Cli {
                         out.line("Auto-merging ${displayMergePath(path, quotePaths)}")
                     }
                     if (conflict != null) {
-                        out.line(mergeConflictLine(conflict, spec, quotePaths))
+                        out.line(
+                            mergeConflictLine(
+                                conflict,
+                                chosen.first().second,
+                                quotePaths
+                            )
+                        )
                     }
                 }
                 if (result.squash) out.line("Squash commit -- not updating HEAD")
@@ -11764,7 +11838,7 @@ object Cli {
             "Branches & merging",
             "Join another branch into the current branch",
             "usage: kgit merge [--ff|--no-ff|--ff-only] [--squash] [-m <message>] " +
-                "[--into-name <name>] [--no-commit] <commit>\n" +
+                "[--into-name <name>] [--no-commit] <commit>...\n" +
                 "   or: kgit merge --abort|--quit|--continue"
         ),
         "tag" to CommandSpec(

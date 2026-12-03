@@ -864,6 +864,274 @@ class CliFuzzRegressionInteropTest {
     }
 
     @Test
+    fun octopusMergeMatchesGit() {
+        requireGit()
+        withTempDir { temporary ->
+            val root = temporary.toRealPath()
+
+            fun setupWorld(
+                name: String,
+                diverge: Boolean,
+                feature: Boolean = false,
+                chain: Boolean = false
+            ): Pair<Path, Path> {
+                val source = root.resolve("$name-source")
+                initGitRepository(source)
+                Files.writeString(source.resolve("base.txt"), "base\n")
+                commitAll(source, "base")
+                for (branch in listOf("b", "c", "d")) {
+                    gitOk(source, "branch", branch)
+                }
+                for (branch in listOf("b", "c", "d")) {
+                    gitOk(source, "checkout", "-q", branch)
+                    Files.writeString(source.resolve("$branch.txt"), "$branch\n")
+                    commitAll(source, branch)
+                }
+                if (chain) {
+                    gitOk(source, "checkout", "-q", "c")
+                    gitOk(source, "merge", "-q", "b")
+                }
+                gitOk(source, "checkout", "-q", "main")
+                if (feature) {
+                    gitOk(source, "checkout", "-q", "-b", "feature")
+                }
+                if (diverge) {
+                    Files.writeString(source.resolve("main.txt"), "main\n")
+                    commitAll(source, "main")
+                }
+                val gitRepository = root.resolve("$name-git")
+                val kgitRepository = root.resolve("$name-kgit")
+                copyTree(source, gitRepository)
+                copyTree(source, kgitRepository)
+                return gitRepository to kgitRepository
+            }
+
+            fun stripMergeDiffstat(text: String): String =
+                text.lines().filterNot { line ->
+                    line.startsWith("Updating ") ||
+                        (line.startsWith(" ") && line.contains(" | ")) ||
+                        line.matches(Regex("^ \\d+ files? changed.*")) ||
+                        line.startsWith(" create mode ") ||
+                        line.startsWith(" delete mode ") ||
+                        line.startsWith(" rename ") ||
+                        line.startsWith(" mode change ")
+                }.joinToString("\n").trimEnd()
+
+            fun mergeState(repository: Path): String = buildString {
+                appendLine(
+                    gitOk(repository, "for-each-ref", "--format=%(refname) %(objectname)")
+                )
+                appendLine(gitOk(repository, "log", "-1", "--format=%H%n%P%n%B"))
+                appendLine(gitOk(repository, "status", "--porcelain"))
+                appendLine(gitOk(repository, "ls-files", "--stage"))
+                appendLine(gitOk(repository, "reflog", "-1", "--format=%gs"))
+                for (name in listOf(
+                    "MERGE_HEAD",
+                    "MERGE_MSG",
+                    "MERGE_MODE",
+                    "ORIG_HEAD",
+                    "SQUASH_MSG"
+                )) {
+                    val path = repository.resolve(".git").resolve(name)
+                    if (Files.exists(path)) {
+                        appendLine("$name\n${Files.readString(path)}")
+                    }
+                }
+            }
+
+            fun scenario(
+                label: String,
+                world: Pair<Path, Path>,
+                vararg args: String,
+                ignoreStderr: Boolean = false,
+                commitAfter: Boolean = false
+            ) {
+                val (gitRepository, kgitRepository) = world
+                val gitResult = runGit(
+                    gitRepository,
+                    "merge",
+                    *args,
+                    environment = env
+                )
+                val kgitResult = kg(
+                    kgitRepository,
+                    "merge",
+                    *args
+                )
+                assertEquals(gitResult.exitCode, kgitResult.exitCode, label)
+                assertEquals(
+                    stripMergeDiffstat(gitResult.stdoutText()),
+                    stripMergeDiffstat(kgitResult.stdoutText()),
+                    label
+                )
+                if (ignoreStderr) {
+                    assertEquals(
+                        gitResult.stderr.trimEnd().lines().last(),
+                        kgitResult.stderr.trimEnd().lines().last(),
+                        label
+                    )
+                } else {
+                    assertEquals(gitResult.stderr, kgitResult.stderr, label)
+                }
+                assertEquals(mergeState(gitRepository), mergeState(kgitRepository), label)
+                if (commitAfter) {
+                    val gitCommit = runGit(
+                        gitRepository,
+                        "commit",
+                        "--no-edit",
+                        environment = env
+                    )
+                    val kgitCommit = kg(kgitRepository, "commit", "--no-edit")
+                    assertEquals(gitCommit.exitCode, kgitCommit.exitCode, "$label commit")
+                    assertEquals(
+                        mergeState(gitRepository),
+                        mergeState(kgitRepository),
+                        "$label commit"
+                    )
+                }
+            }
+
+            scenario("two-heads", setupWorld("two", diverge = true), "b", "c")
+            scenario(
+                "three-heads",
+                setupWorld("three", diverge = true),
+                "b",
+                "c",
+                "d"
+            )
+            scenario(
+                "custom-message",
+                setupWorld("message", diverge = true),
+                "-m",
+                "custom octopus",
+                "b",
+                "c",
+                "d"
+            )
+            scenario("fast-forward-first", setupWorld("ff", diverge = false), "b", "c")
+            scenario(
+                "no-ff",
+                setupWorld("noff", diverge = false),
+                "--no-ff",
+                "b",
+                "c"
+            )
+            scenario(
+                "into-feature",
+                setupWorld("feature", diverge = true, feature = true),
+                "b",
+                "c"
+            )
+            scenario(
+                "redundant-head",
+                setupWorld("chain", diverge = false, chain = true),
+                "b",
+                "c"
+            )
+            scenario(
+                "duplicate-head",
+                setupWorld("duplicate", diverge = true),
+                "b",
+                "b"
+            )
+            scenario(
+                "ff-only-refusal",
+                setupWorld("ffonly", diverge = false),
+                "--ff-only",
+                "b",
+                "c",
+                ignoreStderr = true
+            )
+            scenario(
+                "no-commit-diverge",
+                setupWorld("nocommit", diverge = true),
+                "--no-commit",
+                "b",
+                "c",
+                commitAfter = true
+            )
+            scenario(
+                "no-commit-fast-forward",
+                setupWorld("nocommitff", diverge = false),
+                "--no-commit",
+                "b",
+                "c",
+                commitAfter = true
+            )
+            scenario(
+                "no-commit-no-ff",
+                setupWorld("nocommitnoff", diverge = false),
+                "--no-ff",
+                "--no-commit",
+                "b",
+                "c",
+                commitAfter = true
+            )
+
+            // A second merge of the same heads is a no-op but still refreshes
+            // ORIG_HEAD.
+            val already = setupWorld("already", diverge = true)
+            val firstGit = runGit(already.first, "merge", "b", "c", environment = env)
+            val firstKgit = kg(already.second, "merge", "b", "c")
+            assertEquals(firstGit.exitCode, firstKgit.exitCode)
+            assertEquals(
+                mergeState(already.first),
+                mergeState(already.second),
+                "already first merge"
+            )
+            scenario("already-up-to-date", already, "b", "c")
+
+            // Aborting a --no-commit octopus restores HEAD/index/worktree and
+            // removes every MERGE_HEAD line.
+            val abortWorld = setupWorld("abort", diverge = true)
+            runGit(abortWorld.first, "merge", "--no-commit", "b", "c", environment = env)
+            kg(abortWorld.second, "merge", "--no-commit", "b", "c")
+            val abortGit = runGit(abortWorld.first, "merge", "--abort", environment = env)
+            val abortKgit = kg(abortWorld.second, "merge", "--abort")
+            assertEquals(abortGit.exitCode, abortKgit.exitCode)
+            assertEquals(
+                mergeState(abortWorld.first),
+                mergeState(abortWorld.second)
+            )
+        }
+    }
+
+    @Test
+    fun octopusConflictIsRefusedWithoutPublishingState() {
+        requireGit()
+        withTempDir { temporary ->
+            val repo = temporary.toRealPath().resolve("repo")
+            initGitRepository(repo)
+            Files.writeString(repo.resolve("conflict.txt"), "base\n")
+            commitAll(repo, "base")
+            gitOk(repo, "branch", "b")
+            gitOk(repo, "branch", "c")
+            gitOk(repo, "checkout", "-q", "b")
+            Files.writeString(repo.resolve("conflict.txt"), "from-b\n")
+            commitAll(repo, "b")
+            gitOk(repo, "checkout", "-q", "c")
+            Files.writeString(repo.resolve("conflict.txt"), "from-c\n")
+            commitAll(repo, "c")
+            gitOk(repo, "checkout", "-q", "main")
+
+            val head = gitOk(repo, "rev-parse", "HEAD")
+            val status = gitOk(repo, "status", "--porcelain")
+            val index = gitOk(repo, "ls-files", "--stage")
+            val result = kg(repo, "merge", "b", "c")
+            assertEquals(1, result.exitCode)
+            assertTrue(result.stderr.contains("octopus merge conflicts are not supported"))
+            assertEquals(head, gitOk(repo, "rev-parse", "HEAD"))
+            assertEquals(status, gitOk(repo, "status", "--porcelain"))
+            assertEquals(index, gitOk(repo, "ls-files", "--stage"))
+            assertFalse(Files.exists(repo.resolve(".git/MERGE_HEAD")))
+            assertEquals(
+                head,
+                Files.readString(repo.resolve(".git/ORIG_HEAD"))
+            )
+        }
+    }
+
+    @Test
     fun worktreeAddListRemoveMatchesGit() {
         requireGit()
         withTempDir { temporary ->

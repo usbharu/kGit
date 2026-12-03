@@ -100,7 +100,13 @@ data class MergeResult(
     val warnings: List<String> = emptyList(),
     /** False only for `--no-commit` and `--squash`, where no commit is made. */
     val committed: Boolean = true,
-    val squash: Boolean = false
+    val squash: Boolean = false,
+    /** True when the result came from the octopus strategy. */
+    val octopus: Boolean = false,
+    /** Target name reported as `Fast-forwarding to: <name>`, when applicable. */
+    val fastForwardedTo: String? = null,
+    /** Targets reported as `Trying simple merge with <name>`. */
+    val simpleMergeTargets: List<String> = emptyList()
 ) {
     val hasConflicts: Boolean get() = status == MergeStatus.CONFLICT
     val conflictCount: Int get() = conflicts.size
@@ -116,6 +122,11 @@ data class MergeAbortResult(
 /** `--ff-only` was requested but the target is not a descendant of HEAD. */
 class MergeNotFastForwardException :
     RuntimeException("Not possible to fast-forward, aborting.")
+
+/** Octopus strategy found a conflict; kGit refuses before touching the worktree. */
+class OctopusMergeConflictException(
+    val paths: List<String>
+) : RuntimeException("octopus merge conflicts are not supported")
 
 /** The two histories have no common ancestor. */
 class UnrelatedHistoriesException :
@@ -658,6 +669,282 @@ class MergeService(private val repository: Repository) {
             warnings = warnings,
             committed = true
         )
+    }
+
+    /**
+     * Merges two or more non-redundant heads with Git's octopus rules.
+     *
+     * The caller must already have removed targets that are ancestors of HEAD
+     * or of another target. Clean merges are committed with every effective
+     * head as a parent. Content conflicts are refused before the index or
+     * working tree is touched; kGit does not publish octopus conflict state.
+     */
+    fun octopusMerge(
+        targets: List<ObjectId>,
+        targetArgs: List<String>,
+        author: PersonIdent,
+        committer: PersonIdent,
+        message: String? = null,
+        noFf: Boolean = false,
+        ffOnly: Boolean = false,
+        commit: Boolean = true,
+        ff: Boolean = false,
+        intoName: String? = null
+    ): MergeResult {
+        require(targets.size >= 2) { "octopus merge needs at least two targets" }
+        require(targets.size == targetArgs.size) { "every target needs a spelling" }
+        val headUpdater = HeadUpdater(repository)
+        val headSnapshot = headUpdater.state()
+        val previousHead = headSnapshot.headId
+            ?: throw IllegalStateException("cannot merge: HEAD does not point to a commit")
+        if (state.isMergeInProgress()) {
+            throw IllegalStateException(
+                "You have not concluded your merge (MERGE_HEAD exists).\n" +
+                    "Please, commit your changes before you merge."
+            )
+        }
+        val headCommit = readCommit(previousHead)
+        val unmerged = repository.indexFile.read().entries
+            .filter { it.stage != 0 }
+            .map { it.path }
+            .distinct()
+        if (unmerged.isNotEmpty()) throw unmergedIndexFailure()
+        try {
+            state.writeOrigHead(previousHead)
+        } catch (failure: Throwable) {
+            throw RefUpdateException(
+                "unable to write merge state: " +
+                    (failure.message ?: failure::class.simpleName ?: "unknown error"),
+                failure
+            )
+        }
+
+        val policy = when {
+            ffOnly -> FastForwardPolicy.ONLY
+            noFf -> FastForwardPolicy.NEVER
+            ff -> FastForwardPolicy.ALLOW
+            else -> configuredFastForwardPolicy()
+        }
+        if (policy == FastForwardPolicy.ONLY) {
+            // No sequence of two or more heads can be a single fast-forward.
+            throw MergeNotFastForwardException()
+        }
+        // Git's octopus driver starts from the first head whenever HEAD is its
+        // ancestor, even with --no-ff: the index is fast-forwarded internally
+        // but the commit still keeps HEAD as the first parent in that case.
+        val startFromFirst = MergeBase.isAncestor(repository, previousHead, targets.first())
+        var currentId = if (startFromFirst) targets.first() else previousHead
+        var currentTree = if (startFromFirst) {
+            readCommit(targets.first()).tree
+        } else {
+            headCommit.tree
+        }
+        val mergeTargets = if (startFromFirst) targets.drop(1) else targets
+        val mergeTargetArgs = if (startFromFirst) targetArgs.drop(1) else targetArgs
+        val autoMerging = ArrayList<String>()
+        val warnings = ArrayList<String>()
+        val conflictStyle = resolveConflictStyle()
+        for ((index, targetId) in mergeTargets.withIndex()) {
+            if (MergeBase.isAncestor(repository, targetId, currentId)) continue
+            val spec = mergeTargetArgs[index]
+            val bases = MergeBase.findBest(repository, currentId, targetId)
+            if (bases.isEmpty()) throw UnrelatedHistoriesException()
+            if (bases.size > 1) {
+                throw MergeRefusedException(
+                    "fatal: recursive merge bases are not supported " +
+                        "(found ${bases.size} best common ancestors: " +
+                        bases.joinToString(", ") { it.name() } + ")"
+                )
+            }
+            val baseTree = readCommit(bases.first()).tree
+            val baseItems = flatten(baseTree)
+            val ourItems = flatten(currentTree)
+            val theirItems = flatten(readCommit(targetId).tree)
+            val mergeOptions = MergeOptions(
+                conflictStyle = conflictStyle,
+                baseLabel = abbreviate(bases.first(), abbreviationLength())
+            )
+            val renamePlan = planRenames(baseItems, ourItems, theirItems, spec)
+            val keys = LinkedHashSet<PathKey>()
+            keys.addAll(renamePlan.base.keys)
+            keys.addAll(renamePlan.ours.keys)
+            keys.addAll(renamePlan.theirs.keys)
+            val outcomes = LinkedHashMap<PathKey, Outcome>()
+            for (key in keys.sortedWith(PATH_ORDER)) {
+                outcomes[key] = classify(
+                    key,
+                    renamePlan.base[key],
+                    renamePlan.ours[key],
+                    renamePlan.theirs[key],
+                    spec,
+                    mergeOptions,
+                    autoMerging
+                )
+            }
+            for (source in renamePlan.deletedSources) {
+                outcomes[source] = Outcome.Delete
+            }
+            checkPathConflicts(outcomes)
+            val conflicts = outcomes.values.filterIsInstance<Outcome.Conflict>()
+            if (conflicts.isNotEmpty()) {
+                throw OctopusMergeConflictException(
+                    conflicts.map { it.conflict.path }.distinct().sorted()
+                )
+            }
+            val entries = ArrayList<DirCacheEntry>()
+            for (outcome in outcomes.values) {
+                when (outcome) {
+                    is Outcome.Clean -> entries.add(stageZeroEntry(outcome.item))
+                    is Outcome.Delete -> Unit
+                    is Outcome.Conflict -> error("conflicts were handled above")
+                }
+            }
+            currentTree = TreeBuilder(objects).writeTree(DirCache(entries))
+            currentId = targetId
+        }
+
+        val parents = if (startFromFirst && !noFf) {
+            targets
+        } else {
+            listOf(previousHead) + targets
+        }
+        val messageBytes = octopusMessage(message, targetArgs, intoName)
+        val reflog = "merge ${targetArgs.joinToString(" ")}: " +
+            "Merge made by the 'octopus' strategy."
+
+        if (!commit) {
+            val mergeMode = if (noFf) "no-ff".encodeToByteArray() else ByteArray(0)
+            val guard = headUpdater.beginGuard(headSnapshot)
+            val stateTransaction = try {
+                state.beginTransaction()
+            } catch (failure: Throwable) {
+                guard.abort()
+                throw failure
+            }
+            try {
+                stateTransaction.writeMergeState(
+                    previousHead,
+                    targets,
+                    messageBytes,
+                    mergeMode
+                )
+                warnings.addAll(updateWorktree(currentTree, headSnapshot))
+                guard.publish()
+                warnings.addAll(stateTransaction.commit())
+            } catch (failure: Throwable) {
+                guard.abort()
+                val stateErrors = stateTransaction.abort()
+                throw mergeFailure(
+                    "unable to publish the octopus merge",
+                    failure,
+                    stateErrors
+                )
+            }
+            return MergeResult(
+                status = MergeStatus.MERGED,
+                target = targets.last(),
+                previousHead = previousHead,
+                newHead = previousHead,
+                mergeCommit = null,
+                tree = currentTree,
+                parents = parents,
+                conflicts = emptyList(),
+                autoMerging = autoMerging,
+                warnings = warnings,
+                committed = false,
+                octopus = true,
+                fastForwardedTo = if (startFromFirst) targetArgs.first() else null,
+                simpleMergeTargets = mergeTargetArgs
+            )
+        }
+
+        val mergeCommit = commitBuilder.createCommit(
+            tree = currentTree,
+            parents = parents,
+            author = author,
+            committer = committer,
+            messageBytes = messageBytes
+        )
+        val transaction = headUpdater.beginMoveCurrent(
+            mergeCommit,
+            committer,
+            reflog,
+            expected = headSnapshot
+        )
+        val stateTransaction = try {
+            state.beginTransaction()
+        } catch (failure: Throwable) {
+            transaction.abort()
+            throw failure
+        }
+        var worktreeTransaction: WorktreeUpdateTransaction? = null
+        var refPublished = false
+        try {
+            stateTransaction.writeOrigHead(previousHead)
+            stateTransaction.clearMergeFiles()
+            worktreeTransaction = beginWorktreeUpdate(currentTree, headSnapshot)
+            warnings.addAll(worktreeTransaction.result.warnings)
+            warnings.addAll(transaction.publish())
+            refPublished = true
+            worktreeTransaction.commit()
+            warnings.addAll(stateTransaction.commit())
+        } catch (failure: Throwable) {
+            transaction.abort()
+            val stateErrors = stateTransaction.abort()
+            val rollbackFailure = if (refPublished) {
+                null
+            } else {
+                rollbackMergeTransaction(worktreeTransaction)
+            }
+            throw mergeFailure(
+                "octopus merge failed after preparing its result",
+                failure,
+                stateErrors,
+                rollbackFailure
+            )
+        }
+        return MergeResult(
+            status = MergeStatus.MERGED,
+            target = targets.last(),
+            previousHead = previousHead,
+            newHead = mergeCommit,
+            mergeCommit = mergeCommit,
+            tree = currentTree,
+            parents = parents,
+            conflicts = emptyList(),
+            autoMerging = autoMerging,
+            warnings = warnings,
+            committed = true,
+            octopus = true,
+            fastForwardedTo = if (startFromFirst) targetArgs.first() else null,
+            simpleMergeTargets = mergeTargetArgs
+        )
+    }
+
+    private fun octopusMessage(
+        message: String?,
+        targetArgs: List<String>,
+        intoName: String?
+    ): ByteArray {
+        if (message != null) {
+            if (message.isBlank()) return ByteArray(0)
+            return (message.trimEnd('\r', '\n') + "\n").encodeToByteArray()
+        }
+        val names = targetArgs.map { spec ->
+            val refName = resolveRefName(spec)
+            if (refName != null && refName.startsWith("refs/heads/")) {
+                refDisplayName(spec, refName, "refs/heads/")
+            } else {
+                spec
+            }
+        }.map { "'$it'" }
+        val title = if (names.size == 2) {
+            "Merge branches ${names[0]} and ${names[1]}"
+        } else {
+            "Merge branches " + names.dropLast(1).joinToString(", ") +
+                " and " + names.last()
+        }
+        return (title + mergeDestination(intoName) + "\n").encodeToByteArray()
     }
 
     /**

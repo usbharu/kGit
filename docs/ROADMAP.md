@@ -141,7 +141,7 @@ gc prune、clone ownership、ref lock の解放を修正済み。
 
 ## Stage 6: バグハードニング
 
-状態: 実装継続中 (2026-12-03)。core JVM 970 tests + CLI JVM 361 tests。
+状態: 実装継続中 (2026-12-03)。core JVM 970 tests + CLI JVM 363 tests。
 `config` / `ls-tree` / `rev-list` / `cat-file --batch` を追加。
 `scripts/interop-smoke.sh` と `git fsck --strict` も成功。Codex CLI レビューを
 複数回実施し、指摘された pathspec の破壊的マッチ、config の生バイト保持、
@@ -209,10 +209,12 @@ reset / branch の reflog 追記規則を修正した。
 - [x] linked worktree（`add` / `list` / `remove` / `prune` / `lock` /
   `unlock`、per-worktree HEAD / index / reflog、common の object / ref /
   config、bare / unborn common repo）
+- [x] 非衝突 octopus merge（2 個以上の head、redundant head の縮約、
+  `--no-ff` / `--no-commit`、複数 parent の merge commit）
 
 残る制限は [COMPATIBILITY.md](COMPATIBILITY.md) に記載しています。特に
 SHA-256、split index、network transport、`clone --depth` / `--single-branch`、
-gitattributes の filter / merge driver は未対応です。
+gitattributes の filter / merge driver、octopus の conflict state は未対応です。
 
 受け入れ条件:
 - `./gradlew clean :kgit-core:jvmTest :kgit-cli:jvmTest` が成功
