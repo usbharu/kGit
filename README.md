@@ -336,8 +336,8 @@ KGIT=/path/to/kgit-cli ./scripts/interop-smoke.sh
   明示的に拒否する
 - file/directory conflict (`p` と `p/...`) は互換な index を構成できないため拒否する
 - merge の rename 検出は exact blob と類似度 50% 以上の基本対応。rename/rename、
-  rename/delete、rename/add は変更前に拒否する。diff / status は exact rename のみ
-  対応し、similarity rename は未対応
+  rename/delete、rename/add は変更前に拒否する。diff / status は exact rename と
+  similarity rename に対応する
 - `gitattributes` の merge driver (`merge=...`)、`filter`、`working-tree-encoding`、
   `core.safecrlf`、`$GIT_DIR/info/attributes` は未対応
 - `core.precomposeunicode` (NFC/NFD 正規化) は未対応

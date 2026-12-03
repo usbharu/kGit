@@ -58,7 +58,9 @@ class UnifiedDiffFormatter(
         val builder = ByteArrayBuilder()
         for (entry in entries) {
             if (entry.status == DiffStatus.RENAMED) {
-                builder.writeAscii("R${entry.similarity ?: 100}\t")
+                builder.writeAscii(
+                    "R" + (entry.similarity ?: 100).toString().padStart(3, '0') + "\t"
+                )
                 builder.write(
                     GitPathQuote.quote(
                         entry.oldPathBytes ?: entry.pathBytes,
@@ -356,6 +358,43 @@ class UnifiedDiffFormatter(
         builder.writeAscii("rename to ")
         builder.write(GitPathQuote.quote(entry.pathBytes, options.quotePaths))
         builder.writeByte('\n'.code)
+
+        val oldData = entry.oldData
+        val newData = entry.newData
+        if ((entry.similarity ?: 100) >= 100 || oldData == null || newData == null) return
+        val oldBinary = containsNul(oldData)
+        val newBinary = containsNul(newData)
+        if (oldBinary || newBinary) {
+            builder.writeAscii("Binary files ")
+            builder.write(quotedWithPrefix("a/", oldPath))
+            builder.writeAscii(" and ")
+            builder.write(quotedWithPrefix("b/", entry.pathBytes))
+            builder.writeAscii(" differ\n")
+            return
+        }
+        val idsDiffer = idOrZero(entry.oldId) != idOrZero(entry.newId)
+        if (idsDiffer) {
+            builder.writeAscii("index ")
+            builder.writeAscii(abbreviate(entry.oldId))
+            builder.writeAscii("..")
+            builder.writeAscii(abbreviate(entry.newId))
+            if (entry.oldMode != null && entry.newMode != null &&
+                entry.oldMode == entry.newMode
+            ) {
+                builder.writeByte(' '.code)
+                builder.writeAscii(modeText(entry.oldMode))
+            }
+            builder.writeByte('\n'.code)
+        }
+        val oldLines = oldData.takeIf { it.isNotEmpty() }?.let { RawLine.split(it) }
+            ?: emptyList()
+        val newLines = newData.takeIf { it.isNotEmpty() }?.let { RawLine.split(it) }
+            ?: emptyList()
+        val edits = MyersDiff(options.indentHeuristic).diff(oldLines, newLines)
+        if (edits.isEmpty()) return
+        writeFileHeader(builder, "--- ", "a/", oldPath, entry.oldMode)
+        writeFileHeader(builder, "+++ ", "b/", entry.pathBytes, entry.newMode)
+        writeHunks(builder, edits, oldLines, newLines)
     }
 
     /**

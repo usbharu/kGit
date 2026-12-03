@@ -86,10 +86,14 @@ class DiffEntry(
  * from the index is treated as deleted even if an untracked file with the same
  * name exists.
  */
-class DiffService(private val repository: Repository) {
+class DiffService(
+    private val repository: Repository,
+    private val minimumScore: Int = 50,
+    renames: Boolean? = null
+) {
     private val objects = repository.objectDatabase
-    private val renamesEnabled: Boolean =
-        repository.config.getString("diff", key = "renames")?.lowercase() != "false"
+    private val renamesEnabled: Boolean = renames
+        ?: (repository.config.getString("diff", key = "renames")?.lowercase() != "false")
     private val workTree = repository.workTree
     private val attributes = workTree?.let {
         GitAttributes(
@@ -129,7 +133,7 @@ class DiffService(private val repository: Repository) {
                 newData
             )
         }
-        if (renamesEnabled) pairExactRenames(result)
+        if (renamesEnabled) pairRenames(result)
         return sortEntries(result)
     }
 
@@ -188,7 +192,7 @@ class DiffService(private val repository: Repository) {
             if (!matches(display, pathspecs)) continue
             result.add(unmergedEntry(key.bytes, display, entries, combined = false))
         }
-        if (renamesEnabled) pairExactRenames(result)
+        if (renamesEnabled) pairRenames(result)
         return sortEntries(result)
     }
 
@@ -369,7 +373,7 @@ class DiffService(private val repository: Repository) {
                 newFromWorktree = current != null
             )
         }
-        if (renamesEnabled) pairExactRenames(result)
+        if (renamesEnabled) pairRenames(result)
         return sortEntries(result)
     }
 
@@ -477,18 +481,40 @@ class DiffService(private val repository: Repository) {
     }
 
     /**
-     * Pairs an exact deletion/addition pair (same blob id and mode kind) as a
-     * 100%-similarity rename. Modified renames need content similarity and are
-     * intentionally not guessed here.
+     * Pairs deletions with additions. Exact blob matches are 100%-similarity
+     * renames; remaining regular files are compared with Git's chunk-based
+     * similarity estimator and paired when the score reaches [minimumScore].
      */
-    private fun pairExactRenames(entries: MutableList<DiffEntry>) {
+    private fun pairRenames(entries: MutableList<DiffEntry>) {
+        val paired = HashSet<DiffEntry>()
         val deletions = entries.filter {
             it.status == DiffStatus.DELETED && !it.unmerged && it.oldMode?.isGitlink != true
         }
         val additions = entries.filter {
             it.status == DiffStatus.ADDED && !it.unmerged && it.newMode?.isGitlink != true
         }
-        val paired = HashSet<DiffEntry>()
+
+        fun record(deletion: DiffEntry, addition: DiffEntry, score: Int) {
+            paired.add(addition)
+            paired.add(deletion)
+            entries.add(
+                DiffEntry(
+                    pathBytes = addition.pathBytes,
+                    status = DiffStatus.RENAMED,
+                    oldMode = deletion.oldMode,
+                    newMode = addition.newMode,
+                    oldId = deletion.oldId,
+                    newId = addition.newId,
+                    oldData = deletion.oldData,
+                    newData = addition.newData,
+                    binary = deletion.binary || addition.binary,
+                    oldPathBytes = deletion.pathBytes,
+                    similarity = score,
+                    newFromWorktree = deletion.newFromWorktree || addition.newFromWorktree
+                )
+            )
+        }
+
         for (deletion in deletions) {
             val oldId = deletion.oldId ?: continue
             val oldMode = deletion.oldMode ?: continue
@@ -498,26 +524,45 @@ class DiffService(private val repository: Repository) {
                     candidate.newMode != null &&
                     kind(candidate.newMode) == kind(oldMode)
             } ?: continue
-            paired.add(addition)
-            paired.add(deletion)
-            entries.add(
-                DiffEntry(
-                    pathBytes = addition.pathBytes,
-                    status = DiffStatus.RENAMED,
-                    oldMode = oldMode,
-                    newMode = addition.newMode,
-                    oldId = oldId,
-                    newId = addition.newId,
-                    oldData = deletion.oldData,
-                    newData = addition.newData,
-                    binary = deletion.binary || addition.binary,
-                    oldPathBytes = deletion.pathBytes,
-                    similarity = 100,
-                    newFromWorktree = deletion.newFromWorktree || addition.newFromWorktree
+            record(deletion, addition, 100)
+        }
+
+        val remainingDeletions = deletions.filter {
+            it !in paired && kind(it.oldMode!!) == 0 &&
+                it.oldData != null && it.oldData.isNotEmpty()
+        }
+        val remainingAdditions = additions.filter {
+            it !in paired && kind(it.newMode!!) == 0 &&
+                it.newData != null && it.newData.isNotEmpty()
+        }
+        for (addition in remainingAdditions) {
+            var best: DiffEntry? = null
+            var bestScore = -1
+            var bestNameScore = -1
+            for (deletion in remainingDeletions) {
+                if (deletion in paired) continue
+                val score = Similarity.score(
+                    deletion.oldData!!,
+                    addition.newData!!,
+                    minimumScore
                 )
-            )
+                if (score < minimumScore) continue
+                val nameScore = if (basenameSame(deletion.path, addition.path)) 1 else 0
+                if (score > bestScore || (score == bestScore && nameScore > bestNameScore)) {
+                    best = deletion
+                    bestScore = score
+                    bestNameScore = nameScore
+                }
+            }
+            if (best != null) record(best, addition, bestScore)
         }
         if (paired.isNotEmpty()) entries.removeAll(paired)
+    }
+
+    private fun basenameSame(left: String, right: String): Boolean {
+        val leftBase = left.substringAfterLast('/')
+        val rightBase = right.substringAfterLast('/')
+        return leftBase == rightBase
     }
 
     private fun addEntry(

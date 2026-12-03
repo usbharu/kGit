@@ -5214,6 +5214,8 @@ object Cli {
         var exitCode = false
         var quiet = false
         var contextLines = 3
+        var minimumRenameScore: Int? = null
+        var noRenames = false
         val beforeTerminator = mutableListOf<String>()
         val afterTerminator = mutableListOf<String>()
         var after = false
@@ -5234,6 +5236,19 @@ object Cli {
                 argument == "--exit-code" -> exitCode = true
                 argument == "--quiet" -> quiet = true
                 argument == "--no-color" -> Unit
+                argument == "-M" || argument == "--find-renames" ->
+                    minimumRenameScore = 50
+                argument.startsWith("-M") && argument.length > 2 -> {
+                    minimumRenameScore = argument.substring(2).toIntOrNull()
+                        ?.takeIf { it in 0..100 }
+                        ?: throw CliFailure("invalid rename score")
+                }
+                argument.startsWith("--find-renames=") -> {
+                    minimumRenameScore = argument.substringAfter('=').toIntOrNull()
+                        ?.takeIf { it in 0..100 }
+                        ?: throw CliFailure("invalid rename score")
+                }
+                argument == "--no-renames" -> noRenames = true
                 argument == "-U" -> {
                     contextLines = parseContextLines(
                         requiredOptionValue(args, index, argument)
@@ -5310,7 +5325,11 @@ object Cli {
         pathSpecs.addAll(afterTerminator)
 
         val pathspecs = compilePathspecs(resolvePathspecs(pathSpecs, prefix))
-        val service = DiffService(repository)
+        val service = DiffService(
+            repository,
+            minimumScore = minimumRenameScore ?: 50,
+            renames = if (noRenames) false else null
+        )
         if (!cached && revisionSpecs.isEmpty() && repository.workTree == null) {
             throw CliFailure("this operation must be run in a work tree")
         }
@@ -6113,7 +6132,7 @@ object Cli {
                 append(' ')
                 append(porcelainV2Id(entry.indexId))
                 append(' ')
-                if (entry.oldPath != null) append("R100 ")
+                if (entry.oldPath != null) append("R${entry.similarity ?: 100} ")
             }.encodeToByteArray()
             val newPath = pathBytes(entry.path)
             val oldPath = entry.oldPath
@@ -10740,8 +10759,9 @@ object Cli {
             "Commit history",
             "Show changes between commits, the index and the working tree",
             "usage: kgit diff [--cached|--staged] [--stat] [--name-only] " +
-                "[--name-status] [--exit-code] [--quiet] [-U<n>] [--no-color] " +
-                "[<commit>] [<commit2>|A..B] [--] [<pathspec>...]"
+                "[--name-status] [--exit-code] [--quiet] [-U<n>] " +
+                "[-M[<n>]|--no-renames] [--no-color] [<commit>] " +
+                "[<commit2>|A..B] [--] [<pathspec>...]"
         ),
         "show" to CommandSpec(
             "Commit history",

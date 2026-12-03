@@ -55,9 +55,9 @@ JS / Native / Wasm の CLI コマンドロジックは JVM と同じ commonMain 
 | `commit-tree` | 対応 | はい | tree / parent / message から同一の commit ID |
 | `commit` | 対応 | はい | `-a` / `--allow-empty` / `--amend` / `--no-edit` / `-q` / `-m` / `-F` / `--author`。`-m` と `-F` の併用は拒否。グローバル config と `EMAIL` fallback。`--amend` で空になる場合は `--allow-empty` なしで拒否。`-a` は失敗時に index を byte 単位で変更しない。pathspec 付き commit は HEAD tree を土台に worktree の内容を選び、未選択の staged 変更を保持する。`-a` との併用・merge 中の partial commit は拒否。エディタは未対応 |
 | `log` | 対応 | はい | 既定、`--oneline`、`--pretty` の主要プリセット、`--format` / `format:` / `tformat:`、`-<n>`、`-n`、`--first-parent`、`--date`、`-p` / `--stat` / `--name-only` / `--name-status`、`%t/%p/%ad/%ai/%aI/%cd/%cI/%b/%B/%D/%d`、`--graph`、`-- <path>`。graph は linear / branch / 2-parent merge に対応。disconnected root の visual-root indent、octopus merge、pathspec 併用時の history simplification は未対応 |
-| `diff` | 対応 | はい | xdiff 互換の change compaction。`--cached` / `--stat` / `--name-only` / `--name-status` / `--exit-code` / `--quiet`。exact (100%) rename detection に対応。similarity rename と binary patch は未対応 |
+| `diff` | 対応 | はい | xdiff 互換の change compaction。`--cached` / `--stat` / `--name-only` / `--name-status` / `--exit-code` / `--quiet`、`-M[<n>]` / `--find-renames[=<n>]` / `--no-renames`。exact rename と Git の chunk 類似度による similarity rename（既定 50%、`R<score>`）に対応。binary patch は未対応 |
 | `show` | 対応 | はい | commit / annotated tag / tree / blob。`--stat` / `--name-only` / `--format` / `-s` / `--no-patch` / `--oneline`。binary の mode-only change は `Bin`、worktree 比較は `Bin N -> M bytes` |
-| `status` | 対応 | はい | porcelain v1 / v2 / short / long。`-z`、`-b`、`-u` / `--untracked-files`、`--ignored[=no|traditional|matching]`、pathspec、サブディレクトリ相対の short/long、空白パスの quote、staged exact rename。similarity rename は未対応 |
+| `status` | 対応 | はい | porcelain v1 / v2 / short / long。`-z`、`-b`、`-u` / `--untracked-files`、`--ignored[=no|traditional|matching]`、pathspec、サブディレクトリ相対の short/long、空白パスの quote、staged rename（exact / similarity、v2 は `R<score>`） |
 | `checkout` | 部分対応 | はい | branch / commit / path / `--detach` / `-b` / `-B` / `--ours` / `--theirs` / `-2` / `-3`（競合 stage は保持）。`.git` パスを拒否。非 commit（tree/blob）への branch checkout は git と同じ fatal 128。path checkout は source に無い index パスを削除しない。staged deletion 後に worktree へ残った untracked file は削除せず拒否。checkout 成功時に merge state を削除。skip-worktree を保持。ref 公開失敗時は index bytes / 作業ツリーを正確に復元 |
 | `switch` | 部分対応 | はい | `-c` / `-C` / `--detach`。checkout と同じ公開順序 |
 | `branch` | 対応 | はい | 一覧、作成、削除、`-d` / `-D`、`-a` / `-v`、`-m` / `-M`、`--show-current`。detached HEAD は `(HEAD detached at/from ...)`、reflog に checkout entry が無い場合は `(no branch)` を表示する。現在ブランチを rename 先に指定した `-M` は拒否。upstream ref 消失時は HEAD への merge 判定にフォールバック |
@@ -138,7 +138,7 @@ JS / Native / Wasm の CLI コマンドロジックは JVM と同じ commonMain 
 | rename の merge | 部分対応 | はい | exact blob と類似度 50% 以上の基本検出。rename/rename・rename/delete・rename/add は変更前に fail-closed。rename+modify は rename 先で 3-way merge |
 | recursive merge base (criss-cross) | 未対応 | 対象外 | 複数 base を検出したら変更前に明示拒否 |
 | file/directory conflict | 未対応 | 対象外 | `p` と `p/...` が同時に現れるケースを拒否 |
-| diff / status の rename detection | 部分対応 | はい | exact (100%) rename を `R100` として表示。similarity rename は add/delete として表示 |
+| diff / status の rename detection | 対応 | はい | exact rename と similarity rename（Git の chunk 類似度、既定 50%）を `R<score>` で表示。`-M<n>` の閾値も比較 |
 | gitattributes merge driver | 未対応 | 対象外 | `merge=...` / custom driver を無視 |
 | octopus merge | 未対応 | 対象外 | 3 個以上の親を拒否 |
 | `reflog` | 部分対応 | はい | `show`（既定）/ `--oneline` / `-n` / `--format` / `--all`、`expire --expire=<time> --expire-unreachable=<time> --all`、`delete <ref>@{n}`（`-n` dry-run、`--updateref`）。`--rewrite` と絶対日付/approxidate は未対応 |
@@ -326,8 +326,8 @@ KGIT_FUZZ_SEED=17 KGIT_FUZZ_STEPS=50 \
 - **マージ**: 単一 merge base のみです。criss-cross の recursive merge base、
   file/directory conflict、octopus merge、gitattributes merge driver は未対応です。
   rename は exact blob と類似度 50% 以上の基本検出で、rename/rename・rename/delete・
-  rename/add は変更前に拒否します。diff / status は exact (100%) rename のみ対応し、
-  similarity rename は add/delete として表示します。
+  rename/add は変更前に拒否します。diff / status は exact rename と similarity
+  rename を検出します。
 - **改行・属性**: `core.autocrlf` と `.gitattributes` の `text` / `-text` / `eol` /
   `binary` に対応します。`filter` / `working-tree-encoding` は未対応のため、`.git/info/attributes`
   を含む属性解決で対象ファイルの add / status / hash-object を **fail-closed** に
@@ -345,8 +345,7 @@ KGIT_FUZZ_SEED=17 KGIT_FUZZ_STEPS=50 \
 - **linked worktree**: `commondir` / per-worktree ref / config は未対応です。
 - **CLI**: コミットメッセージの対話的エディタは起動しません。`-m` / `-F` /
   `--no-edit` が必要です。`merge --continue` は `MERGE_MSG` をそのまま使い、
-  エディタを起動しません。diff/status の similarity rename、binary patch は
-  未対応です。
+  エディタを起動しません。binary patch は未対応です。
 - **count-objects**: loose の `size` は論理ファイルサイズの合計で、git の割り当て
   ブロック数とは一致しないことがあります。
 - **verify-pack**: delta entry の `size` 列は、git が delta データのサイズを出すのに対し、
@@ -402,7 +401,7 @@ KGIT_FUZZ_SEED=17 KGIT_FUZZ_STEPS=50 \
 | core JS | 823 |
 | core WasmJs | 823 |
 | core macOS Arm64 | 823 |
-| CLI JVM | 357 |
+| CLI JVM | 358 |
 | CLI JS (Node.js) | 10 |
 | CLI macOS Arm64 | 10 |
 | CLI WasmJs (Node.js) | 10 |

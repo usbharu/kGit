@@ -81,6 +81,8 @@ data class StatusEntry(
      * Porcelain v2 calls this the "origPath".
      */
     val oldPath: String? = null,
+    /** Similarity score for a staged rename (100 for an exact rename). */
+    val similarity: Int? = null,
     /** HEAD tree mode, or `null` when the path is not in HEAD. */
     val headMode: FileMode? = null,
     /** HEAD blob id, or `null` when the path is not in HEAD. */
@@ -284,6 +286,7 @@ class StatusService(private val repository: Repository) {
                 indexStatus = codes.first,
                 workTreeStatus = codes.second,
                 oldPath = info?.oldPath,
+                similarity = info?.similarity,
                 headMode = headItem?.mode,
                 headId = headItem?.id,
                 indexMode = indexSide?.mode,
@@ -504,7 +507,8 @@ class StatusService(private val repository: Repository) {
         val code: Char,
         val oldPath: String?,
         val head: TreeItem?,
-        val indexEntry: DirCacheEntry?
+        val indexEntry: DirCacheEntry?,
+        val similarity: Int? = null
     )
 
     private fun stagedStatus(
@@ -524,7 +528,7 @@ class StatusService(private val repository: Repository) {
                 val code = stagedCode(head, indexEntry) ?: continue
                 result[path] = StagedInfo(code, null, head, indexEntry)
             }
-            return if (renamesEnabled) pairExactRenames(result) else result
+            return if (renamesEnabled) pairRenames(result) else result
         }
 
         // HEAD and the index may spell the same path differently when a
@@ -556,20 +560,33 @@ class StatusService(private val repository: Repository) {
             val code = stagedCode(head, indexEntry) ?: continue
             result[path] = StagedInfo(code, null, head, indexEntry)
         }
-        return if (renamesEnabled) pairExactRenames(result) else result
+        return if (renamesEnabled) pairRenames(result) else result
     }
 
     /**
-     * Pairs an unmodified deletion with an unmodified addition that has the
-     * same blob id. Git calls this a 100%-similarity rename. Modified renames
-     * (similarity below 100%) are outside this implementation.
+     * Pairs staged deletions with additions. Exact blob matches score 100;
+     * remaining regular files use Git's chunk similarity and the 50% default
+     * threshold, matching `status.renames`.
      */
-    private fun pairExactRenames(
+    private fun pairRenames(
         result: LinkedHashMap<String, StagedInfo>
     ): LinkedHashMap<String, StagedInfo> {
         val deletions = result.entries.filter { it.value.code == 'D' }
         val additions = result.entries.filter { it.value.code == 'A' }
         val used = HashSet<String>()
+
+        fun record(deletion: Map.Entry<String, StagedInfo>, addition: Map.Entry<String, StagedInfo>, score: Int) {
+            used.add(addition.key)
+            result.remove(deletion.key)
+            result[addition.key] = StagedInfo(
+                'R',
+                deletion.key,
+                deletion.value.head,
+                addition.value.indexEntry,
+                score
+            )
+        }
+
         for (deletion in deletions) {
             val head = deletion.value.head ?: continue
             val addition = additions.firstOrNull { candidate ->
@@ -578,17 +595,48 @@ class StatusService(private val repository: Repository) {
                     indexEntry.objectId == head.id &&
                     kind(indexEntry.mode) == kind(head.mode)
             } ?: continue
-            used.add(addition.key)
-            result.remove(deletion.key)
-            result[addition.key] = StagedInfo(
-                'R',
-                deletion.key,
-                head,
-                addition.value.indexEntry!!
-            )
+            record(deletion, addition, 100)
+        }
+
+        val remainingDeletions = deletions.filter {
+            it.key !in used && it.value.head != null &&
+                kind(it.value.head!!.mode) == 0
+        }
+        val remainingAdditions = additions.filter {
+            it.key !in used && it.value.indexEntry != null &&
+                kind(it.value.indexEntry!!.mode) == 0
+        }
+        for (addition in remainingAdditions) {
+            val newEntry = addition.value.indexEntry ?: continue
+            val newData = readBlob(newEntry.objectId) ?: continue
+            if (newData.isEmpty()) continue
+            var best: Map.Entry<String, StagedInfo>? = null
+            var bestScore = -1
+            var bestName = -1
+            for (deletion in remainingDeletions) {
+                if (deletion.key in used) continue
+                val head = deletion.value.head ?: continue
+                val oldData = readBlob(head.id) ?: continue
+                if (oldData.isEmpty()) continue
+                val score = org.kgit.core.diff.Similarity.score(oldData, newData)
+                if (score < 50) continue
+                val nameScore = if (
+                    deletion.key.substringAfterLast('/') ==
+                    addition.key.substringAfterLast('/')
+                ) 1 else 0
+                if (score > bestScore || (score == bestScore && nameScore > bestName)) {
+                    best = deletion
+                    bestScore = score
+                    bestName = nameScore
+                }
+            }
+            if (best != null) record(best, addition, bestScore)
         }
         return result
     }
+
+    private fun readBlob(id: ObjectId): ByteArray? =
+        runCatching { repository.objectDatabase.readRaw(id).data }.getOrNull()
 
     private fun stagedCode(head: TreeItem?, indexEntry: DirCacheEntry?): Char? = when {
         // Intent-to-add entries are deliberately not staged content.

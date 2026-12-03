@@ -863,6 +863,130 @@ class CliFuzzRegressionInteropTest {
     }
 
     @Test
+    fun similarityRenameDetectionMatchesGit() {
+        requireGit()
+        withTempDir { root ->
+            fun prepare(directory: Path) {
+                initGitRepository(directory)
+                Files.writeString(
+                    directory.resolve("old.txt"),
+                    (1..8).joinToString("\n", postfix = "\n")
+                )
+                gitOk(directory, "add", "-A")
+                gitOk(directory, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "base")
+                gitOk(directory, "mv", "old.txt", "new.txt")
+                Files.writeString(
+                    directory.resolve("new.txt"),
+                    (1..7).joinToString("\n", postfix = "\n") + "X\n"
+                )
+                gitOk(directory, "add", "-A")
+            }
+
+            fun runDiff(directory: Path, vararg args: String): GitResult =
+                runGit(directory, "diff", *args, environment = env)
+
+            val reference = root.resolve("git")
+            val repo = root.resolve("kgit")
+            prepare(reference)
+            prepare(repo)
+            for (args in listOf(
+                listOf("--cached", "--name-status"),
+                listOf("--cached", "--name-status", "-M"),
+                listOf("--cached", "--name-status", "-M90"),
+                listOf("--cached", "--name-status", "--no-renames"),
+                listOf("--cached", "-M"),
+                listOf("--cached", "--stat", "-M")
+            )) {
+                val gitResult = runGit(reference, "diff", *args.toTypedArray(), environment = env)
+                val kgResult = kg(repo, "diff", *args.toTypedArray())
+                assertEquals(gitResult.exitCode, kgResult.exitCode, args.joinToString(" "))
+                assertEquals(gitResult.stdoutText(), kgResult.stdoutText(), args.joinToString(" "))
+                assertEquals(gitResult.stderr, kgResult.stderr, args.joinToString(" "))
+            }
+            for (args in listOf(
+                listOf("status", "--short"),
+                listOf("status", "--porcelain=v2")
+            )) {
+                val gitResult = runGit(reference, *args.toTypedArray(), environment = env)
+                val kgResult = kg(repo, *args.toTypedArray())
+                assertEquals(gitResult.exitCode, kgResult.exitCode, args.joinToString(" "))
+                assertEquals(gitResult.stdoutText(), kgResult.stdoutText(), args.joinToString(" "))
+            }
+
+            // A rewrite below the 50% threshold stays an add/delete pair.
+            val lowGit = root.resolve("low-git")
+            val lowKg = root.resolve("low-kg")
+            for (directory in listOf(lowGit, lowKg)) {
+                initGitRepository(directory)
+                Files.writeString(directory.resolve("old.txt"), (1..8).joinToString("\n") + "\n")
+                gitOk(directory, "add", "-A")
+                gitOk(directory, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "base")
+                gitOk(directory, "mv", "old.txt", "new.txt")
+                Files.writeString(
+                    directory.resolve("new.txt"),
+                    "alpha\nbeta\ngamma\ndelta\nepsilon\nzeta\neta\ntheta\n"
+                )
+                gitOk(directory, "add", "-A")
+            }
+            val lowGitResult = runGit(
+                lowGit,
+                "diff",
+                "--cached",
+                "--name-status",
+                "-M",
+                environment = env
+            )
+            val lowKgResult = kg(lowKg, "diff", "--cached", "--name-status", "-M")
+            assertEquals(lowGitResult.stdoutText(), lowKgResult.stdoutText())
+
+            // Tree-to-tree and unstaged worktree diffs use the same detector.
+            val treeGit = root.resolve("tree-git")
+            val treeKg = root.resolve("tree-kg")
+            for (directory in listOf(treeGit, treeKg)) {
+                initGitRepository(directory)
+                Files.writeString(directory.resolve("old.txt"), (1..8).joinToString("\n") + "\n")
+                gitOk(directory, "add", "-A")
+                gitOk(directory, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "base")
+                gitOk(directory, "mv", "old.txt", "new.txt")
+                Files.writeString(
+                    directory.resolve("new.txt"),
+                    (1..7).joinToString("\n", postfix = "\n") + "Y\n"
+                )
+                gitOk(directory, "add", "-A")
+                gitOk(directory, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "rename")
+            }
+            val treeGitResult = runGit(
+                treeGit,
+                "diff",
+                "HEAD~1",
+                "HEAD",
+                "--name-status",
+                "-M",
+                environment = env
+            )
+            val treeKgResult = kg(treeKg, "diff", "HEAD~1", "HEAD", "--name-status", "-M")
+            assertEquals(treeGitResult.stdoutText(), treeKgResult.stdoutText())
+
+            for (directory in listOf(treeGit, treeKg)) {
+                Files.move(directory.resolve("new.txt"), directory.resolve("moved.txt"))
+                Files.writeString(
+                    directory.resolve("moved.txt"),
+                    (1..7).joinToString("\n", postfix = "\n") + "Z\n"
+                )
+            }
+            val worktreeGit = runGit(
+                treeGit,
+                "diff",
+                "--name-status",
+                "-M",
+                environment = env
+            )
+            val worktreeKg = kg(treeKg, "diff", "--name-status", "-M")
+            assertEquals(worktreeGit.stdoutText(), worktreeKg.stdoutText())
+        }
+    }
+
+    @Test
     fun fsckMatchesGitForObjectsRefsAndIndex() {
         requireGit()
         withTempDir { root ->
