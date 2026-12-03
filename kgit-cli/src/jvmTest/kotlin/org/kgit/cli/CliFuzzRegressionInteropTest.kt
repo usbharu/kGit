@@ -863,6 +863,151 @@ class CliFuzzRegressionInteropTest {
     }
 
     @Test
+    fun logGraphMatchesGitForLinearBranchAndMergeHistories() {
+        requireGit()
+        withTempDir { root ->
+            fun commit(directory: Path, message: String, epoch: Long) {
+                runGit(
+                    directory,
+                    "commit",
+                    "-q",
+                    "--allow-empty",
+                    "-m",
+                    message,
+                    environment = env + mapOf(
+                        "GIT_AUTHOR_DATE" to "@$epoch +0000",
+                        "GIT_COMMITTER_DATE" to "@$epoch +0000"
+                    )
+                )
+            }
+
+            fun merge(directory: Path, branch: String, message: String, epoch: Long) {
+                runGit(
+                    directory,
+                    "merge",
+                    "-q",
+                    "--no-ff",
+                    branch,
+                    "-m",
+                    message,
+                    environment = env + mapOf(
+                        "GIT_AUTHOR_DATE" to "@$epoch +0000",
+                        "GIT_COMMITTER_DATE" to "@$epoch +0000"
+                    )
+                )
+            }
+
+            fun prepareMergeHistory(directory: Path) {
+                initGitRepository(directory)
+                commit(directory, "base", 100)
+                gitOk(directory, "checkout", "-q", "-b", "side")
+                commit(directory, "side1", 200)
+                commit(directory, "side2", 300)
+                gitOk(directory, "checkout", "-q", "main")
+                commit(directory, "main1", 400)
+                merge(directory, "side", "merge1", 500)
+                commit(directory, "main2", 600)
+                gitOk(directory, "checkout", "-q", "-b", "side2", "HEAD~2")
+                commit(directory, "side2a", 700)
+                gitOk(directory, "checkout", "-q", "main")
+                commit(directory, "main3", 800)
+                merge(directory, "side2", "merge2", 900)
+            }
+
+            val reference = root.resolve("git")
+            val repo = root.resolve("kgit")
+            prepareMergeHistory(reference)
+            prepareMergeHistory(repo)
+
+            fun runLog(vararg args: String) {
+                val gitResult = runGit(reference, "log", *args, environment = env)
+                val kgResult = kg(repo, "log", *args)
+                assertEquals(gitResult.exitCode, kgResult.exitCode, args.joinToString(" "))
+                assertEquals(gitResult.stdoutText(), kgResult.stdoutText(), args.joinToString(" "))
+                assertEquals(gitResult.stderr, kgResult.stderr, args.joinToString(" "))
+            }
+
+            runLog("--graph", "--oneline")
+            runLog("--graph")
+            runLog("--graph", "--format=%h %s")
+            runLog("--graph", "--oneline", "-n", "2")
+            runLog("--graph", "--oneline", "-n", "4")
+            runLog("--graph", "--first-parent", "--oneline")
+
+            val linearGit = root.resolve("linear-git")
+            val linearKg = root.resolve("linear-kgit")
+            for (directory in listOf(linearGit, linearKg)) {
+                initGitRepository(directory)
+                Files.writeString(directory.resolve("a.txt"), "one\n")
+                gitOk(directory, "add", "-A")
+                commit(directory, "one", 100)
+                Files.writeString(directory.resolve("a.txt"), "two\n")
+                gitOk(directory, "add", "-A")
+                commit(directory, "two", 200)
+            }
+            for (args in listOf(
+                listOf("--graph", "-p", "-1"),
+                listOf("--graph", "--stat", "-1"),
+                listOf("--graph", "--name-only", "-1"),
+                listOf("--graph", "--name-status", "-1")
+            )) {
+                val gitResult = runGit(linearGit, "log", *args.toTypedArray(), environment = env)
+                val kgResult = kg(linearKg, "log", *args.toTypedArray())
+                assertEquals(gitResult.exitCode, kgResult.exitCode, args.joinToString(" "))
+                assertEquals(gitResult.stdoutText(), kgResult.stdoutText(), args.joinToString(" "))
+            }
+        }
+    }
+
+    @Test
+    fun logGraphAllMatchesGitForUnmergedBranches() {
+        requireGit()
+        withTempDir { root ->
+            fun commit(directory: Path, message: String, epoch: Long) {
+                runGit(
+                    directory,
+                    "commit",
+                    "-q",
+                    "--allow-empty",
+                    "-m",
+                    message,
+                    environment = env + mapOf(
+                        "GIT_AUTHOR_DATE" to "@$epoch +0000",
+                        "GIT_COMMITTER_DATE" to "@$epoch +0000"
+                    )
+                )
+            }
+
+            fun prepare(directory: Path) {
+                initGitRepository(directory)
+                commit(directory, "base", 100)
+                gitOk(directory, "checkout", "-q", "-b", "a")
+                commit(directory, "a1", 200)
+                commit(directory, "a2", 300)
+                gitOk(directory, "checkout", "-q", "main")
+                commit(directory, "m1", 400)
+                gitOk(directory, "checkout", "-q", "-b", "b")
+                commit(directory, "b1", 500)
+                gitOk(directory, "checkout", "-q", "main")
+            }
+
+            val reference = root.resolve("git")
+            val repo = root.resolve("kgit")
+            prepare(reference)
+            prepare(repo)
+            for (args in listOf(
+                listOf("--graph", "--oneline", "--all"),
+                listOf("--graph", "--all")
+            )) {
+                val gitResult = runGit(reference, "log", *args.toTypedArray(), environment = env)
+                val kgResult = kg(repo, "log", *args.toTypedArray())
+                assertEquals(gitResult.exitCode, kgResult.exitCode, args.joinToString(" "))
+                assertEquals(gitResult.stdoutText(), kgResult.stdoutText(), args.joinToString(" "))
+            }
+        }
+    }
+
+    @Test
     fun describeMatchesGitForTagsDistancesAndFilters() {
         requireGit()
         withTempDir { root ->

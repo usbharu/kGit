@@ -54,7 +54,7 @@ JS / Native / Wasm の CLI コマンドロジックは JVM と同じ commonMain 
 | `write-tree` | 対応 | はい | tree ID が git と一致 |
 | `commit-tree` | 対応 | はい | tree / parent / message から同一の commit ID |
 | `commit` | 対応 | はい | `-a` / `--allow-empty` / `--amend` / `--no-edit` / `-q` / `-m` / `-F` / `--author`。`-m` と `-F` の併用は拒否。グローバル config と `EMAIL` fallback。`--amend` で空になる場合は `--allow-empty` なしで拒否。`-a` は失敗時に index を byte 単位で変更しない。pathspec 付き commit は HEAD tree を土台に worktree の内容を選び、未選択の staged 変更を保持する。`-a` との併用・merge 中の partial commit は拒否。エディタは未対応 |
-| `log` | 対応 | はい | 既定、`--oneline`、`--pretty` の主要プリセット、`--format` / `format:` / `tformat:`、`-<n>`、`-n`、`--first-parent`、`--date`、`-p` / `--stat` / `--name-only` / `--name-status`、`%t/%p/%ad/%ai/%aI/%cd/%cI/%b/%B/%D/%d`、`-- <path>`。`--graph` / topo-order 指定は未対応 |
+| `log` | 対応 | はい | 既定、`--oneline`、`--pretty` の主要プリセット、`--format` / `format:` / `tformat:`、`-<n>`、`-n`、`--first-parent`、`--date`、`-p` / `--stat` / `--name-only` / `--name-status`、`%t/%p/%ad/%ai/%aI/%cd/%cI/%b/%B/%D/%d`、`--graph`、`-- <path>`。graph は linear / branch / 2-parent merge に対応。disconnected root の visual-root indent、octopus merge、pathspec 併用時の history simplification は未対応 |
 | `diff` | 対応 | はい | xdiff 互換の change compaction。`--cached` / `--stat` / `--name-only` / `--name-status` / `--exit-code` / `--quiet`。exact (100%) rename detection に対応。similarity rename と binary patch は未対応 |
 | `show` | 対応 | はい | commit / annotated tag / tree / blob。`--stat` / `--name-only` / `--format` / `-s` / `--no-patch` / `--oneline`。binary の mode-only change は `Bin`、worktree 比較は `Bin N -> M bytes` |
 | `status` | 対応 | はい | porcelain v1 / v2 / short / long。`-z`、`-b`、`-u` / `--untracked-files`、`--ignored[=no|traditional|matching]`、pathspec、サブディレクトリ相対の short/long、空白パスの quote、staged exact rename。similarity rename は未対応 |
@@ -343,8 +343,8 @@ KGIT_FUZZ_SEED=17 KGIT_FUZZ_STEPS=50 \
 - **linked worktree**: `commondir` / per-worktree ref / config は未対応です。
 - **CLI**: コミットメッセージの対話的エディタは起動しません。`-m` / `-F` /
   `--no-edit` が必要です。`merge --continue` は `MERGE_MSG` をそのまま使い、
-  エディタを起動しません。`log --graph`、diff/status の similarity rename、
-  binary patch は未対応です。
+  エディタを起動しません。diff/status の similarity rename、binary patch は
+  未対応です。
 - **count-objects**: loose の `size` は論理ファイルサイズの合計で、git の割り当て
   ブロック数とは一致しないことがあります。
 - **verify-pack**: delta entry の `size` 列は、git が delta データのサイズを出すのに対し、
@@ -400,7 +400,7 @@ KGIT_FUZZ_SEED=17 KGIT_FUZZ_STEPS=50 \
 | core JS | 823 |
 | core WasmJs | 823 |
 | core macOS Arm64 | 823 |
-| CLI JVM | 354 |
+| CLI JVM | 356 |
 | CLI JS (Node.js) | 10 |
 | CLI macOS Arm64 | 10 |
 | CLI WasmJs (Node.js) | 10 |

@@ -4408,6 +4408,7 @@ object Cli {
         var nameOnly = false
         var nameStatus = false
         var noPatch = false
+        var graph = false
         var afterTerminator = false
         val revisions = mutableListOf<String>()
         val rawPathspecs = mutableListOf<String>()
@@ -4425,6 +4426,7 @@ object Cli {
                 argument == "--first-parent" -> firstParent = true
                 argument == "--all" -> allRefs = true
                 argument == "--no-patch" || argument == "-s" -> noPatch = true
+                argument == "--graph" -> graph = true
                 argument == "-p" || argument == "--patch" || argument == "-u" -> patch = true
                 argument == "--stat" -> stat = true
                 argument == "--name-only" -> nameOnly = true
@@ -4572,7 +4574,13 @@ object Cli {
         val walk = RevWalk(repository)
         for (start in starts) walk.markStart(start)
         for (exclusion in exclusions) walk.markUninteresting(exclusion)
-        walk.sort(if (firstParent) RevSort.FIRST_PARENT else RevSort.COMMIT_TIME_DESC)
+        walk.sort(
+            when {
+                firstParent -> RevSort.FIRST_PARENT
+                graph -> RevSort.TOPO
+                else -> RevSort.COMMIT_TIME_DESC
+            }
+        )
         val prettySpec = pretty ?: LogPretty.Preset("medium")
         val diffMode = when {
             noPatch -> DiffDisplay.NONE
@@ -4600,6 +4608,7 @@ object Cli {
         val nowEpochSeconds = host.currentEpochSeconds()
         val localOffsetMinutes = host.currentOffsetMinutes()
         val limit = maxCount ?: Int.MAX_VALUE
+        val graphRenderer = if (graph) LogGraph() else null
         var printed = 0
         while (printed < limit) {
             val commit = walk.next() ?: break
@@ -4608,6 +4617,10 @@ object Cli {
             ) {
                 continue
             }
+            graphRenderer?.update(
+                commit.id,
+                commit.commit.parents.take(if (firstParent) 1 else 2)
+            )
             if (printed > 0) {
                 when (prettySpec) {
                     is LogPretty.Oneline -> Unit
@@ -4617,11 +4630,21 @@ object Cli {
                             // writes one newline before the next record. When
                             // the previous record ended with patch/stat output
                             // this becomes the blank line between commits.
-                            out.text("\n")
+                            if (graphRenderer != null) {
+                                out.line(graphRenderer.separatorLine())
+                            } else {
+                                out.text("\n")
+                            }
                         }
                     }
                     is LogPretty.Preset -> {
-                        if (prettySpec.multiline) out.line()
+                        if (prettySpec.multiline) {
+                            if (graphRenderer != null) {
+                                out.line(graphRenderer.separatorLine())
+                            } else {
+                                out.line()
+                            }
+                        }
                     }
                 }
             }
@@ -4632,32 +4655,66 @@ object Cli {
                     } else {
                         abbreviate(repository, commit.id, 7)
                     }
-                    out.line("$hash ${displaySubject(commit.commit.message)}")
+                    val rendered = "$hash ${displaySubject(commit.commit.message)}"
+                    if (graphRenderer != null) {
+                        out.line(graphRenderer.commitLine() + rendered)
+                        while (graphRenderer.hasPendingLines()) {
+                            out.line(graphRenderer.nextLine())
+                        }
+                    } else {
+                        out.line(rendered)
+                    }
                 }
                 is LogPretty.Format -> {
-                    out.text(
-                        formatCommit(
+                    val rendered = formatCommit(
+                        repository,
+                        commit,
+                        prettySpec.text,
+                        dateStyle,
+                        decorations,
+                        nowEpochSeconds,
+                        localOffsetMinutes
+                    )
+                    if (graphRenderer != null) {
+                        printGraphText(
+                            graphRenderer,
+                            out,
+                            rendered,
+                            prettySpec.terminator
+                        )
+                    } else {
+                        out.text(rendered)
+                        if (prettySpec.terminator) out.text("\n")
+                    }
+                }
+                is LogPretty.Preset -> {
+                    if (graphRenderer != null) {
+                        val buffer = StringBuilder()
+                        val buffered = Output(StringBuilderCliOutput(buffer))
+                        printPrettyCommit(
+                            buffered,
                             repository,
                             commit,
-                            prettySpec.text,
+                            prettySpec.name,
                             dateStyle,
                             decorations,
                             nowEpochSeconds,
                             localOffsetMinutes
                         )
-                    )
-                    if (prettySpec.terminator) out.text("\n")
+                        printGraphText(graphRenderer, out, buffer.toString(), true)
+                    } else {
+                        printPrettyCommit(
+                            out,
+                            repository,
+                            commit,
+                            prettySpec.name,
+                            dateStyle,
+                            decorations,
+                            nowEpochSeconds,
+                            localOffsetMinutes
+                        )
+                    }
                 }
-                is LogPretty.Preset -> printPrettyCommit(
-                    out,
-                    repository,
-                    commit,
-                    prettySpec.name,
-                    dateStyle,
-                    decorations,
-                    nowEpochSeconds,
-                    localOffsetMinutes
-                )
             }
             // Git omits the diff for a merge commit unless a combined diff is
             // requested; kGit's log never synthesizes one.
@@ -4675,9 +4732,22 @@ object Cli {
                     is LogPretty.Format -> {
                         if (prettySpec.terminator) out.line() else out.text("\n")
                     }
-                    is LogPretty.Preset -> if (prettySpec.blankBeforeDiff) out.line()
+                    is LogPretty.Preset -> if (prettySpec.blankBeforeDiff) {
+                        if (graphRenderer != null) {
+                            out.line(graphRenderer.paddingLine())
+                        } else {
+                            out.line()
+                        }
+                    }
                 }
-                out.bytes(diffOutput)
+                if (graphRenderer != null) {
+                    val text = diffOutput.decodeToString().removeSuffix("\n")
+                    for (line in text.split('\n')) {
+                        out.line(graphRenderer.paddingLine() + line)
+                    }
+                } else {
+                    out.bytes(diffOutput)
+                }
             }
             printed++
         }
@@ -9279,6 +9349,36 @@ object Cli {
      * message. The return value controls the blank line Git puts between
      * adjacent multi-line entries when there is no patch output.
      */
+    private fun printGraphText(
+        graph: LogGraph,
+        out: Output,
+        text: String,
+        terminator: Boolean
+    ) {
+        val body = text.removeSuffix("\n")
+        val lines = if (body.isEmpty() && text.isEmpty()) emptyList() else body.split('\n')
+        for ((index, line) in lines.withIndex()) {
+            val prefix = when {
+                index == 0 -> graph.commitLine()
+                graph.hasPendingLines() -> graph.nextLine()
+                else -> graph.paddingLine()
+            }
+            out.line(prefix + line)
+        }
+        while (graph.hasPendingLines()) out.line(graph.nextLine())
+        if (lines.isEmpty() && terminator) out.line(graph.commitLine())
+    }
+
+    private class StringBuilderCliOutput(
+        private val builder: StringBuilder
+    ) : CliOutput {
+        override fun writeBytes(data: ByteArray) {
+            builder.append(data.decodeToString())
+        }
+
+        override fun flush() = Unit
+    }
+
     private fun printPrettyCommit(
         out: Output,
         repository: Repository,
