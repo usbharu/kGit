@@ -103,6 +103,7 @@ CLI の実行ファイル名は `kgit-cli` です。以下のコマンドはす�
 | `clone` | ローカルパスからリポジトリを clone する |
 | `reflog` | reflog を表示・削除・期限切れ処理する |
 | `remote` | remote の一覧・追加・削除・rename・URL 操作を行う |
+| `fetch` | ローカルの remote から branch / tag を取得する |
 | `push` | ローカルの remote に branch / tag を送る |
 | `for-each-ref` | ref を指定形式で一覧表示する |
 | `clean` | 未追跡ファイルやディレクトリを削除する |
@@ -325,7 +326,7 @@ KGIT=/path/to/kgit-cli ./scripts/interop-smoke.sh
 
 詳細と回避方法は [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) を参照してください。
 
-- ネットワーク transport と `fetch` は未対応。`clone` / `push` はローカルパスのみ
+- ネットワーク transport は未対応。`clone` / `fetch` / `push` はローカルパスのみ
 - `gc --prune=now` は未対応。到達不能オブジェクトの削除は行わない
 - `CloneService` の既定 (`ownsDestination = false`) は失敗時に宛先を削除しない。
   部分的な内容が残るため、呼び出し元が後始末する必要がある

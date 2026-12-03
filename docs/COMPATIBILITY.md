@@ -66,6 +66,7 @@ JS / Native / Wasm の CLI コマンドロジックは JVM と同じ commonMain 
 | `tag` | 対応 | はい | lightweight / annotated、一覧、削除、`-f`。`show` は tag header を表示 |
 | `reflog` | 部分対応 | はい | `show`（既定）/ `--oneline` / `-n` / `--format` / `--all`、`expire --expire=<time> --expire-unreachable=<time> --all`、`delete <ref>@{n}`（`-n` dry-run、`--updateref`）。`--rewrite` と絶対日付/approxidate は未対応 |
 | `remote` | 部分対応 | はい | 引数なし / `-v` の一覧、`add`、`remove` / `rm`、`rename`（fetch refspec・`refs/remotes/<name>/*`・`branch.<b>.remote` を追従）、`get-url [--push]`、`set-url [--push]`。`show` / `prune` / `update` / `set-head` / `set-branches` と複数 URL は未対応 |
+| `fetch` | 部分対応 | はい (ローカル) | ローカルパスの bare / non-bare 取得元。既定 fetch、refspec（wildcard・宛先・`:dst`）、`--prune` / `--tags` / `--no-tags` / `--force` / `--dry-run` / `-q` / `--all`、FETCH_HEAD、remote-tracking ref / reflog / `refs/remotes/<remote>/HEAD` 更新、non-fast-forward と tag 上書きの拒否。network transport、`--depth`、`--set-upstream`、`--prune-tags` は未対応 |
 | `push` | 部分対応 | はい (ローカル) | ローカルパスの bare / non-bare 宛先。branch / tag の作成・更新・削除、`--all` / `--tags` / `-u` / `--force` / `--dry-run` / `-q`、fast-forward と tag 上書きの拒否、remote-tracking ref と reflog 更新。network transport、hooks、`--mirror` は未対応 |
 | `fsck` | 部分対応 | はい | object の strict 読み込み、commit / tree / tag のリンク、ref / reflog / index の参照、missing / broken link / dangling / unreachable / root / tags、exit code の bit mask。`--verbose` の詳細出力、cache-tree 検証、strict 警告、pack index 単体の破損検出は未対応 |
 | `gc` | 部分対応 | はい | `git verify-pack` / `git fsck` が受理。既存 pack に含まれる object を新しい pack に重複させない。非 delta、古い pack は削除しない。到達不能オブジェクトは削除しない。`--prune=now` は exit 128 で拒否 |
@@ -154,8 +155,9 @@ JS / Native / Wasm の CLI コマンドロジックは JVM と同じ commonMain 
 | ローカル clone | 対応 | はい | 通常 / bare、HEAD branch、remotes、tags、worktree。既定ディレクトリ名、symlink 宛先、権限、reflog を比較 |
 | shallow source の clone | 対応 | はい | `.git/shallow` をコピーし、存在しない親を要求しない |
 | 共有 object の clone (`--shared`) | 対応 (読み込み) | はい | alternates 経由で読む。`clone --shared` 自体の作成は未対応 |
+| fetch（ローカル） | 対応 | はい | 既定 fetch、refspec、`--prune` / `--tags` / `--force` / `--all`、FETCH_HEAD、reflog、non-fast-forward / tag 上書き拒否を git と比較 |
 | push（ローカル） | 対応 | はい | branch / tag の作成・更新・削除、force、`-u`、remote-tracking ref を git と比較 |
-| fetch / network transport | 未対応 | 対象外 | `clone` / `push` はローカルファイルシステムのパスのみ |
+| network transport | 未対応 | 対象外 | `clone` / `fetch` / `push` はローカルファイルシステムのパスのみ |
 
 ## 破壊的操作の公開順序
 
@@ -312,7 +314,7 @@ KGIT_FUZZ_SEED=17 KGIT_FUZZ_STEPS=50 \
 
 ## 既知の差分・制限
 
-- **ネットワーク**: fetch / network transport はありません。clone と push はローカル
+- **ネットワーク**: network transport はありません。clone / fetch / push はローカル
   パスのみです。
 - **SHA-256**: SHA-1 前提です。`extensions.objectFormat=sha256` は拒否します。
 - **index**: v2 / v3 / v4 を読み書きします。split index (`link`) と
@@ -376,7 +378,7 @@ KGIT_FUZZ_SEED=17 KGIT_FUZZ_STEPS=50 \
   そのディレクトリだけを削除します。コア `CloneService` は既定で宛先を所有せず、
   失敗時に部分的な内容を残して報告します。SIGKILL 時は一時ディレクトリが残る可能性が
   あります。
-- **未実装コマンド**: `fetch`、`pull`、`stash`、`worktree`、
+- **未実装コマンド**: `pull`、`stash`、`worktree`、
   `submodule`、`blame`、
   `grep`、`archive`、`apply`、`format-patch`、`cherry-pick`、`revert`、`rebase`、
   `bisect`、`sparse-checkout` などはありません。`diff-tree` / `read-tree` /
@@ -403,7 +405,7 @@ KGIT_FUZZ_SEED=17 KGIT_FUZZ_STEPS=50 \
 | core JS | 823 |
 | core WasmJs | 823 |
 | core macOS Arm64 | 823 |
-| CLI JVM | 359 |
+| CLI JVM | 360 |
 | CLI JS (Node.js) | 10 |
 | CLI macOS Arm64 | 10 |
 | CLI WasmJs (Node.js) | 10 |

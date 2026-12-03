@@ -863,6 +863,286 @@ class CliFuzzRegressionInteropTest {
     }
 
     @Test
+    fun fetchMatchesGitForLocalRemotes() {
+        requireGit()
+        withTempDir { root ->
+            fun setup(name: String): Triple<Path, Path, Path> {
+                val base = root.resolve(name)
+                val remote = base.resolve("remote.git")
+                val work = base.resolve("work")
+                val upstream = base.resolve("upstream")
+                Files.createDirectories(base)
+                runGit(
+                    root,
+                    "init",
+                    "-q",
+                    "--bare",
+                    "-b",
+                    "main",
+                    remote.toString(),
+                    environment = env
+                )
+                runGit(root, "clone", "-q", remote.toString(), work.toString(), environment = env)
+                Files.writeString(work.resolve("a.txt"), "a\n")
+                gitOk(work, "add", "-A")
+                gitOk(work, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "one")
+                gitOk(work, "push", "-q", "origin", "main")
+                runGit(
+                    root,
+                    "clone",
+                    "-q",
+                    remote.toString(),
+                    upstream.toString(),
+                    environment = env
+                )
+                return Triple(remote, work, upstream)
+            }
+
+            fun normalize(text: String, remote: Path): String =
+                text.replace(remote.toString(), "<remote>")
+                    .replace(remote.toString().removeSuffix(".git"), "<remote>")
+
+            fun logs(repository: Path): Map<String, String> {
+                val directory = if (Files.isDirectory(repository.resolve(".git/logs"))) {
+                    repository.resolve(".git/logs")
+                } else {
+                    repository.resolve("logs")
+                }
+                if (!Files.isDirectory(directory)) return emptyMap()
+                val result = LinkedHashMap<String, String>()
+                Files.walk(directory).use { stream ->
+                    stream.filter { Files.isRegularFile(it) }
+                        .sorted()
+                        .forEach {
+                            result[directory.relativize(it).toString()] =
+                                Files.readString(it)
+                        }
+                }
+                return result
+            }
+
+            fun fetchHead(repository: Path, remote: Path): String {
+                val file = repository.resolve(".git/FETCH_HEAD")
+                return if (Files.exists(file)) {
+                    normalize(Files.readString(file), remote)
+                } else {
+                    ""
+                }
+            }
+
+            fun scenario(
+                name: String,
+                prepareWork: (Path) -> Unit = {},
+                prepareUpstream: (Path) -> Unit = {},
+                useUrl: Boolean = false,
+                addSecondRemote: Boolean = false,
+                vararg args: String
+            ) {
+                val (gitRemote, gitWork, gitUpstream) = setup("git-$name")
+                val (kgRemote, kgWork, kgUpstream) = setup("kgit-$name")
+                if (addSecondRemote) {
+                    gitOk(gitWork, "remote", "add", "second", gitRemote.toString())
+                    gitOk(kgWork, "remote", "add", "second", kgRemote.toString())
+                }
+                prepareWork(gitWork)
+                prepareWork(kgWork)
+                prepareUpstream(gitUpstream)
+                prepareUpstream(kgUpstream)
+                val gitArgs = if (useUrl) {
+                    arrayOf(gitRemote.toString()) + args.drop(1)
+                } else {
+                    args
+                }
+                val kgArgs = if (useUrl) {
+                    arrayOf(kgRemote.toString()) + args.drop(1)
+                } else {
+                    args
+                }
+                val gitResult = runGit(gitWork, "fetch", *gitArgs, environment = env)
+                val kgResult = kg(kgWork, "fetch", *kgArgs)
+                assertEquals(gitResult.exitCode, kgResult.exitCode, name)
+                assertEquals(
+                    normalize(gitResult.stdoutText(), gitRemote),
+                    normalize(kgResult.stdoutText(), kgRemote),
+                    name
+                )
+                assertEquals(
+                    normalize(gitResult.stderr, gitRemote),
+                    normalize(kgResult.stderr, kgRemote),
+                    name
+                )
+                assertEquals(
+                    gitOk(gitWork, "for-each-ref", "--format=%(refname) %(objectname)"),
+                    gitOk(kgWork, "for-each-ref", "--format=%(refname) %(objectname)"),
+                    name
+                )
+                assertEquals(
+                    fetchHead(gitWork, gitRemote),
+                    fetchHead(kgWork, kgRemote),
+                    name
+                )
+                assertEquals(logs(gitWork), logs(kgWork), name)
+            }
+
+            fun advanceMain(directory: Path) {
+                Files.writeString(directory.resolve("b.txt"), "b\n")
+                gitOk(directory, "add", "-A")
+                gitOk(directory, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "two")
+                gitOk(directory, "push", "-q", "origin", "main")
+            }
+
+            fun advanceWithSideAndTag(directory: Path) {
+                advanceMain(directory)
+                gitOk(directory, "checkout", "-q", "-b", "side")
+                Files.writeString(directory.resolve("s.txt"), "s\n")
+                gitOk(directory, "add", "-A")
+                gitOk(directory, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "side")
+                gitOk(directory, "push", "-q", "origin", "side")
+                gitOk(directory, "tag", "v1")
+                gitOk(directory, "push", "-q", "origin", "v1")
+                gitOk(directory, "checkout", "-q", "main")
+            }
+
+            fun pruneUpstream(directory: Path) {
+                advanceWithSideAndTag(directory)
+                gitOk(directory, "push", "-q", "origin", ":side")
+            }
+
+            fun localDiverge(directory: Path) {
+                Files.writeString(directory.resolve("local.txt"), "local\n")
+                gitOk(directory, "add", "-A")
+                gitOk(directory, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "local")
+                gitOk(directory, "update-ref", "refs/remotes/origin/main", "HEAD")
+            }
+
+            fun localTag(directory: Path) {
+                gitOk(directory, "tag", "v1")
+            }
+
+            fun upstreamTagOnly(directory: Path) {
+                gitOk(directory, "tag", "v1")
+                gitOk(directory, "push", "-q", "origin", "v1")
+            }
+
+            fun upstreamTagDifferent(directory: Path) {
+                advanceMain(directory)
+                gitOk(directory, "tag", "v1")
+                gitOk(directory, "push", "-q", "origin", "v1")
+            }
+
+            fun upstreamAnnotatedTag(directory: Path) {
+                advanceMain(directory)
+                gitOk(directory, "-c", "tag.gpgsign=false", "tag", "-a", "-m", "release", "v1")
+                gitOk(directory, "push", "-q", "origin", "v1")
+            }
+
+            scenario(
+                "default",
+                prepareUpstream = ::advanceWithSideAndTag
+            )
+            scenario("up-to-date")
+            scenario("explicit", args = arrayOf("origin", "main"))
+            scenario(
+                "explicit-destination",
+                args = arrayOf("origin", "main:refs/remotes/origin/other")
+            )
+            scenario(
+                "wildcard",
+                args = arrayOf("origin", "+refs/heads/*:refs/remotes/origin/*")
+            )
+            scenario("tags", prepareUpstream = ::upstreamTagOnly, args = arrayOf("--tags"))
+            scenario("no-tags", prepareUpstream = ::upstreamTagOnly, args = arrayOf("--no-tags"))
+            scenario(
+                "tags-then-no-tags",
+                prepareUpstream = ::upstreamTagOnly,
+                args = arrayOf("--tags", "--no-tags")
+            )
+            scenario(
+                "no-tags-then-tags",
+                prepareUpstream = ::upstreamTagOnly,
+                args = arrayOf("--no-tags", "--tags")
+            )
+            scenario("prune", prepareUpstream = ::pruneUpstream, args = arrayOf("--prune"))
+            scenario("dry-run", prepareUpstream = ::advanceMain, args = arrayOf("--dry-run"))
+            scenario("quiet", prepareUpstream = ::advanceMain, args = arrayOf("-q"))
+            scenario(
+                "non-fast-forward",
+                prepareWork = ::localDiverge,
+                prepareUpstream = ::advanceMain,
+                args = arrayOf("origin", "main:refs/remotes/origin/main")
+            )
+            scenario(
+                "forced-update",
+                prepareWork = ::localDiverge,
+                prepareUpstream = ::advanceMain,
+                args = arrayOf("--force", "origin", "main:refs/remotes/origin/main")
+            )
+            scenario(
+                "tag-clobber",
+                prepareWork = ::localTag,
+                prepareUpstream = ::upstreamTagDifferent,
+                args = arrayOf("--tags")
+            )
+            scenario(
+                "tag-update",
+                prepareWork = ::localTag,
+                prepareUpstream = ::upstreamTagDifferent,
+                args = arrayOf("--force", "--tags")
+            )
+            scenario(
+                "colon-destination",
+                args = arrayOf("origin", ":refs/remotes/origin/zz")
+            )
+            scenario(
+                "url",
+                prepareUpstream = ::advanceMain,
+                useUrl = true,
+                args = arrayOf("url", "main")
+            )
+            scenario("all", prepareUpstream = ::advanceMain, args = arrayOf("--all"))
+            scenario(
+                "all-multiple",
+                prepareUpstream = ::advanceMain,
+                addSecondRemote = true,
+                args = arrayOf("--all")
+            )
+            scenario(
+                "all-multiple-quiet",
+                prepareUpstream = ::advanceMain,
+                addSecondRemote = true,
+                args = arrayOf("--all", "-q")
+            )
+            scenario(
+                "quiet-rejection",
+                prepareWork = ::localDiverge,
+                prepareUpstream = ::advanceMain,
+                args = arrayOf("-q", "origin", "main:refs/remotes/origin/main")
+            )
+            scenario("bad-ref", args = arrayOf("origin", "nope"))
+            scenario("bad-remote", args = arrayOf("nope"))
+            scenario(
+                "explicit-tag",
+                prepareUpstream = ::upstreamTagOnly,
+                args = arrayOf("origin", "v1")
+            )
+            scenario(
+                "prune-tags",
+                prepareUpstream = ::upstreamTagOnly,
+                args = arrayOf("--prune", "--tags")
+            )
+            scenario(
+                "annotated-tags",
+                prepareUpstream = ::upstreamAnnotatedTag,
+                args = arrayOf("--tags")
+            )
+            scenario(
+                "annotated-default",
+                prepareUpstream = ::upstreamAnnotatedTag
+            )
+        }
+    }
+
+    @Test
     fun pushMatchesGitForLocalBareRemotes() {
         requireGit()
         withTempDir { root ->

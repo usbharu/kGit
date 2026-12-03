@@ -42,6 +42,9 @@ import org.kgit.core.repo.CommitService
 import org.kgit.core.repo.CloneService
 import org.kgit.core.repo.CountObjects
 import org.kgit.core.repo.DirectRef
+import org.kgit.core.repo.FetchOptions
+import org.kgit.core.repo.FetchResult
+import org.kgit.core.repo.FetchService
 import org.kgit.core.repo.FsckOptions
 import org.kgit.core.repo.FsckService
 import org.kgit.core.repo.GcService
@@ -308,6 +311,7 @@ object Cli {
                 "describe" -> commandDescribe(rest, workDir, gitDirOption, out, host)
                 "fsck" -> commandFsck(rest, workDir, gitDirOption, out, err, host)
                 "push" -> commandPush(rest, workDir, gitDirOption, out, err, host)
+                "fetch" -> commandFetch(rest, workDir, gitDirOption, out, err, host)
                 "verify-pack" -> commandVerifyPack(
                     rest, workDir, gitDirOption, out, err, host
                 )
@@ -7722,6 +7726,140 @@ object Cli {
         else -> ref
     }
 
+    private fun commandFetch(
+        args: List<String>,
+        workDir: String,
+        gitDirOption: String?,
+        out: Output,
+        err: Output,
+        host: CliHost
+    ): Int {
+        var quiet = false
+        var prune = false
+        var dryRun = false
+        var tags = false
+        var noTags = false
+        var all = false
+        var force = false
+        val positional = mutableListOf<String>()
+        var afterTerminator = false
+        for (argument in args) {
+            if (afterTerminator) {
+                positional.add(argument)
+                continue
+            }
+            when {
+                argument == "--" -> afterTerminator = true
+                argument == "-q" || argument == "--quiet" -> quiet = true
+                argument == "-p" || argument == "--prune" -> prune = true
+                argument == "--dry-run" -> dryRun = true
+                argument == "-t" || argument == "--tags" -> {
+                    tags = true
+                    noTags = false
+                }
+                argument == "--no-tags" -> {
+                    noTags = true
+                    tags = false
+                }
+                argument == "--all" -> all = true
+                argument == "-f" || argument == "--force" -> force = true
+                argument == "--no-progress" || argument == "--progress" -> Unit
+                argument == "-h" || argument == "--help" ->
+                    throw HelpRequested("fetch")
+                argument.startsWith("-") -> unknownOption("fetch", argument)
+                else -> positional.add(argument)
+            }
+        }
+        val repository = openRepository(host, workDir, gitDirOption)
+        val currentBranch = repository.headBranchName()
+        val currentMerge = currentBranch?.let {
+            repository.config.getString("branch", it, "merge")
+        }
+        val explicitRemote = positional.firstOrNull()
+        val remoteNames: List<String?> = when {
+            all -> repository.config.subsections("remote").sorted()
+            explicitRemote != null &&
+                repository.config.getString("remote", explicitRemote, "url") != null ->
+                listOf(explicitRemote)
+            explicitRemote != null -> listOf(null)
+            else -> listOf(
+                currentBranch?.let {
+                    repository.config.getString("branch", it, "remote")
+                } ?: "origin"
+            )
+        }
+        val refspecs = if (explicitRemote != null && !all) positional.drop(1) else emptyList()
+        var exitCode = 0
+        val results = ArrayList<Pair<String?, FetchResult>>()
+        for ((remoteIndex, remoteName) in remoteNames.withIndex()) {
+            val url = when {
+                remoteName != null ->
+                    repository.config.getString("remote", remoteName, "url")
+                else -> explicitRemote
+            } ?: run {
+                err.line("fatal: No remote repository specified.")
+                return 128
+            }
+            if (url.contains("://") || url.startsWith("git@")) {
+                err.line("fatal: network transport is not supported: $url")
+                return 128
+            }
+            val sourcePath = if (url.startsWith("/")) url else host.resolvePath(workDir, url)
+            val source = try {
+                host.openRepositoryAt(sourcePath)
+            } catch (_: Exception) {
+                err.line("fatal: '$url' does not appear to be a git repository")
+                err.line("fatal: Could not read from remote repository.")
+                err.line("")
+                err.line("Please make sure you have the correct access rights")
+                err.line("and the repository exists.")
+                return 128
+            }
+            val result = FetchService(
+                local = repository,
+                source = source,
+                remoteUrl = url,
+                ident = reflogIdentity(host, repository)
+            ).fetch(
+                FetchOptions(
+                    remoteName = remoteName,
+                    refspecs = refspecs,
+                    prune = prune,
+                    tags = tags,
+                    noTags = noTags,
+                    force = force,
+                    dryRun = dryRun,
+                    quiet = quiet,
+                    currentMerge = currentMerge,
+                    commandArgs = if (all && remoteNames.size > 1) {
+                        listOf(
+                            "--append",
+                            "--no-auto-gc",
+                            "--no-write-commit-graph"
+                        ) + args.filterNot { it == "--all" } +
+                            (remoteName ?: explicitRemote.orEmpty())
+                    } else {
+                        args
+                    },
+                    appendFetchHead = all && remoteIndex > 0,
+                    notForMerge = all && remoteIndex > 0
+                )
+            )
+            results.add(remoteName to result)
+            if (result.exitCode != 0) exitCode = result.exitCode
+        }
+        if (all && remoteNames.size > 1 && !quiet) {
+            for (remoteName in remoteNames) {
+                out.line("Fetching ${remoteName ?: explicitRemote}")
+            }
+        }
+        for ((_, result) in results) {
+            for (line in result.stdout) out.line(line)
+            for (line in result.stderr) err.line(line)
+        }
+        return exitCode
+    }
+
     private fun commandPush(
         args: List<String>,
         workDir: String,
@@ -10951,6 +11089,12 @@ object Cli {
             "Clone a repository from a local path",
             "usage: kgit clone [--bare] [-q|--quiet] [-b <branch>] " +
                 "[--no-checkout] <source> [<directory>]"
+        ),
+        "fetch" to CommandSpec(
+            "Remote",
+            "Download objects and refs from a local repository",
+            "usage: kgit fetch [-q] [--dry-run] [-p|--prune] [-t|--tags] " +
+                "[--no-tags] [--all] [-f|--force] [<remote>] [<refspec>...]"
         ),
         "push" to CommandSpec(
             "Remote",
