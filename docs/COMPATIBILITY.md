@@ -45,6 +45,7 @@ JS / Native / Wasm の CLI コマンドロジックは JVM と同じ commonMain 
 | `update-ref` | 対応 | はい | expected-old 付き更新、`--no-deref`、削除、`-m`、reflog 追記。`--stdin` / `-z` の update / create / delete / verify / option / start / prepare / commit / abort に対応し、入力全体を 1 トランザクションとして検証してから適用する。zero new-oid は削除。削除時は reflog も削除。存在しない object と branch への非 commit 書き込みを拒否 |
 | `symbolic-ref` | 対応 | はい | 読み書き、`--short`、`-d`。`HEAD` の削除は拒否 |
 | `show-ref` | 対応 | はい | `--head` / `--heads` / `--tags` / `--branches` / `--verify` / `--hash` / `--exists` / `-d`。pattern は git の exact / `/` suffix 規則 |
+| `clean` | 部分対応 | はい | `-n` / `-f` / `-d` / `-x` / `-X` / `-q` / `-e`、pathspec、`clean.requireForce`、nested repository の `-ff`、subdirectory からの実行。`-i` interactive と `-e` の高度な negation は未対応 |
 | `for-each-ref` | 部分対応 | はい | 既定形式、`--format`（`refname` / `objectname` / `objecttype` / `objectsize` / `subject` / `body` / `contents` / author・committer・tagger の name/email/date / `creatordate` / `creator` / `HEAD` / `symref`、`:short`）、`--sort`（refname / objectname / objecttype / objectsize / 各 date）、`--count`、`--shell`、`--omit-empty`、pathname wildcard pattern、`--merged` / `--no-merged` / `--contains` / `--no-contains` / `--points-at`。`align` / `if` / `color` atom、`version:refname`、`--python` / `--perl` / `--tcl` は未対応 |
 | `add` | 対応 | はい | 実行ビット、symlink、`.gitignore`、pathspec、`-A` / `-u`。空 pathspec・末尾 `/` の誤マッチを拒否。FIFO/socket は無視、tracked FIFO への add は拒否。明示 pathspec が ignored directory を指す場合は、同じ pathspec で selected された tracked file を index に反映したうえで exit 1 と git 形式の警告を出す |
 | `rm` | 対応 | はい | `--cached`、`-r`、`-f`、安全判定を git と比較。worktree 削除に失敗した場合は index を変更しない |
@@ -141,6 +142,7 @@ JS / Native / Wasm の CLI コマンドロジックは JVM と同じ commonMain 
 | `reflog` | 部分対応 | はい | `show`（既定）/ `--oneline` / `-n` / `--format` / `--all`、`expire --expire=<time> --expire-unreachable=<time> --all`、`delete <ref>@{n}`（`-n` dry-run、`--updateref`）。`--rewrite` と絶対日付/approxidate は未対応 |
 | `remote` | 部分対応 | はい | 一覧 / `-v` / add / remove / rename / get-url / set-url の config と tracking ref を git と比較 |
 | `for-each-ref` | 部分対応 | はい | 既定形式、主要 format atom、sort、count、shell、pattern を git と比較 |
+| `clean` | 部分対応 | はい | dry-run / force / ディレクトリ / ignored / exclude / pathspec / nested repo を git と比較 |
 | `gc` | 部分対応 | はい | 到達可能 object を 1 pack に。非 delta、メモリ上、古い pack は残す。alternates 先は変更しない。`gc.reflogExpire` / `gc.reflogExpireUnreachable` に従う reflog 期限切れに対応 |
 | `count-objects` | 対応 | はい | `count` / `in-pack` / `packs` / `size-pack` などを比較 |
 | `verify-pack` | 部分対応 | はい | pack / idx の検証。delta entry の `size` 列のみ git と異なる |
@@ -369,7 +371,7 @@ KGIT_FUZZ_SEED=17 KGIT_FUZZ_STEPS=50 \
   そのディレクトリだけを削除します。コア `CloneService` は既定で宛先を所有せず、
   失敗時に部分的な内容を残して報告します。SIGKILL 時は一時ディレクトリが残る可能性が
   あります。
-- **未実装コマンド**: `clean`、`fsck`、`describe`、
+- **未実装コマンド**: `fsck`、`describe`、
   `fetch`、`push`、`pull`、`stash`、`worktree`、`submodule`、`blame`、
   `grep`、`archive`、`apply`、`format-patch`、`cherry-pick`、`revert`、`rebase`、
   `bisect`、`sparse-checkout` などはありません。`fsck` /
@@ -396,7 +398,7 @@ KGIT_FUZZ_SEED=17 KGIT_FUZZ_STEPS=50 \
 | core JS | 823 |
 | core WasmJs | 823 |
 | core macOS Arm64 | 823 |
-| CLI JVM | 352 |
+| CLI JVM | 353 |
 | CLI JS (Node.js) | 10 |
 | CLI macOS Arm64 | 10 |
 | CLI WasmJs (Node.js) | 10 |

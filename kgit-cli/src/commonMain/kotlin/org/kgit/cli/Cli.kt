@@ -83,6 +83,8 @@ import org.kgit.core.util.ByteArrayBuilder
 import org.kgit.core.util.GitDate
 import org.kgit.core.util.GitPathQuote
 import org.kgit.core.util.WildMatch
+import org.kgit.core.worktree.CleanOptions
+import org.kgit.core.worktree.CleanService
 import org.kgit.core.worktree.CheckoutResult
 import org.kgit.core.worktree.CheckoutService
 import org.kgit.core.worktree.CheckoutUnmergedIndexException
@@ -297,6 +299,7 @@ object Cli {
                 "reflog" -> commandReflog(rest, workDir, gitDirOption, out, err, host)
                 "remote" -> commandRemote(rest, workDir, gitDirOption, out, err, host)
                 "for-each-ref" -> commandForEachRef(rest, workDir, gitDirOption, out, host)
+                "clean" -> commandClean(rest, workDir, gitDirOption, out, err, host)
                 "verify-pack" -> commandVerifyPack(
                     rest, workDir, gitDirOption, out, err, host
                 )
@@ -7622,6 +7625,135 @@ object Cli {
         else -> ref
     }
 
+    private fun commandClean(
+        args: List<String>,
+        workDir: String,
+        gitDirOption: String?,
+        out: Output,
+        err: Output,
+        host: CliHost
+    ): Int {
+        var dryRun = false
+        var forceCount = 0
+        var directories = false
+        var includeIgnored = false
+        var ignoredOnly = false
+        var quiet = false
+        val excludes = mutableListOf<String>()
+        val pathspecs = mutableListOf<String>()
+        var afterTerminator = false
+        var index = 0
+        while (index < args.size) {
+            val argument = args[index]
+            if (afterTerminator) {
+                pathspecs.add(argument)
+                index++
+                continue
+            }
+            when {
+                argument == "--" -> afterTerminator = true
+                argument == "--dry-run" -> dryRun = true
+                argument == "--force" -> forceCount++
+                argument == "--quiet" -> quiet = true
+                argument == "-d" -> directories = true
+                argument == "-x" -> includeIgnored = true
+                argument == "-X" -> ignoredOnly = true
+                argument == "--exclude" -> {
+                    excludes.add(requiredOptionValue(args, index, argument))
+                    index++
+                }
+                argument.startsWith("--exclude=") ->
+                    excludes.add(argument.substringAfter('='))
+                argument == "-e" -> {
+                    excludes.add(requiredOptionValue(args, index, argument))
+                    index++
+                }
+                argument.startsWith("-e") && argument.length > 2 ->
+                    excludes.add(argument.substring(2))
+                argument == "-h" || argument == "--help" ->
+                    throw HelpRequested("clean")
+                argument.startsWith("--") -> unknownOption("clean", argument)
+                argument.startsWith("-") && argument.length > 1 -> {
+                    for (flag in argument.drop(1)) {
+                        when (flag) {
+                            'n' -> dryRun = true
+                            'f' -> forceCount++
+                            'd' -> directories = true
+                            'x' -> includeIgnored = true
+                            'X' -> ignoredOnly = true
+                            'q' -> quiet = true
+                            else -> unknownOption("clean", "-$flag")
+                        }
+                    }
+                }
+                else -> pathspecs.add(argument)
+            }
+            index++
+        }
+        if (includeIgnored && ignoredOnly) {
+            throw CliFailure("options '-x' and '-X' cannot be used together")
+        }
+        val repository = openWorkTreeRepository(host, workDir, gitDirOption)
+        val requireForce = repository.config.getBoolean("clean", null, "requireForce") ?: true
+        if (!dryRun && forceCount == 0 && requireForce) {
+            err.line("fatal: clean.requireForce is true and -f not given: refusing to clean")
+            return 128
+        }
+        val prefix = invocationPrefix(host, workDir, repository)
+        val defaultPathspec = pathspecs.isEmpty()
+        val resolvedSpecs = resolvePathspecs(
+            if (defaultPathspec) listOf(".") else pathspecs,
+            prefix
+        )
+        val result = CleanService(repository).execute(
+            CleanOptions(
+                dryRun = dryRun,
+                forceCount = forceCount,
+                directories = directories,
+                includeIgnored = includeIgnored,
+                ignoredOnly = ignoredOnly,
+                quiet = quiet,
+                excludes = excludes,
+                pathspecs = resolvedSpecs,
+                defaultPathspec = defaultPathspec,
+                protectedDirectory = prefix.ifEmpty { null }
+            )
+        )
+        if (!quiet && dryRun && result.refusedCurrentDirectory) {
+            out.line("Would refuse to remove current working directory")
+        }
+        for (candidate in result.candidates) {
+            if (quiet) continue
+            val display = cleanDisplayPath(prefix, candidate.path, candidate.directory)
+            out.line((if (dryRun) "Would remove " else "Removing ") + display)
+        }
+        for (warning in result.warnings) err.line(warning)
+        return 0
+    }
+
+    private fun cleanDisplayPath(
+        prefix: String,
+        path: String,
+        directory: Boolean
+    ): String {
+        if (prefix.isEmpty()) return path + if (directory) "/" else ""
+        val prefixParts = prefix.split('/').filter { it.isNotEmpty() }
+        val pathParts = path.split('/').filter { it.isNotEmpty() }
+        var common = 0
+        while (common < prefixParts.size && common < pathParts.size &&
+            prefixParts[common] == pathParts[common]
+        ) {
+            common++
+        }
+        val up = List(prefixParts.size - common) { ".." }
+        val down = pathParts.drop(common)
+        val relative = (up + down).joinToString("/")
+        // Git prints paths inside the invocation directory as `./name`
+        // without a directory slash, while sibling paths keep the slash.
+        val suffix = if (directory && relative.startsWith("..")) "/" else ""
+        return if (relative.startsWith("..")) relative + suffix else "./$relative"
+    }
+
     private fun commandForEachRef(
         args: List<String>,
         workDir: String,
@@ -10264,6 +10396,12 @@ object Cli {
             "Clone a repository from a local path",
             "usage: kgit clone [--bare] [-q|--quiet] [-b <branch>] " +
                 "[--no-checkout] <source> [<directory>]"
+        ),
+        "clean" to CommandSpec(
+            "Worktree",
+            "Remove untracked files from the working tree",
+            "usage: kgit clean [-d] [-f] [-n] [-q] [-x|-X] [-e <pattern>] " +
+                "[--] [<pathspec>...]"
         ),
         "for-each-ref" to CommandSpec(
             "Refs",

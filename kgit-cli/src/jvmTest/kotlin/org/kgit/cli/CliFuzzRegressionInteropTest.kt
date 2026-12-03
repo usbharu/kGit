@@ -863,6 +863,114 @@ class CliFuzzRegressionInteropTest {
     }
 
     @Test
+    fun cleanMatchesGitForUntrackedAndIgnoredFiles() {
+        requireGit()
+        withTempDir { root ->
+            val base = root.resolve("base")
+            initGitRepository(base)
+            Files.writeString(base.resolve("tracked.txt"), "tracked\n")
+            Files.writeString(base.resolve(".gitignore"), "*.log\nignored-dir/\n")
+            gitOk(base, "add", "-A")
+            gitOk(base, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "base")
+            Files.createDirectories(base.resolve("ud/sub"))
+            Files.createDirectories(base.resolve("mix"))
+            Files.createDirectories(base.resolve("ignored-dir"))
+            Files.createDirectories(base.resolve("empty"))
+            Files.createDirectories(base.resolve("nested"))
+            Files.writeString(base.resolve("ud/f.txt"), "u\n")
+            Files.writeString(base.resolve("ud/sub/f.txt"), "u2\n")
+            Files.writeString(base.resolve("ud/i.log"), "i\n")
+            Files.writeString(base.resolve("mix/i.log"), "x\n")
+            Files.writeString(base.resolve("mix/u.txt"), "y\n")
+            Files.writeString(base.resolve("ignored-dir/z"), "z\n")
+            Files.writeString(base.resolve("top.log"), "i\n")
+            Files.writeString(base.resolve("untracked.txt"), "n\n")
+            Files.createSymbolicLink(base.resolve("link"), Path.of("tracked.txt"))
+            gitOk(base.resolve("nested"), "init", "-q")
+            Files.writeString(base.resolve("nested/n.txt"), "n\n")
+
+            fun fileTree(directory: Path): List<String> {
+                val result = ArrayList<String>()
+                Files.walk(directory).use { stream ->
+                    stream.forEach { path ->
+                        if (path == directory) return@forEach
+                        val relative = directory.relativize(path).toString()
+                        if (relative.split('/').contains(".git")) return@forEach
+                        result.add(if (Files.isDirectory(path)) "$relative/" else relative)
+                    }
+                }
+                return result.sorted()
+            }
+
+            fun scenario(
+                name: String,
+                args: List<String>,
+                config: String? = null,
+                subdirectory: Boolean = false
+            ) {
+                val reference = root.resolve("git-$name")
+                val repo = root.resolve("kgit-$name")
+                copyTree(base, reference)
+                copyTree(base, repo)
+                if (config != null) {
+                    gitOk(reference, "config", "clean.requireForce", config)
+                    gitOk(repo, "config", "clean.requireForce", config)
+                }
+                val gitDirectory =
+                    if (subdirectory) reference.resolve("sub") else reference
+                val kgDirectory = if (subdirectory) repo.resolve("sub") else repo
+                if (subdirectory) {
+                    Files.createDirectories(gitDirectory)
+                    Files.createDirectories(kgDirectory)
+                    Files.writeString(gitDirectory.resolve("u.txt"), "u\n")
+                    Files.writeString(kgDirectory.resolve("u.txt"), "u\n")
+                    Files.createDirectories(gitDirectory.resolve("ud"))
+                    Files.createDirectories(kgDirectory.resolve("ud"))
+                    Files.writeString(gitDirectory.resolve("ud/x.txt"), "x\n")
+                    Files.writeString(kgDirectory.resolve("ud/x.txt"), "x\n")
+                }
+                val gitResult = runGit(
+                    gitDirectory,
+                    "clean",
+                    *args.toTypedArray(),
+                    environment = env
+                )
+                val kgResult = kg(kgDirectory, "clean", *args.toTypedArray())
+                assertEquals(gitResult.exitCode, kgResult.exitCode, name)
+                // Git reports paths in filesystem traversal order, which is
+                // not stable across otherwise identical directory copies.
+                assertEquals(
+                    gitResult.stdoutText().lines().sorted(),
+                    kgResult.stdoutText().lines().sorted(),
+                    name
+                )
+                assertEquals(gitResult.stderr, kgResult.stderr, name)
+                assertEquals(fileTree(reference), fileTree(repo), name)
+            }
+
+            scenario("dry", listOf("-n"))
+            scenario("dry-d", listOf("-nd"))
+            scenario("dry-x", listOf("-ndx"))
+            scenario("dry-X", listOf("-ndX"))
+            scenario("force", listOf("-f"))
+            scenario("force-d", listOf("-fd"))
+            scenario("force-x", listOf("-fdx"))
+            scenario("force-X", listOf("-fdX"))
+            scenario("x-X", listOf("-f", "-x", "-X"))
+            scenario("quiet", listOf("-ndq"))
+            scenario("path-file", listOf("-n", "--", "ud/f.txt"))
+            scenario("path-dir", listOf("-n", "--", "ud/"))
+            scenario("nested", listOf("-ndff", "--", "nested"))
+            scenario("exclude", listOf("-ndx", "-e", "*.log"))
+            scenario("exclude-dir", listOf("-ndx", "-e", "ignored-dir"))
+            scenario("no-force-config", listOf("-d"), config = "false")
+            scenario("subdir-default", listOf("-n"), subdirectory = true)
+            scenario("subdir-d", listOf("-nd"), subdirectory = true)
+            scenario("subdir-parent", listOf("-n", "--", "../top.log"), subdirectory = true)
+        }
+    }
+
+    @Test
     fun forEachRefMatchesGitFormatsAndSorting() {
         requireGit()
         withTempDir { root ->
