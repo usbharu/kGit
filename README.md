@@ -105,6 +105,7 @@ CLI の実行ファイル名は `kgit-cli` です。以下のコマンドはす�
 | `remote` | remote の一覧・追加・削除・rename・URL 操作を行う |
 | `fetch` | ローカルの remote から branch / tag を取得する |
 | `push` | ローカルの remote に branch / tag を送る |
+| `worktree` | linked worktree を追加・一覧・削除する |
 | `for-each-ref` | ref を指定形式で一覧表示する |
 | `clean` | 未追跡ファイルやディレクトリを削除する |
 | `describe` | コミットを直近の tag で説明する |
@@ -350,7 +351,8 @@ KGIT=/path/to/kgit-cli ./scripts/interop-smoke.sh
   `kgit.*` 設定または `RepositoryLimits` で変更できる
 - shallow は読み込みと shallow source の clone に対応するが、`clone --depth` /
   `--single-branch` で新規 shallow clone を作る機能はない
-- linked worktree (`commondir` / per-worktree ref) は未対応
+- linked worktree は `add` / `list` / `remove` / `prune` / `lock` / `unlock` に
+  対応。`move` / `repair`、`extensions.worktreeConfig` は未対応
 - コミットメッセージの対話的エディタは起動しない (`-m` / `-F` が必要)
 - Wasm/Node の CLI ホストは Node.js 専用。Node の `fs` を直接呼ぶため、ブラウザや
   WASI では動作しない。実行ビットは Node の `chmod`、symlink は Node の `symlink`

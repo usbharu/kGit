@@ -18,6 +18,7 @@ import org.kgit.core.errors.RefUpdateException
 import org.kgit.core.errors.RepositoryNotFoundException
 import org.kgit.core.errors.UnsupportedPackException
 import org.kgit.core.fs.FileStore
+import org.kgit.core.fs.RootedFileStore
 import org.kgit.core.index.DirCache
 import org.kgit.core.index.DirCacheBuilder
 import org.kgit.core.index.DirCacheEntry
@@ -111,6 +112,8 @@ import org.kgit.core.worktree.TreeBuilder
 import org.kgit.core.worktree.UntrackedFilesMode
 import org.kgit.core.worktree.WorkingTree
 import org.kgit.core.worktree.WorktreeConflictException
+import org.kgit.core.worktree.WorktreeUpdatePolicy
+import org.kgit.core.worktree.WorktreeUpdater
 
 /** Version reported by `kgit --version`; mirrors the common [VERSION]. */
 const val KGIT_VERSION: String = VERSION
@@ -312,6 +315,7 @@ object Cli {
                 "fsck" -> commandFsck(rest, workDir, gitDirOption, out, err, host)
                 "push" -> commandPush(rest, workDir, gitDirOption, out, err, host)
                 "fetch" -> commandFetch(rest, workDir, gitDirOption, out, err, host)
+                "worktree" -> commandWorktree(rest, workDir, gitDirOption, out, err, host)
                 "verify-pack" -> commandVerifyPack(
                     rest, workDir, gitDirOption, out, err, host
                 )
@@ -4279,6 +4283,7 @@ object Cli {
                 host.currentOffsetMinutes()
             ).resolveIdentities(author)
             val message = CommitMessage.cleanupWhitespace(CommitMessage.compose(messageParts))
+            repository.gitDir.write("COMMIT_EDITMSG", message)
             val subject = CommitMessage.subject(message)
             val currentIndex = repository.indexFile.read()
             val candidateTree = TreeBuilder(repository.objectDatabase).writeTree(currentIndex)
@@ -7860,6 +7865,715 @@ object Cli {
         return exitCode
     }
 
+    private data class LinkedWorktreeInfo(
+        val metadataPath: String,
+        val path: String?,
+        val headId: ObjectId?,
+        val branch: String?,
+        val detached: Boolean,
+        val locked: String?
+    )
+
+    private fun commonDirPath(host: CliHost, repository: Repository): String =
+        (repository.commonDir as? RootedFileStore)?.rootPath
+            ?: host.gitDirPath(repository)
+
+    private fun worktreesRoot(host: CliHost, repository: Repository): String =
+        commonDirPath(host, repository) + "/worktrees"
+
+    private fun mainWorktreePath(host: CliHost, repository: Repository): String {
+        val common = commonDirPath(host, repository)
+        val parent = host.parentPath(common)
+        return if (host.fileName(common) == ".git" && parent != null) parent else common
+    }
+
+    private fun readWorktreeHead(
+        host: CliHost,
+        repository: Repository,
+        path: String
+    ): Triple<ObjectId?, String?, Boolean> {
+        val text = try {
+            host.readText(path).trim()
+        } catch (_: Exception) {
+            return Triple(null, null, false)
+        }
+        if (text.startsWith("ref: ")) {
+            val ref = text.removePrefix("ref: ").trim()
+            val branch = if (ref.startsWith("refs/heads/")) {
+                ref.removePrefix("refs/heads/")
+            } else {
+                null
+            }
+            return Triple(repository.refDatabase.resolve(ref), branch, false)
+        }
+        val id = ObjectId.fromHexOrNull(text)
+        return Triple(id, null, id != null)
+    }
+
+    private fun linkedWorktrees(
+        host: CliHost,
+        repository: Repository
+    ): List<LinkedWorktreeInfo> {
+        val root = worktreesRoot(host, repository)
+        if (!host.isDirectory(root)) return emptyList()
+        val result = ArrayList<LinkedWorktreeInfo>()
+        for (name in host.listDirectory(root).sorted()) {
+            val metadata = "$root/$name"
+            if (!host.isDirectory(metadata)) continue
+            val dotGitPath = try {
+                host.readText("$metadata/gitdir").trim()
+            } catch (_: Exception) {
+                null
+            }
+            val worktreePath = dotGitPath?.let { host.parentPath(it) }
+            val (headId, branch, detached) = readWorktreeHead(
+                host,
+                repository,
+                "$metadata/HEAD"
+            )
+            val lockedPath = "$metadata/locked"
+            val locked = if (host.pathExists(lockedPath)) {
+                try {
+                    host.readText(lockedPath).trim()
+                } catch (_: Exception) {
+                    ""
+                }
+            } else {
+                null
+            }
+            result.add(
+                LinkedWorktreeInfo(
+                    metadataPath = metadata,
+                    path = worktreePath,
+                    headId = headId,
+                    branch = branch,
+                    detached = detached,
+                    locked = locked
+                )
+            )
+        }
+        return result
+    }
+
+    private fun worktreeBranchInUse(
+        host: CliHost,
+        repository: Repository,
+        branch: String
+    ): Pair<String, String>? {
+        val mainPath = mainWorktreePath(host, repository)
+        val mainHead = readWorktreeHead(
+            host,
+            repository,
+            commonDirPath(host, repository) + "/HEAD"
+        )
+        if (mainHead.second == branch) return mainPath to mainPath
+        for (record in linkedWorktrees(host, repository)) {
+            if (record.branch == branch && record.path != null) {
+                return record.path to record.path
+            }
+        }
+        return null
+    }
+
+    private fun commandWorktree(
+        args: List<String>,
+        workDir: String,
+        gitDirOption: String?,
+        out: Output,
+        err: Output,
+        host: CliHost
+    ): Int {
+        val subcommand = args.firstOrNull()
+        val rest = if (args.isEmpty()) emptyList() else args.drop(1)
+        if (subcommand == null || subcommand == "-h" || subcommand == "--help") {
+            throw HelpRequested("worktree")
+        }
+        return when (subcommand) {
+            "add" -> worktreeAdd(rest, workDir, gitDirOption, out, err, host)
+            "list" -> worktreeList(rest, workDir, gitDirOption, out, err, host)
+            "remove" -> worktreeRemove(rest, workDir, gitDirOption, err, host)
+            "prune" -> worktreePrune(rest, workDir, gitDirOption, err, host)
+            "lock" -> worktreeLock(rest, workDir, gitDirOption, err, host, lock = true)
+            "unlock" -> worktreeLock(rest, workDir, gitDirOption, err, host, lock = false)
+            else -> {
+                err.line("usage: kgit worktree add <path> [<commit-ish>]")
+                err.line("   or: kgit worktree list [--porcelain]")
+                err.line("   or: kgit worktree remove [-f] <path>")
+                err.line("   or: kgit worktree prune")
+                err.line("   or: kgit worktree lock [--reason <string>] <path>")
+                err.line("   or: kgit worktree unlock <path>")
+                129
+            }
+        }
+    }
+
+    private fun worktreeAdd(
+        args: List<String>,
+        workDir: String,
+        gitDirOption: String?,
+        out: Output,
+        err: Output,
+        host: CliHost
+    ): Int {
+        var createBranch: String? = null
+        var resetBranch: String? = null
+        var detach = false
+        var force = false
+        var quiet = false
+        var noCheckout = false
+        val positional = mutableListOf<String>()
+        var index = 0
+        while (index < args.size) {
+            val argument = args[index]
+            when {
+                argument == "--detach" -> detach = true
+                argument == "-f" || argument == "--force" -> force = true
+                argument == "-q" || argument == "--quiet" -> quiet = true
+                argument == "--no-checkout" -> noCheckout = true
+                argument == "--checkout" -> noCheckout = false
+                argument == "-b" || argument == "-B" -> {
+                    val value = args.getOrNull(index + 1)
+                        ?: throw CliFailure("option '$argument' requires a value")
+                    index++
+                    if (argument == "-b") createBranch = value else resetBranch = value
+                }
+                argument.startsWith("-b") && argument.length > 2 -> {
+                    createBranch = argument.substring(2)
+                }
+                argument.startsWith("-B") && argument.length > 2 -> {
+                    resetBranch = argument.substring(2)
+                }
+                argument == "-h" || argument == "--help" ->
+                    throw HelpRequested("worktree")
+                argument.startsWith("-") -> unknownOption("worktree add", argument)
+                else -> positional.add(argument)
+            }
+            index++
+        }
+        if (createBranch != null && resetBranch != null) {
+            throw CliFailure("options '-b' and '-B' cannot be used together")
+        }
+        if (detach && (createBranch != null || resetBranch != null)) {
+            throw CliFailure("options '-b'/'-B' and '--detach' cannot be used together")
+        }
+        if (positional.isEmpty()) {
+            throw CliFailure("you must specify a path")
+        }
+        if (positional.size > 2) {
+            throw CliFailure("too many arguments")
+        }
+        val pathArg = positional[0]
+        val startArg = positional.getOrNull(1)
+        val targetPath = host.normalizePath(host.resolvePath(workDir, pathArg))
+        val defaultName = host.fileName(targetPath)
+            ?: throw CliFailure("invalid worktree path: $pathArg")
+
+        val repository = openRepository(host, workDir, gitDirOption)
+        val refs = repository.refDatabase
+        val parser = RevisionParser(repository)
+        val ident = reflogIdentity(host, repository)
+
+        var branchName: String? = null
+        var create = false
+        var reset = false
+        var targetId: ObjectId? = null
+        var startDisplay = startArg ?: "HEAD"
+        var oldBranchId: ObjectId? = null
+        var deferredPreparing: String? = null
+
+        fun addFailure(message: String, code: Int = 128): Int {
+            err.line("fatal: $message")
+            return code
+        }
+
+        fun branchNameInvalid(name: String): Boolean =
+            !refs.isValidRefName("refs/heads/$name")
+
+        when {
+            createBranch != null || resetBranch != null -> {
+                val name = createBranch ?: resetBranch!!
+                branchName = name
+                create = createBranch != null
+                reset = resetBranch != null
+                oldBranchId = refs.resolve("refs/heads/$name")
+                if (branchNameInvalid(name)) {
+                    if (!quiet) err.line("Preparing worktree (new branch '$name')")
+                    err.line("fatal: '$name' is not a valid branch name")
+                    err.line("hint: See 'kgit help check-ref-format'")
+                    err.line("hint: Disable this message with \"git config set " +
+                        "advice.refSyntax false\"")
+                    return 255
+                }
+                if (create && oldBranchId != null) {
+                    if (!quiet) err.line("Preparing worktree (new branch '$name')")
+                    return addFailure("a branch named '$name' already exists", 255)
+                }
+                targetId = try {
+                    parser.resolveCommit(startArg ?: "HEAD")
+                } catch (_: IllegalArgumentException) {
+                    if (!quiet) err.line("Preparing worktree (new branch '$name')")
+                    return addFailure("invalid reference: $startDisplay")
+                }
+                if (reset && oldBranchId != null) {
+                    deferredPreparing =
+                        "Preparing worktree (resetting branch '$name'; " +
+                            "was at ${abbreviate(repository, oldBranchId, 7)})"
+                } else if (!quiet) {
+                    err.line("Preparing worktree (new branch '$name')")
+                }
+            }
+            detach -> {
+                if (!quiet) {
+                    val id = try {
+                        parser.resolveCommit(startArg ?: "HEAD")
+                    } catch (_: IllegalArgumentException) {
+                        return addFailure("invalid reference: $startDisplay")
+                    }
+                    err.line(
+                        "Preparing worktree (detached HEAD ${abbreviate(repository, id, 7)})"
+                    )
+                    targetId = id
+                } else {
+                    targetId = try {
+                        parser.resolveCommit(startArg ?: "HEAD")
+                    } catch (_: IllegalArgumentException) {
+                        return addFailure("invalid reference: $startDisplay")
+                    }
+                }
+            }
+            startArg != null -> {
+                val localBranch = refs.resolve("refs/heads/$startArg")
+                if (localBranch != null) {
+                    branchName = startArg
+                    oldBranchId = localBranch
+                    targetId = try {
+                        parser.peelToCommit(localBranch, startArg)
+                    } catch (_: IllegalArgumentException) {
+                        return addFailure("'$startArg' is not a commit")
+                    }
+                    if (!quiet) err.line("Preparing worktree (checking out '$startArg')")
+                } else {
+                    targetId = try {
+                        parser.resolveCommit(startArg)
+                    } catch (_: IllegalArgumentException) {
+                        return addFailure("invalid reference: $startArg")
+                    }
+                    if (!quiet) {
+                        err.line(
+                            "Preparing worktree (detached HEAD " +
+                                "${abbreviate(repository, targetId!!, 7)})"
+                        )
+                    }
+                }
+            }
+            else -> {
+                val existing = refs.resolve("refs/heads/$defaultName")
+                if (existing != null) {
+                    branchName = defaultName
+                    oldBranchId = existing
+                    startDisplay = "HEAD"
+                    targetId = try {
+                        parser.peelToCommit(existing, defaultName)
+                    } catch (_: IllegalArgumentException) {
+                        return addFailure("'$defaultName' is not a commit")
+                    }
+                    if (!quiet) {
+                        err.line("Preparing worktree (checking out '$defaultName')")
+                    }
+                } else {
+                    branchName = defaultName
+                    create = true
+                    startDisplay = "HEAD"
+                    if (branchNameInvalid(defaultName)) {
+                        if (!quiet) err.line("Preparing worktree (new branch '$defaultName')")
+                        err.line("fatal: '$defaultName' is not a valid branch name")
+                        err.line("hint: See 'kgit help check-ref-format'")
+                        err.line("hint: Disable this message with \"git config set " +
+                            "advice.refSyntax false\"")
+                        return 255
+                    }
+                    targetId = repository.headCommitId()
+                    if (targetId == null) {
+                        if (!quiet) {
+                            err.line("No possible source branch, inferring '--orphan'")
+                        }
+                    }
+                    if (!quiet) {
+                        err.line("Preparing worktree (new branch '$defaultName')")
+                    }
+                }
+            }
+        }
+
+        val currentBranch = branchName
+        if (currentBranch != null && !force) {
+            val inUse = worktreeBranchInUse(host, repository, currentBranch)
+            if (inUse != null) {
+                return addFailure(
+                    "'$currentBranch' is already used by worktree at '${inUse.first}'"
+                )
+            }
+        }
+        if (!quiet) deferredPreparing?.let { err.line(it) }
+
+        // Create or reset the branch before HEAD starts pointing at it.
+        if (branchName != null && (create || reset)) {
+            if (targetId != null) {
+                refs.update("refs/heads/$branchName", targetId)
+                if (oldBranchId == null || oldBranchId != targetId) {
+                    val message = if (reset) {
+                        "branch: Reset to $startDisplay"
+                    } else {
+                        "branch: Created from $startDisplay"
+                    }
+                    ReflogWriter(repository.gitDir, repository.config).append(
+                        "refs/heads/$branchName",
+                        oldBranchId ?: ObjectId.ZERO,
+                        targetId,
+                        ident,
+                        message
+                    )
+                }
+            }
+        }
+
+        if (host.pathExists(targetPath)) {
+            if (!host.isDirectory(targetPath) || host.listDirectory(targetPath).isNotEmpty()) {
+                return addFailure("'$targetPath' already exists")
+            }
+        }
+
+        val root = worktreesRoot(host, repository)
+        host.createDirectories(root)
+        var id = host.fileName(targetPath) ?: "worktree"
+        var suffix = 0
+        while (host.pathExists("$root/$id")) {
+            suffix++
+            id = (host.fileName(targetPath) ?: "worktree") + suffix
+        }
+        val metadataPath = "$root/$id"
+        val metadataStore = host.fileStore(metadataPath)
+        val dotGitPath = "$targetPath/.git"
+        metadataStore.write("gitdir", "$dotGitPath\n".encodeToByteArray())
+        metadataStore.write("commondir", "../..\n".encodeToByteArray())
+        val headText = if (branchName != null) {
+            "ref: refs/heads/$branchName\n"
+        } else {
+            (targetId ?: ObjectId.ZERO).name() + "\n"
+        }
+        metadataStore.write("HEAD", headText.encodeToByteArray())
+
+        var createdDirectory = false
+        return try {
+            if (!host.pathExists(targetPath)) {
+                host.createDirectories(targetPath)
+                createdDirectory = true
+            }
+            host.writeText(
+                dotGitPath,
+                "gitdir: $metadataPath\n"
+            )
+            val linked = host.openRepositoryAt(targetPath)
+            if (targetId != null && !noCheckout) {
+                val raw = linked.objectDatabase.readRaw(targetId)
+                val commit = Commit.parse(raw.data)
+                val transaction = WorktreeUpdater(linked).updateToTreeWithRollback(
+                    commit.tree,
+                    WorktreeUpdatePolicy(force = true)
+                )
+                transaction.commit()
+                linked.writeReflog("HEAD", ObjectId.ZERO, targetId, ident, "")
+                if (branchName != null) {
+                    linked.writeReflog(
+                        "HEAD",
+                        targetId,
+                        targetId,
+                        ident,
+                        "reset: moving to HEAD"
+                    )
+                }
+                linked.gitDir.write(
+                    "ORIG_HEAD",
+                    (targetId.name() + "\n").encodeToByteArray()
+                )
+            } else if (targetId != null) {
+                DirCache(emptyList()).write(linked.gitDir, "index")
+                linked.writeReflog("HEAD", ObjectId.ZERO, targetId, ident, "")
+            } else {
+                DirCache(emptyList()).write(linked.gitDir, "index")
+            }
+            if (!quiet && !noCheckout && targetId != null) {
+                val raw = linked.objectDatabase.readRaw(targetId)
+                val commit = Commit.parse(raw.data)
+                out.line(
+                    "HEAD is now at ${abbreviate(repository, targetId, 7)} " +
+                        CommitMessage.subject(commit.messageBytes)
+                )
+            }
+            0
+        } catch (failure: Throwable) {
+            runCatching { host.deleteRecursively(metadataPath) }
+            if (createdDirectory) runCatching { host.deleteRecursively(targetPath) }
+            err.line("fatal: ${failure.message ?: "unable to create worktree"}")
+            128
+        }
+    }
+
+    private fun worktreeRecords(
+        host: CliHost,
+        repository: Repository
+    ): List<Pair<Boolean, LinkedWorktreeInfo>> {
+        val common = commonDirPath(host, repository)
+        val bare = repository.config.getBoolean("core", null, "bare") == true
+        val mainPath = if (bare) common else mainWorktreePath(host, repository)
+        val (headId, branch, detached) = readWorktreeHead(host, repository, "$common/HEAD")
+        val main = LinkedWorktreeInfo(
+            metadataPath = common,
+            path = mainPath,
+            headId = headId,
+            branch = branch,
+            detached = detached,
+            locked = null
+        )
+        return listOf(true to main) +
+            linkedWorktrees(host, repository).map { false to it }
+    }
+
+    private fun worktreeList(
+        args: List<String>,
+        workDir: String,
+        gitDirOption: String?,
+        out: Output,
+        err: Output,
+        host: CliHost
+    ): Int {
+        var porcelain = false
+        for (argument in args) {
+            when (argument) {
+                "--porcelain" -> porcelain = true
+                "-h", "--help" -> throw HelpRequested("worktree")
+                else -> unknownOption("worktree list", argument)
+            }
+        }
+        val repository = openRepository(host, workDir, gitDirOption)
+        val allRecords = worktreeRecords(host, repository)
+        val records = listOfNotNull(allRecords.firstOrNull { it.first }) +
+            allRecords.filterNot { it.first }.sortedBy { it.second.path ?: "" }
+        if (porcelain) {
+            for ((isMain, record) in records) {
+                out.line("worktree ${record.path}")
+                val bare = isMain &&
+                    repository.config.getBoolean("core", null, "bare") == true
+                if (bare) {
+                    out.line("bare")
+                } else {
+                    out.line("HEAD ${(record.headId ?: ObjectId.ZERO).name()}")
+                    when {
+                        record.branch != null -> out.line("branch refs/heads/${record.branch}")
+                        record.detached -> out.line("detached")
+                    }
+                    record.locked?.let { reason ->
+                        if (reason.isEmpty()) out.line("locked") else out.line("locked $reason")
+                    }
+                }
+                out.line("")
+            }
+            return 0
+        }
+        val width = records.maxOfOrNull { it.second.path?.length ?: 0 } ?: 0
+        for ((isMain, record) in records) {
+            val path = record.path ?: continue
+            val bare = isMain && repository.config.getBoolean("core", null, "bare") == true
+            if (bare) {
+                out.line(path.padEnd(width) + " (bare)")
+            } else {
+                val marker = when {
+                    record.branch != null -> "[${record.branch}]"
+                    record.detached -> "(detached HEAD)"
+                    else -> ""
+                }
+                val id = (record.headId ?: ObjectId.ZERO).name().take(7)
+                out.line(path.padEnd(width) + " " + id.padEnd(7) + " " + marker)
+            }
+        }
+        return 0
+    }
+
+    private fun findWorktree(
+        host: CliHost,
+        repository: Repository,
+        target: String
+    ): Pair<Boolean, LinkedWorktreeInfo>? =
+        worktreeRecords(host, repository).firstOrNull { (_, record) ->
+            record.path != null && host.isSamePath(record.path, target)
+        }
+
+    private fun worktreeRemove(
+        args: List<String>,
+        workDir: String,
+        gitDirOption: String?,
+        err: Output,
+        host: CliHost
+    ): Int {
+        var force = 0
+        val positional = mutableListOf<String>()
+        for (argument in args) {
+            when {
+                argument == "-f" || argument == "--force" -> force++
+                argument == "-h" || argument == "--help" ->
+                    throw HelpRequested("worktree")
+                argument.startsWith("-") -> unknownOption("worktree remove", argument)
+                else -> positional.add(argument)
+            }
+        }
+        if (positional.size != 1) throw CliFailure("you must specify exactly one path")
+        val argument = positional[0]
+        val target = host.normalizePath(host.resolvePath(workDir, argument))
+        val repository = openRepository(host, workDir, gitDirOption)
+        val found = findWorktree(host, repository, target)
+        if (found == null) {
+            err.line("fatal: '$argument' is not a working tree")
+            return 128
+        }
+        val (isMain, record) = found
+        if (isMain) {
+            err.line("fatal: '$argument' is a main working tree")
+            return 128
+        }
+        if (record.locked != null && force < 2) {
+            if (record.locked.isNotEmpty()) {
+                err.line(
+                    "fatal: cannot remove a locked working tree, " +
+                        "lock reason: ${record.locked}"
+                )
+                err.line("use 'remove -f -f' to override or unlock first")
+            } else {
+                err.line("fatal: cannot remove a locked working tree;")
+                err.line("use 'remove -f -f' to override or unlock first")
+            }
+            return 128
+        }
+        val path = record.path ?: run {
+            err.line("fatal: '$argument' is not a working tree")
+            return 128
+        }
+        if (!host.pathExists(path)) {
+            err.line("fatal: '$argument' is not a working tree")
+            return 128
+        }
+        if (force == 0) {
+            val dirty = try {
+                val linked = host.openRepositoryAt(path)
+                val status = StatusService(linked).compute()
+                status.changed.isNotEmpty() || status.untracked.isNotEmpty()
+            } catch (_: Exception) {
+                true
+            }
+            if (dirty) {
+                err.line(
+                    "fatal: '$argument' contains modified or untracked files, " +
+                        "use --force to delete it"
+                )
+                return 128
+            }
+        }
+        host.deleteRecursively(path)
+        host.deleteRecursively(record.metadataPath)
+        return 0
+    }
+
+    private fun worktreePrune(
+        args: List<String>,
+        workDir: String,
+        gitDirOption: String?,
+        err: Output,
+        host: CliHost
+    ): Int {
+        for (argument in args) {
+            when {
+                argument == "-h" || argument == "--help" ->
+                    throw HelpRequested("worktree")
+                argument.startsWith("-") -> unknownOption("worktree prune", argument)
+                else -> Unit
+            }
+        }
+        val repository = openRepository(host, workDir, gitDirOption)
+        val root = worktreesRoot(host, repository)
+        if (!host.isDirectory(root)) return 0
+        for (name in host.listDirectory(root)) {
+            val metadata = "$root/$name"
+            if (!host.isDirectory(metadata)) continue
+            if (host.pathExists("$metadata/locked")) continue
+            val dotGitPath = try {
+                host.readText("$metadata/gitdir").trim()
+            } catch (_: Exception) {
+                null
+            }
+            val worktreePath = dotGitPath?.let { host.parentPath(it) }
+            val stale = worktreePath == null ||
+                !host.pathExists(worktreePath) ||
+                !host.pathExists("$worktreePath/.git")
+            if (stale) host.deleteRecursively(metadata)
+        }
+        if (host.isDirectory(root) && host.listDirectory(root).isEmpty()) {
+            host.deleteRecursively(root)
+        }
+        return 0
+    }
+
+    private fun worktreeLock(
+        args: List<String>,
+        workDir: String,
+        gitDirOption: String?,
+        err: Output,
+        host: CliHost,
+        lock: Boolean
+    ): Int {
+        var reason: String? = null
+        val positional = mutableListOf<String>()
+        var index = 0
+        while (index < args.size) {
+            val argument = args[index]
+            when {
+                argument == "--reason" && lock -> {
+                    reason = args.getOrNull(index + 1)
+                        ?: throw CliFailure("option '--reason' requires a value")
+                    index++
+                }
+                argument == "-h" || argument == "--help" ->
+                    throw HelpRequested("worktree")
+                argument.startsWith("-") -> unknownOption("worktree lock", argument)
+                else -> positional.add(argument)
+            }
+            index++
+        }
+        if (positional.size != 1) throw CliFailure("you must specify exactly one path")
+        val argument = positional[0]
+        val target = host.normalizePath(host.resolvePath(workDir, argument))
+        val repository = openRepository(host, workDir, gitDirOption)
+        val found = findWorktree(host, repository, target)
+        if (found == null) {
+            err.line("fatal: '$argument' is not a working tree")
+            return 128
+        }
+        val (isMain, record) = found
+        if (isMain) {
+            err.line("fatal: '$argument' is a main working tree")
+            return 128
+        }
+        val lockedPath = "${record.metadataPath}/locked"
+        if (lock) {
+            host.writeText(lockedPath, if (reason.isNullOrEmpty()) "" else "$reason\n")
+        } else {
+            if (!host.pathExists(lockedPath)) {
+                err.line("fatal: '$argument' is not locked")
+                return 128
+            }
+            host.deleteRecursively(lockedPath)
+        }
+        return 0
+    }
+
     private fun commandPush(
         args: List<String>,
         workDir: String,
@@ -11089,6 +11803,16 @@ object Cli {
             "Clone a repository from a local path",
             "usage: kgit clone [--bare] [-q|--quiet] [-b <branch>] " +
                 "[--no-checkout] <source> [<directory>]"
+        ),
+        "worktree" to CommandSpec(
+            "Worktree",
+            "Manage multiple working trees",
+            "usage: kgit worktree add [<options>] <path> [<commit-ish>]\n" +
+                "   or: kgit worktree list [--porcelain]\n" +
+                "   or: kgit worktree remove [-f] <path>\n" +
+                "   or: kgit worktree prune\n" +
+                "   or: kgit worktree lock [--reason <string>] <path>\n" +
+                "   or: kgit worktree unlock <path>"
         ),
         "fetch" to CommandSpec(
             "Remote",

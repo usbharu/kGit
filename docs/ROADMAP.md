@@ -16,7 +16,7 @@
 
 状態: 完了 (2026-11-12)。JVM 234 tests + CLI 30 tests + JS/Wasm/macOS 184 tests (当時)。
 Codex レビュー 2 回の指摘 (ref ロック、展開爆弾、非 UTF-8 オブジェクト、config 重複節など) を反映済み。
-linked worktree の `commondir` と NIO の TOCTOU は既知の制限として後続へ延期。
+NIO の TOCTOU は既知の制限として後続へ延期（linked worktree は Stage 6 で対応）。
 
 実装:
 - Pure Kotlin の SHA-1、zlib (inflate / deflate)、CRC32
@@ -141,7 +141,7 @@ gc prune、clone ownership、ref lock の解放を修正済み。
 
 ## Stage 6: バグハードニング
 
-状態: 実装継続中 (2026-12-03)。core JVM 964 tests + CLI JVM 360 tests。
+状態: 実装継続中 (2026-12-03)。core JVM 970 tests + CLI JVM 361 tests。
 `config` / `ls-tree` / `rev-list` / `cat-file --batch` を追加。
 `scripts/interop-smoke.sh` と `git fsck --strict` も成功。Codex CLI レビューを
 複数回実施し、指摘された pathspec の破壊的マッチ、config の生バイト保持、
@@ -206,11 +206,13 @@ reset / branch の reflog 追記規則を修正した。
 - [x] ローカル `fetch`（既定 refspec、wildcard / 宛先 / `:dst`、
   `--prune` / `--tags` / `--no-tags` / `--force` / `--all`、FETCH_HEAD、
   remote-tracking ref / reflog / `refs/remotes/<remote>/HEAD` 更新）
+- [x] linked worktree（`add` / `list` / `remove` / `prune` / `lock` /
+  `unlock`、per-worktree HEAD / index / reflog、common の object / ref /
+  config、bare / unborn common repo）
 
 残る制限は [COMPATIBILITY.md](COMPATIBILITY.md) に記載しています。特に
-diff/status の similarity rename、linked worktree、SHA-256、split index、
-`clone --depth` / `--single-branch`、gitattributes の filter / merge driver は
-未対応です。
+SHA-256、split index、network transport、`clone --depth` / `--single-branch`、
+gitattributes の filter / merge driver は未対応です。
 
 受け入れ条件:
 - `./gradlew clean :kgit-core:jvmTest :kgit-cli:jvmTest` が成功

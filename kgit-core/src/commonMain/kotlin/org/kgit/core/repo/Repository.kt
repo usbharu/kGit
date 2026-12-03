@@ -3,6 +3,7 @@ package org.kgit.core.repo
 import org.kgit.core.ObjectId
 import org.kgit.core.errors.RepositoryNotFoundException
 import org.kgit.core.fs.FileStore
+import org.kgit.core.fs.WorktreeFileStore
 import org.kgit.core.index.DirCacheFile
 import org.kgit.core.storage.ObjectDatabase
 import org.kgit.core.storage.ObjectDirectory
@@ -11,14 +12,18 @@ import org.kgit.core.storage.ObjectDirectory
  * The entry point to a Git repository: a Git directory and an optional working
  * tree.
  *
- * @property gitDir filesystem rooted at the Git directory (`.git` or a bare
- * repository directory).
+ * @property gitDir filesystem rooted at the Git directory. For a linked
+ * worktree this is the private directory under `<common>/worktrees/<id>` and
+ * paths are routed to [commonDir] where Git stores shared state.
+ * @property commonDir shared Git directory holding objects, refs, config and
+ * branch reflogs. It equals [gitDir] for a main repository.
  * @property workTree filesystem rooted at the working tree, or `null` for a bare
  * repository.
  * @property isBare true when there is no working tree.
  */
 class Repository private constructor(
     val gitDir: FileStore,
+    val commonDir: FileStore,
     val workTree: FileStore?,
     val isBare: Boolean,
     /** Limits applied to this repository's object database and pack writer. */
@@ -38,7 +43,7 @@ class Repository private constructor(
 
     /** The loose and packed object database. */
     val objectDatabase: ObjectDatabase = ObjectDatabase(
-        gitDir = gitDir,
+        gitDir = commonDir,
         maxObjectSizeBytes = limits.maxObjectSizeBytes,
         maxIndexSizeBytes = limits.maxIndexSizeBytes,
         maxDeltaDepth = limits.maxDeltaDepth,
@@ -68,7 +73,7 @@ class Repository private constructor(
      * Missing or empty `shallow` means the repository is complete, so this is
      * the empty set.
      */
-    val shallowCommits: Set<ObjectId> = readShallowCommits(gitDir)
+    val shallowCommits: Set<ObjectId> = readShallowCommits(commonDir)
 
     /** Returns true when [id] is one of this repository's shallow boundaries. */
     fun isShallowBoundary(id: ObjectId): Boolean = id in shallowCommits
@@ -79,7 +84,7 @@ class Repository private constructor(
         maxPackSizeBytes: Long = limits.maxPackSizeBytes
     ): org.kgit.core.pack.PackWriter = org.kgit.core.pack.PackWriter(
         objectDatabase = objectDatabase,
-        gitDir = gitDir,
+        gitDir = commonDir,
         maxObjectCount = maxObjectCount,
         maxPackSizeBytes = maxPackSizeBytes,
         maxObjectSizeBytes = limits.maxObjectSizeBytes
@@ -138,12 +143,12 @@ class Repository private constructor(
     var config: GitConfig = initialConfig
         set(value) {
             field = value
-            value.save(gitDir, CONFIG)
+            value.save(commonDir, CONFIG)
         }
 
-    /** Writes [config] back to `<gitDir>/config`. */
+    /** Writes [config] back to `<commonDir>/config`. */
     fun saveConfig() {
-        config.save(gitDir, CONFIG)
+        config.save(commonDir, CONFIG)
     }
 
     /** Resolves `HEAD` to a commit id, or `null` for an unborn/detached-missing HEAD. */
@@ -292,7 +297,14 @@ class Repository private constructor(
             if (!isGitDir(gitDir)) {
                 throw RepositoryNotFoundException("not a git repository: missing HEAD, objects or refs")
             }
-            val localConfig = GitConfig.load(gitDir, CONFIG, missingOk = true)
+            val commonDir = LinkedWorktree.commonDir(gitDir) ?: gitDir
+            val linked = commonDir !== gitDir
+            val inferredWorkTree = workTree ?: if (linked) {
+                LinkedWorktree.workTree(gitDir)
+            } else {
+                null
+            }
+            val localConfig = GitConfig.load(commonDir, CONFIG, missingOk = true)
             val config = if (externalConfigs.isEmpty()) {
                 localConfig
             } else {
@@ -301,11 +313,22 @@ class Repository private constructor(
             validateRepositoryFormat(config)
             // `core.bare=true` wins over the caller's notion of a working tree:
             // Git refuses worktree operations for such a repository even when
-            // they were started from inside the directory.
+            // they were started from inside the directory. A linked worktree is
+            // never bare, even when its common repository is.
             val configuredBare = config.getBoolean("core", null, "bare")
-            val effectiveWorkTree = if (configuredBare == true) null else workTree
+            val effectiveWorkTree = if (!linked && configuredBare == true) {
+                null
+            } else {
+                inferredWorkTree
+            }
+            val routedGitDir = if (linked) {
+                WorktreeFileStore(gitDir, commonDir)
+            } else {
+                gitDir
+            }
             return Repository(
-                gitDir,
+                routedGitDir,
+                commonDir,
                 effectiveWorkTree,
                 effectiveWorkTree == null,
                 limits ?: RepositoryLimits.fromConfig(config),
@@ -366,7 +389,9 @@ class Repository private constructor(
 
         /** Returns true when [store] looks like a Git directory. */
         fun isGitDir(store: FileStore): Boolean =
-            store.isFile("HEAD") && store.isDirectory("objects") && store.isDirectory("refs")
+            store.isFile("HEAD") &&
+                ((store.isDirectory("objects") && store.isDirectory("refs")) ||
+                    store.isFile("commondir"))
 
         private fun writeInitialConfig(
             gitDir: FileStore,

@@ -140,8 +140,9 @@ object RepositoryLocator {
     fun isGitDir(path: RepositoryPath): Boolean =
         path.isDirectory() &&
             path.resolve("HEAD").isRegularFile() &&
-            path.resolve("objects").isDirectory() &&
-            path.resolve("refs").isDirectory()
+            ((path.resolve("objects").isDirectory() &&
+                path.resolve("refs").isDirectory()) ||
+                path.resolve("commondir").isRegularFile())
 
     private fun requireGitDir(
         gitDir: RepositoryPath,

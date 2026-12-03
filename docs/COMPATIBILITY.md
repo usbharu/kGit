@@ -68,6 +68,7 @@ JS / Native / Wasm の CLI コマンドロジックは JVM と同じ commonMain 
 | `remote` | 部分対応 | はい | 引数なし / `-v` の一覧、`add`、`remove` / `rm`、`rename`（fetch refspec・`refs/remotes/<name>/*`・`branch.<b>.remote` を追従）、`get-url [--push]`、`set-url [--push]`。`show` / `prune` / `update` / `set-head` / `set-branches` と複数 URL は未対応 |
 | `fetch` | 部分対応 | はい (ローカル) | ローカルパスの bare / non-bare 取得元。既定 fetch、refspec（wildcard・宛先・`:dst`）、`--prune` / `--tags` / `--no-tags` / `--force` / `--dry-run` / `-q` / `--all`、FETCH_HEAD、remote-tracking ref / reflog / `refs/remotes/<remote>/HEAD` 更新、non-fast-forward と tag 上書きの拒否。network transport、`--depth`、`--set-upstream`、`--prune-tags` は未対応 |
 | `push` | 部分対応 | はい (ローカル) | ローカルパスの bare / non-bare 宛先。branch / tag の作成・更新・削除、`--all` / `--tags` / `-u` / `--force` / `--dry-run` / `-q`、fast-forward と tag 上書きの拒否、remote-tracking ref と reflog 更新。network transport、hooks、`--mirror` は未対応 |
+| `worktree` | 部分対応 | はい | `add`（new / existing branch / detached / `-b` / `-B` / `--no-checkout` / `-f` / `-q`）、`list` / `--porcelain`、`remove`（`-f` / `-f -f`）、`prune`、`lock` / `unlock`（`--reason`）。per-worktree の HEAD / index / logs / ORIG_HEAD / COMMIT_EDITMSG と、common の objects / refs / config。bare / unborn common repo にも対応。`move` / `repair` / `--track` / `--orphan` / `list -v` / `prune --expire` / per-worktree config は未対応 |
 | `fsck` | 部分対応 | はい | object の strict 読み込み、commit / tree / tag のリンク、ref / reflog / index の参照、missing / broken link / dangling / unreachable / root / tags、exit code の bit mask。`--verbose` の詳細出力、cache-tree 検証、strict 警告、pack index 単体の破損検出は未対応 |
 | `gc` | 部分対応 | はい | `git verify-pack` / `git fsck` が受理。既存 pack に含まれる object を新しい pack に重複させない。非 delta、古い pack は削除しない。到達不能オブジェクトは削除しない。`--prune=now` は exit 128 で拒否 |
 | `count-objects` | 対応 | はい | `-v` / `-H` / `--human-readable`。loose `size` は割り当てブロックではなく論理サイズ |
@@ -95,7 +96,7 @@ JS / Native / Wasm の CLI コマンドロジックは JVM と同じ commonMain 
 | シンボリック `HEAD` | 対応 | はい | detached HEAD も含む |
 | one-level / pseudo-ref | 対応 | はい | `ORIG_HEAD` / `MERGE_HEAD` / `FETCH_HEAD` / `CHERRY_PICK_HEAD` / `REVERT_HEAD` / `REBASE_HEAD` / `BISECT_HEAD` / `AUTO_MERGE` などを解決・更新 |
 | reflog の追記 | 対応 | はい | commit / branch / checkout / merge / reset / tag / update-ref が追記。`core.logAllRefUpdates` の `true` / `false` / `always` を尊重し、`false` でも既存 reflog には追記する（新規作成のみ抑止）。`gc` は `gc.reflogExpire` / `gc.reflogExpireUnreachable` に従って古い entry を削除する |
-| linked worktree (`commondir`) | 未対応 | 対象外 | `.git` ファイルの `gitdir:` は追うが per-worktree 管理は未対応 |
+| linked worktree | 対応 | はい | `add` / `list` / `remove` / `prune` / `lock` / `unlock`、metadata、per-worktree HEAD / index / logs、common の object / ref を git と比較 |
 | index v2 / v3 / v4 の読み書き | 対応 | はい | エントリ順、stat、stage、checksum、拡張を検証。v4 は varint の prefix strip + suffix 形式で、8-byte padding なし |
 | index 拡張の保持 | 部分対応 | はい | 未知の optional 拡張は保持。TREE は更新時に破棄。split index は未対応 |
 | skip-worktree | 対応 | はい | status / diff / add / rm に加え、checkout / reset / path checkout でも materialize せず flag を保持 |
@@ -346,7 +347,9 @@ KGIT_FUZZ_SEED=17 KGIT_FUZZ_STEPS=50 \
   String 制約があります。
 - **shallow**: `.git/shallow` の読み込みと shallow source の clone に対応します。
   `clone --depth` / `--single-branch` で新しい shallow clone を作る機能はありません。
-- **linked worktree**: `commondir` / per-worktree ref / config は未対応です。
+- **linked worktree**: `add` / `list` / `remove` / `prune` / `lock` / `unlock` に
+  対応します。`move` / `repair`、`extensions.worktreeConfig`（per-worktree config）、
+  `worktree list -v` は未対応です。
 - **CLI**: コミットメッセージの対話的エディタは起動しません。`-m` / `-F` /
   `--no-edit` が必要です。`merge --continue` は `MERGE_MSG` をそのまま使い、
   エディタを起動しません。binary patch は未対応です。
@@ -378,7 +381,7 @@ KGIT_FUZZ_SEED=17 KGIT_FUZZ_STEPS=50 \
   そのディレクトリだけを削除します。コア `CloneService` は既定で宛先を所有せず、
   失敗時に部分的な内容を残して報告します。SIGKILL 時は一時ディレクトリが残る可能性が
   あります。
-- **未実装コマンド**: `pull`、`stash`、`worktree`、
+- **未実装コマンド**: `pull`、`stash`、
   `submodule`、`blame`、
   `grep`、`archive`、`apply`、`format-patch`、`cherry-pick`、`revert`、`rebase`、
   `bisect`、`sparse-checkout` などはありません。`diff-tree` / `read-tree` /
@@ -401,11 +404,11 @@ KGIT_FUZZ_SEED=17 KGIT_FUZZ_STEPS=50 \
 
 | ターゲット | テスト数 |
 | --- | ---: |
-| core JVM | 964 |
+| core JVM | 970 |
 | core JS | 823 |
 | core WasmJs | 823 |
 | core macOS Arm64 | 823 |
-| CLI JVM | 360 |
+| CLI JVM | 361 |
 | CLI JS (Node.js) | 10 |
 | CLI macOS Arm64 | 10 |
 | CLI WasmJs (Node.js) | 10 |

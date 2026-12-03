@@ -2,6 +2,7 @@ package org.kgit.cli
 
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.Comparator
 import java.nio.file.StandardCopyOption
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
@@ -859,6 +860,371 @@ class CliFuzzRegressionInteropTest {
             val argumentsKg = kg(repo, "merge", "--continue", "-m", "message")
             assertEquals(129, argumentsGit.exitCode)
             assertEquals(argumentsGit.exitCode, argumentsKg.exitCode)
+        }
+    }
+
+    @Test
+    fun worktreeAddListRemoveMatchesGit() {
+        requireGit()
+        withTempDir { temporary ->
+            val root = temporary.toRealPath()
+            val gitBase = root.resolve("git")
+            val kgitBase = root.resolve("kgit")
+            val gitMain = gitBase.resolve("repo")
+            val kgitMain = kgitBase.resolve("repo")
+            initGitRepository(gitMain)
+            Files.writeString(gitMain.resolve("a.txt"), "a\n")
+            commitAll(gitMain, "one")
+            gitOk(gitMain, "branch", "side")
+            copyTree(gitMain, kgitMain)
+
+            fun worktreePath(repository: Path, name: String): Path =
+                repository.resolveSibling(name)
+
+            fun normalize(text: String, base: Path): String =
+                text.replace(base.toString(), "<root>")
+                    .replace(root.toString(), "<root>")
+
+            fun worktreeMetadata(base: Path): Map<String, String> {
+                val directory = listOf(
+                    base.resolve(".git/worktrees"),
+                    base.resolve("worktrees")
+                ).firstOrNull { Files.isDirectory(it) } ?: return emptyMap()
+                val result = LinkedHashMap<String, String>()
+                Files.walk(directory).use { stream ->
+                    stream.filter { Files.isRegularFile(it) }
+                        .filter { it.fileName.toString() != "index" }
+                        .sorted()
+                        .forEach {
+                            result[directory.relativize(it).toString()] =
+                                normalize(Files.readString(it), base)
+                        }
+                }
+                return result
+            }
+
+            fun reflogs(base: Path): Map<String, String> {
+                val directory = listOf(
+                    base.resolve(".git/logs"),
+                    base.resolve("logs")
+                ).firstOrNull { Files.isDirectory(it) } ?: return emptyMap()
+                val result = LinkedHashMap<String, String>()
+                Files.walk(directory).use { stream ->
+                    stream.filter { Files.isRegularFile(it) }
+                        .sorted()
+                        .forEach {
+                            result[directory.relativize(it).toString()] =
+                                normalize(Files.readString(it), base)
+                        }
+                }
+                return result
+            }
+
+            fun refs(repository: Path): String =
+                gitOk(repository, "for-each-ref", "--format=%(refname) %(objectname)")
+
+            fun assertRepositoryState(
+                label: String,
+                gitRepository: Path,
+                kgitRepository: Path,
+                gitNormalizeBase: Path,
+                kgitNormalizeBase: Path
+            ) {
+                assertEquals(refs(gitRepository), refs(kgitRepository), label)
+                assertEquals(
+                    worktreeMetadata(gitNormalizeBase),
+                    worktreeMetadata(kgitNormalizeBase),
+                    label
+                )
+                assertEquals(
+                    reflogs(gitNormalizeBase),
+                    reflogs(kgitNormalizeBase),
+                    label
+                )
+            }
+
+            fun scenario(
+                label: String,
+                gitRepository: Path,
+                kgitRepository: Path,
+                gitNormalizeBase: Path = gitBase,
+                kgitNormalizeBase: Path = kgitBase,
+                args: (Path) -> List<String>
+            ) {
+                val gitResult = runGit(
+                    gitRepository,
+                    "worktree",
+                    *args(gitRepository).toTypedArray(),
+                    environment = env
+                )
+                val kgitResult = kg(
+                    kgitRepository,
+                    "worktree",
+                    *args(kgitRepository).toTypedArray()
+                )
+                assertEquals(gitResult.exitCode, kgitResult.exitCode, label)
+                assertEquals(
+                    normalize(gitResult.stdoutText(), gitNormalizeBase),
+                    normalize(kgitResult.stdoutText(), kgitNormalizeBase),
+                    label
+                )
+                assertEquals(
+                    normalize(gitResult.stderr, gitNormalizeBase),
+                    normalize(kgitResult.stderr, kgitNormalizeBase),
+                    label
+                )
+                assertRepositoryState(
+                    label,
+                    gitRepository,
+                    kgitRepository,
+                    gitNormalizeBase,
+                    kgitNormalizeBase
+                )
+            }
+
+            fun assertWorktreeMatches(label: String, gitPath: Path, kgitPath: Path) {
+                assertEquals(
+                    gitOk(gitPath, "ls-files", "--stage"),
+                    gitOk(kgitPath, "ls-files", "--stage"),
+                    label
+                )
+                assertEquals(
+                    gitOk(gitPath, "status", "--porcelain"),
+                    gitOk(kgitPath, "status", "--porcelain"),
+                    label
+                )
+                for (name in listOf("a.txt", "b.txt")) {
+                    val gitFile = gitPath.resolve(name)
+                    val kgitFile = kgitPath.resolve(name)
+                    assertEquals(Files.exists(gitFile), Files.exists(kgitFile), "$label $name")
+                    if (Files.exists(gitFile)) {
+                        assertEquals(
+                            Files.readString(gitFile),
+                            Files.readString(kgitFile),
+                            "$label $name"
+                        )
+                    }
+                }
+            }
+
+            val gitWt1 = worktreePath(gitMain, "wt1")
+            val kgitWt1 = worktreePath(kgitMain, "wt1")
+            scenario("add-default", gitMain, kgitMain) {
+                listOf("add", worktreePath(it, "wt1").toString())
+            }
+            assertWorktreeMatches("add-default files", gitWt1, kgitWt1)
+
+            scenario("list", gitMain, kgitMain) { listOf("list") }
+            scenario("list-porcelain", gitMain, kgitMain) {
+                listOf("list", "--porcelain")
+            }
+
+            val gitWt2 = worktreePath(gitMain, "wt2")
+            val kgitWt2 = worktreePath(kgitMain, "wt2")
+            scenario("add-existing", gitMain, kgitMain) {
+                listOf("add", worktreePath(it, "wt2").toString(), "side")
+            }
+            assertWorktreeMatches("add-existing files", gitWt2, kgitWt2)
+
+            val gitWt3 = worktreePath(gitMain, "wt3")
+            val kgitWt3 = worktreePath(kgitMain, "wt3")
+            scenario("add-detached", gitMain, kgitMain) {
+                listOf("add", "--detach", worktreePath(it, "wt3").toString(), "HEAD")
+            }
+            assertWorktreeMatches("add-detached files", gitWt3, kgitWt3)
+
+            val gitWt4 = worktreePath(gitMain, "wt4")
+            val kgitWt4 = worktreePath(kgitMain, "wt4")
+            scenario("add-branch", gitMain, kgitMain) {
+                listOf("add", "-b", "topic", worktreePath(it, "wt4").toString())
+            }
+            assertWorktreeMatches("add-branch files", gitWt4, kgitWt4)
+
+            Files.writeString(gitWt1.resolve("b.txt"), "b\n")
+            Files.writeString(kgitWt1.resolve("b.txt"), "b\n")
+            assertEquals(
+                runGit(gitWt1, "add", "-A", environment = env).exitCode,
+                kg(kgitWt1, "add", "-A").exitCode
+            )
+            assertEquals(
+                runGit(
+                    gitWt1,
+                    "commit",
+                    "-q",
+                    "-m",
+                    "two",
+                    environment = env
+                ).exitCode,
+                kg(kgitWt1, "commit", "-q", "-m", "two").exitCode
+            )
+            assertRepositoryState("commit-in-linked", gitMain, kgitMain, gitBase, kgitBase)
+            assertWorktreeMatches("commit-in-linked files", gitWt1, kgitWt1)
+            assertEquals(
+                gitOk(gitWt1, "log", "--oneline"),
+                gitOk(kgitWt1, "log", "--oneline")
+            )
+
+            gitOk(gitMain, "branch", "rewind")
+            gitOk(kgitMain, "branch", "rewind")
+            val gitResetWorktree = worktreePath(gitWt1, "reset-branch")
+            val kgitResetWorktree = worktreePath(kgitWt1, "reset-branch")
+            scenario("add-reset-branch", gitWt1, kgitWt1) {
+                listOf(
+                    "add",
+                    "-B",
+                    "rewind",
+                    worktreePath(it, "reset-branch").toString(),
+                    "HEAD"
+                )
+            }
+            assertWorktreeMatches(
+                "add-reset-branch files",
+                gitResetWorktree,
+                kgitResetWorktree
+            )
+
+            scenario("list-from-linked", gitWt1, kgitWt1) { listOf("list") }
+
+            val gitWt5 = worktreePath(gitWt1, "wt5")
+            val kgitWt5 = worktreePath(kgitWt1, "wt5")
+            scenario("add-from-linked", gitWt1, kgitWt1) {
+                listOf("add", worktreePath(it, "wt5").toString())
+            }
+            assertWorktreeMatches("add-from-linked files", gitWt5, kgitWt5)
+
+            Files.writeString(gitWt2.resolve("untracked.txt"), "u\n")
+            Files.writeString(kgitWt2.resolve("untracked.txt"), "u\n")
+            scenario("remove-dirty", gitMain, kgitMain) {
+                listOf("remove", worktreePath(it, "wt2").toString())
+            }
+            scenario("remove-force", gitMain, kgitMain) {
+                listOf("remove", "--force", worktreePath(it, "wt2").toString())
+            }
+            assertFalse(Files.exists(gitWt2))
+            assertFalse(Files.exists(kgitWt2))
+
+            scenario("lock", gitMain, kgitMain) {
+                listOf(
+                    "lock",
+                    "--reason",
+                    "testing",
+                    worktreePath(it, "wt3").toString()
+                )
+            }
+            scenario("list-locked", gitMain, kgitMain) {
+                listOf("list", "--porcelain")
+            }
+            scenario("remove-locked", gitMain, kgitMain) {
+                listOf("remove", worktreePath(it, "wt3").toString())
+            }
+            scenario("unlock", gitMain, kgitMain) {
+                listOf("unlock", worktreePath(it, "wt3").toString())
+            }
+            scenario("remove-unlocked", gitMain, kgitMain) {
+                listOf("remove", worktreePath(it, "wt3").toString())
+            }
+
+            val gitNoCheckout = worktreePath(gitMain, "no-checkout")
+            val kgitNoCheckout = worktreePath(kgitMain, "no-checkout")
+            scenario("add-no-checkout", gitMain, kgitMain) {
+                listOf("add", "--no-checkout", worktreePath(it, "no-checkout").toString())
+            }
+            scenario("remove-no-checkout", gitMain, kgitMain) {
+                listOf("remove", worktreePath(it, "no-checkout").toString())
+            }
+            scenario("remove-no-checkout-force", gitMain, kgitMain) {
+                listOf(
+                    "remove",
+                    "--force",
+                    worktreePath(it, "no-checkout").toString()
+                )
+            }
+            assertFalse(Files.exists(gitNoCheckout))
+            assertFalse(Files.exists(kgitNoCheckout))
+
+            scenario("add-duplicate-main", gitMain, kgitMain) {
+                listOf("add", worktreePath(it, "duplicate").toString(), "main")
+            }
+            val gitNonEmpty = worktreePath(gitMain, "nonempty")
+            val kgitNonEmpty = worktreePath(kgitMain, "nonempty")
+            Files.createDirectories(gitNonEmpty)
+            Files.createDirectories(kgitNonEmpty)
+            Files.writeString(gitNonEmpty.resolve("x.txt"), "x\n")
+            Files.writeString(kgitNonEmpty.resolve("x.txt"), "x\n")
+            scenario("add-nonempty", gitMain, kgitMain) {
+                listOf("add", worktreePath(it, "nonempty").toString())
+            }
+
+            val gitPrune = worktreePath(gitMain, "prune")
+            val kgitPrune = worktreePath(kgitMain, "prune")
+            scenario("add-prune-target", gitMain, kgitMain) {
+                listOf("add", worktreePath(it, "prune").toString())
+            }
+            deleteTree(gitPrune)
+            deleteTree(kgitPrune)
+            scenario("prune", gitMain, kgitMain) { listOf("prune") }
+            assertFalse(Files.exists(gitPrune))
+            assertFalse(Files.exists(kgitPrune))
+
+            scenario("remove-main", gitMain, kgitMain) { listOf("remove", ".") }
+            scenario("remove-missing", gitMain, kgitMain) {
+                listOf("remove", it.resolve("missing").toString())
+            }
+
+            // A bare common repository can own linked worktrees with an unborn branch.
+            val gitBareBase = root.resolve("bare-git")
+            val kgitBareBase = root.resolve("bare-kgit")
+            val gitBare = gitBareBase.resolve("repo.git")
+            val kgitBare = kgitBareBase.resolve("repo.git")
+            runGit(root, "init", "-q", "--bare", "-b", "main", gitBare.toString(), environment = env)
+            runGit(root, "init", "-q", "--bare", "-b", "main", kgitBare.toString(), environment = env)
+            scenario(
+                "bare-add",
+                gitBare,
+                kgitBare,
+                gitBareBase,
+                kgitBareBase
+            ) {
+                listOf("add", worktreePath(it, "wt").toString())
+            }
+            scenario("bare-list", gitBare, kgitBare, gitBareBase, kgitBareBase) {
+                listOf("list")
+            }
+            scenario("bare-list-porcelain", gitBare, kgitBare, gitBareBase, kgitBareBase) {
+                listOf("list", "--porcelain")
+            }
+
+            val gitUnbornBase = root.resolve("unborn-git")
+            val kgitUnbornBase = root.resolve("unborn-kgit")
+            val gitUnborn = gitUnbornBase.resolve("repo")
+            val kgitUnborn = kgitUnbornBase.resolve("repo")
+            runGit(root, "init", "-q", "-b", "main", gitUnborn.toString(), environment = env)
+            kg(root, "init", "-q", "-b", "main", kgitUnborn.toString())
+            scenario(
+                "unborn-add",
+                gitUnborn,
+                kgitUnborn,
+                gitUnbornBase,
+                kgitUnbornBase
+            ) {
+                listOf("add", worktreePath(it, "wt").toString())
+            }
+            scenario(
+                "unborn-list",
+                gitUnborn,
+                kgitUnborn,
+                gitUnbornBase,
+                kgitUnbornBase
+            ) { listOf("list") }
+        }
+    }
+
+    private fun deleteTree(path: Path) {
+        if (!Files.exists(path)) return
+        Files.walk(path).use { stream ->
+            stream.sorted(Comparator.reverseOrder()).forEach {
+                Files.deleteIfExists(it)
+            }
         }
     }
 
