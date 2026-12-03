@@ -55,6 +55,8 @@ import org.kgit.core.repo.MergeLocalChangesException
 import org.kgit.core.repo.MergeService
 import org.kgit.core.repo.MergeState
 import org.kgit.core.repo.MergeStatus
+import org.kgit.core.repo.PushOptions
+import org.kgit.core.repo.PushService
 import org.kgit.core.repo.MergeNotFastForwardException
 import org.kgit.core.repo.MergePathConflictException
 import org.kgit.core.repo.MergeRefusedException
@@ -305,6 +307,7 @@ object Cli {
                 "clean" -> commandClean(rest, workDir, gitDirOption, out, err, host)
                 "describe" -> commandDescribe(rest, workDir, gitDirOption, out, host)
                 "fsck" -> commandFsck(rest, workDir, gitDirOption, out, err, host)
+                "push" -> commandPush(rest, workDir, gitDirOption, out, err, host)
                 "verify-pack" -> commandVerifyPack(
                     rest, workDir, gitDirOption, out, err, host
                 )
@@ -7719,6 +7722,114 @@ object Cli {
         else -> ref
     }
 
+    private fun commandPush(
+        args: List<String>,
+        workDir: String,
+        gitDirOption: String?,
+        out: Output,
+        err: Output,
+        host: CliHost
+    ): Int {
+        var quiet = false
+        var dryRun = false
+        var force = false
+        var all = false
+        var tags = false
+        var delete = false
+        var setUpstream = false
+        val positional = mutableListOf<String>()
+        var afterTerminator = false
+        for (argument in args) {
+            if (afterTerminator) {
+                positional.add(argument)
+                continue
+            }
+            when {
+                argument == "--" -> afterTerminator = true
+                argument == "-q" || argument == "--quiet" -> quiet = true
+                argument == "--dry-run" -> dryRun = true
+                argument == "-f" || argument == "--force" -> force = true
+                argument == "--all" -> all = true
+                argument == "--tags" -> tags = true
+                argument == "-d" || argument == "--delete" -> delete = true
+                argument == "-u" || argument == "--set-upstream" -> setUpstream = true
+                argument == "--no-verify" -> Unit
+                argument == "-h" || argument == "--help" ->
+                    throw HelpRequested("push")
+                argument.startsWith("-") -> unknownOption("push", argument)
+                else -> positional.add(argument)
+            }
+        }
+        val repository = openRepository(host, workDir, gitDirOption)
+        val currentBranch = repository.headBranchName()
+        val explicitRemote = positional.firstOrNull()
+        val configuredRemote = currentBranch?.let {
+            repository.config.getString("branch", it, "remote")
+        }
+        val remoteName: String?
+        val remoteUrl: String
+        val refspecs: List<String>
+        if (explicitRemote == null) {
+            remoteName = configuredRemote ?: "origin"
+            remoteUrl = repository.config.getString("remote", remoteName, "url")
+                ?: run {
+                    err.line("fatal: No configured push destination.")
+                    return 128
+                }
+            refspecs = emptyList()
+        } else {
+            val configuredUrl = repository.config.getString("remote", explicitRemote, "url")
+            if (configuredUrl != null) {
+                remoteName = explicitRemote
+                remoteUrl = configuredUrl
+                refspecs = positional.drop(1)
+            } else {
+                remoteName = null
+                remoteUrl = explicitRemote
+                refspecs = positional.drop(1)
+            }
+        }
+        if (remoteUrl.contains("://") || remoteUrl.startsWith("git@")) {
+            err.line("fatal: network transport is not supported: $remoteUrl")
+            return 128
+        }
+        val targetPath = if (remoteUrl.startsWith("/")) {
+            remoteUrl
+        } else {
+            host.resolvePath(workDir, remoteUrl)
+        }
+        val target = try {
+            host.openRepositoryAt(targetPath)
+        } catch (_: Exception) {
+            err.line("fatal: '$remoteUrl' does not appear to be a git repository")
+            err.line("fatal: Could not read from remote repository.")
+            return 128
+        }
+        val result = PushService(
+            local = repository,
+            target = target,
+            remoteName = remoteName,
+            remoteUrl = remoteUrl,
+            ident = reflogIdentity(host, repository)
+        ).push(
+            PushOptions(
+                remoteName = remoteName,
+                remoteUrl = remoteUrl,
+                refspecs = refspecs,
+                all = all,
+                tags = tags,
+                delete = delete,
+                force = force,
+                dryRun = dryRun,
+                quiet = quiet,
+                setUpstream = setUpstream
+            )
+        )
+        for (line in result.stdout) out.line(line)
+        for (line in result.stderr) err.line(line)
+        return result.exitCode
+    }
+
     private fun commandFsck(
         args: List<String>,
         workDir: String,
@@ -10840,6 +10951,12 @@ object Cli {
             "Clone a repository from a local path",
             "usage: kgit clone [--bare] [-q|--quiet] [-b <branch>] " +
                 "[--no-checkout] <source> [<directory>]"
+        ),
+        "push" to CommandSpec(
+            "Remote",
+            "Update remote refs along with associated objects",
+            "usage: kgit push [-q] [--dry-run] [-f|--force] [--all] [--tags] " +
+                "[-d|--delete] [-u|--set-upstream] [<remote>] [<refspec>...]"
         ),
         "fsck" to CommandSpec(
             "Repository",

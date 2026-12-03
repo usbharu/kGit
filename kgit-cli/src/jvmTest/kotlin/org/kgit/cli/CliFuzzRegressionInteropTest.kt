@@ -863,6 +863,136 @@ class CliFuzzRegressionInteropTest {
     }
 
     @Test
+    fun pushMatchesGitForLocalBareRemotes() {
+        requireGit()
+        withTempDir { root ->
+            fun setup(name: String): Pair<Path, Path> {
+                val base = root.resolve(name)
+                val remote = base.resolve("remote.git")
+                val work = base.resolve("work")
+                Files.createDirectories(base)
+                runGit(root, "init", "-q", "--bare", "-b", "main", remote.toString(), environment = env)
+                runGit(root, "clone", "-q", remote.toString(), work.toString(), environment = env)
+                Files.writeString(work.resolve("a.txt"), "a\n")
+                gitOk(work, "add", "-A")
+                gitOk(work, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "one")
+                return remote to work
+            }
+
+            fun normalize(text: String, remote: Path): String =
+                text.replace(remote.toString(), "<remote>")
+                    .replace(remote.toString().removeSuffix(".git"), "<remote>")
+
+            fun logs(repository: Path): Map<String, String> {
+                val directory = if (Files.isDirectory(repository.resolve(".git/logs"))) {
+                    repository.resolve(".git/logs")
+                } else {
+                    repository.resolve("logs")
+                }
+                if (!Files.isDirectory(directory)) return emptyMap()
+                val result = LinkedHashMap<String, String>()
+                Files.walk(directory).use { stream ->
+                    stream.filter { Files.isRegularFile(it) }
+                        .sorted()
+                        .forEach {
+                            result[directory.relativize(it).toString()] =
+                                Files.readString(it)
+                        }
+                }
+                return result
+            }
+
+            fun scenario(
+                name: String,
+                prepare: (Path) -> Unit = {},
+                vararg args: String
+            ) {
+                val (gitRemote, gitWork) = setup("git-$name")
+                val (kgRemote, kgWork) = setup("kgit-$name")
+                prepare(gitWork)
+                prepare(kgWork)
+                val gitResult = runGit(gitWork, "push", *args, environment = env)
+                val kgResult = kg(kgWork, "push", *args)
+                assertEquals(gitResult.exitCode, kgResult.exitCode, name)
+                assertEquals(
+                    normalize(gitResult.stdoutText(), gitRemote),
+                    normalize(kgResult.stdoutText(), kgRemote),
+                    name
+                )
+                assertEquals(
+                    normalize(gitResult.stderr, gitRemote),
+                    normalize(kgResult.stderr, kgRemote),
+                    name
+                )
+                assertEquals(
+                    gitOk(gitWork, "for-each-ref", "--format=%(refname) %(objectname)"),
+                    gitOk(kgWork, "for-each-ref", "--format=%(refname) %(objectname)"),
+                    name
+                )
+                assertEquals(
+                    gitOk(gitRemote, "for-each-ref", "--format=%(refname) %(objectname)"),
+                    gitOk(kgRemote, "for-each-ref", "--format=%(refname) %(objectname)"),
+                    name
+                )
+                assertEquals(
+                    gitOk(gitWork, "config", "--local", "--list").lines()
+                        .filterNot { it.startsWith("remote.origin.url=") }
+                        .sorted(),
+                    gitOk(kgWork, "config", "--local", "--list").lines()
+                        .filterNot { it.startsWith("remote.origin.url=") }
+                        .sorted(),
+                    name
+                )
+                assertEquals(logs(gitWork), logs(kgWork), name)
+                assertEquals(logs(gitRemote), logs(kgRemote), name)
+            }
+
+            fun addCommit(directory: Path) {
+                Files.writeString(directory.resolve("b.txt"), "b\n")
+                gitOk(directory, "add", "-A")
+                gitOk(directory, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "two")
+            }
+
+            fun addTag(directory: Path) {
+                gitOk(directory, "tag", "v1")
+            }
+
+            fun addExistingTag(directory: Path) {
+                gitOk(directory, "tag", "v1")
+                gitOk(directory, "push", "-q", "origin", "v1")
+                addCommit(directory)
+                gitOk(directory, "tag", "-f", "v1")
+            }
+
+            fun addTopic(directory: Path) {
+                gitOk(directory, "checkout", "-q", "-b", "topic")
+                Files.writeString(directory.resolve("t.txt"), "t\n")
+                gitOk(directory, "add", "-A")
+                gitOk(directory, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "topic")
+            }
+
+            fun addSide(directory: Path) {
+                gitOk(directory, "branch", "side")
+            }
+
+            scenario("new", args = arrayOf("origin", "main"))
+            scenario("update", ::addCommit, "origin", "main")
+            scenario("up-to-date", args = arrayOf("origin", "main"))
+            scenario("force", ::addCommit, "--force", "origin", "main")
+            scenario("tag", ::addTag, "origin", "v1")
+            scenario("tag-existing", ::addExistingTag, "origin", "v1")
+            scenario("tag-force", ::addExistingTag, "--force", "origin", "v1")
+            scenario("all", ::addSide, "--all", "origin")
+            scenario("tags", ::addTag, "--tags", "origin")
+            scenario("upstream", ::addTopic, "-u", "origin", "topic")
+            scenario("no-upstream", ::addTopic, "origin")
+            scenario("dry-run", ::addCommit, "--dry-run", "origin", "main")
+            scenario("quiet", ::addCommit, "-q", "origin", "main")
+            scenario("rename-destination", args = arrayOf("origin", "main:other"))
+        }
+    }
+
+    @Test
     fun similarityRenameDetectionMatchesGit() {
         requireGit()
         withTempDir { root ->
