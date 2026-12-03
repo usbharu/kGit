@@ -863,6 +863,103 @@ class CliFuzzRegressionInteropTest {
     }
 
     @Test
+    fun describeMatchesGitForTagsDistancesAndFilters() {
+        requireGit()
+        withTempDir { root ->
+            fun commit(directory: Path, message: String, epoch: Long) {
+                val dateEnv = mapOf(
+                    "GIT_AUTHOR_DATE" to "@$epoch +0000",
+                    "GIT_COMMITTER_DATE" to "@$epoch +0000"
+                )
+                runGit(
+                    directory,
+                    "commit",
+                    "-q",
+                    "--allow-empty",
+                    "-m",
+                    message,
+                    environment = env + dateEnv
+                )
+            }
+
+            fun prepare(directory: Path) {
+                initGitRepository(directory)
+                Files.writeString(directory.resolve("tracked.txt"), "tracked\n")
+                gitOk(directory, "add", "-A")
+                commit(directory, "one", 1700000100)
+                commit(directory, "two", 1700000200)
+                commit(directory, "three", 1700000300)
+                commit(directory, "four", 1700000400)
+                runGit(
+                    directory,
+                    "tag",
+                    "-a",
+                    "-m",
+                    "t1",
+                    "v1",
+                    "HEAD~2",
+                    environment = env + mapOf("GIT_COMMITTER_DATE" to "@1700000450 +0000")
+                )
+                runGit(
+                    directory,
+                    "tag",
+                    "-a",
+                    "-m",
+                    "t2",
+                    "v2",
+                    "HEAD~1",
+                    environment = env + mapOf("GIT_COMMITTER_DATE" to "@1700000460 +0000")
+                )
+                gitOk(directory, "tag", "light", "HEAD~3")
+                gitOk(directory, "checkout", "-q", "-b", "side", "HEAD~3")
+                commit(directory, "side", 1700000500)
+                gitOk(directory, "checkout", "-q", "main")
+                runGit(
+                    directory,
+                    "merge",
+                    "-q",
+                    "--no-ff",
+                    "side",
+                    "-m",
+                    "merge",
+                    environment = env + mapOf(
+                        "GIT_AUTHOR_DATE" to "@1700000600 +0000",
+                        "GIT_COMMITTER_DATE" to "@1700000600 +0000"
+                    )
+                )
+            }
+
+            val reference = root.resolve("git")
+            val repo = root.resolve("kgit")
+            prepare(reference)
+            prepare(repo)
+
+            fun runDescribe(vararg args: String) {
+                val gitResult = runGit(reference, "describe", *args, environment = env)
+                val kgResult = kg(repo, "describe", *args)
+                assertEquals(gitResult.exitCode, kgResult.exitCode, args.joinToString(" "))
+                assertEquals(gitResult.stdoutText(), kgResult.stdoutText(), args.joinToString(" "))
+                assertEquals(gitResult.stderr, kgResult.stderr, args.joinToString(" "))
+            }
+
+            runDescribe()
+            runDescribe("--always")
+            runDescribe("--long")
+            runDescribe("--tags")
+            runDescribe("--abbrev=10")
+            runDescribe("--exact-match")
+            runDescribe("--match=v*")
+            runDescribe("--tags", "--exclude=v2")
+            runDescribe("--all")
+            runDescribe("--first-parent")
+            runDescribe("HEAD", "HEAD~1")
+            Files.writeString(repo.resolve("tracked.txt"), "dirty\n")
+            Files.writeString(reference.resolve("tracked.txt"), "dirty\n")
+            runDescribe("--dirty")
+        }
+    }
+
+    @Test
     fun cleanMatchesGitForUntrackedAndIgnoredFiles() {
         requireGit()
         withTempDir { root ->

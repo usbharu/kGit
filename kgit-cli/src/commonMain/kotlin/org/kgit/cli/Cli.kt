@@ -300,6 +300,7 @@ object Cli {
                 "remote" -> commandRemote(rest, workDir, gitDirOption, out, err, host)
                 "for-each-ref" -> commandForEachRef(rest, workDir, gitDirOption, out, host)
                 "clean" -> commandClean(rest, workDir, gitDirOption, out, err, host)
+                "describe" -> commandDescribe(rest, workDir, gitDirOption, out, host)
                 "verify-pack" -> commandVerifyPack(
                     rest, workDir, gitDirOption, out, err, host
                 )
@@ -7625,6 +7626,243 @@ object Cli {
         else -> ref
     }
 
+    private fun commandDescribe(
+        args: List<String>,
+        workDir: String,
+        gitDirOption: String?,
+        out: Output,
+        host: CliHost
+    ): Int {
+        var includeTags = false
+        var includeAll = false
+        var long = false
+        var always = false
+        var firstParent = false
+        var exactMatch = false
+        var dirtyRequested = false
+        var dirtyMark = "-dirty"
+        var abbrev = 7
+        val matches = mutableListOf<String>()
+        val excludes = mutableListOf<String>()
+        val commits = mutableListOf<String>()
+        var afterTerminator = false
+        var index = 0
+        while (index < args.size) {
+            val argument = args[index]
+            if (afterTerminator) {
+                commits.add(argument)
+                index++
+                continue
+            }
+            when {
+                argument == "--" -> afterTerminator = true
+                argument == "--tags" -> includeTags = true
+                argument == "--all" -> includeAll = true
+                argument == "--long" -> long = true
+                argument == "--always" -> always = true
+                argument == "--first-parent" -> firstParent = true
+                argument == "--exact-match" -> exactMatch = true
+                argument == "--dirty" -> dirtyRequested = true
+                argument.startsWith("--dirty=") -> {
+                    dirtyRequested = true
+                    dirtyMark = argument.substringAfter('=')
+                }
+                argument == "--abbrev" -> {
+                    abbrev = requiredOptionValue(args, index, argument).toIntOrNull()
+                        ?: throw CliFailure("invalid abbrev")
+                    index++
+                }
+                argument.startsWith("--abbrev=") -> {
+                    abbrev = argument.substringAfter('=').toIntOrNull()
+                        ?: throw CliFailure("invalid abbrev")
+                }
+                argument == "--match" -> {
+                    matches.add(requiredOptionValue(args, index, argument))
+                    index++
+                }
+                argument.startsWith("--match=") ->
+                    matches.add(argument.substringAfter('='))
+                argument == "--exclude" -> {
+                    excludes.add(requiredOptionValue(args, index, argument))
+                    index++
+                }
+                argument.startsWith("--exclude=") ->
+                    excludes.add(argument.substringAfter('='))
+                argument == "--candidates" -> {
+                    requiredOptionValue(args, index, argument)
+                    index++
+                }
+                argument.startsWith("--candidates=") -> Unit
+                argument == "-h" || argument == "--help" ->
+                    throw HelpRequested("describe")
+                argument.startsWith("-") -> unknownOption("describe", argument)
+                else -> commits.add(argument)
+            }
+            index++
+        }
+        if (abbrev < 4) abbrev = 4
+        if (dirtyRequested && commits.isNotEmpty()) {
+            throw CliFailure("option '--dirty' and commit-ishes cannot be used together")
+        }
+        val repository = openWorkTreeRepository(host, workDir, gitDirOption)
+        val parser = RevisionParser(repository)
+        val database = repository.refDatabase
+        val objects = repository.objectDatabase
+
+        fun peelToCommit(id: ObjectId): ObjectId? {
+            var current = id
+            repeat(16) {
+                if (!objects.has(current)) return null
+                val raw = objects.readRaw(current)
+                when (raw.type) {
+                    ObjectType.COMMIT -> return current
+                    ObjectType.TAG -> current = Tag.parse(raw.data).objectId
+                    else -> return null
+                }
+            }
+            return null
+        }
+
+        data class Candidate(
+            val shortName: String,
+            val commit: ObjectId,
+            val taggerDate: Long,
+            val annotated: Boolean
+        )
+
+        val candidates = ArrayList<Candidate>()
+        val hasLightweightTag = database.list("refs/tags/").any {
+            val raw = database.resolve(it.name)?.let { id -> objects.readRaw(id) }
+            raw?.type != ObjectType.TAG
+        }
+        if (includeAll) {
+            for (ref in database.list("refs/")) {
+                val id = database.resolve(ref.name) ?: continue
+                val raw = objects.readRaw(id)
+                val commit = peelToCommit(id) ?: continue
+                candidates.add(
+                    Candidate(
+                        ref.name.removePrefix("refs/"),
+                        commit,
+                        if (raw.type == ObjectType.TAG) {
+                            Tag.parse(raw.data).tagger?.whenSeconds ?: 0L
+                        } else {
+                            0L
+                        },
+                        raw.type == ObjectType.TAG
+                    )
+                )
+            }
+        } else {
+            for (ref in database.list("refs/tags/")) {
+                val id = database.resolve(ref.name) ?: continue
+                val raw = objects.readRaw(id)
+                val annotated = raw.type == ObjectType.TAG
+                if (!annotated && !includeTags) continue
+                val commit = peelToCommit(id) ?: continue
+                candidates.add(
+                    Candidate(
+                        ref.name.removePrefix("refs/tags/"),
+                        commit,
+                        if (annotated) Tag.parse(raw.data).tagger?.whenSeconds ?: 0L else 0L,
+                        annotated
+                    )
+                )
+            }
+        }
+        val filtered = candidates.filter { candidate ->
+            val included = matches.isEmpty() ||
+                matches.any { WildMatch.matches(it, candidate.shortName) }
+            included && excludes.none { WildMatch.matches(it, candidate.shortName) }
+        }
+
+        fun ancestors(start: ObjectId): Set<ObjectId> {
+            val seen = HashSet<ObjectId>()
+            val pending = ArrayList<ObjectId>()
+            pending.add(start)
+            while (pending.isNotEmpty()) {
+                val id = pending.removeAt(pending.lastIndex)
+                if (!seen.add(id)) continue
+                val raw = objects.readRaw(id)
+                if (raw.type != ObjectType.COMMIT) continue
+                for (parent in Commit.parse(raw.data).parents) pending.add(parent)
+            }
+            return seen
+        }
+
+        fun firstParentChain(start: ObjectId): List<ObjectId> {
+            val chain = ArrayList<ObjectId>()
+            var current: ObjectId? = start
+            while (current != null) {
+                chain.add(current)
+                val raw = objects.readRaw(current)
+                if (raw.type != ObjectType.COMMIT) break
+                current = Commit.parse(raw.data).parents.firstOrNull()
+            }
+            return chain
+        }
+
+        val targets = if (commits.isEmpty()) listOf("HEAD") else commits
+        val dirty = dirtyRequested && StatusService(repository).compute().changed.isNotEmpty()
+        for (targetSpec in targets) {
+            val target = parser.resolveCommit(targetSpec)
+            val targetAncestors = if (firstParent) {
+                firstParentChain(target).toSet()
+            } else {
+                ancestors(target)
+            }
+            val best = filtered.mapNotNull { candidate ->
+                val distance = if (firstParent) {
+                    val chain = firstParentChain(target)
+                    val position = chain.indexOf(candidate.commit)
+                    if (position < 0) null else position
+                } else {
+                    if (candidate.commit !in targetAncestors) {
+                        null
+                    } else {
+                        val tagAncestors = ancestors(candidate.commit)
+                        targetAncestors.count { it !in tagAncestors }
+                    }
+                }
+                if (distance == null) null else candidate to distance
+            }.minWithOrNull(
+                compareBy<Pair<Candidate, Int>> { it.second }
+                    .thenByDescending { it.first.taggerDate }
+                    .thenBy { it.first.shortName }
+            )
+            if (best == null) {
+                if (always) {
+                    out.line(abbreviate(repository, target, abbrev))
+                    continue
+                }
+                if (exactMatch) {
+                    throw CliFailure("no tag exactly matches '${target.name()}'")
+                }
+                if (!includeTags && hasLightweightTag) {
+                    throw CliFailure(
+                        "No annotated tags can describe '${target.name()}'.\n" +
+                            "However, there were unannotated tags: try --tags."
+                    )
+                }
+                throw CliFailure(
+                    "No names found, cannot describe anything."
+                )
+            }
+            val (candidate, distance) = best
+            if (exactMatch && distance != 0) {
+                throw CliFailure("no tag exactly matches '${target.name()}'")
+            }
+            val described = if (distance == 0 && !long) {
+                candidate.shortName
+            } else {
+                "${candidate.shortName}-$distance-g" +
+                    abbreviate(repository, target, abbrev)
+            }
+            out.line(described + if (dirty) dirtyMark else "")
+        }
+        return 0
+    }
+
     private fun commandClean(
         args: List<String>,
         workDir: String,
@@ -10396,6 +10634,13 @@ object Cli {
             "Clone a repository from a local path",
             "usage: kgit clone [--bare] [-q|--quiet] [-b <branch>] " +
                 "[--no-checkout] <source> [<directory>]"
+        ),
+        "describe" to CommandSpec(
+            "Refs",
+            "Describe a commit using the most recent reachable tag",
+            "usage: kgit describe [--tags] [--all] [--long] [--always] " +
+                "[--abbrev=<n>] [--match=<pattern>] [--exclude=<pattern>] " +
+                "[--first-parent] [--exact-match] [--dirty[=<mark>]] [<commit>...]"
         ),
         "clean" to CommandSpec(
             "Worktree",
