@@ -102,7 +102,7 @@ CLI の実行ファイル名は `kgit-cli` です。以下のコマンドはす�
 | `verify-pack` | pack index と pack ファイルを検証する |
 | `clone` | ローカルパスからリポジトリを clone する |
 | `reflog` | reflog を表示・削除・期限切れ処理する |
-| `remote` | remote の一覧・追加・削除・rename・URL 操作を行う |
+| `remote` | remote の一覧・追加・削除・rename・URL 操作・prune・set-head・set-branches を行う |
 | `fetch` | ローカルの remote から branch / tag を取得する |
 | `push` | ローカルの remote に branch / tag を送る |
 | `worktree` | linked worktree を追加・一覧・削除する |

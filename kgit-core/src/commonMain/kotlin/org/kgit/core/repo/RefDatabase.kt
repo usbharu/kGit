@@ -372,6 +372,104 @@ class RefDatabase(
         deleteInternal(name, expectedOld, allowHead = false)
     }
 
+    /**
+     * Deletes [names] as one lock set.
+     *
+     * Every ref lock and `packed-refs.lock` is acquired before the first ref is
+     * removed, so a concurrent update aborts the whole batch instead of leaving
+     * only some of the requested refs deleted. The packed entries are rewritten
+     * once, before loose refs are unlinked; a failure at that point leaves each
+     * ref readable through its loose file rather than resurrecting a deleted
+     * one.
+     */
+    fun deleteAll(names: List<String>) {
+        val distinct = names.distinct().sorted()
+        if (distinct.isEmpty()) return
+        for (name in distinct) {
+            if (!isStorageRefName(name)) {
+                throw RefUpdateException("invalid ref name: $name")
+            }
+        }
+
+        val locks = ArrayList<String>()
+        var packedTemp: String? = null
+        var packedLockOwned = false
+        try {
+            for (name in distinct) {
+                if (name == "HEAD") {
+                    throw RefUpdateException("cannot delete HEAD")
+                }
+                val lock = "$name.lock"
+                acquireLock(lock)
+                locks.add(lock)
+            }
+            // Keep this lock until every loose ref is gone. `pack-refs` takes
+            // the same lock, so it cannot snapshot the refs we are deleting and
+            // resurrect them in a new packed-refs file.
+            acquireLock(PACKED_REFS_LOCK)
+            packedLockOwned = true
+
+            val packedText = try {
+                gitDir.read(PACKED_REFS)
+            } catch (_: NoSuchFileException) {
+                null
+            }?.decodeToString(throwOnInvalidSequence = true)
+
+            if (packedText != null) {
+                val (filtered, removed) = removePackedLines(packedText, distinct.toSet())
+                if (removed) {
+                    if (filtered.isEmpty()) {
+                        if (gitDir.isFile(PACKED_REFS)) gitDir.delete(PACKED_REFS)
+                    } else {
+                        // Publish through a private file so packed-refs.lock
+                        // stays held while the loose refs are removed. Never
+                        // reuse a temp name owned by another writer.
+                        val bytes = filtered.encodeToByteArray()
+                        var candidateIndex = 0
+                        while (packedTemp == null && candidateIndex < 16) {
+                            val candidate = "$PACKED_REFS.kgit-delete-$candidateIndex"
+                            if (gitDir.createNew(candidate, bytes)) {
+                                packedTemp = candidate
+                            }
+                            candidateIndex++
+                        }
+                        val temp = packedTemp
+                            ?: throw RefUpdateException(
+                                "unable to create a packed-refs staging file"
+                            )
+                        gitDir.move(temp, PACKED_REFS)
+                        packedTemp = null
+                    }
+                }
+            }
+
+            // Packed entries are gone and the pack lock is still held. Removing
+            // the loose files is best effort; a race cannot make a deleted ref
+            // reappear through an unrelated packed entry.
+            for (name in distinct) {
+                if (gitDir.isFile(name)) {
+                    try {
+                        gitDir.delete(name)
+                    } catch (_: NoSuchFileException) {
+                        // Another writer removed it between the check and delete.
+                    }
+                }
+                deleteReflog(name)
+            }
+        } finally {
+            val temp = packedTemp
+            if (temp != null && gitDir.isFile(temp)) {
+                try {
+                    gitDir.delete(temp)
+                } catch (_: NoSuchFileException) {
+                    // Best effort cleanup.
+                }
+            }
+            if (packedLockOwned) removeOwnLock(PACKED_REFS_LOCK)
+            for (lock in locks.asReversed()) removeOwnLock(lock)
+        }
+    }
+
     private fun deleteInternal(
         name: String,
         expectedOld: ObjectId?,
@@ -457,6 +555,21 @@ class RefDatabase(
     /** Makes `HEAD` a direct ref to [id] (a detached HEAD). */
     fun setHeadDetached(id: ObjectId) {
         writeDirect("HEAD", id)
+    }
+
+    /**
+     * Validates a refspec source/destination pattern, allowing one `*`.
+     *
+     * Unlike [isValidRefName], one-level names such as `main` are accepted
+     * because fetch refspecs expand them. The `*` is replaced with a probe
+     * character before applying the ordinary ref syntax rules.
+     */
+    fun isValidRefSpecPattern(pattern: String): Boolean {
+        if (pattern.isEmpty()) return false
+        val firstStar = pattern.indexOf('*')
+        if (firstStar >= 0 && pattern.indexOf('*', firstStar + 1) >= 0) return false
+        val probe = pattern.replace('*', 'x')
+        return hasValidRefSyntax(probe)
     }
 
     /**
@@ -629,7 +742,13 @@ class RefDatabase(
         return true
     }
 
-    private fun removePackedLines(text: String, name: String): Pair<String, Boolean> {
+    private fun removePackedLines(text: String, name: String): Pair<String, Boolean> =
+        removePackedLines(text, setOf(name))
+
+    private fun removePackedLines(
+        text: String,
+        names: Set<String>
+    ): Pair<String, Boolean> {
         val kept = ArrayList<String>()
         var removed = false
         var skipPeeled = false
@@ -644,7 +763,7 @@ class RefDatabase(
             val trimmed = line.trim()
             if (trimmed.isNotEmpty() && !trimmed.startsWith("#") && !trimmed.startsWith("^")) {
                 val space = trimmed.indexOf(' ')
-                if (space > 0 && trimmed.substring(space + 1).trim() == name) {
+                if (space > 0 && trimmed.substring(space + 1).trim() in names) {
                     removed = true
                     skipPeeled = true
                     continue

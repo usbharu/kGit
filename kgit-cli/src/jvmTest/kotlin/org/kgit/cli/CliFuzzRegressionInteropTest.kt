@@ -69,6 +69,16 @@ class CliFuzzRegressionInteropTest {
         return gitOk(repo, "rev-parse", "HEAD").trim()
     }
 
+    private fun fileUrl(path: Path): String {
+        val normalized = path.toString().replace('\\', '/')
+        val prefix = if (normalized.length >= 2 && normalized[1] == ':') {
+            "file:///"
+        } else {
+            "file://"
+        }
+        return prefix + normalized.replace(" ", "%20")
+    }
+
     @Test
     fun checkoutRejectsTreeAndBlobRevisionsLikeGit() {
         requireGit()
@@ -1181,9 +1191,6 @@ class CliFuzzRegressionInteropTest {
                 return base to source
             }
 
-            fun fileUrl(path: Path): String =
-                "file://" + path.toString().replace(" ", "%20")
-
             fun normalize(text: String, base: Path): String =
                 text.replace(base.toString(), "<root>")
                     .replace(root.toString(), "<root>")
@@ -1339,6 +1346,1348 @@ class CliFuzzRegressionInteropTest {
             assertEquals(
                 remoteState(gitSource, gitRemote, gitBase),
                 remoteState(kgitSource, kgitRemote, kgitBase)
+            )
+        }
+    }
+
+    @Test
+    fun remotePruneAndHeadCommandsMatchGit() {
+        requireGit()
+        withTempDir { temporary ->
+            val root = temporary.toRealPath()
+
+            fun setup(side: String): Pair<Path, Path> {
+                val base = root.resolve(side)
+                Files.createDirectories(base)
+                val remote = base.resolve("remote.git")
+                runGit(
+                    base,
+                    "init",
+                    "-q",
+                    "--bare",
+                    "-b",
+                    "main",
+                    remote.toString(),
+                    environment = env
+                )
+                val work = base.resolve("work")
+                initGitRepository(work)
+                Files.writeString(work.resolve("a.txt"), "a\n")
+                commitAll(work, "one")
+                gitOk(
+                    work,
+                    "remote",
+                    "add",
+                    "origin",
+                    fileUrl(remote)
+                )
+                gitOk(work, "push", "-q", "-u", "origin", "main")
+                gitOk(work, "branch", "topic")
+                gitOk(work, "push", "-q", "origin", "topic")
+                gitOk(work, "branch", "dev")
+                gitOk(work, "push", "-q", "origin", "dev")
+                gitOk(work, "branch", "extra")
+                gitOk(work, "push", "-q", "origin", "extra")
+                gitOk(work, "fetch", "-q", "origin")
+                gitOk(work, "remote", "add", "copy", remote.toString())
+                return base to work
+            }
+
+            val (gitBase, gitWork) = setup("git")
+            val (kgitBase, kgitWork) = setup("kgi")
+
+            fun normalize(text: String, base: Path): String =
+                text.replace(base.toString(), "<root>")
+                    .replace(root.toString(), "<root>")
+
+            fun state(work: Path, base: Path): String {
+                val refs = gitOk(
+                    work,
+                    "for-each-ref",
+                    "--format=%(refname) %(objectname) %(symref)"
+                )
+                val fetch = gitRun(work, "config", "--get-all", "remote.origin.fetch")
+                val head = gitRun(
+                    work,
+                    "symbolic-ref",
+                    "-q",
+                    "refs/remotes/origin/HEAD"
+                )
+                val headLog = gitRun(
+                    work,
+                    "reflog",
+                    "show",
+                    "--format=%H %gs",
+                    "refs/remotes/origin/HEAD"
+                )
+                return normalize(refs, base) +
+                    "\nfetch:${fetch.exitCode}:${fetch.stdoutText()}" +
+                    "\nhead:${head.exitCode}:${head.stdoutText()}" +
+                    "\nheadlog:${headLog.exitCode}:${headLog.stdoutText()}"
+            }
+
+            fun compare(
+                label: String,
+                args: List<String>,
+                compareStderr: Boolean = true,
+                sortStdout: Boolean = false
+            ) {
+                val expected = runGit(
+                    gitWork,
+                    *args.toTypedArray(),
+                    environment = env
+                )
+                val actual = kg(kgitWork, *args.toTypedArray())
+                assertEquals(expected.exitCode, actual.exitCode, label)
+                val expectedOut = normalize(expected.stdoutText(), gitBase)
+                val actualOut = normalize(actual.stdoutText(), kgitBase)
+                if (sortStdout) {
+                    assertEquals(expectedOut.lines().sorted(), actualOut.lines().sorted(), label)
+                } else {
+                    assertEquals(expectedOut, actualOut, label)
+                }
+                if (compareStderr) {
+                    assertEquals(
+                        normalize(expected.stderr, gitBase),
+                        normalize(actual.stderr, kgitBase),
+                        label
+                    )
+                }
+                assertEquals(
+                    state(gitWork, gitBase),
+                    state(kgitWork, kgitBase),
+                    label
+                )
+            }
+
+            // Remove a branch on both remotes so the tracking ref becomes stale.
+            gitOk(gitBase.resolve("remote.git"), "branch", "-D", "topic")
+            gitOk(kgitBase.resolve("remote.git"), "branch", "-D", "topic")
+
+            compare("prune-dry", listOf("remote", "prune", "-n", "origin"))
+            compare(
+                "prune-multiple-dry",
+                listOf("remote", "prune", "-n", "origin", "copy")
+            )
+            compare("prune", listOf("remote", "prune", "origin"))
+            compare("prune-again", listOf("remote", "prune", "origin"))
+
+            compare("set-head-unchanged", listOf("remote", "set-head", "origin", "-a"))
+            gitOk(gitWork, "symbolic-ref", "-d", "refs/remotes/origin/HEAD")
+            gitOk(kgitWork, "symbolic-ref", "-d", "refs/remotes/origin/HEAD")
+            compare("set-head-created", listOf("remote", "set-head", "origin", "-a"))
+            compare("set-head-explicit", listOf("remote", "set-head", "origin", "dev"))
+            compare("set-head-changed", listOf("remote", "set-head", "origin", "-a"))
+            compare(
+                "set-head-invalid",
+                listOf("remote", "set-head", "origin", "missing")
+            )
+            compare("set-head-delete", listOf("remote", "set-head", "origin", "-d"))
+            compare(
+                "set-head-delete-unknown",
+                listOf("remote", "set-head", "nope", "-d")
+            )
+            compare("set-head-restored", listOf("remote", "set-head", "origin", "-a"))
+            compare(
+                "set-head-option-before-name",
+                listOf("remote", "set-head", "-a", "origin")
+            )
+            compare(
+                "set-head-terminator",
+                listOf("remote", "set-head", "--", "origin", "-a")
+            )
+            compare("prune-terminator", listOf("remote", "prune", "--", "origin"))
+
+            // Moving the remote HEAD to dev and deleting it makes origin/HEAD
+            // dangle; prune reports that before and after the deletion.
+            for ((base, work) in listOf(gitBase to gitWork, kgitBase to kgitWork)) {
+                val remote = base.resolve("remote.git")
+                gitOk(remote, "symbolic-ref", "HEAD", "refs/heads/dev")
+                runGit(remote, "update-ref", "-d", "refs/heads/dev", environment = env)
+            }
+            compare("set-head-dev", listOf("remote", "set-head", "origin", "-a"))
+            compare(
+                "prune-dangling-dry",
+                listOf("remote", "prune", "-n", "origin")
+            )
+            compare("prune-dangling", listOf("remote", "prune", "origin"))
+            compare("set-head-main", listOf("remote", "set-head", "origin", "main"))
+
+            // Symbolic tracking aliases are never pruned, even without a
+            // matching remote branch; direct refs with no source still are.
+            for ((base, work) in listOf(gitBase to gitWork, kgitBase to kgitWork)) {
+                gitOk(
+                    work,
+                    "symbolic-ref",
+                    "refs/remotes/origin/default",
+                    "refs/remotes/origin/main"
+                )
+                gitOk(
+                    work,
+                    "update-ref",
+                    "refs/remotes/origin/synthetic",
+                    "refs/remotes/origin/main"
+                )
+            }
+            compare(
+                "prune-alias-dry",
+                listOf("remote", "prune", "-n", "origin")
+            )
+            compare("prune-alias", listOf("remote", "prune", "origin"))
+            compare("prune-alias-again", listOf("remote", "prune", "origin"))
+
+            // Negative refspecs keep matching refs even when the source is gone.
+            for ((base, work) in listOf(gitBase to gitWork, kgitBase to kgitWork)) {
+                gitOk(work, "config", "--add", "remote.origin.fetch", "^refs/heads/main")
+                val remote = base.resolve("remote.git")
+                for (branch in listOf("main", "extra", "topic")) {
+                    runGit(remote, "update-ref", "-d", "refs/heads/$branch", environment = env)
+                }
+            }
+            compare(
+                "prune-negative-dry",
+                listOf("remote", "prune", "-n", "origin")
+            )
+            compare("prune-negative", listOf("remote", "prune", "origin"))
+
+            // A destination fed by one missing and one live mapping stays.
+            for ((base, work) in listOf(gitBase to gitWork, kgitBase to kgitWork)) {
+                gitOk(work, "config", "--unset-all", "remote.origin.fetch")
+                gitOk(
+                    work,
+                    "config",
+                    "--add",
+                    "remote.origin.fetch",
+                    "+refs/heads/gone:refs/remotes/origin/dup"
+                )
+                gitOk(
+                    work,
+                    "config",
+                    "--add",
+                    "remote.origin.fetch",
+                    "+refs/heads/live:refs/remotes/origin/dup"
+                )
+                gitOk(
+                    work,
+                    "update-ref",
+                    "refs/remotes/origin/dup",
+                    "refs/remotes/origin/main"
+                )
+            }
+            compare(
+                "prune-duplicate-dry",
+                listOf("remote", "prune", "-n", "origin")
+            )
+            compare("prune-duplicate", listOf("remote", "prune", "origin"))
+
+            // Malformed ref names and colon-bearing negative refspecs are
+            // rejected before any ref is touched.
+            val malformedSpecs = listOf(
+                "+refs/heads/no..such:refs/remotes/origin/main",
+                "+refs/heads/main:refs/remotes/origin/no..such",
+                "^refs/heads/main:refs/heads/main",
+                "^refs/heads/no..such"
+            )
+            for ((index, spec) in malformedSpecs.withIndex()) {
+                for ((_, work) in listOf(gitBase to gitWork, kgitBase to kgitWork)) {
+                    gitOk(work, "config", "--replace-all", "remote.origin.fetch", spec)
+                }
+                compare(
+                    "prune-malformed-$index",
+                    listOf("remote", "prune", "-n", "origin")
+                )
+            }
+
+            // Source-only refspecs are valid and have no destination to prune.
+            for ((_, work) in listOf(gitBase to gitWork, kgitBase to kgitWork)) {
+                gitOk(
+                    work,
+                    "config",
+                    "--replace-all",
+                    "remote.origin.fetch",
+                    "refs/heads/main:"
+                )
+            }
+            compare(
+                "prune-source-only",
+                listOf("remote", "prune", "-n", "origin")
+            )
+            compare(
+                "set-branches-source-only",
+                listOf("remote", "set-branches", "origin", "topic")
+            )
+
+            // A destination pinned to an object id is never stale, even when
+            // the object is absent locally.
+            val pinnedId = gitOk(gitWork, "rev-parse", "refs/remotes/origin/main").trim()
+            for ((_, work) in listOf(gitBase to gitWork, kgitBase to kgitWork)) {
+                gitOk(work, "update-ref", "refs/remotes/origin/pinned", pinnedId)
+                gitOk(
+                    work,
+                    "config",
+                    "--replace-all",
+                    "remote.origin.fetch",
+                    "$pinnedId:refs/remotes/origin/pinned"
+                )
+            }
+            compare(
+                "prune-pinned-object",
+                listOf("remote", "prune", "-n", "origin")
+            )
+            for ((_, work) in listOf(gitBase to gitWork, kgitBase to kgitWork)) {
+                gitOk(
+                    work,
+                    "config",
+                    "--replace-all",
+                    "remote.origin.fetch",
+                    "1111111111111111111111111111111111111111:" +
+                        "refs/remotes/origin/pinned"
+                )
+            }
+            compare(
+                "prune-pinned-missing-object",
+                listOf("remote", "prune", "-n", "origin")
+            )
+            for ((_, work) in listOf(gitBase to gitWork, kgitBase to kgitWork)) {
+                gitOk(
+                    work,
+                    "config",
+                    "--replace-all",
+                    "remote.origin.fetch",
+                    "+refs/heads/*:refs/remotes/origin/*"
+                )
+            }
+
+            // Mismatched wildcards are rejected before any ref is touched.
+            for ((_, work) in listOf(gitBase to gitWork, kgitBase to kgitWork)) {
+                gitOk(
+                    work,
+                    "config",
+                    "--add",
+                    "remote.origin.fetch",
+                    "+refs/heads/missing:refs/remotes/origin/*"
+                )
+            }
+            compare(
+                "prune-invalid-refspec",
+                listOf("remote", "prune", "-n", "origin")
+            )
+            for ((_, work) in listOf(gitBase to gitWork, kgitBase to kgitWork)) {
+                gitOk(work, "config", "--unset-all", "remote.origin.fetch")
+                gitOk(
+                    work,
+                    "config",
+                    "remote.origin.fetch",
+                    "+refs/heads/*:refs/remotes/origin/*"
+                )
+            }
+
+            compare(
+                "set-branches-main",
+                listOf("remote", "set-branches", "origin", "main")
+            )
+            compare(
+                "set-branches-terminator",
+                listOf("remote", "set-branches", "--", "origin", "main")
+            )
+            compare(
+                "set-branches-add",
+                listOf("remote", "set-branches", "--add", "origin", "topic")
+            )
+            compare(
+                "set-branches-add-duplicate",
+                listOf("remote", "set-branches", "--add", "origin", "topic")
+            )
+            compare(
+                "set-branches-pattern",
+                listOf("remote", "set-branches", "origin", "ma*")
+            )
+            for ((_, work) in listOf(gitBase to gitWork, kgitBase to kgitWork)) {
+                gitOk(work, "config", "remote.origin.mirror", "true")
+            }
+            compare(
+                "set-branches-mirror",
+                listOf("remote", "set-branches", "origin", "heads/main")
+            )
+            for ((_, work) in listOf(gitBase to gitWork, kgitBase to kgitWork)) {
+                gitOk(work, "config", "--unset", "remote.origin.mirror")
+            }
+            compare("set-branches-clear", listOf("remote", "set-branches", "origin"))
+            compare(
+                "set-branches-unknown",
+                listOf("remote", "set-branches", "nope", "main")
+            )
+            compare(
+                "set-branches-no-name",
+                listOf("remote", "set-branches"),
+                compareStderr = false
+            )
+            compare("prune-missing-url", listOf("remote", "prune", "missing"))
+            compare(
+                "set-head-missing-remote",
+                listOf("remote", "set-head", "missing", "-a")
+            )
+
+            // A custom refspec can prune a ref tracked by another remote's
+            // HEAD; the dangling warning covers every symref target.
+            for ((_, work) in listOf(gitBase to gitWork, kgitBase to kgitWork)) {
+                gitOk(
+                    work,
+                    "config",
+                    "--replace-all",
+                    "remote.copy.fetch",
+                    "+refs/heads/none:refs/remotes/origin/main"
+                )
+            }
+            compare(
+                "prune-cross-remote-dry",
+                listOf("remote", "prune", "-n", "copy")
+            )
+            compare(
+                "prune-cross-remote",
+                listOf("remote", "prune", "copy")
+            )
+        }
+    }
+
+    @Test
+    fun fetchWithoutTrackingRefspecMatchesGit() {
+        requireGit()
+        withTempDir { temporary ->
+            val root = temporary.toRealPath()
+
+            fun setup(side: String): Triple<Path, Path, Path> {
+                val base = root.resolve(side)
+                Files.createDirectories(base)
+                val remote = base.resolve("remote.git")
+                runGit(
+                    base,
+                    "init",
+                    "-q",
+                    "--bare",
+                    "-b",
+                    "main",
+                    remote.toString(),
+                    environment = env
+                )
+                val work = base.resolve("work")
+                initGitRepository(work)
+                Files.writeString(work.resolve("a.txt"), "a\n")
+                commitAll(work, "one")
+                gitOk(work, "remote", "add", "origin", fileUrl(remote))
+                gitOk(work, "push", "-q", "-u", "origin", "main")
+                gitOk(work, "branch", "topic")
+                gitOk(work, "push", "-q", "origin", "topic")
+                gitOk(work, "fetch", "-q", "origin")
+                return Triple(base, work, remote)
+            }
+
+            val (gitBase, gitWork, gitRemote) = setup("git")
+            val (kgitBase, kgitWork, kgitRemote) = setup("kgi")
+
+            fun addRemoteCommit(base: Path, remote: Path, name: String): String {
+                val scratch = base.resolve("scratch-$name")
+                gitOk(base, "clone", "-q", fileUrl(remote), scratch.toString())
+                gitOk(scratch, "checkout", "-q", "topic")
+                Files.writeString(scratch.resolve("$name.txt"), "$name\n")
+                val id = commitAll(scratch, name)
+                gitOk(scratch, "push", "-q", "origin", "HEAD:topic")
+                return id
+            }
+
+            fun normalize(text: String, base: Path): String =
+                text.replace(base.toString(), "<root>")
+                    .replace(root.toString(), "<root>")
+
+            fun state(work: Path, base: Path): String {
+                val refs = gitOk(
+                    work,
+                    "for-each-ref",
+                    "--format=%(refname) %(objectname) %(symref)"
+                )
+                val fetch = gitRun(
+                    work,
+                    "config",
+                    "--get-all",
+                    "remote.origin.fetch"
+                )
+                val fetchHead = work.resolve(".git/FETCH_HEAD")
+                return normalize(refs, base) +
+                    "\nfetch:${fetch.exitCode}:${fetch.stdoutText()}" +
+                    "\nFETCH_HEAD:" +
+                    normalize(
+                        if (Files.exists(fetchHead)) {
+                            Files.readString(fetchHead)
+                        } else {
+                            "<missing>"
+                        },
+                        base
+                    )
+            }
+
+            for ((_, work) in listOf(gitBase to gitWork, kgitBase to kgitWork)) {
+                gitOk(work, "config", "--unset-all", "remote.origin.fetch")
+                gitOk(work, "symbolic-ref", "-d", "refs/remotes/origin/HEAD")
+                for (branch in listOf("main", "topic")) {
+                    gitOk(work, "update-ref", "-d", "refs/remotes/origin/$branch")
+                }
+            }
+
+            val expected = runGit(gitWork, "fetch", "origin", environment = env)
+            val actual = kg(kgitWork, "fetch", "origin")
+            assertEquals(expected.exitCode, actual.exitCode)
+            assertEquals(
+                normalize(expected.stderr, gitBase),
+                normalize(actual.stderr, kgitBase)
+            )
+            assertEquals(
+                normalize(expected.stdoutText(), gitBase),
+                normalize(actual.stdoutText(), kgitBase)
+            )
+            assertEquals(
+                state(gitWork, gitBase),
+                state(kgitWork, kgitBase)
+            )
+
+            // branch.<current>.merge wins over the remote HEAD when the remote
+            // has no fetch refspec, and the fetched commit must be copied even
+            // though there is no destination ref.
+            val mergeCommit = addRemoteCommit(gitBase, gitRemote, "merge-fallback")
+            assertEquals(mergeCommit, addRemoteCommit(kgitBase, kgitRemote, "merge-fallback"))
+            for ((_, work) in listOf(gitBase to gitWork, kgitBase to kgitWork)) {
+                assertTrue(gitRun(work, "cat-file", "-e", mergeCommit).exitCode != 0)
+                gitOk(work, "config", "branch.main.remote", "origin")
+                gitOk(work, "config", "branch.main.merge", "refs/heads/topic")
+            }
+
+            val expectedMerge = runGit(gitWork, "fetch", "origin", environment = env)
+            val actualMerge = kg(kgitWork, "fetch", "origin")
+            assertEquals(expectedMerge.exitCode, actualMerge.exitCode)
+            assertEquals(
+                normalize(expectedMerge.stderr, gitBase),
+                normalize(actualMerge.stderr, kgitBase)
+            )
+            assertEquals(
+                normalize(expectedMerge.stdoutText(), gitBase),
+                normalize(actualMerge.stdoutText(), kgitBase)
+            )
+            assertEquals(state(gitWork, gitBase), state(kgitWork, kgitBase))
+            for ((_, work) in listOf(gitBase to gitWork, kgitBase to kgitWork)) {
+                assertEquals(0, gitRun(work, "cat-file", "-e", mergeCommit).exitCode)
+            }
+
+            // An explicit source-only refspec also writes FETCH_HEAD and copies
+            // the objects it names.
+            val sourceOnlyCommit = addRemoteCommit(gitBase, gitRemote, "source-only")
+            assertEquals(
+                sourceOnlyCommit,
+                addRemoteCommit(kgitBase, kgitRemote, "source-only")
+            )
+            for ((_, work) in listOf(gitBase to gitWork, kgitBase to kgitWork)) {
+                assertTrue(gitRun(work, "cat-file", "-e", sourceOnlyCommit).exitCode != 0)
+            }
+
+            val expectedSourceOnly = runGit(
+                gitWork,
+                "fetch",
+                "origin",
+                "refs/heads/topic:",
+                environment = env
+            )
+            val actualSourceOnly = kg(
+                kgitWork,
+                "fetch",
+                "origin",
+                "refs/heads/topic:"
+            )
+            assertEquals(expectedSourceOnly.exitCode, actualSourceOnly.exitCode)
+            assertEquals(
+                normalize(expectedSourceOnly.stderr, gitBase),
+                normalize(actualSourceOnly.stderr, kgitBase)
+            )
+            assertEquals(
+                normalize(expectedSourceOnly.stdoutText(), gitBase),
+                normalize(actualSourceOnly.stdoutText(), kgitBase)
+            )
+            assertEquals(state(gitWork, gitBase), state(kgitWork, kgitBase))
+            for ((_, work) in listOf(gitBase to gitWork, kgitBase to kgitWork)) {
+                assertEquals(0, gitRun(work, "cat-file", "-e", sourceOnlyCommit).exitCode)
+            }
+
+            // A configured source-only refspec also fetches into FETCH_HEAD
+            // without creating a tracking ref.
+            for ((_, work) in listOf(gitBase to gitWork, kgitBase to kgitWork)) {
+                gitOk(
+                    work,
+                    "config",
+                    "--replace-all",
+                    "remote.origin.fetch",
+                    "refs/heads/topic:"
+                )
+            }
+            val expectedConfigured = runGit(gitWork, "fetch", "origin", environment = env)
+            val actualConfigured = kg(kgitWork, "fetch", "origin")
+            assertEquals(expectedConfigured.exitCode, actualConfigured.exitCode)
+            assertEquals(
+                normalize(expectedConfigured.stderr, gitBase),
+                normalize(actualConfigured.stderr, kgitBase)
+            )
+            assertEquals(
+                normalize(expectedConfigured.stdoutText(), gitBase),
+                normalize(actualConfigured.stdoutText(), kgitBase)
+            )
+            assertEquals(state(gitWork, gitBase), state(kgitWork, kgitBase))
+
+            // An empty source maps the remote HEAD, and an empty destination
+            // still writes FETCH_HEAD.
+            val expectedColon = runGit(gitWork, "fetch", "origin", ":", environment = env)
+            val actualColon = kg(kgitWork, "fetch", "origin", ":")
+            assertEquals(expectedColon.exitCode, actualColon.exitCode)
+            assertEquals(
+                normalize(expectedColon.stderr, gitBase),
+                normalize(actualColon.stderr, kgitBase)
+            )
+            assertEquals(
+                normalize(expectedColon.stdoutText(), gitBase),
+                normalize(actualColon.stdoutText(), kgitBase)
+            )
+            assertEquals(state(gitWork, gitBase), state(kgitWork, kgitBase))
+
+            // A configured negative refspec excludes matching source refs.
+            for ((_, work) in listOf(gitBase to gitWork, kgitBase to kgitWork)) {
+                gitOk(
+                    work,
+                    "config",
+                    "--replace-all",
+                    "remote.origin.fetch",
+                    "+refs/heads/*:refs/remotes/origin/*"
+                )
+                gitOk(
+                    work,
+                    "config",
+                    "--add",
+                    "remote.origin.fetch",
+                    "^refs/heads/topic"
+                )
+                gitOk(work, "update-ref", "-d", "refs/remotes/origin/topic")
+            }
+            val expectedNegative = runGit(gitWork, "fetch", "origin", environment = env)
+            val actualNegative = kg(kgitWork, "fetch", "origin")
+            assertEquals(expectedNegative.exitCode, actualNegative.exitCode)
+            assertEquals(
+                normalize(expectedNegative.stderr, gitBase),
+                normalize(actualNegative.stderr, kgitBase)
+            )
+            assertEquals(
+                normalize(expectedNegative.stdoutText(), gitBase),
+                normalize(actualNegative.stdoutText(), kgitBase)
+            )
+            assertEquals(state(gitWork, gitBase), state(kgitWork, kgitBase))
+
+            // Command-line refspecs replace the configured negatives.
+            for ((_, work) in listOf(gitBase to gitWork, kgitBase to kgitWork)) {
+                gitOk(work, "update-ref", "-d", "refs/remotes/origin/topic")
+            }
+            val expectedExplicitNegative = runGit(
+                gitWork,
+                "fetch",
+                "origin",
+                "+refs/heads/*:refs/remotes/origin/*",
+                "^refs/heads/topic",
+                environment = env
+            )
+            val actualExplicitNegative = kg(
+                kgitWork,
+                "fetch",
+                "origin",
+                "+refs/heads/*:refs/remotes/origin/*",
+                "^refs/heads/topic"
+            )
+            assertEquals(expectedExplicitNegative.exitCode, actualExplicitNegative.exitCode)
+            assertEquals(
+                normalize(expectedExplicitNegative.stderr, gitBase),
+                normalize(actualExplicitNegative.stderr, kgitBase)
+            )
+            assertEquals(
+                normalize(expectedExplicitNegative.stdoutText(), gitBase),
+                normalize(actualExplicitNegative.stdoutText(), kgitBase)
+            )
+            assertEquals(state(gitWork, gitBase), state(kgitWork, kgitBase))
+
+            // A negative-only fetch succeeds and clears FETCH_HEAD.
+            for ((_, work) in listOf(gitBase to gitWork, kgitBase to kgitWork)) {
+                Files.writeString(work.resolve(".git/FETCH_HEAD"), "stale\n")
+            }
+            val expectedNegativeOnly = runGit(
+                gitWork,
+                "fetch",
+                "origin",
+                "^refs/heads/topic",
+                environment = env
+            )
+            val actualNegativeOnly = kg(
+                kgitWork,
+                "fetch",
+                "origin",
+                "^refs/heads/topic"
+            )
+            assertEquals(expectedNegativeOnly.exitCode, actualNegativeOnly.exitCode)
+            assertEquals(
+                normalize(expectedNegativeOnly.stderr, gitBase),
+                normalize(actualNegativeOnly.stderr, kgitBase)
+            )
+            assertEquals(
+                normalize(expectedNegativeOnly.stdoutText(), gitBase),
+                normalize(actualNegativeOnly.stdoutText(), kgitBase)
+            )
+            assertEquals(state(gitWork, gitBase), state(kgitWork, kgitBase))
+            assertEquals("", Files.readString(gitWork.resolve(".git/FETCH_HEAD")))
+            assertEquals("", Files.readString(kgitWork.resolve(".git/FETCH_HEAD")))
+        }
+    }
+
+    @Test
+    fun fetchRefspecValidationAndFallbackMatchGit() {
+        requireGit()
+        withTempDir { temporary ->
+            val root = temporary.toRealPath()
+
+            fun setupSource(side: String): Triple<Path, Path, Path> {
+                val base = root.resolve(side)
+                Files.createDirectories(base)
+                val remote = base.resolve("src")
+                initGitRepository(remote)
+                Files.writeString(remote.resolve("a.txt"), "a\n")
+                commitAll(remote, "one")
+                gitOk(remote, "branch", "keep")
+                gitOk(remote, "tag", "v1")
+                Files.writeString(remote.resolve("b.txt"), "b\n")
+                commitAll(remote, "two")
+                gitOk(remote, "branch", "side")
+                val alternate = base.resolve("alt.git")
+                runGit(
+                    base,
+                    "init", "-q", "--bare", "-b", "main", alternate.toString(),
+                    environment = env
+                )
+                val altWork = base.resolve("alt-work")
+                initGitRepository(altWork)
+                Files.writeString(altWork.resolve("alt.txt"), "alt\n")
+                commitAll(altWork, "alt")
+                gitOk(altWork, "branch", "only-alt")
+                gitOk(altWork, "push", "-q", fileUrl(alternate), "only-alt")
+                return Triple(base, remote, alternate)
+            }
+
+            val (gitBase, gitRemote, gitAlternate) = setupSource("git")
+            val (kgitBase, kgitRemote, kgitAlternate) = setupSource("kgi")
+            val firstId = gitOk(gitRemote, "rev-parse", "refs/tags/v1").trim()
+            val secondId = gitOk(gitRemote, "rev-parse", "refs/heads/side").trim()
+            assertEquals(firstId, gitOk(kgitRemote, "rev-parse", "refs/tags/v1").trim())
+            assertEquals(secondId, gitOk(kgitRemote, "rev-parse", "refs/heads/side").trim())
+
+            fun normalize(text: String, base: Path): String =
+                text.replace(base.toString(), "<root>")
+                    .replace(root.toString(), "<root>")
+
+            fun newWork(base: Path, label: String): Path {
+                val repo = base.resolve(label)
+                initGitRepository(repo)
+                gitOk(repo, "remote", "add", "origin", fileUrl(
+                    if (base == gitBase) gitRemote else kgitRemote
+                ))
+                return repo
+            }
+
+            fun state(repo: Path, base: Path): String {
+                val refs = gitOk(
+                    repo,
+                    "for-each-ref",
+                    "--format=%(refname) %(objectname) %(symref)"
+                )
+                val fetch = gitRun(repo, "config", "--get-all", "remote.origin.fetch")
+                val head = repo.resolve(".git/FETCH_HEAD")
+                val log = gitRun(
+                    repo,
+                    "reflog",
+                    "show",
+                    "--format=%H %gs",
+                    "refs/remotes/origin/HEAD"
+                )
+                val object2 = gitRun(repo, "cat-file", "-e", secondId).exitCode
+                val logLock = Files.exists(
+                    repo.resolve(".git/logs/refs/remotes/origin/HEAD.lock")
+                )
+                return normalize(
+                    refs +
+                        "\nfetch:${fetch.exitCode}:${fetch.stdoutText()}" +
+                        "\nFETCH_HEAD:" +
+                        (if (Files.exists(head)) Files.readString(head) else "<missing>") +
+                        "\nHEADLOG:${log.exitCode}:${log.stdoutText()}" +
+                        "\nobject2:$object2" +
+                        "\nloglock:$logLock",
+                    base
+                )
+            }
+
+            var index = 0
+            fun compare(
+                label: String,
+                args: List<String>,
+                compareStderr: Boolean = true,
+                sortStdout: Boolean = false,
+                setup: (Path) -> Unit = {}
+            ) {
+                val case = "${index++}-$label"
+                val gitRepo = newWork(gitBase, "$case-git")
+                setup(gitRepo)
+                val kgitRepo = newWork(kgitBase, "$case-kgit")
+                setup(kgitRepo)
+                val expected = runGit(
+                    gitRepo,
+                    *args.toTypedArray(),
+                    environment = env
+                )
+                val actual = kg(kgitRepo, *args.toTypedArray())
+                assertEquals(expected.exitCode, actual.exitCode, label)
+                val expectedOut = normalize(expected.stdoutText(), gitBase)
+                val actualOut = normalize(actual.stdoutText(), kgitBase)
+                if (sortStdout) {
+                    assertEquals(expectedOut.lines().sorted(), actualOut.lines().sorted(), label)
+                } else {
+                    assertEquals(expectedOut, actualOut, label)
+                }
+                if (compareStderr) {
+                    val expectedErr = normalize(expected.stderr, gitBase)
+                    val actualErr = normalize(actual.stderr, kgitBase)
+                    if (sortStdout) {
+                        assertEquals(expectedErr.lines().sorted(), actualErr.lines().sorted(), label)
+                    } else {
+                        assertEquals(expectedErr, actualErr, label)
+                    }
+                }
+                assertEquals(
+                    state(gitRepo, gitBase),
+                    state(kgitRepo, kgitBase),
+                    label
+                )
+            }
+
+            val wildcard = "+refs/heads/*:refs/remotes/origin/*"
+            fun config(repo: Path, key: String, vararg values: String) {
+                gitOk(repo, "config", "--unset-all", key)
+                for (value in values) gitOk(repo, "config", "--add", key, value)
+            }
+
+            compare("negative-prune", listOf("fetch", "--prune", "origin")) { repo ->
+                gitOk(repo, "fetch", "-q", "origin")
+                config(
+                    repo,
+                    "remote.origin.fetch",
+                    wildcard,
+                    "^refs/heads/keep"
+                )
+            }
+            compare(
+                "negative-malformed",
+                listOf("fetch", "origin", "^refs/heads/keep:refs/heads/keep")
+            )
+            compare(
+                "negative-object-id",
+                listOf("fetch", "origin", "^$firstId")
+            )
+            compare(
+                "wild-source-only",
+                listOf("remote", "set-branches", "origin", "side")
+            ) { repo ->
+                config(repo, "remote.origin.fetch", "refs/heads/*:")
+            }
+            compare(
+                "glob-no-matches",
+                listOf("fetch", "origin", "refs/heads/zzz*:refs/remotes/z/*")
+            )
+            compare(
+                "source-only-object-id",
+                listOf("fetch", "origin", firstId)
+            )
+            compare("fallback-remote-head", listOf("fetch", "origin"), setup = { repo ->
+                config(repo, "remote.origin.fetch")
+            })
+            compare("fallback-missing-merge-empty", listOf("fetch", "origin"), setup = { repo ->
+                config(repo, "remote.origin.fetch")
+                gitOk(repo, "config", "branch.main.remote", "origin")
+                gitOk(repo, "config", "branch.main.merge", "refs/heads/absent")
+            })
+            compare("fallback-no-merge", listOf("fetch", "origin"))
+            compare("fallback-missing-merge", listOf("fetch", "origin")) { repo ->
+                gitOk(repo, "config", "branch.main.remote", "origin")
+                gitOk(repo, "config", "branch.main.merge", "refs/heads/absent")
+            }
+            compare("fallback-plural-merge", listOf("fetch", "origin")) { repo ->
+                gitOk(repo, "config", "branch.main.remote", "origin")
+                gitOk(repo, "config", "branch.main.merge", "refs/heads/keep")
+                gitOk(repo, "config", "--add", "branch.main.merge", "refs/heads/side")
+            }
+            compare("fallback-other-remote", listOf("fetch", "origin")) { repo ->
+                gitOk(repo, "config", "branch.main.remote", "other")
+                gitOk(repo, "config", "branch.main.merge", "refs/heads/side")
+            }
+            compare(
+                "source-only-tag-all",
+                listOf("fetch", "--tags", "origin", "refs/tags/v1:")
+            )
+            compare("source-only-first-merge", listOf("fetch", "origin")) { repo ->
+                config(repo, "remote.origin.fetch", "refs/heads/side:")
+            }
+            compare("source-only-head", listOf("fetch", "origin", ":"))
+            compare(
+                "negative-explicit-destination",
+                listOf(
+                    "fetch",
+                    "origin",
+                    "keep:refs/remotes/custom/keep",
+                    "^refs/heads/keep"
+                )
+            )
+            compare("prune-aliases", listOf("remote", "prune", "origin")) { repo ->
+                gitOk(repo, "fetch", "-q", "origin")
+                gitOk(repo, "update-ref", "refs/remotes/origin/stale", firstId)
+                gitOk(repo, "symbolic-ref", "refs/remotes/origin/a",
+                    "refs/remotes/origin/stale")
+                gitOk(repo, "symbolic-ref", "refs/remotes/origin/b",
+                    "refs/remotes/origin/a")
+                gitOk(repo, "symbolic-ref", "refs/heads/other",
+                    "refs/remotes/origin/stale")
+            }
+            fun addBadRemote(repo: Path) {
+                gitOk(repo, "config", "remote.bad.url", ".")
+                gitOk(
+                    repo,
+                    "config",
+                    "remote.bad.fetch",
+                    "refs/heads/bad..bad:refs/remotes/bad/bad"
+                )
+            }
+            compare(
+                "unrelated-invalid-prune",
+                listOf("remote", "prune", "origin"),
+                setup = ::addBadRemote
+            )
+            compare(
+                "unrelated-invalid-set-head",
+                listOf("remote", "set-head", "origin", "-a"),
+                setup = ::addBadRemote
+            )
+            compare(
+                "unrelated-invalid-set-branches",
+                listOf("remote", "set-branches", "origin", "main"),
+                setup = ::addBadRemote
+            )
+            compare("set-head-custom-target", listOf("remote", "set-head", "origin", "-a")) {
+                repo ->
+                gitOk(repo, "fetch", "-q", "origin")
+                gitOk(repo, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/heads/main")
+            }
+            compare("set-head-log-directory", listOf("remote", "set-head", "origin", "side")) {
+                repo ->
+                gitOk(repo, "fetch", "-q", "origin")
+                val log = repo.resolve(".git/logs/refs/remotes/origin/HEAD")
+                Files.deleteIfExists(log)
+                Files.createDirectories(log)
+                Files.createFile(log.resolve("file"))
+            }
+            compare(
+                "set-head-invalid-delete",
+                listOf("remote", "set-head", "bad..remote", "-d")
+            )
+            compare("set-head-head-branch", listOf("remote", "set-head", "origin", "HEAD")) {
+                repo -> gitOk(repo, "fetch", "-q", "origin")
+            }
+            compare("prune-single-dash", listOf("remote", "prune", "-"))
+            compare(
+                "fetch-prune-suffix",
+                listOf("fetch", "--prune", "origin"),
+                setup = { repo ->
+                    gitOk(repo, "fetch", "-q", "origin")
+                    config(
+                        repo,
+                        "remote.origin.fetch",
+                        "+refs/heads/*:refs/remotes/origin/*-tracked",
+                        "^refs/heads/keep"
+                    )
+                }
+            )
+            fun diverged(repo: Path) {
+                gitOk(repo, "fetch", "-q", "origin")
+                gitOk(
+                    repo,
+                    "-c", "user.name=Test", "-c", "user.email=test@example.com",
+                    "commit", "--allow-empty", "-q", "-m", "diverged"
+                )
+                gitOk(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+            }
+            compare(
+                "fetch-source-only-force",
+                listOf("fetch", "origin", "main:"),
+                setup = { repo ->
+                    config(repo, "remote.origin.fetch", wildcard)
+                    diverged(repo)
+                }
+            )
+            compare(
+                "fetch-source-only-copy",
+                listOf("fetch", "origin", "main:"),
+                setup = { repo ->
+                    config(repo, "remote.origin.fetch", wildcard.removePrefix("+"))
+                    diverged(repo)
+                }
+            )
+            compare(
+                "fetch-wild-no-destination",
+                listOf("fetch", "origin", "refs/heads/*")
+            )
+            compare(
+                "fetch-mapped-glob-suffix",
+                listOf(
+                    "fetch", "--no-tags", "origin",
+                    "refs/heads/s*e:refs/remotes/origin/x*y"
+                )
+            )
+            compare("fetch-missing-upstream-map", listOf("fetch", "origin"), setup = { repo ->
+                config(repo, "remote.origin.fetch", "refs/heads/side:")
+                gitOk(repo, "config", "branch.main.remote", "origin")
+                gitOk(repo, "config", "branch.main.merge", "refs/heads/keep")
+            })
+            compare("fetch-lone-glob", listOf("fetch", "origin"), setup = { repo ->
+                config(
+                    repo,
+                    "remote.origin.fetch",
+                    "refs/heads/s*:refs/remotes/origin/s*"
+                )
+            })
+            compare(
+                "prune-negative-alternate",
+                listOf("remote", "prune", "origin"),
+                setup = { repo ->
+                    gitOk(repo, "fetch", "-q", "origin")
+                    config(
+                        repo,
+                        "remote.origin.fetch",
+                        "refs/heads/gone:refs/remotes/origin/stale",
+                        "refs/heads/gone2:refs/remotes/origin/stale",
+                        "^refs/heads/gone"
+                    )
+                    gitOk(repo, "update-ref", "refs/remotes/origin/stale", firstId)
+                }
+            )
+            compare(
+                "prune-dangling-source",
+                listOf("remote", "prune", "origin"),
+                setup = { repo ->
+                    gitOk(repo, "fetch", "-q", "origin")
+                    gitOk(repo, "update-ref", "refs/remotes/origin/unborn", firstId)
+                    gitOk(
+                        if (repo.startsWith(gitBase)) gitRemote else kgitRemote,
+                        "symbolic-ref", "refs/heads/unborn", "refs/heads/missing"
+                    )
+                }
+            )
+            compare(
+                "set-head-empty-log-directory",
+                listOf("remote", "set-head", "origin", "side"),
+                setup = { repo ->
+                    gitOk(repo, "fetch", "-q", "origin")
+                    val log = repo.resolve(".git/logs/refs/remotes/origin/HEAD")
+                    Files.deleteIfExists(log)
+                    Files.createDirectories(log)
+                }
+            )
+            compare(
+                "set-head-reflog-lock",
+                listOf("remote", "set-head", "origin", "keep"),
+                setup = { repo ->
+                    gitOk(repo, "fetch", "-q", "origin")
+                    Files.writeString(
+                        repo.resolve(".git/logs/refs/remotes/origin/HEAD.lock"),
+                        ""
+                    )
+                }
+            )
+            compare(
+                "set-head-ref-locked",
+                listOf("remote", "set-head", "origin", "-a"),
+                compareStderr = false,
+                setup = { repo ->
+                    gitOk(repo, "fetch", "-q", "origin")
+                    Files.writeString(
+                        repo.resolve(".git/refs/remotes/origin/HEAD.lock"),
+                        ""
+                    )
+                }
+            )
+
+            // The remote HEAD can point through an alias branch.
+            for ((base, remote) in listOf(gitBase to gitRemote, kgitBase to kgitRemote)) {
+                gitOk(remote, "symbolic-ref", "refs/heads/alias", "refs/heads/main")
+                gitOk(remote, "symbolic-ref", "HEAD", "refs/heads/alias")
+            }
+            val chainCase = "${index++}-set-head-chain"
+            val chainGit = newWork(gitBase, "$chainCase-git")
+            gitOk(chainGit, "fetch", "-q", "origin")
+            val chainKgit = newWork(kgitBase, "$chainCase-kgit")
+            gitOk(chainKgit, "fetch", "-q", "origin")
+            val chainExpected = runGit(
+                chainGit,
+                "remote", "set-head", "origin", "-a",
+                environment = env
+            )
+            val chainActual = kg(chainKgit, "remote", "set-head", "origin", "-a")
+            assertEquals(chainExpected.exitCode, chainActual.exitCode)
+            assertEquals(
+                normalize(chainExpected.stdoutText(), gitBase),
+                normalize(chainActual.stdoutText(), kgitBase)
+            )
+            assertEquals(
+                state(chainGit, gitBase),
+                state(chainKgit, kgitBase)
+            )
+            for ((_, remote) in listOf(gitBase to gitRemote, kgitBase to kgitRemote)) {
+                gitOk(remote, "symbolic-ref", "HEAD", "refs/heads/main")
+            }
+
+            compare(
+                "fetch-explicit-destination-no-force",
+                listOf("fetch", "origin", "main:refs/heads/saved"),
+                setup = { repo ->
+                    gitOk(repo, "fetch", "-q", "origin")
+                    val tree = gitOk(
+                        repo,
+                        "rev-parse",
+                        "refs/remotes/origin/keep^{tree}"
+                    ).trim()
+                    val parent = gitOk(
+                        repo,
+                        "rev-parse",
+                        "refs/remotes/origin/keep"
+                    ).trim()
+                    val saved = gitOk(
+                        repo,
+                        "-c", "user.name=Test", "-c", "user.email=test@example.com",
+                        "commit-tree", tree, "-p", parent, "-m", "saved"
+                    ).trim()
+                    gitOk(repo, "update-ref", "refs/heads/saved", saved)
+                }
+            )
+            compare(
+                "fetch-two-destinations",
+                listOf(
+                    "fetch", "origin",
+                    "main:refs/remotes/a/main",
+                    "main:refs/remotes/b/main"
+                ),
+                sortStdout = true
+            )
+            compare(
+                "fetch-negative-empty-source",
+                listOf("fetch", "--no-tags", "origin", ":", "^HEAD")
+            )
+            compare(
+                "multiple-url-prune",
+                listOf("remote", "prune", "origin"),
+                setup = { repo ->
+                    gitOk(repo, "fetch", "-q", "origin")
+                    val alternate = if (repo.startsWith(gitBase)) {
+                        gitAlternate
+                    } else {
+                        kgitAlternate
+                    }
+                    gitOk(repo, "config", "--add", "remote.origin.url", fileUrl(alternate))
+                }
+            )
+            compare(
+                "multiple-url-set-head",
+                listOf("remote", "set-head", "origin", "-a"),
+                setup = { repo ->
+                    gitOk(repo, "fetch", "-q", "origin")
+                    val alternate = if (repo.startsWith(gitBase)) {
+                        gitAlternate
+                    } else {
+                        kgitAlternate
+                    }
+                    gitOk(repo, "config", "--add", "remote.origin.url", fileUrl(alternate))
+                }
+            )
+            compare(
+                "parse-no-dry-run",
+                listOf("remote", "prune", "--no-dry-run", "origin")
+            )
+            compare("parse-dry-r", listOf("remote", "prune", "--dry-r", "origin"))
+            compare("parse-nn", listOf("remote", "prune", "-nn", "origin"))
+            compare(
+                "parse-set-head-au",
+                listOf("remote", "set-head", "--au", "origin")
+            ) { repo -> gitOk(repo, "fetch", "-q", "origin") }
+            compare(
+                "parse-set-head-no-auto",
+                listOf("remote", "set-head", "origin", "--auto", "--no-auto", "side")
+            ) { repo -> gitOk(repo, "fetch", "-q", "origin") }
+            compare(
+                "parse-set-branches-ad",
+                listOf("remote", "set-branches", "--ad", "origin", "side")
+            )
+            compare(
+                "parse-set-branches-no-add",
+                listOf("remote", "set-branches", "origin", "--no-add", "side")
+            )
+        }
+    }
+
+    @Test
+    fun remoteSetHeadEdgeCasesMatchGit() {
+        requireGit()
+        withTempDir { temporary ->
+            val root = temporary.toRealPath()
+
+            fun setup(side: String): Triple<Path, Path, Path> {
+                val base = root.resolve(side)
+                Files.createDirectories(base)
+                val remote = base.resolve("remote.git")
+                runGit(
+                    base,
+                    "init",
+                    "-q",
+                    "--bare",
+                    "-b",
+                    "main",
+                    remote.toString(),
+                    environment = env
+                )
+                val work = base.resolve("work")
+                initGitRepository(work)
+                Files.writeString(work.resolve("a.txt"), "a\n")
+                commitAll(work, "one")
+                gitOk(work, "remote", "add", "origin", fileUrl(remote))
+                gitOk(work, "push", "-q", "-u", "origin", "main")
+                gitOk(work, "branch", "topic")
+                gitOk(work, "push", "-q", "origin", "topic")
+                gitOk(work, "fetch", "-q", "origin")
+                return Triple(base, work, remote)
+            }
+
+            val (gitBase, gitWork, gitRemote) = setup("git")
+            val (kgitBase, kgitWork, kgitRemote) = setup("kgi")
+
+            fun normalize(text: String, base: Path): String =
+                text.replace(base.toString(), "<root>")
+                    .replace(root.toString(), "<root>")
+
+            fun state(work: Path, base: Path): String {
+                val refs = gitOk(
+                    work,
+                    "for-each-ref",
+                    "--format=%(refname) %(objectname) %(symref)"
+                )
+                val fetch = gitRun(
+                    work,
+                    "config",
+                    "--get-all",
+                    "remote.origin.fetch"
+                )
+                val head = gitRun(
+                    work,
+                    "symbolic-ref",
+                    "-q",
+                    "refs/remotes/origin/HEAD"
+                )
+                val headLog = gitRun(
+                    work,
+                    "reflog",
+                    "show",
+                    "--format=%H %gs",
+                    "refs/remotes/origin/HEAD"
+                )
+                return normalize(refs, base) +
+                    "\nfetch:${fetch.exitCode}:${fetch.stdoutText()}" +
+                    "\nhead:${head.exitCode}:${head.stdoutText()}" +
+                    "\nheadlog:${headLog.exitCode}:${headLog.stdoutText()}"
+            }
+
+            fun compare(label: String, args: List<String>) {
+                val expected = runGit(
+                    gitWork,
+                    *args.toTypedArray(),
+                    environment = env
+                )
+                val actual = kg(kgitWork, *args.toTypedArray())
+                assertEquals(expected.exitCode, actual.exitCode, label)
+                assertEquals(
+                    normalize(expected.stdoutText(), gitBase),
+                    normalize(actual.stdoutText(), kgitBase),
+                    label
+                )
+                assertEquals(
+                    normalize(expected.stderr, gitBase),
+                    normalize(actual.stderr, kgitBase),
+                    label
+                )
+                assertEquals(
+                    state(gitWork, gitBase),
+                    state(kgitWork, kgitBase),
+                    label
+                )
+            }
+
+            // An existing but dangling tracking ref is not a valid set-head target.
+            for ((_, work) in listOf(gitBase to gitWork, kgitBase to kgitWork)) {
+                gitOk(
+                    work,
+                    "symbolic-ref",
+                    "refs/remotes/origin/dev",
+                    "refs/remotes/origin/missing"
+                )
+            }
+            compare(
+                "explicit-dangling",
+                listOf("remote", "set-head", "origin", "dev")
+            )
+
+            // A symbolic remote HEAD whose branch does not resolve is unborn.
+            for ((_, _, remote) in listOf(
+                Triple(gitBase, gitWork, gitRemote),
+                Triple(kgitBase, kgitWork, kgitRemote)
+            )) {
+                runGit(
+                    remote,
+                    "update-ref",
+                    "-d",
+                    "refs/heads/main",
+                    environment = env
+                )
+            }
+            compare("auto-unborn", listOf("remote", "set-head", "origin", "-a"))
+
+            // A detached remote HEAD is resolved by matching unique branch tips.
+            val topicId = gitOk(gitWork, "rev-parse", "topic").trim()
+            Files.writeString(gitRemote.resolve("HEAD"), topicId + "\n")
+            Files.writeString(kgitRemote.resolve("HEAD"), topicId + "\n")
+            compare("auto-detached", listOf("remote", "set-head", "origin", "-a"))
+
+            // The same object on two branches is ambiguous.
+            for ((_, _, remote) in listOf(
+                Triple(gitBase, gitWork, gitRemote),
+                Triple(kgitBase, kgitWork, kgitRemote)
+            )) {
+                runGit(
+                    remote,
+                    "update-ref",
+                    "refs/heads/main",
+                    topicId,
+                    environment = env
+                )
+            }
+            compare(
+                "auto-detached-ambiguous",
+                listOf("remote", "set-head", "origin", "-a")
             )
         }
     }

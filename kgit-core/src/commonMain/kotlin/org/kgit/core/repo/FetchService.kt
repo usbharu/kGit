@@ -40,6 +40,7 @@ class FetchService(
         val destinationRef: String?,
         val secondaryDestination: String? = null,
         val force: Boolean,
+        val secondaryForce: Boolean = false,
         val mergeable: Boolean,
         val explicitSourceOnly: Boolean = false
     )
@@ -59,6 +60,14 @@ class FetchService(
         val mappings = ArrayList<Mapping>()
         val fetchedDestinations = HashSet<String>()
         val explicitRefspec = options.refspecs.isNotEmpty()
+        val currentBranch = local.headBranchName()
+        val branchRemoteMatches = currentBranch != null &&
+            local.config.getString("branch", currentBranch, "remote") ==
+            options.remoteName
+        val configuredMergeOrder = currentBranch?.let { branch ->
+            local.config.getAll("branch", branch, "merge")
+        }.orEmpty()
+        val configuredMergeRefs = configuredMergeOrder.toSet()
 
         fun sourceRefs(pattern: String): List<String> {
             val star = pattern.indexOf('*')
@@ -85,17 +94,20 @@ class FetchService(
             if (star < 0) return if (sourceRef == pattern) destination else null
             val prefix = pattern.substring(0, star)
             val suffix = pattern.substring(star + 1)
+            if (sourceRef.length < prefix.length + suffix.length) return null
             if (!sourceRef.startsWith(prefix) || !sourceRef.endsWith(suffix)) return null
             val middle = sourceRef.substring(prefix.length, sourceRef.length - suffix.length)
             return destination.replace("*", middle)
         }
 
-        fun implicitDestination(sourceRef: String): String? {
+        fun implicitDestination(sourceRef: String): Pair<String, Boolean>? {
             if (!explicitRefspec) return null
             val configured = options.remoteName?.let {
                 local.config.getAll("remote", it, "fetch")
             }.orEmpty()
             for (spec in configured) {
+                if (spec.startsWith("^")) continue
+                val forced = spec.startsWith("+")
                 val clean = spec.removePrefix("+")
                 val colon = clean.indexOf(':')
                 if (colon < 0) continue
@@ -104,12 +116,61 @@ class FetchService(
                     clean.substring(0, colon),
                     clean.substring(colon + 1)
                 )
-                if (mapped != null) return mapped
+                if (!mapped.isNullOrEmpty()) return mapped to forced
             }
             return null
         }
 
-        fun addMapping(raw: String) {
+        val negativePatterns = ArrayList<String>()
+        var matchedAnySource = false
+
+        fun refPatternMatches(pattern: String, name: String): Boolean {
+            val star = pattern.indexOf('*')
+            if (star < 0) return pattern == name
+            val prefix = pattern.substring(0, star)
+            val suffix = pattern.substring(star + 1)
+            return name.length >= prefix.length + suffix.length &&
+                name.startsWith(prefix) && name.endsWith(suffix)
+        }
+
+        fun validRefspec(raw: String): Boolean {
+            if (raw.startsWith("^")) {
+                val pattern = raw.removePrefix("^")
+                return pattern.isNotEmpty() && ':' !in pattern &&
+                    !isObjectIdText(pattern) &&
+                    local.refDatabase.isValidRefSpecPattern(pattern)
+            }
+            val body = raw.removePrefix("+")
+            val colon = body.indexOf(':')
+            val sourcePattern = if (colon < 0) body else body.substring(0, colon)
+            val destinationPattern = if (colon < 0) null else body.substring(colon + 1)
+            if (sourcePattern.isNotEmpty() &&
+                !local.refDatabase.isValidRefSpecPattern(sourcePattern)
+            ) {
+                return false
+            }
+            if (destinationPattern == null) {
+                // A wildcard source requires a destination; Git rejects both
+                // `refs/heads/*` and `refs/heads/*:`.
+                if ('*' in sourcePattern) return false
+            } else {
+                if (destinationPattern.isEmpty()) {
+                    if ('*' in sourcePattern) return false
+                } else {
+                    if (!local.refDatabase.isValidRefSpecPattern(destinationPattern)) {
+                        return false
+                    }
+                    if (sourcePattern.count { it == '*' } !=
+                        destinationPattern.count { it == '*' }
+                    ) {
+                        return false
+                    }
+                }
+            }
+            return true
+        }
+
+        fun addMapping(raw: String, missingIsFatal: Boolean = true) {
             var spec = raw
             var force = options.force
             if (spec.startsWith("+")) {
@@ -120,22 +181,51 @@ class FetchService(
             val sourcePattern = if (colon >= 0) spec.substring(0, colon) else spec
             val destinationPattern = if (colon >= 0) spec.substring(colon + 1) else null
             if (sourcePattern.isEmpty()) {
-                val id = source.refDatabase.resolve("HEAD")
-                val destination = destinationPattern?.let {
-                    if (it.startsWith("refs/")) it else "refs/heads/$it"
-                }
-                if (id != null && destination != null) {
-                    mappings.add(
-                        Mapping(
-                            sourceRef = "HEAD",
-                            sourceId = id,
-                            destinationRef = destination,
-                            force = force,
-                            mergeable = true
-                        )
+                if (negativePatterns.any { refPatternMatches(it, "HEAD") }) return
+                val id = source.refDatabase.resolve("HEAD") ?: return
+                val destination = destinationPattern
+                    ?.takeIf { it.isNotEmpty() }
+                    ?.let { if (it.startsWith("refs/")) it else "refs/heads/$it" }
+                mappings.add(
+                    Mapping(
+                        sourceRef = "HEAD",
+                        sourceId = id,
+                        destinationRef = destination,
+                        force = force,
+                        mergeable = true,
+                        explicitSourceOnly = explicitRefspec && destination == null
                     )
-                    fetchedDestinations.add(destination)
+                )
+                destination?.let { fetchedDestinations.add(it) }
+                return
+            }
+            val objectId = if (isObjectIdText(sourcePattern)) {
+                ObjectId.fromHexOrNull(sourcePattern)
+            } else {
+                null
+            }
+            if (objectId != null) {
+                matchedAnySource = true
+                if (!source.objectDatabase.has(objectId)) {
+                    if (missingIsFatal) {
+                        stderr.add("fatal: couldn't find remote ref $sourcePattern")
+                    }
+                    return
                 }
+                val destination = destinationPattern
+                    ?.takeIf { it.isNotEmpty() }
+                    ?.let { if (it.startsWith("refs/")) it else "refs/heads/$it" }
+                mappings.add(
+                    Mapping(
+                        sourceRef = sourcePattern,
+                        sourceId = objectId,
+                        destinationRef = destination,
+                        force = force,
+                        mergeable = true,
+                        explicitSourceOnly = explicitRefspec && destination == null
+                    )
+                )
+                destination?.let { fetchedDestinations.add(it) }
                 return
             }
             val sourceNames = if (sourcePattern.startsWith("refs/") || '*' in sourcePattern) {
@@ -148,34 +238,48 @@ class FetchService(
                 }
             }
             if (sourceNames.isEmpty()) {
-                stderr.add("fatal: couldn't find remote ref $sourcePattern")
+                // A glob that matches nothing is a successful no-op in Git.
+                if ('*' !in sourcePattern && missingIsFatal) {
+                    stderr.add("fatal: couldn't find remote ref $sourcePattern")
+                }
                 return
             }
-            for (sourceName in sourceNames) {
+            matchedAnySource = true
+            val selectedNames = sourceNames.filterNot { sourceName ->
+                negativePatterns.any { refPatternMatches(it, sourceName) }
+            }
+            if (selectedNames.isEmpty()) return
+            for (sourceName in selectedNames) {
                 val id = source.refDatabase.resolve(sourceName) ?: continue
                 val star = sourcePattern.indexOf('*')
                 val destination = when {
-                    destinationPattern == null -> null
+                    destinationPattern.isNullOrEmpty() -> null
                     star >= 0 -> {
-                        val sourceSuffix = sourceName.substring(
-                            sourcePattern.substring(0, star).length
+                        val sourcePrefixLength = sourcePattern.substring(0, star).length
+                        val sourceSuffixLength = sourcePattern.length - star - 1
+                        val sourceMiddle = sourceName.substring(
+                            sourcePrefixLength,
+                            sourceName.length - sourceSuffixLength
                         )
-                        val prefix = destinationPattern.substring(
-                            0,
-                            destinationPattern.indexOf('*')
-                        )
-                        prefix + sourceSuffix
+                        val destinationStar = destinationPattern.indexOf('*')
+                        destinationPattern.substring(0, destinationStar) +
+                            sourceMiddle +
+                            destinationPattern.substring(destinationStar + 1)
                     }
                     else -> destinationPattern
                 }?.let {
                     if (it.startsWith("refs/")) it else "refs/heads/$it"
                 }
                 val mergeable = if (!explicitRefspec) {
-                    sourceName == options.currentMerge || sourceName == "HEAD"
+                    (branchRemoteMatches &&
+                        (sourceName in configuredMergeRefs ||
+                            sourceName == options.currentMerge)) ||
+                        sourceName == "HEAD"
                 } else {
                     true
                 }
-                val implicit = implicitDestination(sourceName)
+                val implicitMapping = implicitDestination(sourceName)
+                val implicit = implicitMapping?.first
                 val primary = destination ?: implicit
                 val secondary = if (destination != null && implicit != null &&
                     implicit != destination
@@ -184,14 +288,17 @@ class FetchService(
                 } else {
                     null
                 }
+                val implicitForce = implicitMapping?.second == true
+                val primaryForce = force || (destination == null && implicitForce)
                 mappings.add(
                     Mapping(
                         sourceName,
                         id,
                         primary,
                         secondary,
-                        force,
-                        mergeable,
+                        primaryForce,
+                        secondaryForce = force || implicitForce,
+                        mergeable = mergeable,
                         explicitSourceOnly = explicitRefspec && destination == null
                     )
                 )
@@ -200,7 +307,7 @@ class FetchService(
             }
         }
 
-        val specs = if (options.refspecs.isNotEmpty()) {
+        val baseSpecs = if (options.refspecs.isNotEmpty()) {
             options.refspecs
         } else {
             val configured = options.remoteName?.let {
@@ -211,21 +318,89 @@ class FetchService(
             } else if (options.remoteName == null) {
                 listOf("HEAD")
             } else {
-                listOf("+refs/heads/*:refs/remotes/${options.remoteName}/*")
+                val branch = local.headBranchName()
+                val merges = if (branch != null &&
+                    local.config.getString("branch", branch, "remote") ==
+                    options.remoteName
+                ) {
+                    local.config.getAll("branch", branch, "merge")
+                } else {
+                    emptyList()
+                }
+                if (merges.isNotEmpty()) merges else listOf("HEAD")
             }
         }
-        for (spec in specs) addMapping(spec)
+        val mergeSpecs = if (!explicitRefspec && branchRemoteMatches) {
+            configuredMergeOrder
+        } else {
+            emptyList()
+        }
+        val requestedSpecs = baseSpecs + mergeSpecs
+        val invalidSpec = requestedSpecs.firstOrNull { !validRefspec(it) }
+        if (invalidSpec != null) {
+            stderr.add("fatal: invalid refspec '$invalidSpec'")
+            return FetchResult(128, stderr, stdout)
+        }
+        val implicitSpecs = options.refspecs.isEmpty() &&
+            options.remoteName != null &&
+            local.config.getAll("remote", options.remoteName, "fetch").isEmpty()
+        negativePatterns.addAll(
+            requestedSpecs.filter { it.startsWith("^") }.map { it.removePrefix("^") }
+        )
+        val specs = requestedSpecs.filterNot { it.startsWith("^") }
+        for (spec in baseSpecs.filterNot { it.startsWith("^") }) {
+            addMapping(spec, missingIsFatal = !implicitSpecs)
+        }
+        val coveredSources = mappings.map { it.sourceRef }.toSet()
+        for (merge in mergeSpecs) {
+            if (merge !in coveredSources) addMapping(merge, missingIsFatal = false)
+        }
         if (stderr.any { it.startsWith("fatal:") }) {
             return FetchResult(128, stderr, stdout)
+        }
+
+        // Git fetches the current branch's merge refs before the configured
+        // wildcard refspecs, which also determines summary and FETCH_HEAD order.
+        if (!explicitRefspec && branchRemoteMatches && configuredMergeOrder.isNotEmpty()) {
+            val ordered = ArrayList<Mapping>()
+            for (merge in configuredMergeOrder) {
+                ordered.addAll(mappings.filter { it.sourceRef == merge })
+            }
+            ordered.addAll(mappings.filter { it.sourceRef !in configuredMergeRefs })
+            mappings.clear()
+            mappings.addAll(ordered)
+        }
+
+        // With one implicit branch and no merge target, Git marks that branch
+        // as the merge candidate in FETCH_HEAD.
+        if (!explicitRefspec && options.currentMerge == null && mappings.size == 1 &&
+            mappings[0].destinationRef == null &&
+            !mappings[0].sourceRef.startsWith("refs/tags/")
+        ) {
+            val only = mappings[0]
+            if (!only.mergeable) mappings[0] = only.copy(mergeable = true)
         }
 
         // Auto-follow tags: fetch all with --tags, or tags whose peeled commit
         // is reachable from a fetched branch by default.
         val fetchedCommits = HashSet<ObjectId>()
         if (!options.noTags) {
-            val branchTips = mappings
-                .filter { !it.sourceRef.startsWith("refs/tags/") }
+            val mappedTips = mappings
+                .filter {
+                    it.destinationRef != null && it.sourceRef.startsWith("refs/heads/")
+                }
                 .map { it.sourceId }
+            // Source-only refspecs do not auto-follow tags. An implicit fetch
+            // (branch.<name>.merge) or a positive refspec whose refs were all
+            // excluded by negatives still scans the remote branches.
+            val branchTips = when {
+                mappedTips.isNotEmpty() -> mappedTips
+                mappings.isEmpty() && specs.isNotEmpty() && matchedAnySource ->
+                    source.refDatabase.list("refs/heads/")
+                        .filter { it !is SymbolicRef }
+                        .mapNotNull { source.refDatabase.resolve(it.name) }
+                else -> emptyList()
+            }
             if (branchTips.isNotEmpty()) {
                 fetchedCommits.addAll(Reachability(source).collect(branchTips))
             }
@@ -233,11 +408,20 @@ class FetchService(
         val tagMappings = ArrayList<Mapping>()
         if (!options.noTags) {
             for (ref in source.refDatabase.list("refs/tags/")) {
-                if (mappings.any { it.sourceRef == ref.name }) continue
+                if (mappings.any {
+                        it.sourceRef == ref.name && it.destinationRef != null
+                    }
+                ) {
+                    continue
+                }
+                if (negativePatterns.any { refPatternMatches(it, ref.name) }) continue
                 val id = source.refDatabase.resolve(ref.name) ?: continue
                 if (!options.tags) {
                     val commit = peelToCommit(source, id) ?: continue
                     if (commit !in fetchedCommits) continue
+                    // Auto-followed tags that are already up to date are not
+                    // reported in FETCH_HEAD by Git.
+                    if (local.refDatabase.resolve(ref.name) == id) continue
                 }
                 tagMappings.add(
                     Mapping(
@@ -278,115 +462,134 @@ class FetchService(
                 append(argument)
             }
         }
-        for (mapping in allMappings) {
-            val destinations = listOfNotNull(
-                mapping.destinationRef,
-                mapping.secondaryDestination
-            )
-            if (destinations.isEmpty()) {
+        fun updateDestination(
+            mapping: Mapping,
+            destination: String,
+            destinationForce: Boolean
+        ) {
+            val current = local.refDatabase.resolve(destination)
+            val isTag = destination.startsWith("refs/tags/")
+            if (current != null && current == mapping.sourceId) return
+            val oldCommit = current?.let {
+                peelToCommit(source, it) ?: peelToCommit(local, it)
+            }
+            val newCommit = peelToCommit(source, mapping.sourceId)
+            val nonFastForward = current != null && !isTag &&
+                (oldCommit == null || newCommit == null ||
+                    !source.objectDatabase.has(oldCommit) ||
+                    !source.objectDatabase.has(newCommit) ||
+                    !MergeBase.isAncestor(source, oldCommit, newCommit))
+            if (current != null && nonFastForward && !destinationForce) {
+                summaryLines.add(
+                    SummaryLine(
+                        code = '!',
+                        summary = "[rejected]",
+                        name = shortName(mapping.sourceRef),
+                        destination = shortName(destination),
+                        suffix = "  (non-fast-forward)",
+                        rejectedLine = true
+                    )
+                )
+                rejected = true
+                return
+            }
+            if (current != null && isTag && current != mapping.sourceId &&
+                !destinationForce
+            ) {
+                summaryLines.add(
+                    SummaryLine(
+                        code = '!',
+                        summary = "[rejected]",
+                        name = shortName(mapping.sourceRef),
+                        destination = shortName(destination),
+                        suffix = "  (would clobber existing tag)",
+                        rejectedLine = true
+                    )
+                )
+                rejected = true
+                return
+            }
+            if (!options.dryRun) {
+                local.refDatabase.update(
+                    destination,
+                    mapping.sourceId,
+                    current ?: ObjectId.ZERO
+                )
+                val message = when {
+                    current == null && mapping.sourceRef == "HEAD" ->
+                        "$reflogPrefix: storing ref"
+                    current == null -> "$reflogPrefix: storing head"
+                    nonFastForward -> "$reflogPrefix: forced-update"
+                    else -> "$reflogPrefix: fast-forward"
+                }
+                ReflogWriter(local.gitDir, local.config).append(
+                    destination,
+                    current ?: ObjectId.ZERO,
+                    mapping.sourceId,
+                    ident,
+                    message
+                )
+            }
+            if (!options.quiet) {
+                val sourceName = shortName(mapping.sourceRef)
+                val destinationName = shortName(destination)
+                summaryLines.add(
+                    when {
+                        current == null && isTag ->
+                            SummaryLine('*', "[new tag]", destinationName, destinationName)
+                        current == null && mapping.sourceRef == "HEAD" ->
+                            SummaryLine('*', "[new ref]", sourceName, destinationName)
+                        current == null ->
+                            SummaryLine('*', "[new branch]", sourceName, destinationName)
+                        nonFastForward ->
+                            SummaryLine(
+                                '+',
+                                "${abbreviate(local, current)}..." +
+                                    abbreviate(local, mapping.sourceId),
+                                sourceName,
+                                destinationName,
+                                "  (forced update)"
+                            )
+                        isTag ->
+                            SummaryLine('t', "[tag update]", sourceName, destinationName)
+                        else ->
+                            SummaryLine(
+                                ' ',
+                                "${abbreviate(local, current)}.." +
+                                    abbreviate(local, mapping.sourceId),
+                                sourceName,
+                                destinationName
+                            )
+                    }
+                )
+            }
+        }
+
+        val deferredSecondary = ArrayList<Triple<Mapping, String, Boolean>>()
+        for (mapping in mappings) {
+            if (!options.dryRun) copyObjects(mapping.sourceId)
+            val primary = mapping.destinationRef
+            if (primary == null) {
                 fetchHead.add(mapping to fetchHeadDescription(mapping))
                 continue
             }
-            for (destination in destinations) {
-                val current = local.refDatabase.resolve(destination)
-                val isTag = destination.startsWith("refs/tags/")
-                if (current != null && current == mapping.sourceId) continue
-                val oldCommit = current?.let {
-                    peelToCommit(source, it) ?: peelToCommit(local, it)
-                }
-                val newCommit = peelToCommit(source, mapping.sourceId)
-                val nonFastForward = current != null && !isTag &&
-                    (oldCommit == null || newCommit == null ||
-                        !source.objectDatabase.has(oldCommit) ||
-                        !source.objectDatabase.has(newCommit) ||
-                        !MergeBase.isAncestor(source, oldCommit, newCommit))
-                if (current != null && nonFastForward && !mapping.force) {
-                    summaryLines.add(
-                        SummaryLine(
-                            code = '!',
-                            summary = "[rejected]",
-                            name = shortName(mapping.sourceRef),
-                            destination = shortName(destination),
-                            suffix = "  (non-fast-forward)",
-                            rejectedLine = true
-                        )
-                    )
-                    rejected = true
-                    continue
-                }
-                if (current != null && isTag && current != mapping.sourceId &&
-                    !mapping.force
-                ) {
-                    summaryLines.add(
-                        SummaryLine(
-                            code = '!',
-                            summary = "[rejected]",
-                            name = shortName(mapping.sourceRef),
-                            destination = shortName(destination),
-                            suffix = "  (would clobber existing tag)",
-                            rejectedLine = true
-                        )
-                    )
-                    rejected = true
-                    continue
-                }
-                if (!options.dryRun) {
-                    copyObjects(mapping.sourceId)
-                    local.refDatabase.update(
-                        destination,
-                        mapping.sourceId,
-                        current ?: ObjectId.ZERO
-                    )
-                    val message = when {
-                        current == null && mapping.sourceRef == "HEAD" ->
-                            "$reflogPrefix: storing ref"
-                        current == null -> "$reflogPrefix: storing head"
-                        nonFastForward -> "$reflogPrefix: forced-update"
-                        else -> "$reflogPrefix: fast-forward"
-                    }
-                    ReflogWriter(local.gitDir, local.config).append(
-                        destination,
-                        current ?: ObjectId.ZERO,
-                        mapping.sourceId,
-                        ident,
-                        message
-                    )
-                }
-                if (!options.quiet) {
-                    val sourceName = shortName(mapping.sourceRef)
-                    val destinationName = shortName(destination)
-                    summaryLines.add(
-                        when {
-                            current == null && isTag ->
-                                SummaryLine('*', "[new tag]", destinationName, destinationName)
-                            current == null && mapping.sourceRef == "HEAD" ->
-                                SummaryLine('*', "[new ref]", sourceName, destinationName)
-                            current == null ->
-                                SummaryLine('*', "[new branch]", sourceName, destinationName)
-                            nonFastForward ->
-                                SummaryLine(
-                                    '+',
-                                    "${abbreviate(local, current)}..." +
-                                        abbreviate(local, mapping.sourceId),
-                                    sourceName,
-                                    destinationName,
-                                    "  (forced update)"
-                                )
-                            isTag ->
-                                SummaryLine('t', "[tag update]", sourceName, destinationName)
-                            else ->
-                                SummaryLine(
-                                    ' ',
-                                    "${abbreviate(local, current)}.." +
-                                        abbreviate(local, mapping.sourceId),
-                                    sourceName,
-                                    destinationName
-                                )
-                        }
-                    )
-                }
+            updateDestination(mapping, primary, mapping.force)
+            mapping.secondaryDestination?.let {
+                deferredSecondary.add(Triple(mapping, it, mapping.secondaryForce))
             }
             fetchHead.add(mapping to fetchHeadDescription(mapping))
+        }
+
+        // Git processes auto-followed tags after explicit destinations and
+        // before the implicit tracking destinations.
+        for (mapping in tagMappings) {
+            if (!options.dryRun) copyObjects(mapping.sourceId)
+            val destination = mapping.destinationRef ?: continue
+            updateDestination(mapping, destination, mapping.force)
+            fetchHead.add(mapping to fetchHeadDescription(mapping))
+        }
+        for ((mapping, destination, destinationForce) in deferredSecondary) {
+            updateDestination(mapping, destination, destinationForce)
         }
 
         // A default fetch maintains refs/remotes/<remote>/HEAD as a symbolic
@@ -400,7 +603,9 @@ class FetchService(
                 if (mapping != null) {
                     val tracking = "refs/remotes/${options.remoteName}/HEAD"
                     val existing = local.refDatabase.get(tracking)
-                    if (existing !is SymbolicRef || existing.target != mapping.destinationRef) {
+                    // Git 2.56's default followRemoteHEAD=create only creates
+                    // the symref; a later remote HEAD change is not followed.
+                    if (existing == null) {
                         local.refDatabase.link(tracking, mapping.destinationRef!!)
                         val resolved = local.refDatabase.resolve(mapping.destinationRef!!)
                             ?: mapping.sourceId
@@ -417,24 +622,49 @@ class FetchService(
         }
 
         if (options.prune) {
-            val prefixes = specs.mapNotNull { spec ->
+            fun sourceForDestination(destination: String): String? {
+                for (spec in specs) {
+                    val clean = spec.removePrefix("+")
+                    val colon = clean.indexOf(':')
+                    if (colon < 0) continue
+                    val sourcePattern = clean.substring(0, colon)
+                    val destinationPattern = clean.substring(colon + 1)
+                    if (destinationPattern.isEmpty()) continue
+                    mapDestination(destination, destinationPattern, sourcePattern)
+                        ?.let { return it }
+                }
+                return null
+            }
+
+            val destinationPatterns = specs.mapNotNull { spec ->
                 val destination = spec.substringAfter(':', "")
-                if (destination.isEmpty() || '*' !in destination) null
-                else destination.substringBefore('*')
+                if (destination.isEmpty() || '*' !in destination) null else destination
             }.distinct()
-            for (prefix in prefixes) {
+            val pruneTargets = ArrayList<String>()
+            for (destinationPattern in destinationPatterns) {
+                val prefix = destinationPattern.substringBefore('*')
+                val suffix = destinationPattern.substringAfter('*')
                 for (ref in local.refDatabase.list(prefix)) {
                     if (ref is SymbolicRef) continue
+                    if (ref.name.length < prefix.length + suffix.length) continue
+                    if (!ref.name.startsWith(prefix) || !ref.name.endsWith(suffix)) continue
                     if (ref.name in fetchedDestinations) continue
-                    if (!options.dryRun) {
-                        local.refDatabase.delete(ref.name)
+                    val sourceName = sourceForDestination(ref.name)
+                    if (sourceName != null &&
+                        negativePatterns.any { refPatternMatches(it, sourceName) }
+                    ) {
+                        continue
                     }
+                    pruneTargets.add(ref.name)
                     if (!options.quiet) {
                         summaryLines.add(
                             SummaryLine('-', "[deleted]", "(none)", shortName(ref.name))
                         )
                     }
                 }
+            }
+            if (!options.dryRun && pruneTargets.isNotEmpty()) {
+                local.refDatabase.deleteAll(pruneTargets)
             }
         }
 
@@ -443,19 +673,34 @@ class FetchService(
             for (line in summaryLines) {
                 if (line.rejectedLine) {
                     stderr.add(
-                        " ! [rejected] ${line.name.padEnd(11)}-> " +
-                            "${line.destination}${line.suffix}"
+                        " ! [rejected] " +
+                            (if (line.name.length >= 11) {
+                                line.name + " "
+                            } else {
+                                line.name.padEnd(11)
+                            }) +
+                            "-> ${line.destination}${line.suffix}"
                     )
                 } else {
+                    val summary = if (rejected && line.destination == "FETCH_HEAD") {
+                        "${line.summary} "
+                    } else {
+                        line.summary.padEnd(summaryWidth)
+                    }
                     stderr.add(
-                        " ${line.code} ${line.summary.padEnd(summaryWidth)}" +
-                            "${line.name.padEnd(11)}-> ${line.destination}${line.suffix}"
+                        " ${line.code} $summary" +
+                            (if (line.name.length >= 11) {
+                                line.name + " "
+                            } else {
+                                line.name.padEnd(11)
+                            }) +
+                            "-> ${line.destination}${line.suffix}"
                     )
                 }
             }
         }
 
-        if (!options.dryRun && fetchHead.isNotEmpty()) {
+        if (!options.dryRun && (fetchHead.isNotEmpty() || !options.appendFetchHead)) {
             val text = buildString {
                 for ((mapping, description) in fetchHead) {
                     append(mapping.sourceId.name())
@@ -485,10 +730,18 @@ class FetchService(
 
     private fun fetchHeadDescription(mapping: Mapping): String {
         if (mapping.sourceRef == "HEAD") return remoteUrl.removeSuffix(".git")
+        if (isObjectIdText(mapping.sourceRef)) {
+            return "'${mapping.sourceRef}' of ${remoteUrl.removeSuffix(".git")}"
+        }
         val name = shortName(mapping.sourceRef)
         val kind = if (mapping.sourceRef.startsWith("refs/tags/")) "tag" else "branch"
         return "$kind '$name' of ${remoteUrl.removeSuffix(".git")}"
     }
+
+    private fun isObjectIdText(value: String): Boolean =
+        value.length == ObjectId.HEX_CHARS && value.all { character ->
+            character in '0'..'9' || character.lowercaseChar() in 'a'..'f'
+        }
 
     private fun copyObjects(root: ObjectId) {
         val reachable = Reachability(source).collect(setOf(root))

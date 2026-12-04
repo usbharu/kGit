@@ -1,6 +1,6 @@
 # kGit 互換性
 
-最終更新: 2026-11-27
+最終更新: 2026-12-04
 
 検証環境: macOS (darwin), git 2.56.0, Gradle 9.7.1
 状態の意味: **対応** = 実装済みで git と比較済み、**部分対応** = 主要ケースのみ、または制限付き、
@@ -65,8 +65,8 @@ JS / Native / Wasm の CLI コマンドロジックは JVM と同じ commonMain 
 | `merge` | 部分対応 | はい (単一 merge base) | ff / 3-way / conflict / `--abort` / `--quit` / `--continue` / `--squash` / `--no-commit`。非冗長な 3 個以上の head の clean octopus merge（`--no-ff` / `--no-commit` / `--squash` / 既定メッセージ / 親の縮約）に対応。2 head の conflict は MERGE_HEAD / MERGE_MSG / 3-stage index / worktree marker を公開し、`commit` / `merge --continue` / `merge --abort` に対応。3 head 以上で conflict した場合は git 同様に state を残さず exit 2。`merge.ff` の true/false/only、` into <branch>` 既定メッセージ、skip-worktree / assume-unchanged のローカル変更保護、`merge.conflictStyle`、`AUTO_MERGE`、`MERGE_MSG` の conflict 一覧、rename の基本検出に対応。ORIG_HEAD は target 解決後、unmerged index 以外の失敗でも git 同様に残す。fast-forward は未変更 path の staged/unstaged 変更を保持し、touched path のみ検査する。ローカル変更の exit code は 3-way 2 / ff 1。`--squash` は HEAD を動かさず `SQUASH_MSG` と `AUTO_MERGE` を書き、`commit` が `SQUASH_MSG`（conflict 時は `MERGE_MSG` も連結）を再利用する。`--quit` は `SQUASH_MSG` を残す |
 | `tag` | 対応 | はい | lightweight / annotated、一覧、削除、`-f`。`show` は tag header を表示 |
 | `reflog` | 部分対応 | はい | `show`（既定）/ `--oneline` / `-n` / `--format` / `--all`、`expire --expire=<time> --expire-unreachable=<time> --all`、`delete <ref>@{n}`（`-n` dry-run、`--updateref`）。`--rewrite` と絶対日付/approxidate は未対応 |
-| `remote` | 部分対応 | はい | 引数なし / `-v` の一覧、`add`、`remove` / `rm`、`rename`（fetch refspec・`refs/remotes/<name>/*`・`branch.<b>.remote` を追従）、`get-url [--push]`、`set-url [--push]`。`show` / `prune` / `update` / `set-head` / `set-branches` と複数 URL は未対応 |
-| `fetch` | 部分対応 | はい (ローカル) | ローカルパス / `file://` URL の bare / non-bare 取得元。既定 fetch、refspec（wildcard・宛先・`:dst`）、`--prune` / `--tags` / `--no-tags` / `--force` / `--dry-run` / `-q` / `--all`、FETCH_HEAD、remote-tracking ref / reflog / `refs/remotes/<remote>/HEAD` 更新、non-fast-forward と tag 上書きの拒否。HTTP/HTTPS/SSH/git:// の network transport、`--depth`、`--set-upstream`、`--prune-tags` は未対応 |
+| `remote` | 部分対応 | はい | 引数なし / `-v` の一覧、`add`、`remove` / `rm`、`rename`（fetch refspec・`refs/remotes/<name>/*`・`branch.<b>.remote` を追従）、`get-url [--push]`、`set-url [--push]`、`prune [-n]`（negative refspec・symbolic ref・source-only refspec・object id 固定の宛先・invalid refspec・全 symref の dangling 警告・一括削除）、`set-head (-a|-d|<branch>)`（unborn / detached HEAD・reflog `remote set-head`）、`set-branches [--add]`（mirror・source-only refspec）。`show` / `update` と複数 URL は未対応 |
+| `fetch` | 部分対応 | はい (ローカル) | ローカルパス / `file://` URL の bare / non-bare 取得元。既定 fetch、refspec（wildcard・宛先・`:dst`・negative）、`--prune` / `--tags` / `--no-tags` / `--force` / `--dry-run` / `-q` / `--all`、FETCH_HEAD、remote-tracking ref / reflog / `refs/remotes/<remote>/HEAD` 更新、fetch refspec が空の場合は同一 remote の `branch.<name>.merge` を優先し、なければ remote HEAD を FETCH_HEAD のみへ取得（object もコピー）、source-only refspec、non-fast-forward と tag 上書きの拒否。HTTP/HTTPS/SSH/git:// の network transport、`--depth`、`--set-upstream`、`--prune-tags` は未対応 |
 | `push` | 部分対応 | はい (ローカル) | ローカルパス / `file://` URL の bare / non-bare 宛先。branch / tag の作成・更新・削除、`--all` / `--tags` / `-u` / `--force` / `--dry-run` / `-q`、fast-forward と tag 上書きの拒否、remote-tracking ref と reflog 更新。HTTP/HTTPS/SSH/git:// の network transport、hooks、`--mirror` は未対応 |
 | `worktree` | 部分対応 | はい | `add`（new / existing branch / detached / `-b` / `-B` / `--no-checkout` / `-f` / `-q`）、`list` / `--porcelain` / `-v|--verbose`、`remove`（`-f` / `-f -f`）、`move`（`-f -f` で lock 解除移動）、`repair`（移動した linked worktree / common repo、欠損・破損 `.git`）、`prune`（`-n|--dry-run` / `-v|--verbose` / `--expire <time>`）、`lock` / `unlock`（`--reason`）。per-worktree の HEAD / index / logs / ORIG_HEAD / COMMIT_EDITMSG と、common の objects / refs / config。bare / unborn common repo にも対応。`--track` / `--orphan` は未対応。`extensions.worktreeConfig` 有効時は新規 worktree に `config.worktree` を引き継ぐ |
 | `fsck` | 部分対応 | はい | object の strict 読み込み、commit / tree / tag のリンク、ref / reflog / index の参照、missing / broken link / dangling / unreachable / root / tags、exit code の bit mask。`--verbose` の詳細出力、cache-tree 検証、strict 警告、pack index 単体の破損検出は未対応 |
@@ -146,7 +146,7 @@ JS / Native / Wasm の CLI コマンドロジックは JVM と同じ commonMain 
 | gitattributes merge driver | 未対応 | 対象外 | `merge=...` / custom driver を無視 |
 | octopus merge | 部分対応 | はい | 非衝突の 2 個以上の head、redundant head の縮約、`--no-ff` / `--no-commit` / `--squash`、parent 順、MERGE_HEAD / MERGE_MODE、SQUASH_MSG、commit 後の parent を比較。2 head conflict の MERGE_HEAD / MERGE_MSG / conflict index / abort / continue / commit と、3 head 以上の abort も比較 |
 | `reflog` | 部分対応 | はい | `show`（既定）/ `--oneline` / `-n` / `--format` / `--all`、`expire --expire=<time> --expire-unreachable=<time> --all`、`delete <ref>@{n}`（`-n` dry-run、`--updateref`）。`--rewrite` と絶対日付/approxidate は未対応 |
-| `remote` | 部分対応 | はい | 一覧 / `-v` / add / remove / rename / get-url / set-url の config と tracking ref を git と比較 |
+| `remote` | 部分対応 | はい | 一覧 / `-v` / add / remove / rename / get-url / set-url / prune（negative refspec・symbolic alias・invalid refspec・dangling HEAD）/ set-head（dangling・unborn・detached）/ set-branches（mirror）の config・tracking ref・出力を git と比較 |
 | `for-each-ref` | 部分対応 | はい | 既定形式、主要 format atom、sort、count、shell、pattern を git と比較 |
 | `fsck` | 部分対応 | はい | object / ref / reflog / index の検証、missing / dangling / unreachable / root を git と比較 |
 | `describe` | 部分対応 | はい | tag 距離、`--tags` / `--always` / `--long` / `--match` / `--exclude` / `--all` / `--first-parent` / dirty を git と比較 |
@@ -409,15 +409,15 @@ KGIT_FUZZ_SEED=17 KGIT_FUZZ_STEPS=50 \
 
 ## テスト数 (参考)
 
-2026-11-27 の実行結果です。テスト追加により変わります。
+2026-12-04 の実行結果です。テスト追加により変わります。
 
 | ターゲット | テスト数 |
 | --- | ---: |
-| core JVM | 971 |
+| core JVM | 975 |
 | core JS | 830 |
 | core WasmJs | 830 |
 | core macOS Arm64 | 830 |
-| CLI JVM | 367 |
+| CLI JVM | 371 |
 | CLI JS (Node.js) | 10 |
 | CLI macOS Arm64 | 10 |
 | CLI WasmJs (Node.js) | 10 |

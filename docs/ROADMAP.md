@@ -141,7 +141,7 @@ gc prune、clone ownership、ref lock の解放を修正済み。
 
 ## Stage 6: バグハードニング
 
-状態: 実装継続中 (2026-12-03)。core JVM 971 tests + CLI JVM 367 tests。
+状態: 実装継続中 (2026-12-04)。core JVM 975 tests + CLI JVM 371 tests。
 `config` / `ls-tree` / `rev-list` / `cat-file --batch` を追加。
 `scripts/interop-smoke.sh` と `git fsck --strict` も成功。Codex CLI レビューを
 複数回実施し、指摘された pathspec の破壊的マッチ、config の生バイト保持、
@@ -187,7 +187,11 @@ reset / branch の reflog 追記規則を修正した。
   `commit` からの再利用、`--quit` の状態保持）
 - [x] `commit <pathspec>`（worktree 内容の選択、HEAD tree を土台にした temporary
   index、未選択の staged 変更の保持、削除・ディレクトリ・glob・amend）
-- [x] `remote`（一覧 / `-v` / add / remove / rename / get-url / set-url、
+- [x] `remote`（一覧 / `-v` / add / remove / rename / get-url / set-url /
+  prune（negative refspec・symbolic ref・source-only refspec・object id 固定の宛先・
+  invalid refspec・全 symref の dangling 警告・一括削除）/
+  set-head（dangling / unborn / detached・reflog）/ set-branches（mirror・
+  source-only refspec）、
   tracking ref と branch config の追従）
 - [x] `reflog delete`（`@{n}` 指定、dry-run、`--updateref`）
 - [x] `for-each-ref`（既定形式、主要 atom、sort / count / shell / pattern）

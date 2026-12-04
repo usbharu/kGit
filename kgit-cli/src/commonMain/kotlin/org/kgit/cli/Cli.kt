@@ -7975,7 +7975,7 @@ object Cli {
         for ((remoteIndex, remoteName) in remoteNames.withIndex()) {
             val url = when {
                 remoteName != null ->
-                    repository.config.getString("remote", remoteName, "url")
+                    repository.config.getAll("remote", remoteName, "url").firstOrNull()
                 else -> explicitRemote
             } ?: run {
                 err.line("fatal: No remote repository specified.")
@@ -10105,6 +10105,78 @@ object Cli {
             }
         }
 
+        fun matchesLongOption(argument: String, name: String): Boolean {
+            if (!argument.startsWith("--") || argument == "--") return false
+            val body = argument.removePrefix("--")
+            return body.isNotEmpty() && name.removePrefix("--").startsWith(body)
+        }
+
+        fun combinedShortOptions(argument: String): String? =
+            if (argument.length > 2 && argument.startsWith("-") &&
+                !argument.startsWith("--")
+            ) {
+                argument.removePrefix("-")
+            } else {
+                null
+            }
+
+        fun isFullObjectId(value: String): Boolean =
+            value.length == ObjectId.HEX_CHARS && value.all { character ->
+                character in '0'..'9' || character.lowercaseChar() in 'a'..'f'
+            }
+
+        fun validRefspec(raw: String): Boolean {
+            if (raw.startsWith("^")) {
+                val pattern = raw.removePrefix("^")
+                return pattern.isNotEmpty() && ':' !in pattern &&
+                    !isFullObjectId(pattern) &&
+                    database.isValidRefSpecPattern(pattern)
+            }
+            val body = raw.removePrefix("+")
+            val colon = body.indexOf(':')
+            val sourcePattern = if (colon < 0) body else body.substring(0, colon)
+            val destinationPattern = if (colon < 0) {
+                null
+            } else {
+                body.substring(colon + 1)
+            }
+            if (sourcePattern.isNotEmpty() &&
+                !database.isValidRefSpecPattern(sourcePattern)
+            ) {
+                return false
+            }
+            if (destinationPattern == null) {
+                if ('*' in sourcePattern) return false
+            } else {
+                if (destinationPattern.isEmpty()) {
+                    if ('*' in sourcePattern) return false
+                } else {
+                    if (!database.isValidRefSpecPattern(destinationPattern)) return false
+                    if (sourcePattern.count { it == '*' } !=
+                        destinationPattern.count { it == '*' }
+                    ) {
+                        return false
+                    }
+                }
+            }
+            return true
+        }
+
+        fun invalidRemoteRefspec(): String? {
+            for (remoteName in config.subsections("remote").sorted()) {
+                for (spec in config.getAll("remote", remoteName, "fetch")) {
+                    if (!validRefspec(spec)) return spec
+                }
+            }
+            return null
+        }
+
+        fun reportInvalidRemoteRefspec(): Int? {
+            val spec = invalidRemoteRefspec() ?: return null
+            err.line("fatal: invalid refspec '$spec'")
+            return 128
+        }
+
         val command = positional.firstOrNull()
         when (command) {
             null -> {
@@ -10205,6 +10277,521 @@ object Cli {
                     }
                     database.delete(ref.name)
                 }
+                return 0
+            }
+            "prune" -> {
+                var dryRun = false
+                val names = mutableListOf<String>()
+                var afterTerminator = false
+                for (argument in positional.drop(1)) {
+                    if (afterTerminator) {
+                        if (argument.startsWith("-")) {
+                            err.line("fatal: strange pathname '$argument' blocked")
+                            return 128
+                        }
+                        names.add(argument)
+                        continue
+                    }
+                    when {
+                        argument == "--" -> afterTerminator = true
+                        argument == "-n" || matchesLongOption(argument, "dry-run") ->
+                            dryRun = true
+                        argument == "--no-dry-run" -> dryRun = false
+                        argument == "-h" || matchesLongOption(argument, "help") ->
+                            throw HelpRequested("remote")
+                        argument.startsWith("-") && argument != "-" -> {
+                            val combined = combinedShortOptions(argument)
+                            if (combined == null || combined.any { it != 'n' }) {
+                                unknownOption("remote prune", argument)
+                            }
+                            dryRun = true
+                        }
+                        else -> names.add(argument)
+                    }
+                }
+                if (names.isEmpty()) return usageFailure("remote", exitCode = 129)
+                val strangeName = names.firstOrNull { it.startsWith("-") }
+                if (strangeName != null) {
+                    err.line("fatal: strange pathname '$strangeName' blocked")
+                    return 128
+                }
+                reportInvalidRemoteRefspec()?.let { return it }
+
+                fun openRemoteOrReport(url: String): Repository? {
+                    val filePath = localPathFromFileUrl(host, url, workDir)
+                    val sourcePath = filePath
+                        ?: if (url.startsWith("/")) url else host.resolvePath(workDir, url)
+                    return try {
+                        host.openRepositoryAt(sourcePath)
+                    } catch (_: Exception) {
+                        err.line("fatal: '$url' does not appear to be a git repository")
+                        err.line("fatal: Could not read from remote repository.")
+                        err.line("")
+                        err.line("Please make sure you have the correct access rights")
+                        err.line("and the repository exists.")
+                        null
+                    }
+                }
+
+                fun refPatternMatches(pattern: String, name: String): Boolean {
+                    if ('*' !in pattern) return pattern == name
+                    val prefix = pattern.substringBefore('*')
+                    val suffix = pattern.substringAfter('*')
+                    return name.length >= prefix.length + suffix.length &&
+                        name.startsWith(prefix) && name.endsWith(suffix)
+                }
+
+                fun configuredMappings(
+                    name: String
+                ): Triple<List<Pair<String, String>>, List<String>, String?> {
+                    val allSpecs = config.getAll("remote", name, "fetch")
+                    val excluded = ArrayList<String>()
+                    val mappings = ArrayList<Pair<String, String>>()
+                    for (raw in allSpecs) {
+                        if (!validRefspec(raw)) return Triple(mappings, excluded, raw)
+                        if (raw.startsWith("^")) {
+                            excluded.add(raw.removePrefix("^"))
+                            continue
+                        }
+                        val body = raw.removePrefix("+")
+                        val colon = body.indexOf(':')
+                        if (colon < 0) continue
+                        val sourcePattern = body.substring(0, colon)
+                        val destinationPattern = body.substring(colon + 1)
+                        // Git's prune only tracks full destination ref names;
+                        // shorthand destinations are expanded for fetch but not
+                        // considered when deciding which refs are stale.
+                        if (destinationPattern.isNotEmpty() &&
+                            destinationPattern.startsWith("refs/")
+                        ) {
+                            mappings.add(sourcePattern to destinationPattern)
+                        }
+                    }
+                    return Triple(mappings, excluded, null)
+                }
+
+                fun mappedSource(
+                    candidate: String,
+                    sourcePattern: String,
+                    destinationPattern: String
+                ): String? {
+                    if ('*' !in destinationPattern) {
+                        return if (candidate == destinationPattern) sourcePattern else null
+                    }
+                    val prefix = destinationPattern.substringBefore('*')
+                    val suffix = destinationPattern.substringAfter('*')
+                    if (candidate.length < prefix.length + suffix.length) return null
+                    if (!candidate.startsWith(prefix) || !candidate.endsWith(suffix)) {
+                        return null
+                    }
+                    val middle = candidate.substring(
+                        prefix.length,
+                        candidate.length - suffix.length
+                    )
+                    return sourcePattern.replace("*", middle)
+                }
+
+                fun staleRefs(
+                    name: String,
+                    source: Repository,
+                    mappings: List<Pair<String, String>>,
+                    excluded: List<String>
+                ): List<String> {
+                    val candidates = mutableSetOf<String>()
+                    for ((_, destinationPattern) in mappings) {
+                        if ('*' in destinationPattern) {
+                            val prefix = destinationPattern.substringBefore('*')
+                            val suffix = destinationPattern.substringAfter('*')
+                            for (ref in database.list(prefix)) {
+                                if (ref is SymbolicRef) continue
+                                if (ref.name.length < prefix.length + suffix.length) continue
+                                if (!ref.name.startsWith(prefix)) continue
+                                if (!ref.name.endsWith(suffix)) continue
+                                candidates.add(ref.name)
+                            }
+                        } else {
+                            val ref = database.get(destinationPattern)
+                            if (ref != null && ref !is SymbolicRef) {
+                                candidates.add(destinationPattern)
+                            }
+                        }
+                    }
+
+                    val stale = mutableSetOf<String>()
+                    for (candidate in candidates) {
+                        var matched = false
+                        var live = false
+                        var missingIncluded = false
+                        for ((sourcePattern, destinationPattern) in mappings) {
+                            val sourceName = mappedSource(
+                                candidate,
+                                sourcePattern,
+                                destinationPattern
+                            ) ?: continue
+                            matched = true
+                            if (excluded.any { refPatternMatches(it, sourceName) }) {
+                                continue
+                            }
+                            if (isFullObjectId(sourcePattern)) {
+                                // A refspec pinned to an object id always has
+                                // a source, even when the object is absent.
+                                live = true
+                            } else if (sourceName.isNotEmpty() &&
+                                source.refDatabase.resolve(sourceName) != null
+                            ) {
+                                live = true
+                            } else {
+                                missingIncluded = true
+                            }
+                        }
+                        if (matched && !live && missingIncluded) stale.add(candidate)
+                    }
+                    return stale.sorted()
+                }
+
+                fun danglingSymrefs(targets: Set<String>): List<Pair<String, String>> {
+                    val symrefs = database.list("refs/").filterIsInstance<SymbolicRef>()
+                    val roots = targets.associateWith { it }.toMutableMap()
+                    var changed = true
+                    while (changed) {
+                        changed = false
+                        for (ref in symrefs) {
+                            val root = roots[ref.target] ?: continue
+                            if (ref.name !in roots) {
+                                roots[ref.name] = root
+                                changed = true
+                            }
+                        }
+                    }
+                    return roots
+                        .filterKeys { it !in targets }
+                        .map { it.key to it.value }
+                        .sortedBy { it.first }
+                }
+
+                for (name in names) {
+                    val (mappings, excluded, invalidSpec) = configuredMappings(name)
+                    if (invalidSpec != null) {
+                        err.line("fatal: invalid refspec '$invalidSpec'")
+                        return 128
+                    }
+                    val url = config.getAll("remote", name, "url").firstOrNull() ?: name
+                    val source = openRemoteOrReport(url) ?: return 128
+                    val stale = staleRefs(name, source, mappings, excluded)
+                    if (stale.isEmpty()) continue
+                    out.line("Pruning $name")
+                    out.line("URL: $url")
+                    for (ref in stale) {
+                        val displayed = ref.removePrefix("refs/remotes/")
+                        out.line(" * [${if (dryRun) "would prune" else "pruned"}] $displayed")
+                    }
+                    if (!dryRun) database.deleteAll(stale)
+                    for ((symref, target) in danglingSymrefs(stale.toSet())) {
+                        out.line(
+                            if (dryRun) {
+                                " $symref will become dangling after $target is deleted"
+                            } else {
+                                " $symref has become dangling after $target was deleted"
+                            }
+                        )
+                    }
+                }
+                return 0
+            }
+            "set-head" -> {
+                var auto = false
+                var delete = false
+                val values = mutableListOf<String>()
+                var afterTerminator = false
+                for (argument in positional.drop(1)) {
+                    if (afterTerminator) {
+                        values.add(argument)
+                        continue
+                    }
+                    when {
+                        argument == "--" -> afterTerminator = true
+                        argument == "-a" || matchesLongOption(argument, "auto") ->
+                            auto = true
+                        argument == "--no-auto" -> auto = false
+                        argument == "-d" || matchesLongOption(argument, "delete") ->
+                            delete = true
+                        argument == "--no-delete" -> delete = false
+                        argument == "-h" || matchesLongOption(argument, "help") ->
+                            throw HelpRequested("remote")
+                        argument.startsWith("-") -> {
+                            val combined = combinedShortOptions(argument)
+                            if (combined == null || combined.any { it != 'a' && it != 'd' }) {
+                                unknownOption("remote set-head", argument)
+                            }
+                            if ('a' in combined) auto = true
+                            if ('d' in combined) delete = true
+                        }
+                        else -> values.add(argument)
+                    }
+                }
+                val name = values.firstOrNull()
+                val branch = values.getOrNull(1)
+                if (name == null || values.size > 2 || (auto && delete) ||
+                    (auto && branch != null) || (delete && branch != null) ||
+                    (!auto && !delete && branch == null)
+                ) {
+                    return usageFailure("remote", exitCode = 129)
+                }
+                reportInvalidRemoteRefspec()?.let { return it }
+                val trackingHead = "refs/remotes/$name/HEAD"
+
+                fun trackingHeadLogIsDirectory(): Boolean {
+                    val path = "logs/$trackingHead"
+                    if (!repository.gitDir.isDirectory(path)) return false
+                    if (!ReflogWriter(repository.gitDir, repository.config)
+                            .shouldLog(trackingHead)
+                    ) {
+                        return false
+                    }
+                    if (repository.gitDir.list(path).isEmpty()) {
+                        repository.gitDir.delete(path)
+                        return false
+                    }
+                    return true
+                }
+
+                fun reportTrackingHeadLogDirectory(): Int {
+                    err.line(
+                        "error: cannot update the ref '$trackingHead': there are " +
+                            "still logs under '.git/logs/$trackingHead'"
+                    )
+                    err.line("error: Could not set up $trackingHead")
+                    return 1
+                }
+
+                fun writeSetHeadReflog(oldId: ObjectId, newId: ObjectId) {
+                    val writer = ReflogWriter(repository.gitDir, repository.config)
+                    val ident = reflogIdentity(host, repository)
+                    try {
+                        writer.append(trackingHead, oldId, newId, ident, "remote set-head")
+                    } catch (exception: RefUpdateException) {
+                        val lock = "logs/$trackingHead.lock"
+                        if (!repository.gitDir.isFile(lock)) throw exception
+                        // Git's ref-transaction path appends the reflog without
+                        // taking this lock and leaves an existing lock in place.
+                        val path = "logs/$trackingHead"
+                        val previous = if (repository.gitDir.isFile(path)) {
+                            repository.gitDir.read(path)
+                        } else {
+                            ByteArray(0)
+                        }
+                        val line = "${oldId.name()} ${newId.name()} " +
+                            "${ident.toGitString()}\tremote set-head\n"
+                        repository.gitDir.write(path, previous + line.encodeToByteArray())
+                    }
+                }
+
+                if (!delete && trackingHeadLogIsDirectory()) {
+                    return reportTrackingHeadLogDirectory()
+                }
+                if (repository.gitDir.isFile("$trackingHead.lock")) {
+                    err.line(
+                        "error: cannot lock ref '$trackingHead': " +
+                            "lock file already exists"
+                    )
+                    err.line("error: Could not set up $trackingHead")
+                    return 1
+                }
+                if (auto) {
+                    val url = config.getAll("remote", name, "url").firstOrNull() ?: name
+                    val filePath = localPathFromFileUrl(host, url, workDir)
+                    val sourcePath = filePath
+                        ?: if (url.startsWith("/")) url else host.resolvePath(workDir, url)
+                    val source = try {
+                        host.openRepositoryAt(sourcePath)
+                    } catch (_: Exception) {
+                        err.line("fatal: '$url' does not appear to be a git repository")
+                        err.line("fatal: Could not read from remote repository.")
+                        err.line("")
+                        err.line("Please make sure you have the correct access rights")
+                        err.line("and the repository exists.")
+                        return 128
+                    }
+                    val head = source.refDatabase.head()
+                    val defaultBranch = when (head) {
+                        is SymbolicRef -> {
+                            var target = head.target
+                            var depth = 0
+                            while (depth < 16) {
+                                val targetRef = source.refDatabase.get(target)
+                                if (targetRef !is SymbolicRef) break
+                                target = targetRef.target
+                                depth++
+                            }
+                            if (source.refDatabase.resolve(target) == null) {
+                                err.line("error: Cannot determine remote HEAD")
+                                return 1
+                            }
+                            target.removePrefix("refs/heads/")
+                        }
+                        is DirectRef -> {
+                            val matches = source.refDatabase.list("refs/heads/")
+                                .filter { it !is SymbolicRef }
+                                .filter {
+                                    source.refDatabase.resolve(it.name) == head.objectId
+                                }
+                                .map { it.name.removePrefix("refs/heads/") }
+                                .sorted()
+                            when {
+                                matches.isEmpty() -> {
+                                    err.line("error: Cannot determine remote HEAD")
+                                    return 1
+                                }
+                                matches.size > 1 -> {
+                                    err.line(
+                                        "error: Multiple remote HEAD branches. " +
+                                            "Please choose one explicitly with:"
+                                    )
+                                    for (match in matches) {
+                                        err.line("  git remote set-head $name $match")
+                                    }
+                                    return 1
+                                }
+                                else -> matches[0]
+                            }
+                        }
+                        else -> {
+                            err.line("error: Cannot determine remote HEAD")
+                            return 1
+                        }
+                    }
+                    val tracking = "refs/remotes/$name/$defaultBranch"
+                    val trackingId = database.resolve(tracking)
+                    if (trackingId == null) {
+                        err.line("error: Not a valid ref: $tracking")
+                        return 1
+                    }
+                    val existing = database.get(trackingHead)
+                    when {
+                        existing is SymbolicRef && existing.target == tracking -> {
+                            writeSetHeadReflog(trackingId, trackingId)
+                            out.line(
+                                "'$name/HEAD' is unchanged and points to " +
+                                    "'$defaultBranch'"
+                            )
+                        }
+                        existing == null -> {
+                            database.link(trackingHead, tracking)
+                            writeSetHeadReflog(ObjectId.ZERO, trackingId)
+                            out.line(
+                                "'$name/HEAD' is now created and points to " +
+                                    "'$defaultBranch'"
+                            )
+                        }
+                        else -> {
+                            val customTarget = (existing as? SymbolicRef)
+                                ?.target
+                                ?.takeIf { !it.startsWith("refs/remotes/$name/") }
+                            val previous = when (existing) {
+                                is SymbolicRef -> existing.target.removePrefix(
+                                    "refs/remotes/$name/"
+                                )
+                                is DirectRef -> {
+                                    if (database.resolve(tracking) == existing.objectId) {
+                                        database.link(trackingHead, tracking)
+                                        writeSetHeadReflog(existing.objectId, trackingId)
+                                        out.line(
+                                            "'$name/HEAD' is unchanged and points to " +
+                                                "'$defaultBranch'"
+                                        )
+                                        return 0
+                                    }
+                                    existing.objectId.name().take(7)
+                                }
+                            }
+                            val oldId = when (existing) {
+                                is DirectRef -> existing.objectId
+                                is SymbolicRef ->
+                                    database.resolve(existing.name) ?: ObjectId.ZERO
+                            }
+                            database.link(trackingHead, tracking)
+                            writeSetHeadReflog(oldId, trackingId)
+                            if (customTarget != null) {
+                                out.line(
+                                    "'$name/HEAD' used to point to '$customTarget' " +
+                                        "(which is not a remote branch), but now points " +
+                                        "to '$defaultBranch'"
+                                )
+                            } else {
+                                out.line(
+                                    "'$name/HEAD' has changed from '$previous' and now " +
+                                        "points to '$defaultBranch'"
+                                )
+                            }
+                        }
+                    }
+                    return 0
+                }
+                if (delete) {
+                    if (database.isValidRefName(trackingHead)) {
+                        database.delete(trackingHead)
+                    }
+                    return 0
+                }
+                val tracking = "refs/remotes/$name/$branch"
+                if (tracking == trackingHead) {
+                    if (database.isValidRefName(trackingHead)) {
+                        database.delete(trackingHead)
+                    }
+                    return 0
+                }
+                val trackingId = database.resolve(tracking)
+                if (trackingId == null) {
+                    err.line("error: Not a valid ref: $tracking")
+                    return 1
+                }
+                val oldId = database.resolve(trackingHead) ?: ObjectId.ZERO
+                database.link(trackingHead, tracking)
+                writeSetHeadReflog(oldId, trackingId)
+                return 0
+            }
+            "set-branches" -> {
+                var add = false
+                val values = mutableListOf<String>()
+                var afterTerminator = false
+                for (argument in positional.drop(1)) {
+                    if (afterTerminator) {
+                        values.add(argument)
+                        continue
+                    }
+                    when {
+                        argument == "--" -> afterTerminator = true
+                        matchesLongOption(argument, "add") -> add = true
+                        argument == "--no-add" -> add = false
+                        argument == "-h" || matchesLongOption(argument, "help") ->
+                            throw HelpRequested("remote")
+                        argument.startsWith("-") ->
+                            unknownOption("remote set-branches", argument)
+                        else -> values.add(argument)
+                    }
+                }
+                val name = values.firstOrNull()
+                    ?: run {
+                        err.line("error: no remote specified")
+                        err.line(commandUsage("remote"))
+                        return 129
+                    }
+                reportInvalidRemoteRefspec()?.let { return it }
+                if (!exists(name)) {
+                    err.line("error: No such remote '$name'")
+                    return 2
+                }
+                if (!add) config.remove("remote", name, "fetch")
+                val mirror = config.getBoolean("remote", name, "mirror") ?: false
+                for (branch in values.drop(1)) {
+                    val spec = if (mirror) {
+                        "+refs/$branch:refs/$branch"
+                    } else {
+                        "+refs/heads/$branch:refs/remotes/$name/$branch"
+                    }
+                    config.addString("remote", name, "fetch", spec)
+                }
+                repository.saveConfig()
                 return 0
             }
             "get-url" -> {
@@ -12532,7 +13119,10 @@ object Cli {
                 "   or: kgit remote remove <name>\n" +
                 "   or: kgit remote rename <old> <new>\n" +
                 "   or: kgit remote get-url [--push] <name>\n" +
-                "   or: kgit remote set-url [--push] <name> <url>"
+                "   or: kgit remote set-url [--push] <name> <url>\n" +
+                "   or: kgit remote prune [-n|--dry-run] <name>...\n" +
+                "   or: kgit remote set-head <name> (-a|--auto|-d|--delete|<branch>)\n" +
+                "   or: kgit remote set-branches [--add] <name> [<branch>...]"
         )
     )
 
