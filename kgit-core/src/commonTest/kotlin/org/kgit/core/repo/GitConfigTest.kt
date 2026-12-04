@@ -40,6 +40,54 @@ class GitConfigTest {
     }
 
     @Test
+    fun overridesTakePriorityAndRemainReadOnly() {
+        val local = GitConfig.parse(
+            """
+            [core]
+                foo = local
+                shared = local
+            [remote "origin"]
+                url = local
+            """.trimIndent()
+        )
+        val global = GitConfig.parse(
+            """
+            [core]
+                foo = global
+                shared = global
+            """.trimIndent()
+        )
+        val worktree = GitConfig.parse(
+            """
+            [core]
+                foo = worktree
+                bar = worktree
+            [remote "work"]
+                url = worktree
+            """.trimIndent()
+        )
+
+        local.withFallbacks(listOf(global)).withOverrides(listOf(worktree))
+        assertEquals("worktree", local.getString("core", null, "foo"))
+        assertEquals("local", local.getString("core", null, "shared"))
+        assertEquals("worktree", local.getString("core", null, "bar"))
+        assertEquals(
+            listOf("global", "local", "worktree"),
+            local.getAll("core", null, "foo")
+        )
+        assertEquals(listOf("origin", "work"), local.subsections("remote"))
+        assertEquals(
+            listOf("local"),
+            local.listEntries().filter { it.key == "foo" }.map { it.value }
+        )
+        assertFalse(local.render().contains("worktree"))
+
+        local.setString("core", null, "foo", "changed")
+        assertEquals("worktree", local.getString("core", null, "foo"))
+        assertTrue(local.render().contains("foo = changed"))
+    }
+
+    @Test
     fun acceptsAllGitBooleanSpellings() {
         val config = GitConfig()
         val trueValues = listOf("true", "yes", "on", "1", "TRUE", "2", "-1", "1k", "0x10")

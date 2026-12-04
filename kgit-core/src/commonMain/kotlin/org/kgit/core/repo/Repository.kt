@@ -305,6 +305,14 @@ class Repository private constructor(
                 null
             }
             val localConfig = GitConfig.load(commonDir, CONFIG, missingOk = true)
+            if (localConfig.getBoolean(EXTENSIONS_SECTION, null, "worktreeConfig") == true) {
+                val worktreeConfig = GitConfig.load(
+                    gitDir,
+                    "config.worktree",
+                    missingOk = true
+                )
+                localConfig.withOverrides(listOf(worktreeConfig))
+            }
             val config = if (externalConfigs.isEmpty()) {
                 localConfig
             } else {

@@ -352,7 +352,8 @@ KGIT=/path/to/kgit-cli ./scripts/interop-smoke.sh
 - shallow は読み込みと shallow source の clone に対応するが、`clone --depth` /
   `--single-branch` で新規 shallow clone を作る機能はない
 - linked worktree は `add` / `list` / `remove` / `move` / `repair` / `prune` /
-  `lock` / `unlock` に対応。`extensions.worktreeConfig` は未対応
+  `lock` / `unlock` に対応。`extensions.worktreeConfig` と `config --worktree`
+  による per-worktree config にも対応
 - octopus merge は非衝突の複数 head（`--squash` を含む）に対応するが、
   conflict を含む octopus は未対応
 - コミットメッセージの対話的エディタは起動しない (`-m` / `-F` が必要)

@@ -571,6 +571,10 @@ object Cli {
                     selectScope(ConfigScope.SYSTEM)
                     index++
                 }
+                argument == "--worktree" -> {
+                    selectScope(ConfigScope.WORKTREE)
+                    index++
+                }
                 argument == "--file" -> {
                     selectScope(ConfigScope.FILE)
                     fileArgument = requireValue("--file")
@@ -815,7 +819,7 @@ object Cli {
                 }
                 return null
             }
-            val absolute = host.resolvePath(host.gitDirPath(repository), "config")
+            val absolute = host.resolvePath(commonDirPath(host, repository), "config")
             val workTree = host.workTreePath(repository)
             val display = if (workTree == null) {
                 absolute
@@ -827,6 +831,63 @@ object Cli {
                 }
             }
             return makeLayer("local", display, absolute)
+        }
+
+        fun hasLinkedWorktrees(repository: Repository): Boolean {
+            val root = worktreesRoot(host, repository)
+            return host.isDirectory(root) &&
+                host.listDirectory(root).any { host.isDirectory("$root/$it") }
+        }
+
+        fun worktreeLayer(
+            required: Boolean,
+            explicit: Boolean,
+            forAnyRead: Boolean = false
+        ): ConfigLayer? {
+            val repository = findRepository()
+            if (repository == null) {
+                if (required) throw CliFailure("not in a git directory")
+                return null
+            }
+            val enabled = repository.config.getBoolean(
+                "extensions",
+                null,
+                "worktreeConfig"
+            ) == true
+            if (!enabled) {
+                if (hasLinkedWorktrees(repository)) {
+                    if (!required) return null
+                    throw CliFailure(
+                        "--worktree cannot be used with multiple working trees unless " +
+                            "the config\nextension worktreeConfig is enabled. Please read " +
+                            "\"CONFIGURATION FILE\"\nsection in \"git help worktree\" " +
+                            "for details",
+                        exitCode = 128,
+                        prefix = "fatal"
+                    )
+                }
+                if (forAnyRead) return null
+                return localLayer(required)
+            }
+            val absolute = host.resolvePath(
+                host.gitDirPath(repository),
+                "config.worktree"
+            )
+            val workTree = host.workTreePath(repository)
+            val display = if (workTree != null && host.pathStartsWith(absolute, workTree)) {
+                try {
+                    host.relativePath(workTree, absolute).replace('\\', '/')
+                } catch (_: IllegalArgumentException) {
+                    absolute
+                }
+            } else {
+                absolute
+            }
+            return makeLayer(
+                if (explicit) "local" else "worktree",
+                display,
+                absolute
+            )
         }
 
         val fileLayer = if (scope == ConfigScope.FILE) {
@@ -841,6 +902,9 @@ object Cli {
         val readLayers = when (scope) {
             ConfigScope.FILE -> listOfNotNull(fileLayer)
             ConfigScope.LOCAL -> listOfNotNull(localLayer(required = true))
+            ConfigScope.WORKTREE -> listOfNotNull(
+                worktreeLayer(required = true, explicit = true)
+            )
             ConfigScope.GLOBAL -> globalLayers()
             ConfigScope.SYSTEM -> listOfNotNull(systemLayer(includeWhenDisabled = true))
             ConfigScope.ANY -> {
@@ -848,6 +912,11 @@ object Cli {
                 systemLayer(includeWhenDisabled = false)?.let(layers::add)
                 layers.addAll(globalLayers())
                 localLayer(required = false)?.let(layers::add)
+                worktreeLayer(
+                    required = false,
+                    explicit = false,
+                    forAnyRead = true
+                )?.let(layers::add)
                 layers
             }
         }
@@ -860,6 +929,8 @@ object Cli {
                 ?: throw CliFailure("system configuration is disabled")
             ConfigScope.LOCAL -> localLayer(required = true)
                 ?: throw CliFailure("--local can only be used inside a git repository")
+            ConfigScope.WORKTREE -> worktreeLayer(required = true, explicit = true)
+                ?: throw CliFailure("--worktree can only be used inside a git repository")
             ConfigScope.ANY -> localLayer(required = true)
                 ?: throw CliFailure("not in a git directory")
         }
@@ -8342,6 +8413,18 @@ object Cli {
             (targetId ?: ObjectId.ZERO).name() + "\n"
         }
         metadataStore.write("HEAD", headText.encodeToByteArray())
+        if (repository.config.getBoolean("extensions", null, "worktreeConfig") == true) {
+            val sourceConfig = host.resolvePath(
+                host.gitDirPath(repository),
+                "config.worktree"
+            )
+            val content = if (host.isRegularFile(sourceConfig)) {
+                host.readFile(sourceConfig)
+            } else {
+                ByteArray(0)
+            }
+            metadataStore.write("config.worktree", content)
+        }
 
         var createdDirectory = false
         return try {
@@ -11837,6 +11920,7 @@ object Cli {
     private enum class ConfigScope {
         ANY,
         LOCAL,
+        WORKTREE,
         GLOBAL,
         SYSTEM,
         FILE

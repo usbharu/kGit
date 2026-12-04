@@ -35,6 +35,13 @@ data class GitConfigEntry(
  * repository file.
  */
 class GitConfig(private var fallbacks: List<GitConfig> = emptyList()) {
+    /**
+     * Higher-priority configurations whose values override this one. Used for
+     * a linked worktree's `config.worktree` layer. They are read-only here:
+     * mutations, [render] and [save] still target this configuration's own
+     * entries.
+     */
+    private var overrides: List<GitConfig> = emptyList()
     private class Section(var name: String, var subsection: String?) {
         val entries = mutableListOf<Entry>()
 
@@ -100,6 +107,9 @@ class GitConfig(private var fallbacks: List<GitConfig> = emptyList()) {
      * matching sections are searched and the last matching entry wins.
      */
     fun getString(section: String, subsection: String? = null, key: String): String? {
+        for (override in overrides.asReversed()) {
+            override.getString(section, subsection, key)?.let { return it }
+        }
         var result: String? = null
         for (candidate in sections) {
             if (!candidate.matches(section, subsection)) continue
@@ -135,6 +145,9 @@ class GitConfig(private var fallbacks: List<GitConfig> = emptyList()) {
                 if (entry.key.equals(key, ignoreCase = true)) result.add(entry.value)
             }
         }
+        for (override in overrides) {
+            result.addAll(override.getAll(section, subsection, key))
+        }
         return result
     }
 
@@ -168,6 +181,16 @@ class GitConfig(private var fallbacks: List<GitConfig> = emptyList()) {
      */
     fun withFallbacks(configs: List<GitConfig>): GitConfig {
         if (configs.isNotEmpty()) fallbacks = configs
+        return this
+    }
+
+    /**
+     * Attaches higher-priority [configs] consulted before this configuration.
+     * Unlike [withFallbacks], these override local values, modelling Git's
+     * `config.worktree` layer. Mutations still affect only this configuration.
+     */
+    fun withOverrides(configs: List<GitConfig>): GitConfig {
+        if (configs.isNotEmpty()) overrides = configs
         return this
     }
 
@@ -398,10 +421,13 @@ class GitConfig(private var fallbacks: List<GitConfig> = emptyList()) {
     }
 
     /** Returns the distinct subsections of [section], in configuration order. */
-    fun subsections(section: String): List<String> = sections
-        .filter { it.name.equals(section, ignoreCase = true) && it.subsection != null }
-        .mapNotNull { it.subsection }
-        .distinct()
+    fun subsections(section: String): List<String> {
+        val own = sections
+            .filter { it.name.equals(section, ignoreCase = true) && it.subsection != null }
+            .mapNotNull { it.subsection }
+        val inherited = overrides.flatMap { it.subsections(section) }
+        return (own + inherited).distinct()
+    }
 
     /**
      * Renames every section matching [section]/[subsection] to [newSection] /

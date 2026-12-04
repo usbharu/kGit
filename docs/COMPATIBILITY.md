@@ -40,7 +40,7 @@ JS / Native / Wasm の CLI コマンドロジックは JVM と同じ commonMain 
 | `cat-file` | 対応 | はい | `-t` / `-s` / `-p` / `-e` / `<type> <object>` / `--batch` / `--batch-check` / `--batch-all-objects` / `--batch-command` / `-Z`。tree の表示形式も比較 |
 | `rev-list` | 対応 | はい | `--count` / `--all` / `--branches` / `--tags` / `--remotes` / `--parents` / `--objects` / `--reverse` / `--topo-order` / `--first-parent` / `--no-merges` / `--merges` / `-n` / range / `^A` / `--not` / `--abbrev-commit`。`--objects` は lightweight tag の tree/blob と annotated tag の peeled 非 commit object も git と同じ順序で列挙する |
 | `ls-tree` | 対応 | はい | `-r` / `-t` / `-d` / `-l` / `-z` / `--name-only` / `--name-status` / `--object-only` / `--full-tree` / `--abbrev` / `--format` / path / subdir / tag・tree・commit |
-| `config` | 対応 | はい | get / set / `--get` / `--get-all` / `--get-regexp` / `--add` / `--unset` / `--unset-all` / `--list` / `--local` / `--global` / `--system` / `--file` / `--bool` / `--int` / `--path` / `--rename-section` / `--remove-section` / `--show-origin` / `--show-scope` / `-z` |
+| `config` | 対応 | はい | get / set / `--get` / `--get-all` / `--get-regexp` / `--add` / `--unset` / `--unset-all` / `--list` / `--local` / `--worktree` / `--global` / `--system` / `--file` / `--bool` / `--int` / `--path` / `--rename-section` / `--remove-section` / `--show-origin` / `--show-scope` / `-z`。`--worktree` は `extensions.worktreeConfig` 有効時に per-worktree の `config.worktree` を読み書きし、linked worktree が無い場合は local にフォールバック。worktree 値は common config より優先 |
 | `rev-parse` | 対応 | はい | `^` / `~n` / `^{}` / `^{commit}` / `^{tree}` / `^{blob}` / range、`HEAD@{n}` / `@{u}`、`--show-prefix` / `--show-cdup` / `--is-inside-git-dir` / `--is-bare-repository` / `--git-common-dir` / `--absolute-git-dir`。index の `:path` と `^{/regex}` は未対応 |
 | `update-ref` | 対応 | はい | expected-old 付き更新、`--no-deref`、削除、`-m`、reflog 追記。`--stdin` / `-z` の update / create / delete / verify / option / start / prepare / commit / abort に対応し、入力全体を 1 トランザクションとして検証してから適用する。zero new-oid は削除。削除時は reflog も削除。存在しない object と branch への非 commit 書き込みを拒否 |
 | `symbolic-ref` | 対応 | はい | 読み書き、`--short`、`-d`。`HEAD` の削除は拒否 |
@@ -68,7 +68,7 @@ JS / Native / Wasm の CLI コマンドロジックは JVM と同じ commonMain 
 | `remote` | 部分対応 | はい | 引数なし / `-v` の一覧、`add`、`remove` / `rm`、`rename`（fetch refspec・`refs/remotes/<name>/*`・`branch.<b>.remote` を追従）、`get-url [--push]`、`set-url [--push]`。`show` / `prune` / `update` / `set-head` / `set-branches` と複数 URL は未対応 |
 | `fetch` | 部分対応 | はい (ローカル) | ローカルパスの bare / non-bare 取得元。既定 fetch、refspec（wildcard・宛先・`:dst`）、`--prune` / `--tags` / `--no-tags` / `--force` / `--dry-run` / `-q` / `--all`、FETCH_HEAD、remote-tracking ref / reflog / `refs/remotes/<remote>/HEAD` 更新、non-fast-forward と tag 上書きの拒否。network transport、`--depth`、`--set-upstream`、`--prune-tags` は未対応 |
 | `push` | 部分対応 | はい (ローカル) | ローカルパスの bare / non-bare 宛先。branch / tag の作成・更新・削除、`--all` / `--tags` / `-u` / `--force` / `--dry-run` / `-q`、fast-forward と tag 上書きの拒否、remote-tracking ref と reflog 更新。network transport、hooks、`--mirror` は未対応 |
-| `worktree` | 部分対応 | はい | `add`（new / existing branch / detached / `-b` / `-B` / `--no-checkout` / `-f` / `-q`）、`list` / `--porcelain`、`remove`（`-f` / `-f -f`）、`move`（`-f -f` で lock 解除移動）、`repair`（移動した linked worktree / common repo、欠損・破損 `.git`）、`prune`、`lock` / `unlock`（`--reason`）。per-worktree の HEAD / index / logs / ORIG_HEAD / COMMIT_EDITMSG と、common の objects / refs / config。bare / unborn common repo にも対応。`--track` / `--orphan` / `list -v` / `prune --expire` / per-worktree config は未対応 |
+| `worktree` | 部分対応 | はい | `add`（new / existing branch / detached / `-b` / `-B` / `--no-checkout` / `-f` / `-q`）、`list` / `--porcelain`、`remove`（`-f` / `-f -f`）、`move`（`-f -f` で lock 解除移動）、`repair`（移動した linked worktree / common repo、欠損・破損 `.git`）、`prune`、`lock` / `unlock`（`--reason`）。per-worktree の HEAD / index / logs / ORIG_HEAD / COMMIT_EDITMSG と、common の objects / refs / config。bare / unborn common repo にも対応。`--track` / `--orphan` / `list -v` / `prune --expire` は未対応。`extensions.worktreeConfig` 有効時は新規 worktree に `config.worktree` を引き継ぐ |
 | `fsck` | 部分対応 | はい | object の strict 読み込み、commit / tree / tag のリンク、ref / reflog / index の参照、missing / broken link / dangling / unreachable / root / tags、exit code の bit mask。`--verbose` の詳細出力、cache-tree 検証、strict 警告、pack index 単体の破損検出は未対応 |
 | `gc` | 部分対応 | はい | `git verify-pack` / `git fsck` が受理。既存 pack に含まれる object を新しい pack に重複させない。非 delta、古い pack は削除しない。到達不能オブジェクトは削除しない。`--prune=now` は exit 128 で拒否 |
 | `count-objects` | 対応 | はい | `-v` / `-H` / `--human-readable`。loose `size` は割り当てブロックではなく論理サイズ |
@@ -97,6 +97,7 @@ JS / Native / Wasm の CLI コマンドロジックは JVM と同じ commonMain 
 | one-level / pseudo-ref | 対応 | はい | `ORIG_HEAD` / `MERGE_HEAD` / `FETCH_HEAD` / `CHERRY_PICK_HEAD` / `REVERT_HEAD` / `REBASE_HEAD` / `BISECT_HEAD` / `AUTO_MERGE` などを解決・更新 |
 | reflog の追記 | 対応 | はい | commit / branch / checkout / merge / reset / tag / update-ref が追記。`core.logAllRefUpdates` の `true` / `false` / `always` を尊重し、`false` でも既存 reflog には追記する（新規作成のみ抑止）。`gc` は `gc.reflogExpire` / `gc.reflogExpireUnreachable` に従って古い entry を削除する |
 | linked worktree | 対応 | はい | `add` / `list` / `remove` / `move` / `repair` / `prune` / `lock` / `unlock`、metadata、per-worktree HEAD / index / logs、common の object / ref を git と比較 |
+| per-worktree config | 対応 | はい | `extensions.worktreeConfig`、`config --worktree` の set / get / list / unset、worktree 間の分離、新規 worktree への引き継ぎ、`status.renames` の上書きを比較 |
 | index v2 / v3 / v4 の読み書き | 対応 | はい | エントリ順、stat、stage、checksum、拡張を検証。v4 は varint の prefix strip + suffix 形式で、8-byte padding なし |
 | index 拡張の保持 | 部分対応 | はい | 未知の optional 拡張は保持。TREE は更新時に破棄。split index は未対応 |
 | skip-worktree | 対応 | はい | status / diff / add / rm に加え、checkout / reset / path checkout でも materialize せず flag を保持 |
@@ -351,8 +352,9 @@ KGIT_FUZZ_SEED=17 KGIT_FUZZ_STEPS=50 \
 - **shallow**: `.git/shallow` の読み込みと shallow source の clone に対応します。
   `clone --depth` / `--single-branch` で新しい shallow clone を作る機能はありません。
 - **linked worktree**: `add` / `list` / `remove` / `move` / `repair` / `prune` /
-  `lock` / `unlock` に対応します。`extensions.worktreeConfig`（per-worktree
-  config）と `worktree list -v` は未対応です。
+  `lock` / `unlock` に対応します。`extensions.worktreeConfig` と
+  `config --worktree` による per-worktree config にも対応します。
+  `worktree list -v` は未対応です。
 - **CLI**: コミットメッセージの対話的エディタは起動しません。`-m` / `-F` /
   `--no-edit` が必要です。`merge --continue` は `MERGE_MSG` をそのまま使い、
   エディタを起動しません。binary patch は未対応です。
@@ -407,11 +409,11 @@ KGIT_FUZZ_SEED=17 KGIT_FUZZ_STEPS=50 \
 
 | ターゲット | テスト数 |
 | --- | ---: |
-| core JVM | 970 |
-| core JS | 829 |
-| core WasmJs | 829 |
-| core macOS Arm64 | 829 |
-| CLI JVM | 364 |
+| core JVM | 971 |
+| core JS | 830 |
+| core WasmJs | 830 |
+| core macOS Arm64 | 830 |
+| CLI JVM | 365 |
 | CLI JS (Node.js) | 10 |
 | CLI macOS Arm64 | 10 |
 | CLI WasmJs (Node.js) | 10 |

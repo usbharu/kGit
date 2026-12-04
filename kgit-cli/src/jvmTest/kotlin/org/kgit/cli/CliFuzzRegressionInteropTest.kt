@@ -1202,6 +1202,218 @@ class CliFuzzRegressionInteropTest {
     }
 
     @Test
+    fun configWorktreeMatchesGit() {
+        requireGit()
+        withTempDir { temporary ->
+            val root = temporary.toRealPath()
+            val (gitMain, kgitMain) = initPair(root)
+            Files.writeString(gitMain.resolve("a.txt"), "a\n")
+            commitAll(gitMain, "one")
+            copyTree(gitMain, kgitMain)
+            val gitWorktreeRoot = root.resolve("git-worktrees")
+            val kgitWorktreeRoot = root.resolve("kgit-worktrees")
+            Files.createDirectories(gitWorktreeRoot)
+            Files.createDirectories(kgitWorktreeRoot)
+            val gitWt = gitWorktreeRoot.resolve("wt")
+            val kgitWt = kgitWorktreeRoot.resolve("wt")
+            gitOk(gitMain, "worktree", "add", "-q", gitWt.toString())
+            gitOk(kgitMain, "worktree", "add", "-q", kgitWt.toString())
+
+            fun normalize(text: String, base: Path): String =
+                text.replace(base.toString(), "<root>")
+                    .replace(root.toString(), "<root>")
+
+            fun compare(
+                label: String,
+                args: List<String>,
+                gitRepository: Path = gitMain,
+                kgitRepository: Path = kgitMain,
+                sortStderr: Boolean = false
+            ) {
+                val gitResult = runGit(
+                    gitRepository,
+                    "config",
+                    *args.toTypedArray(),
+                    environment = env
+                )
+                val kgitResult = kg(
+                    kgitRepository,
+                    "config",
+                    *args.toTypedArray()
+                )
+                assertEquals(gitResult.exitCode, kgitResult.exitCode, label)
+                assertEquals(
+                    normalize(gitResult.stdoutText(), gitMain),
+                    normalize(kgitResult.stdoutText(), kgitMain),
+                    label
+                )
+                val gitError = normalize(gitResult.stderr, gitMain)
+                val kgitError = normalize(kgitResult.stderr, kgitMain)
+                if (sortStderr) {
+                    assertEquals(gitError.lines().sorted(), kgitError.lines().sorted(), label)
+                } else {
+                    assertEquals(gitError, kgitError, label)
+                }
+            }
+
+            fun configFile(gitPath: Path, kgitPath: Path, label: String) {
+                val gitValue = if (Files.exists(gitPath)) Files.readString(gitPath) else ""
+                val kgitValue = if (Files.exists(kgitPath)) Files.readString(kgitPath) else ""
+                assertEquals(
+                    normalize(gitValue, gitMain),
+                    normalize(kgitValue, kgitMain),
+                    label
+                )
+            }
+
+            compare(
+                "worktree-scope-refused",
+                listOf("--worktree", "core.foo", "bar"),
+                gitWt,
+                kgitWt
+            )
+            compare(
+                "worktree-scope-refused-main",
+                listOf("--worktree", "core.foo", "bar")
+            )
+            compare(
+                "enable-worktree-config",
+                listOf("extensions.worktreeConfig", "true")
+            )
+            compare(
+                "worktree-list-missing",
+                listOf("--worktree", "--list"),
+                gitWt,
+                kgitWt
+            )
+            compare(
+                "linked-set",
+                listOf("--worktree", "core.foo", "bar"),
+                gitWt,
+                kgitWt
+            )
+            configFile(
+                gitMain.resolve(".git/worktrees/wt/config.worktree"),
+                kgitMain.resolve(".git/worktrees/wt/config.worktree"),
+                "linked config.worktree"
+            )
+            compare("linked-get", listOf("--get", "core.foo"), gitWt, kgitWt)
+            compare(
+                "linked-local-get",
+                listOf("--local", "--get", "core.foo"),
+                gitWt,
+                kgitWt
+            )
+            compare(
+                "linked-worktree-get",
+                listOf("--worktree", "--get", "core.foo"),
+                gitWt,
+                kgitWt
+            )
+            compare(
+                "linked-worktree-list",
+                listOf("--worktree", "--list"),
+                gitWt,
+                kgitWt
+            )
+            compare("linked-local-list", listOf("--local", "--list"), gitWt, kgitWt)
+            compare("linked-all-list", listOf("--list"), gitWt, kgitWt)
+            compare("main-get", listOf("--get", "core.foo"))
+            compare(
+                "main-set",
+                listOf("--worktree", "core.main", "yes")
+            )
+            configFile(
+                gitMain.resolve(".git/config.worktree"),
+                kgitMain.resolve(".git/config.worktree"),
+                "main config.worktree"
+            )
+
+            // New worktrees inherit the current worktree's config.worktree.
+            val gitSecond = gitWorktreeRoot.resolve("wt2")
+            val kgitSecond = kgitWorktreeRoot.resolve("wt2")
+            gitOk(gitWt, "worktree", "add", "-q", gitSecond.toString())
+            kg(kgitWt, "worktree", "add", "-q", kgitSecond.toString())
+            configFile(
+                gitMain.resolve(".git/worktrees/wt2/config.worktree"),
+                kgitMain.resolve(".git/worktrees/wt2/config.worktree"),
+                "inherited config.worktree"
+            )
+
+            // The repository services must see worktree overrides too.
+            compare(
+                "status-renames-off",
+                listOf("--worktree", "status.renames", "false"),
+                gitWt,
+                kgitWt
+            )
+            gitOk(gitWt, "mv", "a.txt", "renamed.txt")
+            gitOk(kgitWt, "mv", "a.txt", "renamed.txt")
+            Files.writeString(gitWt.resolve("renamed.txt"), "changed\n")
+            Files.writeString(kgitWt.resolve("renamed.txt"), "changed\n")
+            gitOk(gitWt, "add", "-A")
+            gitOk(kgitWt, "add", "-A")
+            val gitStatus = runGit(gitWt, "status", "--porcelain", environment = env)
+            val kgitStatus = kg(kgitWt, "status", "--porcelain")
+            assertEquals(gitStatus.exitCode, kgitStatus.exitCode)
+            assertEquals(gitStatus.stdoutText(), kgitStatus.stdoutText())
+
+            compare(
+                "unset",
+                listOf("--worktree", "--unset", "core.foo"),
+                gitWt,
+                kgitWt
+            )
+            compare("after-unset", listOf("--get", "core.foo"), gitWt, kgitWt)
+
+            // Disabling the extension hides config.worktree and makes
+            // --worktree fail again while linked worktrees exist.
+            compare(
+                "disable-worktree-config",
+                listOf("extensions.worktreeConfig", "false")
+            )
+            compare("hidden-after-disable", listOf("--get", "core.foo"), gitWt, kgitWt)
+            compare(
+                "worktree-refused-after-disable",
+                listOf("--worktree", "--get", "core.foo"),
+                gitWt,
+                kgitWt
+            )
+
+            // With no linked worktree, --worktree falls back to the local file.
+            val singleGit = root.resolve("single-git")
+            val singleKgit = root.resolve("single-kgit")
+            initGitRepository(singleGit)
+            Files.writeString(singleGit.resolve("a.txt"), "a\n")
+            commitAll(singleGit, "one")
+            copyTree(singleGit, singleKgit)
+            val singleGitResult = runGit(
+                singleGit,
+                "config",
+                "--worktree",
+                "core.single",
+                "yes",
+                environment = env
+            )
+            val singleKgitResult = kg(
+                singleKgit,
+                "config",
+                "--worktree",
+                "core.single",
+                "yes"
+            )
+            assertEquals(singleGitResult.exitCode, singleKgitResult.exitCode)
+            assertEquals(
+                runGit(singleGit, "config", "--local", "--get", "core.single", environment = env)
+                    .stdoutText(),
+                kg(singleKgit, "config", "--local", "--get", "core.single").stdoutText()
+            )
+            assertFalse(Files.exists(singleGit.resolve(".git/config.worktree")))
+            assertFalse(Files.exists(singleKgit.resolve(".git/config.worktree")))
+        }
+    }
+
+    @Test
     fun worktreeMoveRepairMatchesGit() {
         requireGit()
         withTempDir { temporary ->

@@ -141,7 +141,7 @@ gc prune、clone ownership、ref lock の解放を修正済み。
 
 ## Stage 6: バグハードニング
 
-状態: 実装継続中 (2026-12-03)。core JVM 970 tests + CLI JVM 364 tests。
+状態: 実装継続中 (2026-12-03)。core JVM 971 tests + CLI JVM 365 tests。
 `config` / `ls-tree` / `rev-list` / `cat-file --batch` を追加。
 `scripts/interop-smoke.sh` と `git fsck --strict` も成功。Codex CLI レビューを
 複数回実施し、指摘された pathspec の破壊的マッチ、config の生バイト保持、
@@ -209,6 +209,8 @@ reset / branch の reflog 追記規則を修正した。
 - [x] linked worktree（`add` / `list` / `remove` / `prune` / `lock` /
   `unlock`、per-worktree HEAD / index / reflog、common の object / ref /
   config、bare / unborn common repo、`move` / `repair`）
+- [x] per-worktree config（`extensions.worktreeConfig`、`config --worktree`、
+  `config.worktree` の読み込み優先度・新規 worktree への引き継ぎ）
 - [x] 非衝突 octopus merge（2 個以上の head、redundant head の縮約、
   `--no-ff` / `--no-commit` / `--squash`、複数 parent の merge commit、
   複数 head の `SQUASH_MSG`）
