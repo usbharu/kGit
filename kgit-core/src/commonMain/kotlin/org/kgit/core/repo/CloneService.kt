@@ -95,8 +95,11 @@ class CloneService(
 ) {
     init {
         require(sourceUrl.isNotEmpty()) { "source URL must not be empty" }
-        require(!sourceUrl.contains("://") && !sourceUrl.startsWith("git@")) {
-            "local clone requires a filesystem path, not a URL: $sourceUrl"
+        require(
+            (!sourceUrl.contains("://") || sourceUrl.startsWith("file://")) &&
+                !sourceUrl.startsWith("git@")
+        ) {
+            "local clone requires a filesystem path or file:// URL: $sourceUrl"
         }
         require(bare == (targetWorkTree == null)) {
             "bare clones must not have a working tree, and non-bare clones require one"

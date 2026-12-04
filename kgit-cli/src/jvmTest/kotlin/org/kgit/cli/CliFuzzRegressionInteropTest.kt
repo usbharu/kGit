@@ -1167,6 +1167,183 @@ class CliFuzzRegressionInteropTest {
     }
 
     @Test
+    fun fileUrlTransportMatchesGit() {
+        requireGit()
+        withTempDir { temporary ->
+            val root = temporary.toRealPath()
+
+            fun setup(side: String): Pair<Path, Path> {
+                val base = root.resolve(side)
+                val source = base.resolve("src repo")
+                initGitRepository(source)
+                Files.writeString(source.resolve("a.txt"), "a\n")
+                commitAll(source, "one")
+                return base to source
+            }
+
+            fun fileUrl(path: Path): String =
+                "file://" + path.toString().replace(" ", "%20")
+
+            fun normalize(text: String, base: Path): String =
+                text.replace(base.toString(), "<root>")
+                    .replace(root.toString(), "<root>")
+
+            fun state(repository: Path, base: Path): String = buildString {
+                appendLine(
+                    normalize(
+                        gitOk(repository, "config", "remote.origin.url"),
+                        base
+                    )
+                )
+                appendLine(gitOk(repository, "rev-parse", "HEAD"))
+                appendLine(gitOk(repository, "for-each-ref", "--format=%(refname) %(objectname)"))
+                appendLine(gitOk(repository, "status", "--porcelain"))
+                appendLine(gitOk(repository, "reflog", "-1", "--format=%gs").let {
+                    normalize(it, base)
+                })
+            }
+
+            val (gitBase, gitSource) = setup("git")
+            val (kgitBase, kgitSource) = setup("kgit")
+            val gitUrl = fileUrl(gitSource)
+            val kgitUrl = fileUrl(kgitSource)
+
+            val gitClone = runGit(
+                gitBase,
+                "clone",
+                gitUrl,
+                gitBase.resolve("clone").toString(),
+                environment = env
+            )
+            val kgitClone = kg(
+                kgitBase,
+                "clone",
+                kgitUrl,
+                kgitBase.resolve("clone").toString()
+            )
+            assertEquals(gitClone.exitCode, kgitClone.exitCode)
+            assertEquals(
+                normalize(gitClone.stderr, gitBase),
+                normalize(kgitClone.stderr, kgitBase)
+            )
+            assertEquals(
+                state(gitBase.resolve("clone"), gitBase),
+                state(kgitBase.resolve("clone"), kgitBase)
+            )
+
+            // Default clone directory keeps the URL's percent-encoded basename.
+            val gitDefault = gitBase.resolve("default")
+            val kgitDefault = kgitBase.resolve("default")
+            Files.createDirectories(gitDefault)
+            Files.createDirectories(kgitDefault)
+            val gitDefaultClone = runGit(
+                gitDefault,
+                "clone",
+                gitUrl,
+                environment = env
+            )
+            val kgitDefaultClone = kg(
+                kgitDefault,
+                "clone",
+                kgitUrl
+            )
+            assertEquals(gitDefaultClone.exitCode, kgitDefaultClone.exitCode)
+            assertEquals(
+                Files.list(gitDefault).use { stream ->
+                    stream.map { it.fileName.toString() }.sorted().toList()
+                },
+                Files.list(kgitDefault).use { stream ->
+                    stream.map { it.fileName.toString() }.sorted().toList()
+                }
+            )
+
+            // localhost is accepted while a remote host remains unsupported.
+            val gitLocalhost = runGit(
+                gitBase,
+                "clone",
+                "file://localhost" + gitSource.toString().replace(" ", "%20"),
+                gitBase.resolve("localhost").toString(),
+                environment = env
+            )
+            val kgitLocalhost = kg(
+                kgitBase,
+                "clone",
+                "file://localhost" + kgitSource.toString().replace(" ", "%20"),
+                kgitBase.resolve("localhost").toString()
+            )
+            assertEquals(gitLocalhost.exitCode, kgitLocalhost.exitCode)
+            assertEquals(
+                state(gitBase.resolve("localhost"), gitBase),
+                state(kgitBase.resolve("localhost"), kgitBase)
+            )
+
+            // A missing file URL reports the decoded path after "Cloning into".
+            val gitMissing = runGit(
+                gitBase,
+                "clone",
+                fileUrl(gitBase.resolve("nope x")),
+                gitBase.resolve("missing").toString(),
+                environment = env
+            )
+            val kgitMissing = kg(
+                kgitBase,
+                "clone",
+                fileUrl(kgitBase.resolve("nope x")),
+                kgitBase.resolve("missing").toString()
+            )
+            assertEquals(gitMissing.exitCode, kgitMissing.exitCode)
+            assertEquals(
+                normalize(gitMissing.stderr, gitBase),
+                normalize(kgitMissing.stderr, kgitBase)
+            )
+
+            fun remoteState(repository: Path, remote: Path, base: Path): String =
+                buildString {
+                    appendLine(gitOk(repository, "for-each-ref", "--format=%(refname) %(objectname)"))
+                    appendLine(gitOk(remote, "for-each-ref", "--format=%(refname) %(objectname)"))
+                    appendLine(gitOk(repository, "config", "--local", "--list")
+                        .lines().filterNot { it.startsWith("remote.r.url=") }.sorted()
+                        .joinToString("\n"))
+                    val fetchHead = repository.resolve(".git/FETCH_HEAD")
+                    if (Files.exists(fetchHead)) {
+                        appendLine(normalize(Files.readString(fetchHead), base))
+                    }
+                }
+
+            val gitRemote = gitBase.resolve("remote bare.git")
+            val kgitRemote = kgitBase.resolve("remote bare.git")
+            runGit(root, "init", "-q", "--bare", "-b", "main", gitRemote.toString(), environment = env)
+            runGit(root, "init", "-q", "--bare", "-b", "main", kgitRemote.toString(), environment = env)
+            gitOk(gitSource, "remote", "add", "r", fileUrl(gitRemote))
+            gitOk(kgitSource, "remote", "add", "r", fileUrl(kgitRemote))
+
+            val gitPush = runGit(gitSource, "push", "r", "main", environment = env)
+            val kgitPush = kg(kgitSource, "push", "r", "main")
+            assertEquals(gitPush.exitCode, kgitPush.exitCode)
+            assertEquals(
+                normalize(gitPush.stderr, gitBase),
+                normalize(kgitPush.stderr, kgitBase)
+            )
+            assertEquals(
+                remoteState(gitSource, gitRemote, gitBase),
+                remoteState(kgitSource, kgitRemote, kgitBase)
+            )
+
+            val gitFetch = runGit(gitSource, "fetch", "r", environment = env)
+            val kgitFetch = kg(kgitSource, "fetch", "r")
+            assertEquals(gitFetch.exitCode, kgitFetch.exitCode)
+            assertEquals(
+                normalize(gitFetch.stderr, gitBase),
+                normalize(kgitFetch.stderr, kgitBase)
+            )
+            assertEquals(
+                remoteState(gitSource, gitRemote, gitBase),
+                remoteState(kgitSource, kgitRemote, kgitBase)
+            )
+        }
+    }
+
+    @Test
     fun worktreeVerboseListAndPruneExpireMatchGit() {
         requireGit()
         withTempDir { temporary ->

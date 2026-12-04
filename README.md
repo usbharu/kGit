@@ -327,7 +327,8 @@ KGIT=/path/to/kgit-cli ./scripts/interop-smoke.sh
 
 詳細と回避方法は [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) を参照してください。
 
-- ネットワーク transport は未対応。`clone` / `fetch` / `push` はローカルパスのみ
+- HTTP / HTTPS / SSH / git:// の network transport は未対応。`clone` / `fetch` /
+  `push` はローカルパスと `file://` URL に対応
 - `gc --prune=now` は未対応。到達不能オブジェクトの削除は行わない
 - `CloneService` の既定 (`ownsDestination = false`) は失敗時に宛先を削除しない。
   部分的な内容が残るため、呼び出し元が後始末する必要がある

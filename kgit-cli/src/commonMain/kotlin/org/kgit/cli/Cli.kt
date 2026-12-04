@@ -7981,11 +7981,13 @@ object Cli {
                 err.line("fatal: No remote repository specified.")
                 return 128
             }
-            if (url.contains("://") || url.startsWith("git@")) {
+            val fileSourcePath = localPathFromFileUrl(host, url, workDir)
+            if (fileSourcePath == null && (url.contains("://") || url.startsWith("git@"))) {
                 err.line("fatal: network transport is not supported: $url")
                 return 128
             }
-            val sourcePath = if (url.startsWith("/")) url else host.resolvePath(workDir, url)
+            val sourcePath = fileSourcePath
+                ?: if (url.startsWith("/")) url else host.resolvePath(workDir, url)
             val source = try {
                 host.openRepositoryAt(sourcePath)
             } catch (_: Exception) {
@@ -9213,11 +9215,14 @@ object Cli {
                 refspecs = positional.drop(1)
             }
         }
-        if (remoteUrl.contains("://") || remoteUrl.startsWith("git@")) {
+        val fileTargetPath = localPathFromFileUrl(host, remoteUrl, workDir)
+        if (fileTargetPath == null &&
+            (remoteUrl.contains("://") || remoteUrl.startsWith("git@"))
+        ) {
             err.line("fatal: network transport is not supported: $remoteUrl")
             return 128
         }
-        val targetPath = if (remoteUrl.startsWith("/")) {
+        val targetPath = fileTargetPath ?: if (remoteUrl.startsWith("/")) {
             remoteUrl
         } else {
             host.resolvePath(workDir, remoteUrl)
@@ -10462,6 +10467,65 @@ object Cli {
         return if (failed) 1 else 0
     }
 
+    /**
+     * Resolves a `file://` URL to a local path. Returns null for non-file URLs
+     * and for file URLs naming a remote host.
+     */
+    private fun localPathFromFileUrl(
+        host: CliHost,
+        url: String,
+        workDir: String
+    ): String? {
+        if (!url.startsWith("file://", ignoreCase = true)) return null
+        val rest = url.substring("file://".length)
+        val encodedPath = when {
+            rest.startsWith("/") -> rest
+            rest.equals("localhost", ignoreCase = true) -> "/"
+            rest.startsWith("localhost/", ignoreCase = true) ->
+                "/" + rest.substring("localhost/".length)
+            else -> return null
+        }
+        val decoded = percentDecodePath(encodedPath)
+        if (decoded.isEmpty()) return null
+        val windows = host.env["OS"]?.equals("Windows_NT", ignoreCase = true) == true
+        val path = if (
+            windows && decoded.length >= 4 && decoded[0] == '/' &&
+            decoded[2] == ':' && decoded[3] == '/'
+        ) {
+            decoded.drop(1)
+        } else {
+            decoded
+        }
+        return host.normalizePath(host.resolvePath(workDir, path))
+    }
+
+    private fun percentDecodePath(text: String): String {
+        val bytes = ArrayList<Byte>(text.length)
+        var index = 0
+        while (index < text.length) {
+            val character = text[index]
+            if (character == '%' && index + 2 < text.length) {
+                val high = hexValue(text[index + 1])
+                val low = hexValue(text[index + 2])
+                if (high >= 0 && low >= 0) {
+                    bytes.add(((high shl 4) or low).toByte())
+                    index += 3
+                    continue
+                }
+            }
+            for (byte in character.toString().encodeToByteArray()) bytes.add(byte)
+            index++
+        }
+        return bytes.toByteArray().decodeToString()
+    }
+
+    private fun hexValue(character: Char): Int = when (character) {
+        in '0'..'9' -> character - '0'
+        in 'a'..'f' -> character - 'a' + 10
+        in 'A'..'F' -> character - 'A' + 10
+        else -> -1
+    }
+
     private fun commandClone(
         args: List<String>,
         workDir: String,
@@ -10505,19 +10569,48 @@ object Cli {
         }
 
         val sourceArgument = positional[0]
-        if (sourceArgument.contains("://") || sourceArgument.startsWith("git@")) {
+        val fileSourcePath = localPathFromFileUrl(host, sourceArgument, workDir)
+        if (fileSourcePath == null &&
+            (sourceArgument.contains("://") || sourceArgument.startsWith("git@"))
+        ) {
             throw CliFailure(
                 "unsupported clone URL '$sourceArgument': local filesystem paths only"
             )
         }
-        val sourcePath = resolvePath(host, workDir, sourceArgument)
+        val sourcePath = fileSourcePath ?: resolvePath(host, workDir, sourceArgument)
+        fun fileUrlCloneFailure() {
+            val directory = positional.getOrNull(1)
+                ?: defaultCloneDirectory(host, sourceArgument, bare)
+            if (!quiet) err.line("Cloning into '$directory'...")
+            err.line("fatal: '$sourcePath' does not appear to be a git repository")
+            err.line("fatal: Could not read from remote repository.")
+            err.line("")
+            err.line("Please make sure you have the correct access rights")
+            err.line("and the repository exists.")
+        }
         if (!host.pathExists(sourcePath)) {
+            if (fileSourcePath != null) {
+                fileUrlCloneFailure()
+                return 128
+            }
             throw CliFailure("repository '$sourceArgument' does not exist")
         }
         if (!host.isDirectory(sourcePath)) {
+            if (fileSourcePath != null) {
+                fileUrlCloneFailure()
+                return 128
+            }
             throw CliFailure("repository '$sourceArgument' is not a directory")
         }
-        val source = host.openRepositoryAt(sourcePath)
+        val source = try {
+            host.openRepositoryAt(sourcePath)
+        } catch (failure: Exception) {
+            if (fileSourcePath != null) {
+                fileUrlCloneFailure()
+                return 128
+            }
+            throw failure
+        }
 
         val directory = positional.getOrNull(1)
             ?: defaultCloneDirectory(host, sourceArgument, bare)
@@ -10561,7 +10654,11 @@ object Cli {
                 targetGitDir = gitDirStore,
                 targetWorkTree = workTreeStore,
                 bare = bare,
-                sourceUrl = sourcePath.replace('\\', '/'),
+                sourceUrl = if (fileSourcePath != null) {
+                    sourceArgument
+                } else {
+                    sourcePath.replace('\\', '/')
+                },
                 ident = reflogIdentity(host, source),
                 ownsDestination = true,
                 branch = branch,
