@@ -380,7 +380,7 @@ class CliStage3CInteropTest {
                 gitOk(repo, 1700001100, "log", "-1", "--format=%P").trim()
             )
             assertEquals(
-                "Merge branch 'side'",
+                "Merge branch 'side'\n\n# Conflicts:\n#\tf.txt",
                 gitOk(repo, 1700001100, "log", "-1", "--format=%B").trim()
             )
             assertEquals(

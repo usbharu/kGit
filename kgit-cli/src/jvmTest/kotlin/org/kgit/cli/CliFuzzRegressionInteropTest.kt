@@ -1167,37 +1167,208 @@ class CliFuzzRegressionInteropTest {
     }
 
     @Test
-    fun octopusConflictIsRefusedWithoutPublishingState() {
+    fun octopusConflictStateMatchesGit() {
         requireGit()
         withTempDir { temporary ->
-            val repo = temporary.toRealPath().resolve("repo")
-            initGitRepository(repo)
-            Files.writeString(repo.resolve("conflict.txt"), "base\n")
-            commitAll(repo, "base")
-            gitOk(repo, "branch", "b")
-            gitOk(repo, "branch", "c")
-            gitOk(repo, "checkout", "-q", "b")
-            Files.writeString(repo.resolve("conflict.txt"), "from-b\n")
-            commitAll(repo, "b")
-            gitOk(repo, "checkout", "-q", "c")
-            Files.writeString(repo.resolve("conflict.txt"), "from-c\n")
-            commitAll(repo, "c")
-            gitOk(repo, "checkout", "-q", "main")
+            val root = temporary.toRealPath()
 
-            val head = gitOk(repo, "rev-parse", "HEAD")
-            val status = gitOk(repo, "status", "--porcelain")
-            val index = gitOk(repo, "ls-files", "--stage")
-            val result = kg(repo, "merge", "b", "c")
-            assertEquals(1, result.exitCode)
-            assertTrue(result.stderr.contains("octopus merge conflicts are not supported"))
-            assertEquals(head, gitOk(repo, "rev-parse", "HEAD"))
-            assertEquals(status, gitOk(repo, "status", "--porcelain"))
-            assertEquals(index, gitOk(repo, "ls-files", "--stage"))
-            assertFalse(Files.exists(repo.resolve(".git/MERGE_HEAD")))
-            assertEquals(
-                head,
-                Files.readString(repo.resolve(".git/ORIG_HEAD"))
+            fun setupWorld(
+                name: String,
+                diverge: Boolean,
+                three: Boolean = false
+            ): Pair<Path, Path> {
+                val source = root.resolve("$name-source")
+                initGitRepository(source)
+                Files.writeString(source.resolve("base.txt"), "base\n")
+                Files.writeString(source.resolve("conflict.txt"), "base\n")
+                commitAll(source, "base")
+                val branches = if (three) listOf("b", "c", "d") else listOf("b", "c")
+                for (branch in branches) {
+                    gitOk(source, "branch", branch)
+                }
+                for (branch in branches) {
+                    gitOk(source, "checkout", "-q", branch)
+                    Files.writeString(source.resolve("conflict.txt"), "from-$branch\n")
+                    Files.writeString(source.resolve("$branch.txt"), "$branch\n")
+                    commitAll(source, branch)
+                }
+                gitOk(source, "checkout", "-q", "main")
+                if (diverge) {
+                    Files.writeString(source.resolve("main.txt"), "main\n")
+                    commitAll(source, "main")
+                }
+                val gitRepo = root.resolve("$name-git")
+                val kgitRepo = root.resolve("$name-kgit")
+                copyTree(source, gitRepo)
+                copyTree(source, kgitRepo)
+                return gitRepo to kgitRepo
+            }
+
+            fun normalize(text: String, base: Path): String =
+                text.replace(base.toString(), "<root>")
+                    .replace(root.toString(), "<root>")
+
+            fun normalizeMarkers(text: String): String =
+                text.lines().joinToString("\n") { line ->
+                    when {
+                        line.startsWith("<<<<<<< ") -> "<<<<<<< <label>"
+                        line.startsWith(">>>>>>> ") -> ">>>>>>> <label>"
+                        else -> line
+                    }
+                }
+
+            fun state(repo: Path): String = buildString {
+                appendLine(gitOk(repo, "for-each-ref", "--format=%(refname) %(objectname)"))
+                appendLine(gitOk(repo, "rev-parse", "HEAD"))
+                appendLine(gitOk(repo, "log", "-1", "--format=%B"))
+                appendLine(gitOk(repo, "status", "--porcelain"))
+                appendLine(gitOk(repo, "ls-files", "--stage"))
+                appendLine(gitOk(repo, "reflog", "-1", "--format=%gs"))
+                val conflict = repo.resolve("conflict.txt")
+                if (Files.exists(conflict)) {
+                    appendLine(normalizeMarkers(Files.readString(conflict)))
+                }
+                for (name in listOf(
+                    "MERGE_HEAD",
+                    "MERGE_MSG",
+                    "MERGE_MODE",
+                    "ORIG_HEAD",
+                    "SQUASH_MSG",
+                    "AUTO_MERGE"
+                )) {
+                    val path = repo.resolve(".git").resolve(name)
+                    if (Files.exists(path)) appendLine("$name\n${Files.readString(path)}")
+                }
+            }
+
+            val continueEnv = env + mapOf(
+                "GIT_EDITOR" to "true",
+                "GIT_MERGE_AUTOEDIT" to "no"
             )
+
+            fun scenario(
+                label: String,
+                world: Pair<Path, Path>,
+                vararg args: String,
+                resolution: String? = null
+            ) {
+                val (gitRepo, kgitRepo) = world
+                val gitResult = runGit(gitRepo, "merge", *args, environment = env)
+                val kgitResult = kg(kgitRepo, "merge", *args)
+                assertEquals(gitResult.exitCode, kgitResult.exitCode, label)
+                assertEquals(
+                    normalize(gitResult.stdoutText(), gitRepo),
+                    normalize(kgitResult.stdoutText(), kgitRepo),
+                    label
+                )
+                assertEquals(
+                    normalize(gitResult.stderr, gitRepo),
+                    normalize(kgitResult.stderr, kgitRepo),
+                    label
+                )
+                assertEquals(state(gitRepo), state(kgitRepo), label)
+
+                if (resolution == null) return
+                for (repo in listOf(gitRepo, kgitRepo)) {
+                    Files.writeString(repo.resolve("conflict.txt"), "resolved\n")
+                    gitOk(repo, "add", "-A")
+                }
+                when (resolution) {
+                    "continue" -> {
+                        val gitContinue = runGit(
+                            gitRepo,
+                            "merge",
+                            "--continue",
+                            environment = continueEnv
+                        )
+                        val kgitContinue = kg(kgitRepo, "merge", "--continue")
+                        assertEquals(gitContinue.exitCode, kgitContinue.exitCode, "$label continue")
+                        assertEquals(
+                            normalize(gitContinue.stdoutText(), gitRepo),
+                            normalize(kgitContinue.stdoutText(), kgitRepo),
+                            "$label continue"
+                        )
+                    }
+                    "commit" -> {
+                        val gitCommit = runGit(
+                            gitRepo,
+                            "commit",
+                            "--no-edit",
+                            environment = env
+                        )
+                        val kgitCommit = kg(kgitRepo, "commit", "--no-edit")
+                        assertEquals(gitCommit.exitCode, kgitCommit.exitCode, "$label commit")
+                    }
+                    "abort" -> Unit
+                }
+                assertEquals(state(gitRepo), state(kgitRepo), "$label resolved")
+            }
+
+            scenario(
+                "two-head-conflict",
+                setupWorld("conflict-two", diverge = true),
+                "b",
+                "c"
+            )
+            scenario(
+                "fast-forward-first-conflict",
+                setupWorld("conflict-ff", diverge = false),
+                "b",
+                "c"
+            )
+            scenario(
+                "no-ff-conflict",
+                setupWorld("conflict-noff", diverge = false),
+                "--no-ff",
+                "b",
+                "c"
+            )
+            scenario(
+                "squash-conflict",
+                setupWorld("conflict-squash", diverge = false),
+                "--squash",
+                "b",
+                "c"
+            )
+            scenario(
+                "three-head-conflict",
+                setupWorld("conflict-three", diverge = true, three = true),
+                "b",
+                "c",
+                "d"
+            )
+            scenario(
+                "continue-after-conflict",
+                setupWorld("conflict-continue", diverge = true),
+                "b",
+                "c",
+                resolution = "continue"
+            )
+            scenario(
+                "commit-after-conflict",
+                setupWorld("conflict-commit", diverge = true),
+                "b",
+                "c",
+                resolution = "commit"
+            )
+            scenario(
+                "commit-after-squash-conflict",
+                setupWorld("conflict-squash-commit", diverge = false),
+                "--squash",
+                "b",
+                "c",
+                resolution = "commit"
+            )
+
+            val abortWorld = setupWorld("conflict-abort", diverge = true)
+            val gitAbort = abortWorld.first
+            val kgitAbort = abortWorld.second
+            runGit(gitAbort, "merge", "b", "c", environment = env)
+            kg(kgitAbort, "merge", "b", "c")
+            val gitAbortResult = runGit(gitAbort, "merge", "--abort", environment = env)
+            val kgitAbortResult = kg(kgitAbort, "merge", "--abort")
+            assertEquals(gitAbortResult.exitCode, kgitAbortResult.exitCode)
+            assertEquals(state(gitAbort), state(kgitAbort), "abort")
         }
     }
 

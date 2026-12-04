@@ -7123,7 +7123,7 @@ object Cli {
                 err.line("fatal: Exiting because of an unresolved conflict.")
                 return 128
             }
-            val rawMessage = mergeState.mergeMessage()
+            val rawMessage = mergeState.strippedMergeMessage()
                 ?: throw CliFailure("MERGE_MSG is missing")
             val message = CommitMessage.cleanupWhitespace(rawMessage)
             if (message.isEmpty()) {
@@ -7229,6 +7229,7 @@ object Cli {
             host.currentEpochSeconds(),
             host.currentOffsetMinutes()
         ).resolveIdentities()
+        val quotePaths = repository.config.getBoolean("core", null, "quotepath") ?: true
 
         val result = try {
             if (chosen.size == 1) {
@@ -7276,8 +7277,23 @@ object Cli {
                 )
             }
         } catch (exception: OctopusMergeConflictException) {
-            err.line("fatal: octopus merge conflicts are not supported")
-            return 1
+            exception.fastForwardedTo?.let { out.line("Fast-forwarding to: $it") }
+            for (target in exception.attemptedTargets) {
+                out.line("Trying simple merge with $target")
+            }
+            out.line("Simple merge did not work, trying automatic merge.")
+            for (path in exception.paths) {
+                out.line("Auto-merging ${displayMergePath(path, quotePaths)}")
+            }
+            if (squash) out.line("Squash commit -- not updating HEAD")
+            for (path in exception.paths) {
+                err.line("ERROR: content conflict in ${displayMergePath(path, true)}")
+            }
+            err.line("fatal: merge program failed")
+            out.line("Automated merge did not work.")
+            out.line("Should not be doing an octopus.")
+            err.line("Merge with strategy octopus failed.")
+            return 2
         } catch (exception: MergeLocalChangesException) {
             err.text((exception.message ?: "merge refused") + "\n")
             return exception.exitCode
@@ -7287,11 +7303,24 @@ object Cli {
         }
 
         for (warning in result.warnings) out.line("warning: $warning")
-        val quotePaths = repository.config.getBoolean("core", null, "quotepath") ?: true
         if (result.octopus) {
             result.fastForwardedTo?.let { out.line("Fast-forwarding to: $it") }
             for (target in result.simpleMergeTargets) {
                 out.line("Trying simple merge with $target")
+            }
+            if (result.status == MergeStatus.CONFLICT) {
+                out.line("Simple merge did not work, trying automatic merge.")
+                val paths = result.conflicts.map { it.path }.distinct().sorted()
+                for (path in paths) {
+                    out.line("Auto-merging ${displayMergePath(path, quotePaths)}")
+                }
+                if (result.squash) out.line("Squash commit -- not updating HEAD")
+                for (path in paths) {
+                    err.line("ERROR: content conflict in ${displayMergePath(path, true)}")
+                }
+                err.line("fatal: merge program failed")
+                out.line("Automatic merge failed; fix conflicts and then commit the result.")
+                return 1
             }
             for (path in result.autoMerging) {
                 out.line("Auto-merging ${displayMergePath(path, quotePaths)}")

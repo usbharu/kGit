@@ -62,7 +62,7 @@ JS / Native / Wasm の CLI コマンドロジックは JVM と同じ commonMain 
 | `switch` | 部分対応 | はい | `-c` / `-C` / `--detach`。checkout と同じ公開順序 |
 | `branch` | 対応 | はい | 一覧、作成、削除、`-d` / `-D`、`-a` / `-v`、`-m` / `-M`、`--show-current`。detached HEAD は `(HEAD detached at/from ...)`、reflog に checkout entry が無い場合は `(no branch)` を表示する。現在ブランチを rename 先に指定した `-M` は拒否。upstream ref 消失時は HEAD への merge 判定にフォールバック |
 | `reset` | 部分対応 | はい | `--soft` / `--mixed` / `--hard`、pathspec reset（ファイル/ディレクトリ置換を含む）。skip-worktree を materialize しない。dirty な assume-unchanged / skip-worktree は拒否。ref 公開失敗時は index bytes / 作業ツリーを操作前の状態へ復元 |
-| `merge` | 部分対応 | はい (単一 merge base) | ff / 3-way / conflict / `--abort` / `--quit` / `--continue` / `--squash` / `--no-commit`。非冗長な 3 個以上の head の clean octopus merge（`--no-ff` / `--no-commit` / `--squash` / 既定メッセージ / 親の縮約）に対応。octopus の conflict state は未対応。`merge.ff` の true/false/only、` into <branch>` 既定メッセージ、skip-worktree / assume-unchanged のローカル変更保護、`merge.conflictStyle`、`AUTO_MERGE`、`MERGE_MSG` の conflict 一覧、rename の基本検出に対応。ORIG_HEAD は target 解決後、unmerged index 以外の失敗でも git 同様に残す。fast-forward は未変更 path の staged/unstaged 変更を保持し、touched path のみ検査する。ローカル変更の exit code は 3-way 2 / ff 1。`--squash` は HEAD を動かさず `SQUASH_MSG` と `AUTO_MERGE` を書き、`commit` が `SQUASH_MSG`（conflict 時は `MERGE_MSG` も連結）を再利用する。`--quit` は `SQUASH_MSG` を残す |
+| `merge` | 部分対応 | はい (単一 merge base) | ff / 3-way / conflict / `--abort` / `--quit` / `--continue` / `--squash` / `--no-commit`。非冗長な 3 個以上の head の clean octopus merge（`--no-ff` / `--no-commit` / `--squash` / 既定メッセージ / 親の縮約）に対応。2 head の conflict は MERGE_HEAD / MERGE_MSG / 3-stage index / worktree marker を公開し、`commit` / `merge --continue` / `merge --abort` に対応。3 head 以上で conflict した場合は git 同様に state を残さず exit 2。`merge.ff` の true/false/only、` into <branch>` 既定メッセージ、skip-worktree / assume-unchanged のローカル変更保護、`merge.conflictStyle`、`AUTO_MERGE`、`MERGE_MSG` の conflict 一覧、rename の基本検出に対応。ORIG_HEAD は target 解決後、unmerged index 以外の失敗でも git 同様に残す。fast-forward は未変更 path の staged/unstaged 変更を保持し、touched path のみ検査する。ローカル変更の exit code は 3-way 2 / ff 1。`--squash` は HEAD を動かさず `SQUASH_MSG` と `AUTO_MERGE` を書き、`commit` が `SQUASH_MSG`（conflict 時は `MERGE_MSG` も連結）を再利用する。`--quit` は `SQUASH_MSG` を残す |
 | `tag` | 対応 | はい | lightweight / annotated、一覧、削除、`-f`。`show` は tag header を表示 |
 | `reflog` | 部分対応 | はい | `show`（既定）/ `--oneline` / `-n` / `--format` / `--all`、`expire --expire=<time> --expire-unreachable=<time> --all`、`delete <ref>@{n}`（`-n` dry-run、`--updateref`）。`--rewrite` と絶対日付/approxidate は未対応 |
 | `remote` | 部分対応 | はい | 引数なし / `-v` の一覧、`add`、`remove` / `rm`、`rename`（fetch refspec・`refs/remotes/<name>/*`・`branch.<b>.remote` を追従）、`get-url [--push]`、`set-url [--push]`。`show` / `prune` / `update` / `set-head` / `set-branches` と複数 URL は未対応 |
@@ -144,7 +144,7 @@ JS / Native / Wasm の CLI コマンドロジックは JVM と同じ commonMain 
 | file/directory conflict | 未対応 | 対象外 | `p` と `p/...` が同時に現れるケースを拒否 |
 | diff / status の rename detection | 対応 | はい | exact rename と similarity rename（Git の chunk 類似度、既定 50%）を `R<score>` で表示。`-M<n>` の閾値も比較 |
 | gitattributes merge driver | 未対応 | 対象外 | `merge=...` / custom driver を無視 |
-| octopus merge | 部分対応 | はい | 非衝突の 2 個以上の head、redundant head の縮約、`--no-ff` / `--no-commit` / `--squash`、parent 順、MERGE_HEAD / MERGE_MODE、SQUASH_MSG、commit 後の parent を比較。conflict を含む octopus は未対応 |
+| octopus merge | 部分対応 | はい | 非衝突の 2 個以上の head、redundant head の縮約、`--no-ff` / `--no-commit` / `--squash`、parent 順、MERGE_HEAD / MERGE_MODE、SQUASH_MSG、commit 後の parent を比較。2 head conflict の MERGE_HEAD / MERGE_MSG / conflict index / abort / continue / commit と、3 head 以上の abort も比較 |
 | `reflog` | 部分対応 | はい | `show`（既定）/ `--oneline` / `-n` / `--format` / `--all`、`expire --expire=<time> --expire-unreachable=<time> --all`、`delete <ref>@{n}`（`-n` dry-run、`--updateref`）。`--rewrite` と絶対日付/approxidate は未対応 |
 | `remote` | 部分対応 | はい | 一覧 / `-v` / add / remove / rename / get-url / set-url の config と tracking ref を git と比較 |
 | `for-each-ref` | 部分対応 | はい | 既定形式、主要 format atom、sort、count、shell、pattern を git と比較 |
@@ -332,8 +332,11 @@ KGIT_FUZZ_SEED=17 KGIT_FUZZ_STEPS=50 \
 - **マージ**: 単一 merge base のみです。criss-cross の recursive merge base、
   file/directory conflict、gitattributes merge driver は未対応です。非衝突の
   octopus merge（3 個以上の head）は `--no-ff` / `--no-commit` / `--squash` /
-  親の縮約に対応しますが、conflict を含む octopus は index / worktree を変更せず
-  拒否します。
+  親の縮約に対応します。2 head の conflict は git と同じく MERGE_HEAD /
+  MERGE_MSG / 3-stage index と worktree marker を残し、`commit` / `merge --continue` /
+  `merge --abort` で再開・中止できます。3 head 以上で conflict した場合は git と
+  同様に state を残さず exit 2 で中止します。conflict marker のラベルは git の
+  一時ファイル名ではなく `HEAD` / ブランチ名を使います。
   rename は exact blob と類似度 50% 以上の基本検出で、rename/rename・rename/delete・
   rename/add は変更前に拒否します。diff / status は exact rename と similarity
   rename を検出します。

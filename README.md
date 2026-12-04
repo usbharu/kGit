@@ -354,8 +354,9 @@ KGIT=/path/to/kgit-cli ./scripts/interop-smoke.sh
 - linked worktree は `add` / `list` / `remove` / `move` / `repair` / `prune` /
   `lock` / `unlock` に対応。`extensions.worktreeConfig` と `config --worktree`
   による per-worktree config にも対応
-- octopus merge は非衝突の複数 head（`--squash` を含む）に対応するが、
-  conflict を含む octopus は未対応
+- octopus merge は非衝突の複数 head（`--squash` を含む）に対応。2 head の
+  conflict は再開・中止でき、3 head 以上で conflict した場合は git 同様に
+  state を残さず中止する
 - コミットメッセージの対話的エディタは起動しない (`-m` / `-F` が必要)
 - Wasm/Node の CLI ホストは Node.js 専用。Node の `fs` を直接呼ぶため、ブラウザや
   WASI では動作しない。実行ビットは Node の `chmod`、symlink は Node の `symlink`

@@ -125,7 +125,9 @@ class MergeNotFastForwardException :
 
 /** Octopus strategy found a conflict; kGit refuses before touching the worktree. */
 class OctopusMergeConflictException(
-    val paths: List<String>
+    val paths: List<String>,
+    val attemptedTargets: List<String> = emptyList(),
+    val fastForwardedTo: String? = null
 ) : RuntimeException("octopus merge conflicts are not supported")
 
 /** The two histories have no common ancestor. */
@@ -705,6 +707,7 @@ class MergeService(private val repository: Repository) {
             )
         }
         val headCommit = readCommit(previousHead)
+        val mergeMode = if (noFf) "no-ff".encodeToByteArray() else ByteArray(0)
         val unmerged = repository.indexFile.read().entries
             .filter { it.stage != 0 }
             .map { it.path }
@@ -758,9 +761,10 @@ class MergeService(private val repository: Repository) {
                 )
             }
             val baseTree = readCommit(bases.first()).tree
+            val theirTree = readCommit(targetId).tree
             val baseItems = flatten(baseTree)
             val ourItems = flatten(currentTree)
-            val theirItems = flatten(readCommit(targetId).tree)
+            val theirItems = flatten(theirTree)
             val mergeOptions = MergeOptions(
                 conflictStyle = conflictStyle,
                 baseLabel = abbreviate(bases.first(), abbreviationLength())
@@ -788,8 +792,94 @@ class MergeService(private val repository: Repository) {
             checkPathConflicts(outcomes)
             val conflicts = outcomes.values.filterIsInstance<Outcome.Conflict>()
             if (conflicts.isNotEmpty()) {
-                throw OctopusMergeConflictException(
-                    conflicts.map { it.conflict.path }.distinct().sorted()
+                val paths = conflicts.map { it.conflict.path }.distinct().sorted()
+                if (targets.size >= 3) {
+                    throw OctopusMergeConflictException(
+                        paths,
+                        attemptedTargets = mergeTargetArgs.take(index + 1),
+                        fastForwardedTo = if (startFromFirst) targetArgs.first() else null
+                    )
+                }
+                val conflictMessage = octopusConflictMessage(
+                    message,
+                    targetArgs,
+                    intoName,
+                    conflicts.map { it.conflict },
+                    squash
+                )
+                val currentIndex = DirCache(
+                    flatten(currentTree).values.map { stageZeroEntry(it) }
+                )
+                val conflictTree = autoMergeTree(outcomes, currentIndex)
+                val plan = prepareConflictPlan(outcomes, ourItems)
+                preflightWrites(outcomes, ourItems)
+                val touched = HashSet<PathKey>()
+                touched.addAll(changedPaths(headCommit.tree, currentTree))
+                touched.addAll(changedPaths(currentTree, theirTree))
+                ensureClean(touched, fastForward = false, targetTree = theirTree)
+
+                val guard = headUpdater.beginGuard(headSnapshot)
+                val stateTransaction = try {
+                    state.beginTransaction()
+                } catch (failure: Throwable) {
+                    guard.abort()
+                    throw failure
+                }
+                var worktreeTransaction: WorktreeUpdateTransaction? = null
+                try {
+                    if (squash) {
+                        stateTransaction.writeSquashState(
+                            previousHead,
+                            buildSquashMessage(targets, previousHead),
+                            conflictMessage = conflictMessage
+                        )
+                    } else {
+                        stateTransaction.writeMergeState(
+                            previousHead,
+                            targets,
+                            conflictMessage,
+                            mergeMode
+                        )
+                    }
+                    worktreeTransaction = beginWorktreeUpdate(conflictTree, headSnapshot)
+                    repository.indexFile.updateTransaction { index, publish ->
+                        publish(applyConflictPlan(plan, index))
+                    }
+                    guard.publish()
+                    worktreeTransaction.commit()
+                    warnings.addAll(stateTransaction.commit())
+                } catch (failure: Throwable) {
+                    guard.abort()
+                    val stateErrors = stateTransaction.abort()
+                    val rollbackFailure = rollbackMergeTransaction(worktreeTransaction)
+                    throw mergeFailure(
+                        "unable to publish the octopus conflict state",
+                        failure,
+                        stateErrors,
+                        rollbackFailure
+                    )
+                }
+                val conflictParents = if (startFromFirst && !noFf) {
+                    targets
+                } else {
+                    listOf(previousHead) + targets
+                }
+                return MergeResult(
+                    status = MergeStatus.CONFLICT,
+                    target = targetId,
+                    previousHead = previousHead,
+                    newHead = previousHead,
+                    mergeCommit = null,
+                    tree = null,
+                    parents = conflictParents,
+                    conflicts = conflicts.map { it.conflict },
+                    autoMerging = autoMerging,
+                    warnings = warnings,
+                    committed = false,
+                    squash = squash,
+                    octopus = true,
+                    fastForwardedTo = if (startFromFirst) targetArgs.first() else null,
+                    simpleMergeTargets = mergeTargetArgs
                 )
             }
             val entries = ArrayList<DirCacheEntry>()
@@ -980,6 +1070,13 @@ class MergeService(private val repository: Repository) {
             if (message.isBlank()) return ByteArray(0)
             return (message.trimEnd('\r', '\n') + "\n").encodeToByteArray()
         }
+        return (octopusDefaultTitle(targetArgs, intoName) + "\n").encodeToByteArray()
+    }
+
+    private fun octopusDefaultTitle(
+        targetArgs: List<String>,
+        intoName: String?
+    ): String {
         val names = targetArgs.map { spec ->
             val refName = resolveRefName(spec)
             if (refName != null && refName.startsWith("refs/heads/")) {
@@ -994,7 +1091,31 @@ class MergeService(private val repository: Repository) {
             "Merge branches " + names.dropLast(1).joinToString(", ") +
                 " and " + names.last()
         }
-        return (title + mergeDestination(intoName) + "\n").encodeToByteArray()
+        return title + mergeDestination(intoName)
+    }
+
+    private fun octopusConflictMessage(
+        message: String?,
+        targetArgs: List<String>,
+        intoName: String?,
+        conflicts: List<MergeConflict>,
+        squash: Boolean
+    ): ByteArray {
+        val base = when {
+            squash -> ""
+            message != null -> message.trimEnd('\r', '\n')
+            else -> octopusDefaultTitle(targetArgs, intoName)
+        }
+        val paths = conflicts.map { it.path }.distinct().sorted()
+        return buildString {
+            if (base.isEmpty()) {
+                append('\n')
+            } else {
+                append(base).append("\n\n")
+            }
+            append("# Conflicts:\n")
+            for (path in paths) append("#\t").append(path).append('\n')
+        }.encodeToByteArray()
     }
 
     /**

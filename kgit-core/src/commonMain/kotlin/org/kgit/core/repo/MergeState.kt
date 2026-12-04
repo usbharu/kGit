@@ -52,7 +52,14 @@ class MergeState(private val gitDir: FileStore) {
      * comments it writes (`# Conflicts:` and `#\t<path>` lines) are not part
      * of the resulting commit. The file itself keeps them for compatibility.
      */
-    fun mergeMessage(): ByteArray? {
+    fun mergeMessage(): ByteArray? = rawMergeMessage()
+
+    /**
+     * Returns `MERGE_MSG` with conflict comment lines removed. `merge
+     * --continue` uses Git's strip cleanup, while an explicit `commit` keeps
+     * the `# Conflicts:` block in the recorded message.
+     */
+    fun strippedMergeMessage(): ByteArray? {
         if (!gitDir.isFile(MERGE_MSG)) return null
         val text = gitDir.read(MERGE_MSG).decodeToString()
         return text.lineSequence()
