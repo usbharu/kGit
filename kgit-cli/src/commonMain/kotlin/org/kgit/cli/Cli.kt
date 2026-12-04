@@ -8047,7 +8047,8 @@ object Cli {
         val headId: ObjectId?,
         val branch: String?,
         val detached: Boolean,
-        val locked: String?
+        val locked: String?,
+        val prunableReason: String? = null
     )
 
     private fun commonDirPath(host: CliHost, repository: Repository): String =
@@ -8117,6 +8118,13 @@ object Cli {
             } else {
                 null
             }
+            val prunableReason = when {
+                locked != null -> null
+                dotGitPath == null -> "gitdir file does not exist"
+                !host.pathExists(dotGitPath) ->
+                    "gitdir file points to non-existent location"
+                else -> null
+            }
             result.add(
                 LinkedWorktreeInfo(
                     metadataPath = metadata,
@@ -8124,7 +8132,8 @@ object Cli {
                     headId = headId,
                     branch = branch,
                     detached = detached,
-                    locked = locked
+                    locked = locked,
+                    prunableReason = prunableReason
                 )
             )
         }
@@ -8540,12 +8549,18 @@ object Cli {
         host: CliHost
     ): Int {
         var porcelain = false
+        var verbose = false
         for (argument in args) {
             when (argument) {
                 "--porcelain" -> porcelain = true
+                "-v", "--verbose" -> verbose = true
                 "-h", "--help" -> throw HelpRequested("worktree")
                 else -> unknownOption("worktree list", argument)
             }
+        }
+        if (verbose && porcelain) {
+            err.line("fatal: options '--verbose' and '--porcelain' cannot be used together")
+            return 128
         }
         val repository = openRepository(host, workDir, gitDirOption)
         val allRecords = worktreeRecords(host, repository)
@@ -8567,6 +8582,7 @@ object Cli {
                     record.locked?.let { reason ->
                         if (reason.isEmpty()) out.line("locked") else out.line("locked $reason")
                     }
+                    record.prunableReason?.let { out.line("prunable $it") }
                 }
                 out.line("")
             }
@@ -8585,7 +8601,22 @@ object Cli {
                     else -> ""
                 }
                 val id = (record.headId ?: ObjectId.ZERO).name().take(7)
-                out.line(path.padEnd(width) + " " + id.padEnd(7) + " " + marker)
+                val suffix = if (verbose) {
+                    ""
+                } else {
+                    buildString {
+                        if (record.locked != null) append(" locked")
+                        if (record.prunableReason != null) append(" prunable")
+                    }
+                }
+                out.line(path.padEnd(width) + " " + id.padEnd(7) + " " + marker + suffix)
+                if (verbose) {
+                    record.locked?.let { reason ->
+                        if (reason.isEmpty()) out.line("\tlocked")
+                        else out.line("\tlocked: $reason")
+                    }
+                    record.prunableReason?.let { out.line("\tprunable: $it") }
+                }
             }
         }
         return 0
@@ -8942,13 +8973,40 @@ object Cli {
         err: Output,
         host: CliHost
     ): Int {
-        for (argument in args) {
+        var dryRun = false
+        var verbose = false
+        var expireValue: String? = null
+        var index = 0
+        while (index < args.size) {
+            val argument = args[index]
             when {
                 argument == "-h" || argument == "--help" ->
                     throw HelpRequested("worktree")
+                argument == "-n" || argument == "--dry-run" -> dryRun = true
+                argument == "-v" || argument == "--verbose" -> verbose = true
+                argument == "--expire" -> {
+                    val value = args.getOrNull(index + 1)
+                    if (value == null) {
+                        err.line("error: option `expire' requires a value")
+                        return 129
+                    }
+                    expireValue = value
+                    index++
+                }
+                argument.startsWith("--expire=") ->
+                    expireValue = argument.substringAfter('=')
+                argument == "--" -> Unit
                 argument.startsWith("-") -> unknownOption("worktree prune", argument)
                 else -> Unit
             }
+            index++
+        }
+        val now = host.currentEpochSeconds()
+        val cutoff = try {
+            if (expireValue == null) now else parseWorktreeExpire(expireValue!!, now)
+        } catch (_: IllegalArgumentException) {
+            err.line("fatal: malformed expiration date '$expireValue'")
+            return 128
         }
         val repository = openRepository(host, workDir, gitDirOption)
         val root = worktreesRoot(host, repository)
@@ -8962,16 +9020,77 @@ object Cli {
             } catch (_: Exception) {
                 null
             }
-            val worktreePath = dotGitPath?.let { host.parentPath(it) }
-            val stale = worktreePath == null ||
-                !host.pathExists(worktreePath) ||
-                !host.pathExists("$worktreePath/.git")
-            if (stale) host.deleteRecursively(metadata)
+            val reason = when {
+                dotGitPath.isNullOrEmpty() -> "gitdir file does not exist"
+                !host.pathExists(dotGitPath) ->
+                    "gitdir file points to non-existent location"
+                else -> null
+            } ?: continue
+            if (cutoff == null) continue
+            if (cutoff != 0L) {
+                val timestamp = try {
+                    host.fileStore(metadata).lastModified("") / 1000
+                } catch (_: Exception) {
+                    Long.MAX_VALUE
+                }
+                if (timestamp > cutoff) continue
+            }
+            if (dryRun || verbose) {
+                err.line("Removing worktrees/$name: $reason")
+            }
+            if (!dryRun) host.deleteRecursively(metadata)
         }
-        if (host.isDirectory(root) && host.listDirectory(root).isEmpty()) {
+        if (!dryRun && host.isDirectory(root) && host.listDirectory(root).isEmpty()) {
             host.deleteRecursively(root)
         }
         return 0
+    }
+
+    /**
+     * Parses `worktree prune --expire` values. A `null` result means `never`.
+     * Zero is Git's "expire everything" spelling for `0` / `@0`.
+     */
+    private fun parseWorktreeExpire(value: String, now: Long): Long? {
+        val normalized = value.trim()
+        if (normalized.isEmpty()) throw IllegalArgumentException("empty")
+        val lowered = normalized.lowercase()
+        if (lowered == "never") return null
+        if (lowered == "now" || lowered == "all") return now
+        if (lowered == "0" || lowered == "@0") return 0L
+        if (lowered.startsWith("@")) {
+            val epoch = lowered.substring(1).toLongOrNull()
+                ?: throw IllegalArgumentException("bad epoch")
+            return epoch
+        }
+        val numeric = lowered.toLongOrNull()
+        if (numeric != null) return numeric
+        val relative = lowered.replace('.', ' ').split(Regex("\\s+"))
+            .filter { it.isNotEmpty() }
+        if (relative.size >= 3 && relative.last() == "ago") {
+            val amount = relative[0].toLongOrNull()
+                ?: throw IllegalArgumentException("bad amount")
+            val seconds = when (relative[1].removeSuffix("s")) {
+                "second" -> 1L
+                "minute" -> 60L
+                "hour" -> 60L * 60
+                "day" -> 24L * 60 * 60
+                "week" -> 7L * 24 * 60 * 60
+                "month" -> 30L * 24 * 60 * 60
+                "year" -> 365L * 24 * 60 * 60
+                else -> throw IllegalArgumentException("bad unit")
+            }
+            return now - amount * seconds
+        }
+        return try {
+            val dateValue = if (Regex("^\\d{4}-\\d{2}-\\d{2}$").matches(normalized)) {
+                "$normalized 00:00:00"
+            } else {
+                normalized
+            }
+            GitDate.parse(dateValue, 0).epochSeconds
+        } catch (_: IllegalArgumentException) {
+            throw IllegalArgumentException("bad date")
+        }
     }
 
     private fun worktreeLock(

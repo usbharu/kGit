@@ -1167,6 +1167,199 @@ class CliFuzzRegressionInteropTest {
     }
 
     @Test
+    fun worktreeVerboseListAndPruneExpireMatchGit() {
+        requireGit()
+        withTempDir { temporary ->
+            val root = temporary.toRealPath()
+            val gitBase = root.resolve("git")
+            val kgitBase = root.resolve("kgi")
+
+            fun setup(base: Path): Pair<Path, Path> {
+                val main = base.resolve("repo")
+                initGitRepository(main)
+                Files.writeString(main.resolve("a.txt"), "a\n")
+                commitAll(main, "one")
+                for (index in 1..3) {
+                    gitOk(main, "worktree", "add", "-q", base.resolve("wt$index").toString())
+                }
+                return base to main
+            }
+
+            val (gitWorktrees, gitMain) = setup(gitBase)
+            val (kgitWorktrees, kgitMain) = setup(kgitBase)
+
+            fun normalize(text: String, base: Path): String =
+                text.replace(base.toString(), "<root>")
+                    .replace(root.toString(), "<root>")
+
+            fun metadata(base: Path, main: Path): Map<String, String> {
+                val directory = main.resolve(".git/worktrees")
+                if (!Files.isDirectory(directory)) return emptyMap()
+                val result = LinkedHashMap<String, String>()
+                Files.walk(directory).use { stream ->
+                    stream.filter { Files.isRegularFile(it) }
+                        .filter { it.fileName.toString() != "index" }
+                        .sorted()
+                        .forEach {
+                            result[directory.relativize(it).toString()] =
+                                normalize(Files.readString(it), base)
+                        }
+                }
+                return result
+            }
+
+            fun compare(
+                label: String,
+                args: List<String>,
+                sortStderr: Boolean = false
+            ) {
+                val gitResult = runGit(
+                    gitMain,
+                    "worktree",
+                    *args.toTypedArray(),
+                    environment = env
+                )
+                val kgitResult = kg(
+                    kgitMain,
+                    "worktree",
+                    *args.toTypedArray()
+                )
+                assertEquals(gitResult.exitCode, kgitResult.exitCode, label)
+                assertEquals(
+                    normalize(gitResult.stdoutText(), gitBase),
+                    normalize(kgitResult.stdoutText(), kgitBase),
+                    label
+                )
+                val gitError = normalize(gitResult.stderr, gitBase)
+                val kgitError = normalize(kgitResult.stderr, kgitBase)
+                if (sortStderr) {
+                    assertEquals(gitError.lines().sorted(), kgitError.lines().sorted(), label)
+                } else {
+                    assertEquals(gitError, kgitError, label)
+                }
+                assertEquals(
+                    metadata(gitBase, gitMain),
+                    metadata(kgitBase, kgitMain),
+                    label
+                )
+            }
+
+            fun gitCommand(repo: Path, vararg args: String): String {
+                val result = runGit(repo, *args, environment = env)
+                check(result.exitCode == 0) {
+                    "git ${args.joinToString(" ")} failed: ${result.stderr}"
+                }
+                return result.stdoutText()
+            }
+
+            for ((base, main) in listOf(gitWorktrees to gitMain, kgitWorktrees to kgitMain)) {
+                gitCommand(
+                    main,
+                    "worktree",
+                    "lock",
+                    "--reason",
+                    "hold me",
+                    base.resolve("wt1").toString()
+                )
+                deleteTree(base.resolve("wt2"))
+                Files.writeString(
+                    main.resolve(".git/worktrees/wt3/gitdir"),
+                    "/nonexistent/wt3/.git\n"
+                )
+            }
+
+            compare("list", listOf("list"))
+            compare("list-verbose", listOf("list", "-v"))
+            compare("list-verbose-long", listOf("list", "--verbose"))
+            compare("list-porcelain", listOf("list", "--porcelain"))
+            compare("list-verbose-porcelain", listOf("list", "-v", "--porcelain"))
+            compare("prune-dry", listOf("prune", "-n"), sortStderr = true)
+            compare(
+                "prune-expire-now",
+                listOf("prune", "-v", "--expire", "now"),
+                sortStderr = true
+            )
+
+            for ((base, main) in listOf(gitWorktrees to gitMain, kgitWorktrees to kgitMain)) {
+                for (index in 4..5) {
+                    val path = base.resolve("wt$index")
+                    gitCommand(
+                        main,
+                        "worktree",
+                        "add",
+                        "-q",
+                        path.toString()
+                    )
+                    deleteTree(path)
+                }
+            }
+            compare(
+                "prune-expire-past",
+                listOf("prune", "-n", "--expire", "1000000000"),
+                sortStderr = true
+            )
+            compare(
+                "prune-expire-future",
+                listOf("prune", "-n", "--expire", "2000000000"),
+                sortStderr = true
+            )
+            compare(
+                "prune-expire-never",
+                listOf("prune", "-n", "--expire", "never"),
+                sortStderr = true
+            )
+            compare(
+                "prune-expire-relative",
+                listOf("prune", "-n", "--expire", "2.days.ago"),
+                sortStderr = true
+            )
+            compare(
+                "prune-expire-date-past",
+                listOf("prune", "-n", "--expire", "2020-01-01"),
+                sortStderr = true
+            )
+            compare(
+                "prune-expire-date-future",
+                listOf("prune", "-n", "--expire", "2030-01-01"),
+                sortStderr = true
+            )
+            compare(
+                "prune-expire-invalid",
+                listOf("prune", "--expire", "bogus")
+            )
+            compare("prune-expire-missing", listOf("prune", "--expire"))
+            compare("prune-default", listOf("prune", "-v"), sortStderr = true)
+            compare("list-after-prune", listOf("list", "-v"))
+
+            for ((base, main) in listOf(gitWorktrees to gitMain, kgitWorktrees to kgitMain)) {
+                val path = base.resolve("lockedwt")
+                gitCommand(
+                    main,
+                    "worktree",
+                    "add",
+                    "-q",
+                    path.toString()
+                )
+                gitCommand(
+                    main,
+                    "worktree",
+                    "lock",
+                    "--reason",
+                    "keep",
+                    path.toString()
+                )
+                deleteTree(path)
+            }
+            compare(
+                "prune-locked",
+                listOf("prune", "-v", "--expire", "now"),
+                sortStderr = true
+            )
+            compare("list-locked-stale", listOf("list", "-v"))
+        }
+    }
+
+    @Test
     fun octopusConflictStateMatchesGit() {
         requireGit()
         withTempDir { temporary ->
