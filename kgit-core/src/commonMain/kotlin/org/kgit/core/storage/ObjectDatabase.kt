@@ -100,6 +100,7 @@ internal object AlternateObjectDirectoryResolver {
         val primary = primary(gitDir)
         val windows = primary.hostPath?.let(::isWindowsHostPath) == true
         val visited = LinkedHashSet<String>()
+        val seenLiterals = LinkedHashSet<String>()
         primary.hostPath?.let { path ->
             normalizeHostPath(path, windows)?.let { visited.add(visitKey(it, windows)) }
             // Remember the canonical spelling too, so an alternate that points
@@ -153,10 +154,10 @@ internal object AlternateObjectDirectoryResolver {
                     diagnostics.add("ignoring invalid alternate path at $location: $line")
                     continue
                 }
-                // Track the spelling from the file as well as the store's
-                // canonical root. Duplicate literal lines are cheap to skip,
-                // while symlink aliases are recognized after opening.
-                if (!visited.add(visitKey(resolved, windows))) continue
+                // Skip duplicate literal spellings cheaply, but do not put them
+                // in the canonical set: on a host without symlinked temp roots
+                // the literal path equals the canonical path.
+                if (!seenLiterals.add(visitKey(resolved, windows))) continue
                 if (depth >= MAX_DEPTH) {
                     diagnostics.add(
                         "alternate object directory at $location exceeds the maximum " +

@@ -1,0 +1,100 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Test (${{ matrix.platform }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: JVM
+            os: ubuntu-latest
+            tasks: ":kgit-core:jvmTest :kgit-cli:jvmTest"
+            native: false
+            cache-writer: true
+          - platform: JS (Node.js)
+            os: ubuntu-latest
+            tasks: ":kgit-core:jsTest :kgit-cli:jsTest"
+            native: false
+            cache-writer: false
+          - platform: WasmJs (Node.js)
+            os: ubuntu-latest
+            tasks: ":kgit-core:wasmJsTest :kgit-cli:wasmJsTest"
+            native: false
+            cache-writer: false
+          - platform: Linux x64
+            os: ubuntu-latest
+            tasks: ":kgit-core:linuxX64Test :kgit-cli:linuxX64Test"
+            native: true
+            cache-writer: false
+          - platform: macOS Arm64
+            os: macos-15
+            tasks: ":kgit-core:macosArm64Test :kgit-cli:macosArm64Test"
+            native: true
+            cache-writer: true
+          - platform: MinGW x64
+            os: windows-latest
+            tasks: ":kgit-core:mingwX64Test :kgit-cli:mingwX64Test"
+            native: true
+            cache-writer: true
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-provider: basic
+          cache-read-only: ${{ !matrix.cache-writer }}
+
+      - name: Cache Kotlin/Native toolchain
+        if: matrix.native
+        uses: actions/cache@v6
+        with:
+          path: ~/.konan
+          key: konan-${{ runner.os }}-${{ hashFiles('build.gradle.kts') }}
+          restore-keys: |
+            konan-${{ runner.os }}-
+
+      - name: Run tests
+        shell: bash
+        run: ./gradlew --continue ${{ matrix.tasks }}
+
+  status:
+    name: CI Status
+    runs-on: ubuntu-latest
+    needs: test
+    if: always()
+    steps:
+      - name: Verify all test jobs succeeded
+        env:
+          TEST_RESULT: ${{ needs.test.result }}
+        run: |
+          echo "test matrix result: $TEST_RESULT"
+          if [ "$TEST_RESULT" != "success" ]; then
+            echo "::error::One or more test jobs did not succeed."
+            exit 1
+          fi
