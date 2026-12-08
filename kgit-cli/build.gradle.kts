@@ -128,7 +128,7 @@ kotlin {
 
         jvmTest.dependencies {
             implementation(kotlin("test-junit5"))
-            runtimeOnly("org.junit.platform:junit-platform-launcher:1.11.4")
+            runtimeOnly("org.junit.platform:junit-platform-launcher:1.14.5")
         }
     }
 }
