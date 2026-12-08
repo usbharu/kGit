@@ -1,13 +1,16 @@
 package org.kgit.core.util
 
-import org.kgit.core.errors.ObjectTooLargeException
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFails
 import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
+import org.kgit.core.errors.ObjectTooLargeException
+import org.kgit.core.testing.MutationTest
+import org.kgit.core.testing.runUnderTest
 
+@MutationTest
 class ZlibTest {
     private val sizes = listOf(0, 1, 2, 3, 100, 65_535, 65_536, 200_000)
     private val levels = listOf(0, 1, 6, 9)
@@ -38,8 +41,8 @@ class ZlibTest {
         for (size in sizes) {
             val input = randomBytes(size)
             for (level in levels) {
-                val compressed = Zlib.deflate(input, level)
-                assertContentEquals(input, Zlib.inflate(compressed), "size=$size level=$level")
+                val actual = runUnderTest { Zlib.inflate(Zlib.deflate(input, level)) }
+                assertContentEquals(input, actual, "size=$size level=$level")
             }
         }
     }
@@ -49,8 +52,8 @@ class ZlibTest {
         for (size in sizes) {
             val input = repetitiveBytes(size)
             for (level in levels) {
-                val compressed = Zlib.deflate(input, level)
-                assertContentEquals(input, Zlib.inflate(compressed), "size=$size level=$level")
+                val actual = runUnderTest { Zlib.inflate(Zlib.deflate(input, level)) }
+                assertContentEquals(input, actual, "size=$size level=$level")
             }
         }
     }
@@ -60,8 +63,8 @@ class ZlibTest {
         for (size in sizes) {
             val input = ByteArray(size)
             for (level in levels) {
-                val compressed = Zlib.deflate(input, level)
-                assertContentEquals(input, Zlib.inflate(compressed), "size=$size level=$level")
+                val actual = runUnderTest { Zlib.inflate(Zlib.deflate(input, level)) }
+                assertContentEquals(input, actual, "size=$size level=$level")
             }
         }
     }
@@ -69,51 +72,57 @@ class ZlibTest {
     @Test
     fun compressesRepetitiveInputSubstantially() {
         val input = "abcabcabcabc".repeat(10_000).encodeToByteArray()
-        val compressed = Zlib.deflate(input, 6)
+        val compressed = runUnderTest { Zlib.deflate(input, 6) }
         assertTrue(compressed.size < input.size / 10, "expected real compression, got ${compressed.size} bytes")
-        assertContentEquals(input, Zlib.inflate(compressed))
+        val actual = runUnderTest { Zlib.inflate(compressed) }
+        assertContentEquals(input, actual)
     }
 
     @Test
     fun randomDataDoesNotExpandPathologically() {
         val input = randomBytes(200_000)
-        val compressed = Zlib.deflate(input, 6)
+        val compressed = runUnderTest { Zlib.deflate(input, 6) }
         assertTrue(compressed.size < input.size * 12 / 10 + 100, "unexpected expansion: ${compressed.size}")
     }
 
     @Test
     fun incompressibleLargeInputFallsBackToStoredBlocks() {
         val input = randomBytes(4_900_000)
-        val compressed = Zlib.deflate(input, 6)
+        val compressed = runUnderTest { Zlib.deflate(input, 6) }
         // The first deflate block must be stored (BTYPE = 00), not fixed Huffman.
         assertEquals(0, (compressed[2].toInt() ushr 1) and 0x03)
+        val maxDeflatedSize = runUnderTest { Zlib.maxDeflatedSize(input.size.toLong()) }
         assertTrue(
-            compressed.size.toLong() <= Zlib.maxDeflatedSize(input.size.toLong()),
+            compressed.size.toLong() <= maxDeflatedSize,
             "stored fallback expanded ${input.size} bytes to ${compressed.size}"
         )
-        assertContentEquals(input, Zlib.inflate(compressed))
+        val actual = runUnderTest { Zlib.inflate(compressed) }
+        assertContentEquals(input, actual)
     }
 
     @Test
     fun storedFallbackHandlesCompressionBoundaries() {
-        val empty = Zlib.deflate(ByteArray(0), 6)
-        assertContentEquals(ByteArray(0), Zlib.inflate(empty))
+        val empty = runUnderTest { Zlib.deflate(ByteArray(0), 6) }
+        val emptyRoundTrip = runUnderTest { Zlib.inflate(empty) }
+        assertContentEquals(ByteArray(0), emptyRoundTrip)
 
         val zeros = ByteArray(4_900_000)
-        val compressed = Zlib.deflate(zeros, 6)
-        assertContentEquals(zeros, Zlib.inflate(compressed))
+        val compressed = runUnderTest { Zlib.deflate(zeros, 6) }
+        val actual = runUnderTest { Zlib.inflate(compressed) }
+        assertContentEquals(zeros, actual)
         assertTrue(compressed.size < 100_000, "all-zero input should still compress, got ${compressed.size}")
     }
 
     @Test
     fun levelZeroUsesStoredBlocksWithAValidHeader() {
         val input = repetitiveBytes(200_000)
-        val compressed = Zlib.deflate(input, 0)
+        val compressed = runUnderTest { Zlib.deflate(input, 0) }
         assertEquals(0x78, compressed[0].toInt() and 0xFF)
         assertEquals(0x01, compressed[1].toInt() and 0xFF)
         // The first block is stored (BTYPE = 00).
         assertEquals(0, (compressed[2].toInt() ushr 1) and 0x03)
-        assertContentEquals(input, Zlib.inflate(compressed))
+        val actual = runUnderTest { Zlib.inflate(compressed) }
+        assertContentEquals(input, actual)
     }
 
     @Test
@@ -124,11 +133,11 @@ class ZlibTest {
         val suffix = byteArrayOf(5, 4, 3, 2, 1, 0)
         val buffer = prefix + stream + suffix
 
-        val result = Zlib.inflate(buffer, prefix.size, stream.size + suffix.size)
+        val result = runUnderTest { Zlib.inflate(buffer, prefix.size, stream.size + suffix.size) }
         assertContentEquals(input, result.data)
         assertEquals(stream.size, result.bytesConsumed)
 
-        val exact = Zlib.inflate(buffer, prefix.size, stream.size)
+        val exact = runUnderTest { Zlib.inflate(buffer, prefix.size, stream.size) }
         assertContentEquals(input, exact.data)
         assertEquals(stream.size, exact.bytesConsumed)
     }
@@ -139,13 +148,14 @@ class ZlibTest {
         for (level in listOf(0, 6)) {
             val stream = Zlib.deflate(input, level)
             assertFailsWith<ObjectTooLargeException>("level=$level") {
-                Zlib.inflate(stream, 1_000)
+                runUnderTest { Zlib.inflate(stream, 1_000) }
             }
             assertFailsWith<ObjectTooLargeException>("level=$level") {
-                Zlib.inflate(stream, input.size - 1)
+                runUnderTest { Zlib.inflate(stream, input.size - 1) }
             }
-            assertContentEquals(input, Zlib.inflate(stream, input.size))
-            val result = Zlib.inflate(stream, 0, stream.size, input.size)
+            val exact = runUnderTest { Zlib.inflate(stream, input.size) }
+            assertContentEquals(input, exact)
+            val result = runUnderTest { Zlib.inflate(stream, 0, stream.size, input.size) }
             assertContentEquals(input, result.data)
             assertEquals(stream.size, result.bytesConsumed)
         }
@@ -157,17 +167,21 @@ class ZlibTest {
         // repeating pattern. The first deflate block uses BTYPE=2 (dynamic).
         val stream = Hex.decode(DYNAMIC_BLOCK_STREAM_HEX)
         assertEquals(2, (stream[2].toInt() ushr 1) and 0x03)
-        assertEquals(296_000, Zlib.inflate(stream).size)
-        assertFailsWith<ObjectTooLargeException> { Zlib.inflate(stream, 1_000) }
-        assertFailsWith<ObjectTooLargeException> { Zlib.inflate(stream, 295_999) }
-        assertEquals(296_000, Zlib.inflate(stream, 296_000).size)
+        val full = runUnderTest { Zlib.inflate(stream) }
+        assertEquals(296_000, full.size)
+        assertFailsWith<ObjectTooLargeException> { runUnderTest { Zlib.inflate(stream, 1_000) } }
+        assertFailsWith<ObjectTooLargeException> { runUnderTest { Zlib.inflate(stream, 295_999) } }
+        val bounded = runUnderTest { Zlib.inflate(stream, 296_000) }
+        assertEquals(296_000, bounded.size)
     }
 
     @Test
     fun emptyStreamRoundTrips() {
-        val compressed = Zlib.deflate(ByteArray(0))
-        assertContentEquals(ByteArray(0), Zlib.inflate(compressed))
-        assertEquals(compressed.size, Zlib.inflate(compressed, 0, compressed.size).bytesConsumed)
+        val compressed = runUnderTest { Zlib.deflate(ByteArray(0)) }
+        val actual = runUnderTest { Zlib.inflate(compressed) }
+        assertContentEquals(ByteArray(0), actual)
+        val result = runUnderTest { Zlib.inflate(compressed, 0, compressed.size) }
+        assertEquals(compressed.size, result.bytesConsumed)
     }
 
     @Test
@@ -176,18 +190,21 @@ class ZlibTest {
 
         val badFcheck = stream.copyOf()
         badFcheck[1] = (badFcheck[1].toInt() xor 1).toByte()
-        assertFailsWith<IllegalArgumentException> { Zlib.inflate(badFcheck) }
+        assertFailsWith<IllegalArgumentException> { runUnderTest { Zlib.inflate(badFcheck) } }
 
         val badMethod = stream.copyOf()
         badMethod[0] = 0x79
-        assertFailsWith<IllegalArgumentException> { Zlib.inflate(badMethod) }
+        assertFailsWith<IllegalArgumentException> { runUnderTest { Zlib.inflate(badMethod) } }
 
         val badWindow = stream.copyOf()
         badWindow[0] = 0x88.toByte() // CINFO = 8 is invalid
-        assertFailsWith<IllegalArgumentException> { Zlib.inflate(badWindow) }
+        assertFailsWith<IllegalArgumentException> { runUnderTest { Zlib.inflate(badWindow) } }
 
         val presetDictionary = zlibHeaderWithPresetDictionary()
-        assertFailsWith<IllegalArgumentException> { Zlib.inflate(presetDictionary + stream.copyOfRange(2, stream.size)) }
+        val presetDictionaryStream = presetDictionary + stream.copyOfRange(2, stream.size)
+        assertFailsWith<IllegalArgumentException> {
+            runUnderTest { Zlib.inflate(presetDictionaryStream) }
+        }
     }
 
     @Test
@@ -195,7 +212,7 @@ class ZlibTest {
         val stream = Zlib.deflate("checksum".encodeToByteArray())
         val corrupted = stream.copyOf()
         corrupted[corrupted.lastIndex] = (corrupted[corrupted.lastIndex].toInt() xor 0x40).toByte()
-        assertFailsWith<IllegalArgumentException> { Zlib.inflate(corrupted) }
+        assertFailsWith<IllegalArgumentException> { runUnderTest { Zlib.inflate(corrupted) } }
     }
 
     @Test
@@ -203,26 +220,27 @@ class ZlibTest {
         val stream = Zlib.deflate("truncation ".repeat(300).encodeToByteArray(), 6)
         val cuts = listOf(0, 1, 2, 3, stream.size / 3, stream.size / 2, stream.size - 2, stream.size - 1)
         for (cut in cuts) {
-            assertFails("cut=$cut") { Zlib.inflate(stream.copyOf(cut)) }
+            val truncated = stream.copyOf(cut)
+            assertFails("cut=$cut") { runUnderTest { Zlib.inflate(truncated) } }
         }
     }
 
     @Test
     fun rejectsGarbageAndInvalidBlockType() {
-        assertFails { Zlib.inflate(byteArrayOf(0x78, 0x9C.toByte(), 0x07, 0x00)) }
-        assertFails { Zlib.inflate(ByteArray(32) { 0x55 }) }
+        assertFails { runUnderTest { Zlib.inflate(byteArrayOf(0x78, 0x9C.toByte(), 0x07, 0x00)) } }
+        assertFails { runUnderTest { Zlib.inflate(ByteArray(32) { 0x55 }) } }
     }
 
     @Test
     fun deflateRejectsInvalidLevel() {
-        assertFailsWith<IllegalArgumentException> { Zlib.deflate(ByteArray(1), -1) }
-        assertFailsWith<IllegalArgumentException> { Zlib.deflate(ByteArray(1), 10) }
+        assertFailsWith<IllegalArgumentException> { runUnderTest { Zlib.deflate(ByteArray(1), -1) } }
+        assertFailsWith<IllegalArgumentException> { runUnderTest { Zlib.deflate(ByteArray(1), 10) } }
     }
 
     @Test
     fun inflateRejectsInvalidRanges() {
-        assertFailsWith<IllegalArgumentException> { Zlib.inflate(ByteArray(2), -1, 2) }
-        assertFailsWith<IllegalArgumentException> { Zlib.inflate(ByteArray(2), 0, 3) }
+        assertFailsWith<IllegalArgumentException> { runUnderTest { Zlib.inflate(ByteArray(2), -1, 2) } }
+        assertFailsWith<IllegalArgumentException> { runUnderTest { Zlib.inflate(ByteArray(2), 0, 3) } }
     }
 
     private fun zlibHeaderWithPresetDictionary(): ByteArray {

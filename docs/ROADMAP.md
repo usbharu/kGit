@@ -244,7 +244,8 @@ gitattributes の filter / merge driver、octopus の conflict state は未対�
 - [x] Stage 7b: mutflow 1.9.0 の opt-in KMP 配線 (JVM / linuxX64 / mingwX64)
 - [x] `commonTest` 用の `runUnderTest` / `@MutationTest` ラッパー
 - [x] Crc32Test / Sha1Test のパイロット
-- [ ] core util / objects 全体への拡大
+- [x] core util 全体への拡大
+- [ ] core objects 全体への拡大
 - [ ] index / diff / revwalk への拡大
 - [ ] worktree / pack / repo への拡大
 - [ ] kgit-cli への拡大

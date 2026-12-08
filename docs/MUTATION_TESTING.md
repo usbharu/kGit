@@ -116,6 +116,27 @@ survivor は次の 3 種類に分類して扱います。
 - 等価変異: `// mutflow:falsePositive` と理由を書く
 - 対象外: テスト対象から外す理由を記録する
 
+### util 全体 (Stage 9a)
+
+`--tests 'org.kgit.core.util.*'` の結果です。`maxMutationRuns = 50` は JVM では
+テストクラスごとの上限なので、discovered が多いクラスは未実行分が残ります。
+
+| テストクラス | discovered | tested | killed | survived | remaining |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| ByteArrayBuilderTest | 48 | 48 | 32 | 16 | 0 |
+| Crc32Test | 19 | 19 | 19 | 0 | 0 |
+| GitDateTest | 185 | 50 | 45 | 5 | 135 |
+| GitPathQuoteTest | 59 | 50 | 29 | 21 | 9 |
+| HexTest | 61 | 50 | 38 | 12 | 11 |
+| Sha1Test | 88 | 50 | 42 | 8 | 38 |
+| WildMatchTest | 241 | 50 | 41 | 9 | 191 |
+| ZlibTest | 358 | 50 | 35 | 15 | 308 |
+
+`GitPathQuoteTest` の survivor には `ByteArrayBuilder` の変異が含まれます。
+`quote` が内部で builder を使うためで、テストクラス単位の verdict では別クラスの
+テストが殺す変異も survivor として残ります。最終的なスコアは `ACCUMULATE` で
+マージして評価します。
+
 ## 制限
 
 - mutflow は macOS / JS / Wasm の artifact を公開していないため、これらは mutation
