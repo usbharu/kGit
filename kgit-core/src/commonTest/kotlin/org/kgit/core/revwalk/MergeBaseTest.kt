@@ -1,16 +1,19 @@
 package org.kgit.core.revwalk
 
-import org.kgit.core.ObjectId
-import org.kgit.core.objects.PersonIdent
-import org.kgit.core.repo.CommitBuilder
-import org.kgit.core.repo.Repository
-import org.kgit.core.worktree.WorktreeFixture
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import org.kgit.core.ObjectId
+import org.kgit.core.objects.PersonIdent
+import org.kgit.core.repo.CommitBuilder
+import org.kgit.core.repo.Repository
+import org.kgit.core.testing.MutationTest
+import org.kgit.core.testing.runUnderTest
+import org.kgit.core.worktree.WorktreeFixture
 
+@MutationTest
 class MergeBaseTest {
     private class Graph {
         val fixture = WorktreeFixture()
@@ -42,27 +45,27 @@ class MergeBaseTest {
 
         assertEquals(
             listOf(second),
-            MergeBase.findBest(graph.repository, second, third)
+            runUnderTest { MergeBase.findBest(graph.repository, second, third) }
         )
         assertEquals(
             listOf(first),
-            MergeBase.findBest(graph.repository, first, third)
+            runUnderTest { MergeBase.findBest(graph.repository, first, third) }
         )
-        assertTrue(MergeBase.isAncestor(graph.repository, first, third))
-        assertTrue(MergeBase.isAncestor(graph.repository, second, third))
-        assertFalse(MergeBase.isAncestor(graph.repository, third, first))
+        assertTrue(runUnderTest { MergeBase.isAncestor(graph.repository, first, third) })
+        assertTrue(runUnderTest { MergeBase.isAncestor(graph.repository, second, third) })
+        assertFalse(runUnderTest { MergeBase.isAncestor(graph.repository, third, first) })
         assertEquals(
             2,
-            MergeBase.distance(graph.repository, first, third)
+            runUnderTest { MergeBase.distance(graph.repository, first, third) }
         )
         assertEquals(
             1,
-            MergeBase.distance(graph.repository, second, third)
+            runUnderTest { MergeBase.distance(graph.repository, second, third) }
         )
-        assertNull(MergeBase.distance(graph.repository, third, first))
-        assertEquals(0, MergeBase.generationNumber(graph.repository, first))
-        assertEquals(1, MergeBase.generationNumber(graph.repository, second))
-        assertEquals(2, MergeBase.generationNumber(graph.repository, third))
+        assertNull(runUnderTest { MergeBase.distance(graph.repository, third, first) })
+        assertEquals(0, runUnderTest { MergeBase.generationNumber(graph.repository, first) })
+        assertEquals(1, runUnderTest { MergeBase.generationNumber(graph.repository, second) })
+        assertEquals(2, runUnderTest { MergeBase.generationNumber(graph.repository, third) })
     }
 
     @Test
@@ -74,10 +77,10 @@ class MergeBaseTest {
 
         assertEquals(
             listOf(root),
-            MergeBase.findBest(graph.repository, ours, theirs)
+            runUnderTest { MergeBase.findBest(graph.repository, ours, theirs) }
         )
-        assertFalse(MergeBase.isAncestor(graph.repository, ours, theirs))
-        assertFalse(MergeBase.isAncestor(graph.repository, theirs, ours))
+        assertFalse(runUnderTest { MergeBase.isAncestor(graph.repository, ours, theirs) })
+        assertFalse(runUnderTest { MergeBase.isAncestor(graph.repository, theirs, ours) })
     }
 
     @Test
@@ -97,15 +100,15 @@ class MergeBaseTest {
             message = "second merge"
         )
 
-        val best = MergeBase.findBest(graph.repository, first, second)
+        val best = runUnderTest { MergeBase.findBest(graph.repository, first, second) }
         assertEquals(setOf(left, right), best.toSet())
         assertEquals(listOf(right, left), best)
 
         // A merge commit's generation is one greater than its oldest parent's
         // generation, i.e. the longest path to a root.
-        assertEquals(2, MergeBase.generationNumber(graph.repository, first))
-        assertEquals(1, MergeBase.distance(graph.repository, left, first))
-        assertEquals(2, MergeBase.distance(graph.repository, root, first))
+        assertEquals(2, runUnderTest { MergeBase.generationNumber(graph.repository, first) })
+        assertEquals(1, runUnderTest { MergeBase.distance(graph.repository, left, first) })
+        assertEquals(2, runUnderTest { MergeBase.distance(graph.repository, root, first) })
     }
 
     @Test
@@ -126,7 +129,7 @@ class MergeBaseTest {
             message = "subset"
         )
 
-        val best = MergeBase.findBest(graph.repository, octopus, subset)
+        val best = runUnderTest { MergeBase.findBest(graph.repository, octopus, subset) }
         assertEquals(setOf(b, c), best.toSet())
     }
 
@@ -136,9 +139,9 @@ class MergeBaseTest {
         val first = graph.commit(message = "one")
         val second = graph.commit(message = "two")
 
-        assertEquals(emptyList(), MergeBase.findBest(graph.repository, first, second))
-        assertFalse(MergeBase.isAncestor(graph.repository, first, second))
-        assertNull(MergeBase.distance(graph.repository, first, second))
-        assertEquals(0, MergeBase.generationNumber(graph.repository, first))
+        assertEquals(emptyList(), runUnderTest { MergeBase.findBest(graph.repository, first, second) })
+        assertFalse(runUnderTest { MergeBase.isAncestor(graph.repository, first, second) })
+        assertNull(runUnderTest { MergeBase.distance(graph.repository, first, second) })
+        assertEquals(0, runUnderTest { MergeBase.generationNumber(graph.repository, first) })
     }
 }

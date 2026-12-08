@@ -46,6 +46,9 @@ if (mutflowEnabled) {
         targets = listOf(
             "org.kgit.core.util.**",
             "org.kgit.core.objects.**",
+            "org.kgit.core.index.**",
+            "org.kgit.core.diff.**",
+            "org.kgit.core.revwalk.**",
         )
         verificationMode = mutflowVerificationMode.get() // default: LENIENT
         maxMutationRuns = mutflowMaxRuns.get()           // default: 50
@@ -156,6 +159,42 @@ FileModeTest は 18/18 killed です。他のクラスは `maxMutationRuns = 50`
 survivor の triage と ACCUMULATE での再評価は次のステップです。
 TreeFlattenerTest は FakeReader が flatten 中に `GitObjectCodec.decode` を呼ぶため、
 Tree / FileMode の変異も含む統合的な測定になっています。
+
+### index / diff / revwalk (Stage 9c)
+
+`--tests 'org.kgit.core.index.*' --tests 'org.kgit.core.diff.*' --tests 'org.kgit.core.revwalk.*'`
+の結果です。
+
+| テストクラス | discovered | tested | killed | survived | remaining |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| DiffServiceTest | 1158 | 50 | 14 | 36 | 1108 |
+| MyersDiffTest | 343 | 50 | 27 | 23 | 293 |
+| ThreeWayMergeTest | 371 | 50 | 26 | 24 | 321 |
+| UnifiedDiffFormatterTest | 515 | 50 | 17 | 33 | 465 |
+| DirCacheBuilderTest | 50 | 50 | 28 | 22 | 0 |
+| DirCacheFileTest | 308 | 50 | 33 | 17 | 258 |
+| DirCacheTest | 413 | 50 | 38 | 12 | 363 |
+| MergeBaseTest | 405 | 50 | 35 | 15 | 355 |
+| RevWalkTest | 472 | 50 | 21 | 29 | 422 |
+| RevisionParserTest | 586 | 50 | 43 | 7 | 536 |
+
+#### 非停止変異の抑制
+
+次の変異は探索ループやインデックス計算を壊し、テストが終了しなくなります。
+mutflow は timeout をビルド失敗として扱うため、`// mutflow:ignore` で抑制して
+います。テストギャップではなく、非停止になる変異を除外するための措置です。
+
+- `MyersDiff.kt:462`, `474`, `483`, `484`, `492`, `498`, `500`, `506`, `508`
+- `DirCache.kt:180`, `585`
+
+`// mutflow:ignore` は行単位で効くため、同じ行の有限な変異も一緒に抑制されます。
+複数条件の行 (`MyersDiff.kt:471`, `477`) は条件を物理行に分割し、非停止になる
+比較だけを抑制しました。単一条件のループ (`MyersDiff.kt:462`, `492`, `498`,
+`506` と `DirCache.kt:180`) では、有限な境界変異も抑制対象に含まれます。
+これは timeout をビルド失敗にしない mutflow の制約によるものです。
+
+`DiffServiceTest` などの数字には、diff/index の内部で利用する `util` / `objects`
+クラスの変異も含まれます。テストクラス単位の verdict である点に注意してください。
 
 ### プロパティ上書き
 

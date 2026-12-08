@@ -1,11 +1,14 @@
 package org.kgit.core.diff
 
-import org.kgit.core.ObjectId
-import org.kgit.core.objects.FileMode
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
+import org.kgit.core.ObjectId
+import org.kgit.core.objects.FileMode
+import org.kgit.core.testing.MutationTest
+import org.kgit.core.testing.runUnderTest
 
+@MutationTest
 class UnifiedDiffFormatterTest {
     private val idA = ObjectId.fromString("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
     private val idB = ObjectId.fromString("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
@@ -314,7 +317,8 @@ class UnifiedDiffFormatterTest {
             oldData = "one\r\ntwo\r\n".encodeToByteArray(),
             newData = "one\r\nTWO\r\n".encodeToByteArray()
         )
-        val bytes = UnifiedDiffFormatter().format(listOf(entry))
+        val formatter = UnifiedDiffFormatter()
+        val bytes = runUnderTest { formatter.format(listOf(entry)) }
         val text = bytes.decodeToString()
         assertTrue("-two\r\n+TWO\r\n" in text, text)
     }
@@ -338,13 +342,15 @@ class UnifiedDiffFormatterTest {
                 idA, null, "d".encodeToByteArray(), null
             )
         )
+        val nameOnly = formatter(UnifiedDiffOptions(nameOnly = true))
         assertEquals(
             "a b.txt\ndel.txt\nz.txt\n",
-            formatter(UnifiedDiffOptions(nameOnly = true)).formatToString(entries)
+            runUnderTest { nameOnly.formatToString(entries) }
         )
+        val nameStatus = formatter(UnifiedDiffOptions(nameStatus = true))
         assertEquals(
             "A\ta b.txt\nD\tdel.txt\nM\tz.txt\n",
-            formatter(UnifiedDiffOptions(nameStatus = true)).formatToString(entries)
+            runUnderTest { nameStatus.formatToString(entries) }
         )
     }
 
@@ -371,12 +377,13 @@ class UnifiedDiffFormatterTest {
                 "x\n".encodeToByteArray(), "x\n".encodeToByteArray()
             )
         )
+        val stat = formatter(UnifiedDiffOptions(stat = true))
         assertEquals(
             " a.txt    |   2 +-\n" +
                 " bin.dat  | Bin 0 -> 7 bytes\n" +
                 " mode.txt |   0\n" +
                 " 3 files changed, 1 insertion(+), 1 deletion(-)\n",
-            formatter(UnifiedDiffOptions(stat = true)).formatToString(entries)
+            runUnderTest { stat.formatToString(entries) }
         )
     }
 
@@ -394,12 +401,12 @@ class UnifiedDiffFormatterTest {
                 idA, idC, "x\n".encodeToByteArray(), "y\n".encodeToByteArray()
             )
         )
+        val stat = formatter(UnifiedDiffOptions(stat = true, quotePaths = false))
         assertEquals(
             " a.txt    | 2 +-\n" +
                 " 日本.txt | 2 +-\n" +
                 " 2 files changed, 2 insertions(+), 2 deletions(-)\n",
-            formatter(UnifiedDiffOptions(stat = true, quotePaths = false))
-                .formatToString(entries)
+            runUnderTest { stat.formatToString(entries) }
         )
     }
 
@@ -410,14 +417,15 @@ class UnifiedDiffFormatterTest {
             FileMode.REGULAR_FILE, FileMode.SYMLINK,
             idA, idB, "x".encodeToByteArray(), "y".encodeToByteArray()
         )
+        val nameStatus = formatter(UnifiedDiffOptions(nameStatus = true))
         assertEquals(
             "T\tf\n",
-            formatter(UnifiedDiffOptions(nameStatus = true)).formatToString(listOf(entry))
+            runUnderTest { nameStatus.formatToString(listOf(entry)) }
         )
     }
 
     private fun format(entry: DiffEntry): String =
-        UnifiedDiffFormatter().formatToString(listOf(entry))
+        runUnderTest { UnifiedDiffFormatter().formatToString(listOf(entry)) }
 
     private fun formatter(options: UnifiedDiffOptions): UnifiedDiffFormatter =
         UnifiedDiffFormatter(options)

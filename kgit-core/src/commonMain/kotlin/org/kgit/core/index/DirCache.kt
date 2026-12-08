@@ -177,7 +177,7 @@ class DirCache(
 
     private fun writeVarint(writer: ByteArrayBuilder, input: Int) {
         var value = input
-        while (value >= 0x80) {
+        while (value >= 0x80) { // mutflow:ignore flipping the bound makes varint encoding loop forever
             writer.writeByte((value and 0x7F) or 0x80)
             value = value ushr 7
         }
@@ -582,7 +582,7 @@ class DirCache(
                             "index contains both '${prefix.decodeToString()}' and a path below it"
                         )
                     }
-                    slash = indexOfByte(path, '/'.code.toByte(), slash + 1)
+                    slash = indexOfByte(path, '/'.code.toByte(), slash + 1) // mutflow:ignore mutation can create an invalid search start
                 }
             }
         }

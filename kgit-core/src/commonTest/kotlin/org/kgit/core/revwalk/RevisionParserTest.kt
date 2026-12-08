@@ -1,5 +1,9 @@
 package org.kgit.core.revwalk
 
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertTrue
 import org.kgit.core.ObjectId
 import org.kgit.core.ObjectType
 import org.kgit.core.errors.NoSuchObjectException
@@ -12,11 +16,10 @@ import org.kgit.core.objects.Tree
 import org.kgit.core.objects.TreeEntry
 import org.kgit.core.repo.ReflogWriter
 import org.kgit.core.repo.Repository
-import kotlin.test.Test
-import kotlin.test.assertEquals
-import kotlin.test.assertFailsWith
-import kotlin.test.assertTrue
+import org.kgit.core.testing.MutationTest
+import org.kgit.core.testing.runUnderTest
 
+@MutationTest
 class RevisionParserTest {
     private class Fixture {
         val gitStore = MemoryFileStore()
@@ -78,32 +81,32 @@ class RevisionParserTest {
     @Test
     fun resolvesHeadFullAndAbbreviatedIds() {
         val fixture = Fixture()
-        assertEquals(fixture.head, fixture.parser.resolve("HEAD"))
-        assertEquals(fixture.head, fixture.parser.resolve("@"))
-        assertEquals(fixture.head, fixture.parser.resolve(fixture.head.name()))
+        assertEquals(fixture.head, runUnderTest { fixture.parser.resolve("HEAD") })
+        assertEquals(fixture.head, runUnderTest { fixture.parser.resolve("@") })
+        assertEquals(fixture.head, runUnderTest { fixture.parser.resolve(fixture.head.name()) })
         assertEquals(
             fixture.head,
-            fixture.parser.resolve(fixture.head.name().substring(0, 7))
+            runUnderTest { fixture.parser.resolve(fixture.head.name().substring(0, 7)) }
         )
-        assertEquals("refs/heads/main", fixture.parser.resolveRefName("main"))
+        assertEquals("refs/heads/main", runUnderTest { fixture.parser.resolveRefName("main") })
     }
 
     @Test
     fun resolvesParentAndFirstParentSuffixes() {
         val fixture = Fixture()
-        assertEquals(fixture.second, fixture.parser.resolve("HEAD^"))
-        assertEquals(fixture.head, fixture.parser.resolve("HEAD^0"))
-        assertEquals(fixture.second, fixture.parser.resolve("HEAD^1"))
-        assertEquals(fixture.first, fixture.parser.resolve("HEAD~2"))
-        assertEquals(fixture.first, fixture.parser.resolve("HEAD^1~1"))
-        assertEquals(fixture.head, fixture.parser.resolveCommit("HEAD"))
+        assertEquals(fixture.second, runUnderTest { fixture.parser.resolve("HEAD^") })
+        assertEquals(fixture.head, runUnderTest { fixture.parser.resolve("HEAD^0") })
+        assertEquals(fixture.second, runUnderTest { fixture.parser.resolve("HEAD^1") })
+        assertEquals(fixture.first, runUnderTest { fixture.parser.resolve("HEAD~2") })
+        assertEquals(fixture.first, runUnderTest { fixture.parser.resolve("HEAD^1~1") })
+        assertEquals(fixture.head, runUnderTest { fixture.parser.resolveCommit("HEAD") })
 
         val tooManyParents = assertFailsWith<IllegalArgumentException> {
-            fixture.parser.resolve("HEAD^2")
+            runUnderTest { fixture.parser.resolve("HEAD^2") }
         }
         assertTrue("parent" in tooManyParents.message!!)
         val tooManyFirstParents = assertFailsWith<IllegalArgumentException> {
-            fixture.parser.resolve("HEAD~9")
+            runUnderTest { fixture.parser.resolve("HEAD~9") }
         }
         assertTrue("parent" in tooManyFirstParents.message!!)
     }
@@ -119,23 +122,23 @@ class RevisionParserTest {
         writer.append("refs/heads/main", ObjectId.ZERO, fixture.second, ident, "one")
         writer.append("refs/heads/main", fixture.second, fixture.head, ident, "two")
 
-        assertEquals(fixture.head, fixture.parser.resolve("HEAD@{0}"))
-        assertEquals(fixture.second, fixture.parser.resolve("HEAD@{1}"))
-        assertEquals(fixture.first, fixture.parser.resolve("HEAD@{2}"))
-        assertEquals(fixture.head, fixture.parser.resolve("@{0}"))
-        assertEquals(fixture.head, fixture.parser.resolve("main@{0}"))
-        assertEquals(fixture.second, fixture.parser.resolve("main@{1}"))
-        assertEquals(fixture.first, fixture.parser.resolve("HEAD@{1}~1"))
-        assertEquals(fixture.head, fixture.parser.resolve("main@{0}^{commit}"))
+        assertEquals(fixture.head, runUnderTest { fixture.parser.resolve("HEAD@{0}") })
+        assertEquals(fixture.second, runUnderTest { fixture.parser.resolve("HEAD@{1}") })
+        assertEquals(fixture.first, runUnderTest { fixture.parser.resolve("HEAD@{2}") })
+        assertEquals(fixture.head, runUnderTest { fixture.parser.resolve("@{0}") })
+        assertEquals(fixture.head, runUnderTest { fixture.parser.resolve("main@{0}") })
+        assertEquals(fixture.second, runUnderTest { fixture.parser.resolve("main@{1}") })
+        assertEquals(fixture.first, runUnderTest { fixture.parser.resolve("HEAD@{1}~1") })
+        assertEquals(fixture.head, runUnderTest { fixture.parser.resolve("main@{0}^{commit}") })
 
         val tooOld = assertFailsWith<IllegalArgumentException> {
-            fixture.parser.resolve("HEAD@{3}")
+            runUnderTest { fixture.parser.resolve("HEAD@{3}") }
         }
         assertTrue("only has 3 entries" in tooOld.message!!, tooOld.message)
 
         fixture.repository.refDatabase.update("refs/heads/nolog", fixture.head)
         val missingLog = assertFailsWith<IllegalArgumentException> {
-            fixture.parser.resolve("nolog@{0}")
+            runUnderTest { fixture.parser.resolve("nolog@{0}") }
         }
         assertTrue("unknown revision" in missingLog.message!!, missingLog.message)
     }
@@ -145,16 +148,16 @@ class RevisionParserTest {
         val fixture = Fixture()
         fixture.repository.config.setString("branch", "main", "remote", ".")
         fixture.repository.config.setString("branch", "main", "merge", "refs/heads/main")
-        assertEquals(fixture.head, fixture.parser.resolve("main@{upstream}"))
-        assertEquals(fixture.head, fixture.parser.resolve("main@{u}"))
-        assertEquals(fixture.head, fixture.parser.resolve("HEAD@{upstream}"))
+        assertEquals(fixture.head, runUnderTest { fixture.parser.resolve("main@{upstream}") })
+        assertEquals(fixture.head, runUnderTest { fixture.parser.resolve("main@{u}") })
+        assertEquals(fixture.head, runUnderTest { fixture.parser.resolve("HEAD@{upstream}") })
 
         val noLog = assertFailsWith<IllegalArgumentException> {
-            fixture.parser.resolve("refs/heads/missing@{0}")
+            runUnderTest { fixture.parser.resolve("refs/heads/missing@{0}") }
         }
         assertTrue("unknown revision" in noLog.message!!, noLog.message)
         val badSelector = assertFailsWith<IllegalArgumentException> {
-            fixture.parser.resolve("HEAD@{now}")
+            runUnderTest { fixture.parser.resolve("HEAD@{now}") }
         }
         assertTrue("unknown revision" in badSelector.message!!, badSelector.message)
     }
@@ -162,18 +165,18 @@ class RevisionParserTest {
     @Test
     fun peelsAnnotatedTagsAndKeepsObjectIdentity() {
         val fixture = Fixture()
-        assertEquals(fixture.annotated, fixture.parser.resolve("v1"))
-        assertEquals(fixture.second, fixture.parser.resolve("v1^{}"))
-        assertEquals(fixture.second, fixture.parser.resolve("v1^{commit}"))
-        assertEquals(fixture.annotated, fixture.parser.resolve("v1^{tag}"))
-        assertEquals(fixture.annotated, fixture.parser.resolve("v1^{object}"))
-        assertEquals(fixture.rootTree, fixture.parser.resolve("v1^{tree}"))
-        assertEquals(fixture.second, fixture.parser.resolve("v1^0"))
-        assertEquals(fixture.first, fixture.parser.resolve("v1^"))
-        assertEquals(fixture.first, fixture.parser.resolve("v1~1"))
+        assertEquals(fixture.annotated, runUnderTest { fixture.parser.resolve("v1") })
+        assertEquals(fixture.second, runUnderTest { fixture.parser.resolve("v1^{}") })
+        assertEquals(fixture.second, runUnderTest { fixture.parser.resolve("v1^{commit}") })
+        assertEquals(fixture.annotated, runUnderTest { fixture.parser.resolve("v1^{tag}") })
+        assertEquals(fixture.annotated, runUnderTest { fixture.parser.resolve("v1^{object}") })
+        assertEquals(fixture.rootTree, runUnderTest { fixture.parser.resolve("v1^{tree}") })
+        assertEquals(fixture.second, runUnderTest { fixture.parser.resolve("v1^0") })
+        assertEquals(fixture.first, runUnderTest { fixture.parser.resolve("v1^") })
+        assertEquals(fixture.first, runUnderTest { fixture.parser.resolve("v1~1") })
 
         val wrongType = assertFailsWith<IllegalArgumentException> {
-            fixture.parser.resolve("HEAD^{tag}")
+            runUnderTest { fixture.parser.resolve("HEAD^{tag}") }
         }
         assertTrue("not a tag" in wrongType.message!!)
     }
@@ -181,57 +184,68 @@ class RevisionParserTest {
     @Test
     fun readsTreePathsIncludingEmptyAndSubdirectories() {
         val fixture = Fixture()
-        assertEquals(fixture.rootTree, fixture.parser.resolve("HEAD:"))
-        assertEquals(fixture.rootTree, fixture.parser.resolve("HEAD^{tree}:"))
-        assertEquals(fixture.fileBlob, fixture.parser.resolve("HEAD:file.txt"))
-        assertEquals(fixture.dirTree, fixture.parser.resolve("HEAD:dir"))
-        assertEquals(fixture.innerBlob, fixture.parser.resolve("HEAD:dir/inner.txt"))
+        assertEquals(fixture.rootTree, runUnderTest { fixture.parser.resolve("HEAD:") })
+        assertEquals(fixture.rootTree, runUnderTest { fixture.parser.resolve("HEAD^{tree}:") })
+        assertEquals(fixture.fileBlob, runUnderTest { fixture.parser.resolve("HEAD:file.txt") })
+        assertEquals(fixture.dirTree, runUnderTest { fixture.parser.resolve("HEAD:dir") })
+        assertEquals(fixture.innerBlob, runUnderTest { fixture.parser.resolve("HEAD:dir/inner.txt") })
         assertEquals(
             fixture.innerBlob,
-            fixture.parser.resolve("HEAD^{tree}:dir/inner.txt")
+            runUnderTest { fixture.parser.resolve("HEAD^{tree}:dir/inner.txt") }
         )
 
         val missing = assertFailsWith<IllegalArgumentException> {
-            fixture.parser.resolve("HEAD:nope")
+            runUnderTest { fixture.parser.resolve("HEAD:nope") }
         }
         assertTrue("does not exist" in missing.message!!)
         assertFailsWith<IllegalArgumentException> {
-            fixture.parser.resolve("HEAD:file.txt/child")
+            runUnderTest { fixture.parser.resolve("HEAD:file.txt/child") }
         }
     }
 
     @Test
     fun parsesRangesAndExclusions() {
         val fixture = Fixture()
-        val range = fixture.parser.resolveRange("${fixture.first.name()}..${fixture.head.name()}")
+        val range = runUnderTest {
+            fixture.parser.resolveRange("${fixture.first.name()}..${fixture.head.name()}")
+        }
         assertEquals(fixture.first, range.fromExclusive)
         assertEquals(fixture.head, range.toInclusive)
         assertEquals(false, range.symmetric)
 
-        val symmetric = fixture.parser.resolveRange(
-            "${fixture.first.name()}...${fixture.head.name()}"
-        )
+        val symmetric = runUnderTest {
+            fixture.parser.resolveRange(
+                "${fixture.first.name()}...${fixture.head.name()}"
+            )
+        }
         assertEquals(true, symmetric.symmetric)
         assertEquals(fixture.first, symmetric.fromExclusive)
         assertEquals(fixture.head, symmetric.toInclusive)
 
-        val defaulted = fixture.parser.resolveRange("${fixture.first.name()}..")
+        val defaulted = runUnderTest {
+            fixture.parser.resolveRange("${fixture.first.name()}..")
+        }
         assertEquals(fixture.head, defaulted.toInclusive)
 
-        assertEquals(fixture.second, fixture.parser.resolveExclusion("^${fixture.second.name()}"))
-        assertFailsWith<IllegalArgumentException> { fixture.parser.resolveExclusion("HEAD") }
+        assertEquals(
+            fixture.second,
+            runUnderTest { fixture.parser.resolveExclusion("^${fixture.second.name()}") }
+        )
+        assertFailsWith<IllegalArgumentException> {
+            runUnderTest { fixture.parser.resolveExclusion("HEAD") }
+        }
     }
 
     @Test
     fun fullHexIdsAreAcceptedWithoutObjectsButSuffixesNeedThem() {
         val fixture = Fixture()
         val missing = ObjectId.fromString("1234567890123456789012345678901234567890")
-        assertEquals(missing, fixture.parser.resolve(missing.name()))
+        assertEquals(missing, runUnderTest { fixture.parser.resolve(missing.name()) })
         assertFailsWith<NoSuchObjectException> {
-            fixture.parser.resolve("${missing.name()}^{}")
+            runUnderTest { fixture.parser.resolve("${missing.name()}^{}") }
         }
         assertFailsWith<NoSuchObjectException> {
-            fixture.parser.resolve("${missing.name()}:file")
+            runUnderTest { fixture.parser.resolve("${missing.name()}:file") }
         }
     }
 
@@ -240,19 +254,19 @@ class RevisionParserTest {
         val fixture = Fixture()
         fixture.repository.refDatabase.update("refs/tags/main", fixture.first)
         // refs/tags/main has higher precedence than refs/heads/main.
-        assertEquals(fixture.first, fixture.parser.resolve("main"))
-        assertEquals("refs/tags/main", fixture.parser.resolveRefName("main"))
+        assertEquals(fixture.first, runUnderTest { fixture.parser.resolve("main") })
+        assertEquals("refs/tags/main", runUnderTest { fixture.parser.resolveRefName("main") })
     }
 
     @Test
     fun missingAbbreviationsAndRefsFailClearly() {
         val fixture = Fixture()
         val missing = assertFailsWith<IllegalArgumentException> {
-            fixture.parser.resolve("deadbeef")
+            runUnderTest { fixture.parser.resolve("deadbeef") }
         }
         assertTrue("unknown revision" in missing.message!!)
         val dangling = assertFailsWith<IllegalArgumentException> {
-            fixture.parser.resolve("no-such-branch")
+            runUnderTest { fixture.parser.resolve("no-such-branch") }
         }
         assertTrue("unknown revision" in dangling.message!!)
     }
@@ -267,10 +281,10 @@ class RevisionParserTest {
                 .encodeToByteArray()
         )
 
-        assertEquals(fixture.second, fixture.parser.resolve("ORIG_HEAD"))
-        assertEquals("ORIG_HEAD", fixture.parser.resolveRefName("ORIG_HEAD"))
-        assertEquals(fixture.first, fixture.parser.resolve("FETCH_HEAD"))
-        assertEquals(fixture.second, fixture.parser.resolve("ORIG_HEAD^{commit}"))
+        assertEquals(fixture.second, runUnderTest { fixture.parser.resolve("ORIG_HEAD") })
+        assertEquals("ORIG_HEAD", runUnderTest { fixture.parser.resolveRefName("ORIG_HEAD") })
+        assertEquals(fixture.first, runUnderTest { fixture.parser.resolve("FETCH_HEAD") })
+        assertEquals(fixture.second, runUnderTest { fixture.parser.resolve("ORIG_HEAD^{commit}") })
     }
 
     @Test
@@ -281,8 +295,8 @@ class RevisionParserTest {
             ("# pack-refs with: peeled fully-peeled sorted\n" +
                 "${fixture.first.name()} refs/heads/packed\n").encodeToByteArray()
         )
-        assertEquals(fixture.first, fixture.parser.resolve("packed"))
-        assertEquals("refs/heads/packed", fixture.parser.resolveRefName("packed"))
+        assertEquals(fixture.first, runUnderTest { fixture.parser.resolve("packed") })
+        assertEquals("refs/heads/packed", runUnderTest { fixture.parser.resolveRefName("packed") })
     }
 
     @Test
@@ -293,17 +307,17 @@ class RevisionParserTest {
 
         assertEquals(
             listOf(fixture.head, fixture.first),
-            fixture.parser.refCommits("refs/heads/")
+            runUnderTest { fixture.parser.refCommits("refs/heads/") }
         )
         assertEquals(
             listOf(fixture.second),
-            fixture.parser.refCommits("refs/remotes/")
+            runUnderTest { fixture.parser.refCommits("refs/remotes/") }
         )
         // refs/tags/v1 points at an annotated tag; the selector yields the
         // tagged commit rather than the tag object.
         assertEquals(
             listOf(fixture.second),
-            fixture.parser.refCommits("refs/tags/")
+            runUnderTest { fixture.parser.refCommits("refs/tags/") }
         )
     }
 
@@ -313,7 +327,7 @@ class RevisionParserTest {
         val detached = fixture.commit(400, listOf(fixture.head), message = "detached")
         fixture.repository.refDatabase.setHeadDetached(detached)
 
-        val all = fixture.parser.allRefCommits()
+        val all = runUnderTest { fixture.parser.allRefCommits() }
         assertEquals(
             listOf(fixture.head, fixture.second, detached),
             all

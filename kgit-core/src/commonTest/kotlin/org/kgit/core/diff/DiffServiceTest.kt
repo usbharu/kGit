@@ -1,5 +1,8 @@
 package org.kgit.core.diff
 
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertTrue
 import org.kgit.core.ObjectId
 import org.kgit.core.ObjectType
 import org.kgit.core.fs.MemoryFileStore
@@ -13,12 +16,12 @@ import org.kgit.core.objects.Tree
 import org.kgit.core.objects.TreeEntry
 import org.kgit.core.repo.CommitService
 import org.kgit.core.repo.Repository
+import org.kgit.core.testing.MutationTest
+import org.kgit.core.testing.runUnderTest
 import org.kgit.core.worktree.IndexOperations
 import org.kgit.core.worktree.Pathspec
-import kotlin.test.Test
-import kotlin.test.assertEquals
-import kotlin.test.assertTrue
 
+@MutationTest
 class DiffServiceTest {
     private val author = PersonIdent("A", "a@example.com", 1_700_000_000, 0)
     private val committer = PersonIdent("A", "a@example.com", 1_700_000_000, 0)
@@ -38,7 +41,8 @@ class DiffServiceTest {
             "added.txt" to (FileMode.REGULAR_FILE to "added\n")
         )
 
-        val entries = DiffService(fixture.repository).treeToTree(oldTree, newTree)
+        val service = DiffService(fixture.repository)
+        val entries = runUnderTest { service.treeToTree(oldTree, newTree) }
         assertEquals(
             listOf("a.txt", "added.txt", "gone.txt", "link", "run.sh"),
             entries.map { it.path }
@@ -61,7 +65,8 @@ class DiffServiceTest {
         val newTree = fixture.tree(
             "f" to (FileMode.SYMLINK to "target")
         )
-        val entry = DiffService(fixture.repository).treeToTree(oldTree, newTree).single()
+        val service = DiffService(fixture.repository)
+        val entry = runUnderTest { service.treeToTree(oldTree, newTree) }.single()
         assertEquals(DiffStatus.TYPE_CHANGED, entry.status)
         assertEquals(FileMode.REGULAR_FILE, entry.oldMode)
         assertEquals(FileMode.SYMLINK, entry.newMode)
@@ -85,19 +90,19 @@ class DiffServiceTest {
         IndexOperations(fixture.repository).add(listOf("a.txt"))
 
         val service = DiffService(fixture.repository)
-        val staged = service.headToIndex()
+        val staged = runUnderTest { service.headToIndex() }
         assertEquals(listOf("a.txt"), staged.map { it.path })
         assertEquals(DiffStatus.MODIFIED, staged.single().status)
         assertEquals("one\n", staged.single().oldData!!.decodeToString())
         assertEquals("two\n", staged.single().newData!!.decodeToString())
 
-        val unstaged = service.indexToWorktree()
+        val unstaged = runUnderTest { service.indexToWorktree() }
         assertEquals(listOf("b.txt", "mode.sh"), unstaged.map { it.path })
         assertEquals(DiffStatus.DELETED, unstaged[0].status)
         assertEquals(DiffStatus.MODIFIED, unstaged[1].status)
         assertEquals(FileMode.EXECUTABLE_FILE, unstaged[1].newMode)
 
-        val againstHead = service.commitToWorktree(first)
+        val againstHead = runUnderTest { service.commitToWorktree(first) }
         assertEquals(listOf("a.txt", "b.txt", "mode.sh"), againstHead.map { it.path })
         assertEquals("two\n", againstHead[0].newData!!.decodeToString())
         assertEquals(DiffStatus.DELETED, againstHead[1].status)
@@ -118,10 +123,12 @@ class DiffServiceTest {
         fixture.workTree.write("untracked.txt", "u\n".encodeToByteArray())
 
         val service = DiffService(fixture.repository)
-        val filtered = service.indexToWorktree(listOf(Pathspec.compile("dir")))
+        val dirPathspec = Pathspec.compile("dir")
+        val filtered = runUnderTest { service.indexToWorktree(listOf(dirPathspec)) }
         assertEquals(listOf("dir/a.txt", "dir/b.txt"), filtered.map { it.path })
 
-        val globbed = service.indexToWorktree(listOf(Pathspec.compile("dir/*.txt")))
+        val globPathspec = Pathspec.compile("dir/*.txt")
+        val globbed = runUnderTest { service.indexToWorktree(listOf(globPathspec)) }
         assertEquals(listOf("dir/a.txt", "dir/b.txt"), globbed.map { it.path })
     }
 
@@ -133,7 +140,8 @@ class DiffServiceTest {
         fixture.commit("initial\n")
 
         fixture.workTree.writeSymbolicLink("link", "two")
-        val entry = DiffService(fixture.repository).indexToWorktree().single()
+        val service = DiffService(fixture.repository)
+        val entry = runUnderTest { service.indexToWorktree() }.single()
         assertEquals(DiffStatus.MODIFIED, entry.status)
         assertEquals(FileMode.SYMLINK, entry.oldMode)
         assertEquals("one", entry.oldData!!.decodeToString())
@@ -162,8 +170,8 @@ class DiffServiceTest {
         }
 
         val service = DiffService(fixture.repository)
-        assertEquals(emptyList(), service.headToIndex())
-        val entry = service.indexToWorktree().single()
+        assertEquals(emptyList(), runUnderTest { service.headToIndex() })
+        val entry = runUnderTest { service.indexToWorktree() }.single()
         assertEquals(DiffStatus.MODIFIED, entry.status)
         assertEquals("one\n", entry.oldData!!.decodeToString())
         assertEquals("two\n", entry.newData!!.decodeToString())
@@ -194,7 +202,8 @@ class DiffServiceTest {
                 )
             )
         )
-        val entries = DiffService(fixture.repository).treeToTree(oldTree, newTree)
+        val service = DiffService(fixture.repository)
+        val entries = runUnderTest { service.treeToTree(oldTree, newTree) }
         assertEquals(listOf("early.bin", "late.bin"), entries.map { it.path })
         assertEquals(true, entries[0].binary)
         assertEquals(false, entries[1].binary)
@@ -213,11 +222,14 @@ class DiffServiceTest {
         val second = fixture.commit("second\n")
 
         val service = DiffService(fixture.repository)
-        val fromParent = service.commitToParent(second)
+        val fromParent = runUnderTest { service.commitToParent(second) }
         assertEquals(listOf("a.txt", "b.txt"), fromParent.map { it.path })
-        assertEquals(fromParent.map { it.path }, service.commitToCommit(first, second).map { it.path })
+        assertEquals(
+            fromParent.map { it.path },
+            runUnderTest { service.commitToCommit(first, second) }.map { it.path }
+        )
 
-        val root = service.commitToParent(first)
+        val root = runUnderTest { service.commitToParent(first) }
         assertEquals(listOf("a.txt"), root.map { it.path })
         assertEquals(DiffStatus.ADDED, root.single().status)
     }
@@ -269,7 +281,8 @@ class DiffServiceTest {
             )
         }
 
-        val entries = DiffService(fixture.repository).commitToWorktree(head)
+        val service = DiffService(fixture.repository)
+        val entries = runUnderTest { service.commitToWorktree(head) }
         assertEquals(listOf("aa.txt", "dm.txt", "f.txt"), entries.map { it.path })
         assertEquals(
             listOf(DiffStatus.MODIFIED, DiffStatus.ADDED, DiffStatus.MODIFIED),
@@ -297,7 +310,8 @@ class DiffServiceTest {
             Tree(listOf(TreeEntry(FileMode.GITLINK, "sub", newId)))
         )
 
-        val treeEntry = DiffService(fixture.repository).treeToTree(oldTree, newTree).single()
+        val service = DiffService(fixture.repository)
+        val treeEntry = runUnderTest { service.treeToTree(oldTree, newTree) }.single()
         assertEquals(DiffStatus.MODIFIED, treeEntry.status)
         assertTrue(!treeEntry.binary)
         assertEquals(
@@ -308,7 +322,8 @@ class DiffServiceTest {
             "Subproject commit ${newId.name()}\n",
             treeEntry.newData!!.decodeToString()
         )
-        val treeText = UnifiedDiffFormatter().formatToString(listOf(treeEntry))
+        val formatter = UnifiedDiffFormatter()
+        val treeText = runUnderTest { formatter.formatToString(listOf(treeEntry)) }
         assertTrue("-Subproject commit ${oldId.name()}" in treeText, treeText)
         assertTrue("+Subproject commit ${newId.name()}" in treeText, treeText)
         assertTrue("160000" in treeText, treeText)
@@ -319,8 +334,7 @@ class DiffServiceTest {
         }
         fixture.workTree.mkdirs("sub")
         fixture.workTree.write("sub/.git/HEAD", "${newId.name()}\n".encodeToByteArray())
-        val service = DiffService(fixture.repository)
-        val worktreeEntry = service.indexToWorktree().single()
+        val worktreeEntry = runUnderTest { service.indexToWorktree() }.single()
         assertEquals(DiffStatus.MODIFIED, worktreeEntry.status)
         assertEquals(oldId, worktreeEntry.oldId)
         assertEquals(newId, worktreeEntry.newId)
@@ -329,17 +343,17 @@ class DiffServiceTest {
             "Subproject commit ${newId.name()}\n",
             worktreeEntry.newData!!.decodeToString()
         )
-        val stat = UnifiedDiffFormatter(UnifiedDiffOptions(stat = true))
-            .formatToString(listOf(worktreeEntry))
+        val statFormatter = UnifiedDiffFormatter(UnifiedDiffOptions(stat = true))
+        val stat = runUnderTest { statFormatter.formatToString(listOf(worktreeEntry)) }
         assertTrue("Bin " !in stat, stat)
 
         fixture.workTree.write("sub/.git/HEAD", "${oldId.name()}\n".encodeToByteArray())
-        assertEquals(emptyList(), service.indexToWorktree())
+        assertEquals(emptyList(), runUnderTest { service.indexToWorktree() })
 
         fixture.workTree.deleteRecursively("sub")
-        val deleted = service.indexToWorktree().single()
+        val deleted = runUnderTest { service.indexToWorktree() }.single()
         assertEquals(DiffStatus.DELETED, deleted.status)
-        val deletedText = UnifiedDiffFormatter().formatToString(listOf(deleted))
+        val deletedText = runUnderTest { formatter.formatToString(listOf(deleted)) }
         assertTrue("deleted file mode 160000" in deletedText, deletedText)
         assertTrue("-Subproject commit ${oldId.name()}" in deletedText, deletedText)
         assertTrue("Binary files" !in deletedText, deletedText)
@@ -369,8 +383,8 @@ class DiffServiceTest {
         }
 
         val service = DiffService(fixture.repository)
-        assertEquals(emptyList(), service.indexToWorktree())
-        assertEquals(emptyList(), service.commitToWorktree(head))
+        assertEquals(emptyList(), runUnderTest { service.indexToWorktree() })
+        assertEquals(emptyList(), runUnderTest { service.commitToWorktree(head) })
     }
 
     private fun copyEntry(

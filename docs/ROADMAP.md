@@ -246,7 +246,7 @@ gitattributes の filter / merge driver、octopus の conflict state は未対�
 - [x] Crc32Test / Sha1Test のパイロット
 - [x] core util 全体への拡大
 - [x] core objects 全体への拡大
-- [ ] index / diff / revwalk への拡大
+- [x] index / diff / revwalk への拡大
 - [ ] worktree / pack / repo への拡大
 - [ ] kgit-cli への拡大
 - [ ] Linux / MinGW Native の weekly CI

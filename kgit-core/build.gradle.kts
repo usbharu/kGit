@@ -85,6 +85,9 @@ if (mutflowEnabled) {
         targets = listOf(
             "org.kgit.core.util.**",
             "org.kgit.core.objects.**",
+            "org.kgit.core.index.**",
+            "org.kgit.core.diff.**",
+            "org.kgit.core.revwalk.**",
         )
         verificationMode = mutflowVerificationMode.get()
         maxMutationRuns = mutflowMaxRuns.get()

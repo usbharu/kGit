@@ -1,5 +1,10 @@
 package org.kgit.core.revwalk
 
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
 import org.kgit.core.ObjectId
 import org.kgit.core.ObjectType
 import org.kgit.core.fs.MemoryFileStore
@@ -9,12 +14,10 @@ import org.kgit.core.objects.Tree
 import org.kgit.core.storage.ObjectDatabase
 import org.kgit.core.storage.ObjectReader
 import org.kgit.core.storage.RawObject
-import kotlin.test.Test
-import kotlin.test.assertEquals
-import kotlin.test.assertFailsWith
-import kotlin.test.assertNull
-import kotlin.test.assertTrue
+import org.kgit.core.testing.MutationTest
+import org.kgit.core.testing.runUnderTest
 
+@MutationTest
 class RevWalkTest {
     private class Fixture {
         val objects = ObjectDatabase(MemoryFileStore())
@@ -45,9 +48,9 @@ class RevWalkTest {
         val third = fixture.commit(300, listOf(second))
 
         val walk = fixture.walk()
-        walk.markStart(third)
+        runUnderTest { walk.markStart(third) }
         assertEquals(listOf(third, second, first), generate(walk).map { it.id })
-        assertNull(walk.next())
+        assertNull(runUnderTest { walk.next() })
     }
 
     @Test
@@ -62,13 +65,13 @@ class RevWalkTest {
         assertEquals(listOf(left, right), mergeCommit.parents)
 
         val walk = fixture.walk()
-        walk.markStart(merge)
-        walk.sort(RevSort.FIRST_PARENT)
+        runUnderTest { walk.markStart(merge) }
+        runUnderTest { walk.sort(RevSort.FIRST_PARENT) }
         assertEquals(listOf(merge, left, base), generate(walk).map { it.id })
 
         val all = fixture.walk()
-        all.markStart(merge)
-        all.sort(RevSort.COMMIT_TIME_DESC)
+        runUnderTest { all.markStart(merge) }
+        runUnderTest { all.sort(RevSort.COMMIT_TIME_DESC) }
         val allIds = generate(all).map { it.id }
         assertEquals(setOf(merge, left, right, base), allIds.toSet())
         assertEquals(4, allIds.size)
@@ -82,8 +85,8 @@ class RevWalkTest {
         val third = fixture.commit(300, listOf(second))
 
         val walk = fixture.walk()
-        walk.markStart(third)
-        walk.markUninteresting(second)
+        runUnderTest { walk.markStart(third) }
+        runUnderTest { walk.markUninteresting(second) }
         assertEquals(listOf(third), generate(walk).map { it.id })
     }
 
@@ -95,8 +98,8 @@ class RevWalkTest {
         val second = fixture.commit(200, listOf(base), "second")
 
         val walk = fixture.walk()
-        walk.markStart(first)
-        walk.markStart(second)
+        runUnderTest { walk.markStart(first) }
+        runUnderTest { walk.markStart(second) }
         // Git's date-sorted list is stable: equal timestamps keep insertion
         // order instead of being reordered by object id.
         assertEquals(listOf(first, second, base), generate(walk).map { it.id })
@@ -110,13 +113,13 @@ class RevWalkTest {
         val third = fixture.commit(300, listOf(second))
 
         val reverse = fixture.walk()
-        reverse.markStart(third)
-        reverse.sort(RevSort.COMMIT_TIME_DESC, RevSort.REVERSE)
+        runUnderTest { reverse.markStart(third) }
+        runUnderTest { reverse.sort(RevSort.COMMIT_TIME_DESC, RevSort.REVERSE) }
         assertEquals(listOf(first, second, third), generate(reverse).map { it.id })
 
         val topo = fixture.walk()
-        topo.markStart(third)
-        topo.sort(RevSort.TOPO)
+        runUnderTest { topo.markStart(third) }
+        runUnderTest { topo.sort(RevSort.TOPO) }
         assertEquals(listOf(third, second, first), generate(topo).map { it.id })
     }
 
@@ -129,8 +132,8 @@ class RevWalkTest {
         val merge = fixture.commit(400, listOf(left, right))
 
         val walk = fixture.walk()
-        walk.markStart(merge)
-        walk.sort(RevSort.TOPO)
+        runUnderTest { walk.markStart(merge) }
+        runUnderTest { walk.sort(RevSort.TOPO) }
         val ids = generate(walk).map { it.id }
         assertEquals(merge, ids.first())
         assertTrue(ids.indexOf(base) > ids.indexOf(left))
@@ -149,8 +152,8 @@ class RevWalkTest {
         val merge = fixture.commit(400, listOf(firstParent, lastParent))
 
         val walk = fixture.walk()
-        walk.markStart(merge)
-        walk.sort(RevSort.TOPO)
+        runUnderTest { walk.markStart(merge) }
+        runUnderTest { walk.sort(RevSort.TOPO) }
         assertEquals(
             listOf(merge, lastParent, firstParent, base),
             generate(walk).map { it.id }
@@ -161,8 +164,9 @@ class RevWalkTest {
     fun nonCommitStartObjectFailsClearly() {
         val fixture = Fixture()
         val blob = fixture.objects.insert(ObjectType.BLOB, "not a commit".encodeToByteArray())
+        val walk = fixture.walk()
         val failure = assertFailsWith<IllegalArgumentException> {
-            fixture.walk().markStart(blob)
+            runUnderTest { walk.markStart(blob) }
         }
         assertEquals(true, failure.message!!.contains("not a commit"))
     }
@@ -173,12 +177,12 @@ class RevWalkTest {
         val first = fixture.commit(100)
         val second = fixture.commit(200, listOf(first))
         val walk = fixture.walk()
-        walk.markStart(second)
-        assertEquals(second, walk.next()!!.id)
-        walk.reset()
-        assertNull(walk.next())
-        walk.markStart(first)
-        assertEquals(first, walk.next()!!.id)
+        runUnderTest { walk.markStart(second) }
+        assertEquals(second, runUnderTest { walk.next() }!!.id)
+        runUnderTest { walk.reset() }
+        assertNull(runUnderTest { walk.next() })
+        runUnderTest { walk.markStart(first) }
+        assertEquals(first, runUnderTest { walk.next() }!!.id)
     }
 
     @Test
@@ -211,15 +215,15 @@ class RevWalkTest {
         }
 
         val walk = RevWalk(reader)
-        walk.markStart(a)
+        runUnderTest { walk.markStart(a) }
         val ids = generate(walk).map { it.id }
         assertEquals(listOf(a, b), ids)
-        assertNull(walk.next())
+        assertNull(runUnderTest { walk.next() })
     }
 
-    private fun generate(walk: RevWalk): List<RevCommit> {
+    private fun generate(walk: RevWalk): List<RevCommit> = runUnderTest {
         val result = ArrayList<RevCommit>()
         while (true) result.add(walk.next() ?: break)
-        return result
+        result
     }
 }

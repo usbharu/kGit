@@ -1,17 +1,20 @@
 package org.kgit.core.index
 
-import org.kgit.core.ObjectId
-import org.kgit.core.fs.FileInfo
-import org.kgit.core.fs.FileStore
-import org.kgit.core.fs.MemoryFileStore
-import org.kgit.core.objects.FileMode
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+import org.kgit.core.ObjectId
+import org.kgit.core.fs.FileInfo
+import org.kgit.core.fs.FileStore
+import org.kgit.core.fs.MemoryFileStore
+import org.kgit.core.objects.FileMode
+import org.kgit.core.testing.MutationTest
+import org.kgit.core.testing.runUnderTest
 
+@MutationTest
 class DirCacheFileTest {
     private fun entry(path: String): DirCacheEntry = DirCacheEntry(
         path = path,
@@ -22,7 +25,8 @@ class DirCacheFileTest {
     @Test
     fun missingIndexReadsAsEmpty() {
         val store = MemoryFileStore()
-        val cache = DirCacheFile(store).read()
+        val file = DirCacheFile(store)
+        val cache = runUnderTest { file.read() }
         assertTrue(cache.entries.isEmpty())
         assertEquals(2, cache.version)
     }
@@ -33,13 +37,17 @@ class DirCacheFileTest {
         store.write("index", DirCache(listOf(entry("one"))).encode())
         val file = DirCacheFile(store)
 
-        val updated = file.update { current ->
-            assertEquals(listOf("one"), current.entries.map { it.path })
-            DirCache(current.entries + entry("two"))
+        val observed = ArrayList<List<String>>()
+        val updated = runUnderTest {
+            file.update { current ->
+                observed += current.entries.map { it.path }
+                DirCache(current.entries + entry("two"))
+            }
         }
 
+        assertEquals(listOf(listOf("one")), observed)
         assertEquals(listOf("one", "two"), updated.entries.map { it.path })
-        assertEquals(listOf("one", "two"), file.read().entries.map { it.path })
+        assertEquals(listOf("one", "two"), runUnderTest { file.read() }.entries.map { it.path })
         assertFalse(store.exists("index.lock"))
     }
 
@@ -52,7 +60,7 @@ class DirCacheFileTest {
 
         val file = DirCacheFile(store)
         val before = delegate.read("index")
-        file.update { it }
+        runUnderTest { file.update { it } }
 
         assertEquals(0, store.writes)
         assertEquals(0, store.moves)
@@ -67,11 +75,11 @@ class DirCacheFileTest {
         val file = DirCacheFile(store)
         store.reset()
 
-        file.update { DirCache(listOf(entry("one"))) }
+        runUnderTest { file.update { DirCache(listOf(entry("one"))) } }
 
         assertEquals(1, store.writes)
         assertEquals(1, store.moves)
-        assertEquals(listOf("one"), file.read().entries.map { it.path })
+        assertEquals(listOf("one"), runUnderTest { file.read() }.entries.map { it.path })
         assertFalse(delegate.exists("index.lock"))
     }
 
@@ -84,7 +92,7 @@ class DirCacheFileTest {
 
         val file = DirCacheFile(store)
         assertFailsWith<IndexLockException> {
-            file.update { DirCache(listOf(entry("two"))) }
+            runUnderTest { file.update { DirCache(listOf(entry("two"))) } }
         }
 
         assertContentEquals(original, store.read("index"))
@@ -99,7 +107,7 @@ class DirCacheFileTest {
         val file = DirCacheFile(store)
 
         assertFailsWith<IllegalStateException> {
-            file.update { throw IllegalStateException("block failed") }
+            runUnderTest { file.update { throw IllegalStateException("block failed") } }
         }
 
         assertFalse(store.exists("index.lock"))
@@ -112,14 +120,14 @@ class DirCacheFileTest {
         store.write("index", DirCache(listOf(entry("one"))).encode())
         val file = DirCacheFile(store)
 
-        file.restoreRaw(null)
+        runUnderTest { file.restoreRaw(null) }
 
         assertFalse(store.exists("index"))
         assertFalse(store.exists("index.lock"))
 
         // The next writer must be able to acquire the lock normally.
-        file.update { DirCache(listOf(entry("two"))) }
-        assertEquals(listOf("two"), file.read().entries.map { it.path })
+        runUnderTest { file.update { DirCache(listOf(entry("two"))) } }
+        assertEquals(listOf("two"), runUnderTest { file.read() }.entries.map { it.path })
         assertFalse(store.exists("index.lock"))
     }
 
@@ -135,7 +143,7 @@ class DirCacheFileTest {
         )
 
         assertFailsWith<IllegalArgumentException> {
-            file.update { DirCache(listOf(extended), version = 2) }
+            runUnderTest { file.update { DirCache(listOf(extended), version = 2) } }
         }
         assertFalse(store.exists("index.lock"))
         assertFalse(store.exists("index"))
