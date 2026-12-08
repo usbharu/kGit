@@ -380,9 +380,9 @@ kGit は Git のオブジェクト形式・ref 形式・index 形式・pack 形�
 観測可能な挙動をもとに書かれた独自実装です。jGit は層構造の参考にしているだけで、
 ソースコードのコピーはありません。
 
-本リポジトリには LICENSE ファイルがありません。ライセンスは未定 (TBD) であり、
-第三者向けにリリースする前のリリース判断事項です。開発版 0.1.0 として公開しています。
-バージョン文字列は Gradle の project version と `org.kgit.VERSION` で一致させています。
+本プロジェクトは [Apache License 2.0](LICENSE) の下で公開されています。
+開発版 0.1.0 として公開しています。バージョン文字列は Gradle の project version と
+`org.kgit.VERSION` で一致させています。
 
 ## ドキュメント
 
