@@ -1,6 +1,6 @@
 # kGit ロードマップ
 
-各ステージは「受け入れ条件」を満たし、Codex CLI レビューとテスト通過の後にコミットする。
+各ステージは「受け入れ条件」を満たし、サブエージェントレビューとテスト通過の後にコミットする。
 実装とテストはサブエージェントに委託し、オーケストレーターが設計・統合・検証を担う。
 
 ## Stage 0: プロジェクト基盤
@@ -230,4 +230,4 @@ gitattributes の filter / merge driver、octopus の conflict state は未対�
 - `./gradlew clean :kgit-core:jvmTest :kgit-cli:jvmTest` が成功
 - JS / WasmJs / macOS Arm64 のテストと Linux x64 / MinGW x64 のコンパイルが成功
 - `scripts/interop-smoke.sh` が成功
-- Codex レビューの修正必須指摘が解消されている
+- レビューの修正必須指摘が解消されている
