@@ -9,8 +9,8 @@ kGit では [mutflow](https://github.com/anschnapp/mutflow) を opt-in で使い
 | ターゲット | mutation testing | 備考 |
 | --- | --- | --- |
 | JVM | 対応 | `mutflowJvmTest` |
-| linuxX64 | 対応 | Linux CI で実行 |
-| mingwX64 | 対応 | Windows CI で実行 |
+| linuxX64 | 対応 | Linux CI で実行 (`profile=native`) |
+| mingwX64 | 実験的 | Windows ホスト未検証。CI は `continue-on-error` |
 | macOS Arm64 | 対象外 | mutflow が macOS 用 artifact を公開していない |
 | JS / WasmJs | 対象外 | 通常テストのみ |
 
@@ -33,8 +33,10 @@ JVM:
 Linux / Windows の Native:
 
 ```sh
-./gradlew :kgit-core:mutflowLinuxX64Test -Pmutflow.enabled=true
-./gradlew :kgit-core:mutflowMingwX64Test -Pmutflow.enabled=true
+./gradlew :kgit-core:mutflowLinuxX64Test -Pmutflow.enabled=true \
+  -Pmutflow.profile=native
+./gradlew :kgit-core:mutflowMingwX64Test -Pmutflow.enabled=true \
+  -Pmutflow.profile=native
 ```
 
 現在の `mutflow` 設定は `kgit-core/build.gradle.kts` にあります。
@@ -43,13 +45,22 @@ Linux / Windows の Native:
 if (mutflowEnabled) {
     extensions.configure<MutflowExtension> {
         commonDependencies = false
-        targets = listOf(
-            "org.kgit.core.util.**",
-            "org.kgit.core.objects.**",
-            "org.kgit.core.index.**",
-            "org.kgit.core.diff.**",
-            "org.kgit.core.revwalk.**",
-        )
+        targets = when (mutflowProfile.get()) {
+            // native: mutflow 1.9.0 の Kotlin/Native バックエンド制約により
+            // index / revwalk のみ
+            "native" -> listOf(
+                "org.kgit.core.index.**",
+                "org.kgit.core.revwalk.**",
+            )
+            // full: JVM の全対象
+            else -> listOf(
+                "org.kgit.core.util.**",
+                "org.kgit.core.objects.**",
+                "org.kgit.core.index.**",
+                "org.kgit.core.diff.**",
+                "org.kgit.core.revwalk.**",
+            )
+        }
         verificationMode = mutflowVerificationMode.get() // default: LENIENT
         maxMutationRuns = mutflowMaxRuns.get()           // default: 50
     }
@@ -168,6 +179,7 @@ Tree / FileMode の変異も含む統合的な測定になっています。
 | テストクラス | discovered | tested | killed | survived | remaining |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | DiffServiceTest | 1158 | 50 | 14 | 36 | 1108 |
+| SimilarityTest | 47 | 47 | 25 | 22 | 0 |
 | MyersDiffTest | 343 | 50 | 27 | 23 | 293 |
 | ThreeWayMergeTest | 371 | 50 | 26 | 24 | 321 |
 | UnifiedDiffFormatterTest | 515 | 50 | 17 | 33 | 465 |
@@ -207,6 +219,37 @@ mutflow は timeout をビルド失敗として扱うため、`// mutflow:ignore
 
 `mutflow.verificationMode` の既定値は `LENIENT` です。survivor でビルドを失敗
 させたいときだけ `-Pmutflow.verificationMode=STRICT` を指定します。
+
+## Native プロファイル
+
+Native では `-Pmutflow.profile=native` を指定すると、`index` と `revwalk` だけを
+mutation 対象にします。mutflow 1.9.0 の Kotlin/Native バックエンドは、`util` /
+`objects` / `diff` の Char 演算や Long/Int 混在演算の変異で
+`actual type is kotlin.Char, expected kotlin.Int` などの内部エラーを起こすためです。
+
+Linux x86_64 (Docker, JDK 21 + toolchain 17) で以下を確認済みです。
+
+```sh
+./gradlew :kgit-core:mutflowLinuxX64Test -Pmutflow.enabled=true \
+  -Pmutflow.profile=native -Pmutflow.maxMutationRuns=5
+```
+
+- 582 mutations discovered、5 tested、2 killed、3 survived、timeout 0
+- baseline と mutation 実行、結果出力まで成功
+
+MinGW x64 は同じ設定で CI ジョブを用意していますが、Windows ホストでの実行は
+未検証のため `continue-on-error` の experimental ジョブです。JVM では
+`profile=full` が既定で、全対象パッケージを mutation します。
+
+## CI
+
+`.github/workflows/mutation.yml` が週次 (月曜 18:00 UTC) と手動実行で動きます。
+
+- JVM: `mutflowJvmTest` (`profile=full`)
+- Linux x64: `mutflowLinuxX64Test` (`profile=native`)
+- MinGW x64: `mutflowMingwX64Test` (`profile=native`, experimental)
+- `max_runs` と `verification_mode` は手動実行時に上書き可能
+- テスト結果と Native の `build/mutflow` を artifact に保存
 
 ## 制限
 

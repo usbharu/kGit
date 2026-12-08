@@ -14,6 +14,8 @@ val mutflowMaxRuns = providers.gradleProperty("mutflow.maxMutationRuns")
     .orElse(50)
 val mutflowVerificationMode = providers.gradleProperty("mutflow.verificationMode")
     .orElse("LENIENT")
+val mutflowProfile = providers.gradleProperty("mutflow.profile")
+    .orElse("full")
 
 kotlin {
     jvmToolchain(17)
@@ -82,13 +84,23 @@ if (mutflowEnabled) {
     apply(plugin = "io.github.anschnapp.mutflow")
     extensions.configure<MutflowExtension> {
         commonDependencies = false
-        targets = listOf(
-            "org.kgit.core.util.**",
-            "org.kgit.core.objects.**",
-            "org.kgit.core.index.**",
-            "org.kgit.core.diff.**",
-            "org.kgit.core.revwalk.**",
-        )
+        targets = when (val profile = mutflowProfile.get()) {
+            // mutflow 1.9.0 currently crashes the Kotlin/Native backend on
+            // mixed Char/Long/Int mutations in util/objects/diff. Keep the
+            // native profile to the packages that link and run today.
+            "native" -> listOf(
+                "org.kgit.core.index.**",
+                "org.kgit.core.revwalk.**",
+            )
+            "full" -> listOf(
+                "org.kgit.core.util.**",
+                "org.kgit.core.objects.**",
+                "org.kgit.core.index.**",
+                "org.kgit.core.diff.**",
+                "org.kgit.core.revwalk.**",
+            )
+            else -> error("unknown mutflow.profile: $profile (expected full or native)")
+        }
         verificationMode = mutflowVerificationMode.get()
         maxMutationRuns = mutflowMaxRuns.get()
     }
