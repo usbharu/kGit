@@ -7,11 +7,13 @@ import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+import org.kgit.cli.testing.MutationTest
 
 /**
  * Stage 4A interoperability: after `git gc` removes every loose object, kGit's
  * commands must read the repository through pack files and agree with Git.
  */
+@MutationTest
 class CliStage4AInteropTest {
     private val fixedEnv = mapOf(
         "GIT_AUTHOR_NAME" to "Alice",

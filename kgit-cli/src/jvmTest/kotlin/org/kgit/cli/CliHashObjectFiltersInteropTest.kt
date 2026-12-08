@@ -8,11 +8,13 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNotEquals
 import kotlin.test.assertTrue
+import org.kgit.cli.testing.MutationTest
 
 /**
  * `hash-object` clean conversion and `filter`/`working-tree-encoding`
  * fail-closed behavior, checked against the real Git CLI.
  */
+@MutationTest
 class CliHashObjectFiltersInteropTest {
     private fun write(path: Path, text: String) {
         Files.createDirectories(path.parent)

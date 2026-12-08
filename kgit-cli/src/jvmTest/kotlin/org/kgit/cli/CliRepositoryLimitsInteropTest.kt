@@ -5,8 +5,10 @@ import java.nio.file.Path
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
+import org.kgit.cli.testing.MutationTest
 
 /** Repository-format limits and `core.bare` behavior seen through the CLI. */
+@MutationTest
 class CliRepositoryLimitsInteropTest {
     @Test
     fun coreBareTrueRejectsWorkTreeCommandsLikeGit() {

@@ -7,11 +7,13 @@ import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+import org.kgit.cli.testing.MutationTest
 
 /**
  * Review follow-up interoperability: merge abort, reset state, revision ranges,
  * combined diffs and upstream-aware branch deletion compared with Git 2.56.
  */
+@MutationTest
 class CliStage3ReviewInteropTest {
     private fun env(epoch: Long): Map<String, String> = mapOf(
         "GIT_AUTHOR_NAME" to "Alice",

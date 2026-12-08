@@ -6,12 +6,14 @@ import java.nio.file.Path
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+import org.kgit.cli.testing.MutationTest
 
 /**
  * `core.logAllRefUpdates`, reflog revision syntax, repository path options of
  * `rev-parse`, verify-pack limits and the usage exit codes the scripts around
  * those commands depend on.
  */
+@MutationTest
 class CliReflogRevParseInteropTest {
     private fun gitOk(directory: Path, vararg args: String): String {
         val result = runGit(directory, *args)

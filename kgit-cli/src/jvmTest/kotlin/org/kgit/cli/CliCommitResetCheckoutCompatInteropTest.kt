@@ -8,12 +8,14 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNotEquals
 import kotlin.test.assertTrue
+import org.kgit.cli.testing.MutationTest
 
 /**
  * Interoperability coverage for commit amendment/quiet mode, pathspec reset
  * and conflict-stage path checkout. Every repository is verified with the real
  * Git CLI after kGit has written to it.
  */
+@MutationTest
 class CliCommitResetCheckoutCompatInteropTest {
     private val identityEnv = mapOf(
         "GIT_AUTHOR_NAME" to "Environment Author",

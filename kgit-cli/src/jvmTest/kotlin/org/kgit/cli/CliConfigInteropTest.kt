@@ -8,6 +8,7 @@ import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+import org.kgit.cli.testing.MutationTest
 
 /**
  * Behavioural comparison between `kgit config` and `git config`.
@@ -16,6 +17,7 @@ import kotlin.test.assertTrue
  * differences in output, exit codes or files written point at a real
  * compatibility bug rather than at the developer's own configuration.
  */
+@MutationTest
 class CliConfigInteropTest {
     @Test
     fun localSetGetAddAndUnsetMatchGit() {

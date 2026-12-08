@@ -25,6 +25,14 @@ on:
           - '5'
           - '20'
           - '50'
+      cli_max_runs:
+        description: Maximum mutation runs per CLI test class (JVM)
+        required: false
+        default: '5'
+        type: choice
+        options:
+          - '5'
+          - '20'
       verification_mode:
         description: LENIENT keeps survivors non-fatal; STRICT fails on survivors
         required: false
@@ -44,6 +52,7 @@ concurrency:
 env:
   MAX_RUNS: ${{ github.event.inputs.max_runs || '50' }}
   NATIVE_MAX_RUNS: ${{ github.event.inputs.native_max_runs || '5' }}
+  CLI_MAX_RUNS: ${{ github.event.inputs.cli_max_runs || '5' }}
   VERIFICATION_MODE: ${{ github.event.inputs.verification_mode || 'LENIENT' }}
 
 jobs:
@@ -73,7 +82,35 @@ jobs:
           path: |
             kgit-core/build/test-results/mutflowJvmTest/
             kgit-core/build/reports/tests/mutflowJvmTest/
-            kgit-core/build/reports/problems/
+            build/reports/problems/
+          if-no-files-found: ignore
+
+  cli-jvm:
+    name: CLI JVM
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Run CLI JVM mutation testing
+        run: >-
+          ./gradlew :kgit-cli:mutflowJvmTest
+          -Pmutflow.enabled=true
+          -Pmutflow.maxMutationRuns=${{ env.CLI_MAX_RUNS }}
+          -Pmutflow.verificationMode=${{ env.VERIFICATION_MODE }}
+          --console=plain
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mutation-cli-jvm
+          path: |
+            kgit-cli/build/test-results/mutflowJvmTest/
+            kgit-cli/build/reports/tests/mutflowJvmTest/
+            build/reports/problems/
           if-no-files-found: ignore
 
   linux-native:
@@ -101,7 +138,7 @@ jobs:
           name: mutation-linux-x64
           path: |
             kgit-core/build/mutflow/linuxX64/
-            kgit-core/build/reports/problems/
+            build/reports/problems/
           if-no-files-found: ignore
 
   mingw-native:
@@ -131,5 +168,5 @@ jobs:
           name: mutation-mingw-x64
           path: |
             kgit-core/build/mutflow/mingwX64/
-            kgit-core/build/reports/problems/
+            build/reports/problems/
           if-no-files-found: ignore

@@ -5,6 +5,7 @@ import java.nio.file.Path
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
+import org.kgit.cli.testing.MutationTest
 
 /**
  * Interoperability for repositories created by `git clone --shared`.
@@ -13,6 +14,7 @@ import kotlin.test.assertTrue
  * `.git/objects/info/alternates`. kGit must read that directory transparently
  * for log, status, cat-file, gc and clone, while never modifying the source.
  */
+@MutationTest
 class CliAlternatesInteropTest {
     @Test
     fun kgitReadsGcAndClonesAGitSharedClone() {

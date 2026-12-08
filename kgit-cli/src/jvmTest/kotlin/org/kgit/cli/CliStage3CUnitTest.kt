@@ -3,7 +3,9 @@ package org.kgit.cli
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
+import org.kgit.cli.testing.MutationTest
 
+@MutationTest
 class CliStage3CUnitTest {
     @Test
     fun mergeRequiresATargetAndRejectsMutuallyExclusiveOptions() {

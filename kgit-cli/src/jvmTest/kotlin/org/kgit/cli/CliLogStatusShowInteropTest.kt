@@ -6,11 +6,13 @@ import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
+import org.kgit.cli.testing.MutationTest
 
 /**
  * Interoperability coverage for log/show/status/branch option handling and
  * output details that Git spells differently from a naive implementation.
  */
+@MutationTest
 class CliLogStatusShowInteropTest {
     private val identityEnv = mapOf(
         "GIT_AUTHOR_NAME" to "Alice Ünïcode",

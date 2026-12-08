@@ -1,8 +1,19 @@
+import io.github.anschnapp.mutflow.gradle.MutflowExtension
 import org.jetbrains.kotlin.gradle.ExperimentalWasmDsl
 
 plugins {
     kotlin("multiplatform")
+    id("io.github.anschnapp.mutflow") version "1.9.0" apply false
 }
+
+val mutflowEnabled = providers.gradleProperty("mutflow.enabled")
+    .map { it.toBoolean() }
+    .getOrElse(false)
+val mutflowMaxRuns = providers.gradleProperty("mutflow.maxMutationRuns")
+    .map { it.toInt() }
+    .orElse(50)
+val mutflowVerificationMode = providers.gradleProperty("mutflow.verificationMode")
+    .orElse("LENIENT")
 
 kotlin {
     jvmToolchain(17)
@@ -128,9 +139,38 @@ kotlin {
 
         jvmTest.dependencies {
             implementation(kotlin("test-junit5"))
+            if (mutflowEnabled) {
+                implementation("io.github.anschnapp.mutflow:mutflow-junit6:1.9.0")
+            }
             implementation("org.junit.jupiter:junit-jupiter-api:6.1.3")
             runtimeOnly("org.junit.jupiter:junit-jupiter-engine:6.1.3")
             runtimeOnly("org.junit.platform:junit-platform-launcher:6.1.3")
+        }
+
+        val jvmTestSourceSet = getByName("jvmTest")
+        if (mutflowEnabled) {
+            jvmTestSourceSet.kotlin.srcDir("src/mutflowJvmTest/kotlin")
+        } else {
+            jvmTestSourceSet.kotlin.srcDir("src/jvmNoMutationTest/kotlin")
+        }
+    }
+}
+
+if (mutflowEnabled) {
+    apply(plugin = "io.github.anschnapp.mutflow")
+    extensions.configure<MutflowExtension> {
+        commonDependencies = false
+        targets = listOf("org.kgit.cli.**")
+        verificationMode = mutflowVerificationMode.get()
+        maxMutationRuns = mutflowMaxRuns.get()
+    }
+
+    // assertTimeoutPreemptively runs these tests on another thread, where the
+    // thread-local mutflow session is not visible. Keep them in the normal
+    // JVM suite, but exclude them from mutation execution.
+    tasks.named<Test>("mutflowJvmTest") {
+        filter {
+            excludeTestsMatching("org.kgit.cli.CliNonRegularFileInteropTest")
         }
     }
 }

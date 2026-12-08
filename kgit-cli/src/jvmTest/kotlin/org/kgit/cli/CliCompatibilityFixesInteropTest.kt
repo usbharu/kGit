@@ -6,11 +6,13 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+import org.kgit.cli.testing.MutationTest
 
 /**
  * Regression coverage for log/show formatting, gc pack duplication, clone
  * destination naming, init.defaultBranch, and mixed -F/-m commit messages.
  */
+@MutationTest
 class CliCompatibilityFixesInteropTest {
     private val identityEnv = mapOf(
         "GIT_AUTHOR_NAME" to "Alice Ünïcode",

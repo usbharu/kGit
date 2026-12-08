@@ -5,11 +5,13 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 import kotlin.time.measureTime
+import org.kgit.cli.testing.MutationTest
 
 /**
  * `branch --list` and `.gitignore` both use Git's wildmatch. These tests run
  * the same patterns through the real Git CLI and kGit.
  */
+@MutationTest
 class CliWildMatchInteropTest {
     @Test
     fun branchListPatternsMatchGitForBytesClassesAndUtf8() {

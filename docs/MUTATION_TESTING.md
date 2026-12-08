@@ -220,6 +220,46 @@ mutflow は timeout をビルド失敗として扱うため、`// mutflow:ignore
 `mutflow.verificationMode` の既定値は `LENIENT` です。survivor でビルドを失敗
 させたいときだけ `-Pmutflow.verificationMode=STRICT` を指定します。
 
+### kgit-cli (JVM)
+
+CLI は JVM の `jvmTest` だけを mutation 対象にしています。
+
+```sh
+./gradlew :kgit-cli:mutflowJvmTest -Pmutflow.enabled=true \
+  -Pmutflow.maxMutationRuns=5
+```
+
+`CliTestSupport.runKg` が `Cli.execute` を `runUnderTest` で包むため、CLI の
+インテグレーションテストでは各CLI実行が mutation active になります。セットアップの
+CLI 呼び出しも同じヘルパーを使う場合があるため、JVM core の act-only ほど厳密では
+ありません。テストギャップの判断は survivor の内容を確認して行います。
+
+`CliNonRegularFileInteropTest` は `assertTimeoutPreemptively` で別スレッド実行する
+ため、thread-local な mutflow session と互換がありません。通常の `jvmTest` には
+残し、`mutflowJvmTest` からだけ除外しています。
+
+全クラスを `maxMutationRuns=5` で実行した結果:
+
+| 指標 | 値 |
+| --- | ---: |
+| mutation active なテストクラス | 40 |
+| discovered | 19,188 |
+| tested | 200 |
+| killed | 116 |
+| survived | 84 |
+| timed out | 0 |
+
+`CommonSourcePurityTest` は mutation 操作を持たないため baseline のみ、
+`CliNonRegularFileInteropTest` はスレッド分離のため mutation 実行から除外しています。
+`org.kgit.cli.fs.HostPath` など JVM の `Cli.execute` から到達しないコードは
+mutation point として発見されません。JVM CLI のスコアは「CLI 実行から到達した
+コード」のスコアです。84 survivor の triage は次のステップに残しています。
+
+シード固定の差分 fuzz (`CliDifferentialFuzzInteropTest` / `CliFuzzRegressionInteropTest`)
+は決定的なので mutation 対象に含めています。非決定的な fuzz は対象外です。
+
+CLI の Native mutation はまだ配線していません。JVM の CLI 配線を先に安定させます。
+
 ## Native プロファイル
 
 Native では `-Pmutflow.profile=native` を指定すると、`index` と `revwalk` だけを
@@ -245,10 +285,12 @@ MinGW x64 は同じ設定で CI ジョブを用意していますが、Windows �
 
 `.github/workflows/mutation.yml` が週次 (月曜 18:00 UTC) と手動実行で動きます。
 
-- JVM: `mutflowJvmTest` (`profile=full`)
-- Linux x64: `mutflowLinuxX64Test` (`profile=native`)
-- MinGW x64: `mutflowMingwX64Test` (`profile=native`, experimental)
-- `max_runs` と `verification_mode` は手動実行時に上書き可能
+- JVM core: `:kgit-core:mutflowJvmTest` (`profile=full`, default 50/class)
+- CLI JVM: `:kgit-cli:mutflowJvmTest` (default 5/class、上限 20)
+- Linux x64: `mutflowLinuxX64Test` (`profile=native`, default 5/target)
+- MinGW x64: `mutflowMingwX64Test` (`profile=native`, experimental, default 5)
+- `max_runs` / `native_max_runs` / `cli_max_runs` と `verification_mode` は手動実行時に上書き可能
+- CLI は 5/class で約12分だったため、20/class 以上は実行時間に注意
 - テスト結果と Native の `build/mutflow` を artifact に保存
 
 ## 制限
@@ -262,6 +304,8 @@ MinGW x64 は同じ設定で CI ジョブを用意していますが、Windows �
   `mutflowJvmTest` / `mutflowLinuxX64Test` / `mutflowMingwX64Test` を直接実行します。
 - `mutflowJvmTest` はモジュール内の全テストを baseline として実行します。対象を
   絞るときは `--tests` を使います。
+- CLI の mutation は JVM のみです。CLI の Native テストバイナリはまだ mutation
+  配線していません。
 - `maxMutationRuns` は JVM ではテストクラスごと、Native ではターゲットごとの上限です。
   最初は小さく設定し、実行時間を測ってから増やします。
 - `plugins { id(...) apply false }` のため、プロパティなしのビルドでも Gradle は

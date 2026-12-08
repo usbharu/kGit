@@ -9,12 +9,14 @@ import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+import org.kgit.cli.testing.MutationTest
 
 /**
  * Stage 3C interoperability: fast-forward and three-way merges, conflict state,
  * merge-aware commits and abort must leave repositories that the real Git CLI
  * can read and that match Git's observable results.
  */
+@MutationTest
 class CliStage3CInteropTest {
     private fun mergeEnv(epoch: Long): Map<String, String> = mapOf(
         "GIT_AUTHOR_NAME" to "Alice",

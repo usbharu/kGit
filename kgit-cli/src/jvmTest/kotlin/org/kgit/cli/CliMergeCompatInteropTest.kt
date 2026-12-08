@@ -7,12 +7,14 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+import org.kgit.cli.testing.MutationTest
 
 /**
  * Regression coverage for merge/reset/checkout compatibility with Git 2.56:
  * flagged local changes, in-progress merge state, `checkout HEAD`, `merge.ff`
  * and the default merge message's ` into <branch>` suffix.
  */
+@MutationTest
 class CliMergeCompatInteropTest {
     private val mergeEnv = mapOf(
         "GIT_AUTHOR_NAME" to "Alice",

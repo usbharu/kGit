@@ -9,6 +9,7 @@ import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+import org.kgit.cli.testing.MutationTest
 
 /**
  * Focused regressions discovered by [CliDifferentialFuzzInteropTest].
@@ -17,6 +18,7 @@ import kotlin.test.assertTrue
  * directly, so a failure points at one compatibility rule instead of a random
  * operation log.
  */
+@MutationTest
 class CliFuzzRegressionInteropTest {
     private val env = mapOf(
         "GIT_AUTHOR_NAME" to "Fuzz User",

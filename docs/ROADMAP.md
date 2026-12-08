@@ -251,7 +251,8 @@ Kotlin/Native バックエンドは util / objects / diff の Char・mixed numer
 - [x] core objects 全体への拡大
 - [x] index / diff / revwalk への拡大
 - [ ] worktree / pack / repo への拡大
-- [ ] kgit-cli への拡大
+- [x] kgit-cli JVM への配線とベースライン (survivor triage は継続)
+- [ ] kgit-cli Native への拡大
 - [ ] Linux x64 Native weekly CI (workflow 追加済み、初回 GitHub Actions 実行待ち)
 - [ ] MinGW x64 Native の実験的 CI 検証
 - [ ] mutation score のベースライン記録と閾値
