@@ -32,7 +32,9 @@ kotlin {
         }
         jvmTest.dependencies {
             implementation(kotlin("test-junit5"))
-            runtimeOnly("org.junit.platform:junit-platform-launcher:1.11.4")
+            implementation("org.junit.jupiter:junit-jupiter-api:6.1.3")
+            runtimeOnly("org.junit.jupiter:junit-jupiter-engine:6.1.3")
+            runtimeOnly("org.junit.platform:junit-platform-launcher:6.1.3")
         }
     }
 }
