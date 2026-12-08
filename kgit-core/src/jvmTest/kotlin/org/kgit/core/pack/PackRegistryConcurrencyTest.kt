@@ -35,14 +35,19 @@ class PackRegistryConcurrencyTest {
             Thread {
                 while (!stop.get()) {
                     try {
+                        // Read the global maximum before the call, not after:
+                        // another reader may advance it with a count observed
+                        // after this call started, and comparing our older
+                        // count against that newer maximum is a false positive.
+                        val before = highestCount.get()
                         val count = registry.packCount()
-                        val previous = highestCount.getAndUpdate { current ->
-                            maxOf(current, count)
-                        }
-                        if (count < previous) {
+                        if (count < before) {
                             throw AssertionError(
-                                "pack count went backwards: saw $count after $previous"
+                                "pack count went backwards: saw $count after $before"
                             )
+                        }
+                        highestCount.accumulateAndGet(count) { current, observed ->
+                            maxOf(current, observed)
                         }
                         for (id in published) {
                             if (!registry.has(id)) {
