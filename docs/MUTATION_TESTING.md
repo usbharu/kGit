@@ -52,14 +52,40 @@ if (mutflowEnabled) {
                 "org.kgit.core.index.**",
                 "org.kgit.core.revwalk.**",
             )
-            // full: JVM の全対象
-            else -> listOf(
+            // pure: 高速な純粋ロジック
+            "pure" -> listOf(
                 "org.kgit.core.util.**",
                 "org.kgit.core.objects.**",
                 "org.kgit.core.index.**",
                 "org.kgit.core.diff.**",
                 "org.kgit.core.revwalk.**",
             )
+            // services: I/O・リポジトリサービス
+            "services" -> listOf(
+                "org.kgit.core.ObjectId",
+                "org.kgit.core.ObjectType",
+                "org.kgit.core.fs.**",
+                "org.kgit.core.storage.**",
+                "org.kgit.core.pack.**",
+                "org.kgit.core.worktree.**",
+                "org.kgit.core.repo.**",
+            )
+            // full: JVM の全対象
+            "full" -> listOf(
+                "org.kgit.core.util.**",
+                "org.kgit.core.objects.**",
+                "org.kgit.core.index.**",
+                "org.kgit.core.diff.**",
+                "org.kgit.core.revwalk.**",
+                "org.kgit.core.ObjectId",
+                "org.kgit.core.ObjectType",
+                "org.kgit.core.fs.**",
+                "org.kgit.core.storage.**",
+                "org.kgit.core.pack.**",
+                "org.kgit.core.worktree.**",
+                "org.kgit.core.repo.**",
+            )
+            else -> error("unknown mutflow.profile: ${mutflowProfile.get()}")
         }
         verificationMode = mutflowVerificationMode.get() // default: LENIENT
         maxMutationRuns = mutflowMaxRuns.get()           // default: 50
@@ -100,7 +126,10 @@ class Crc32Test {
   抑制され、`nativeMain` の actual が見えなくなるのを防ぐためです。
 - setup で production code を呼ぶ場合は、その呼び出しを `runUnderTest` の外に
   出してください。setup の mutation は survivor の原因を曖昧にします。
-- fuzz テスト、並行性テスト、外部プロセス起動テストは mutation 対象外にします。
+- 並行性テストと非決定的な fuzz は mutation 対象外にします。シード固定の差分 fuzz は
+  決定的なので含めています。
+- 外部プロセス（git CLI）の起動は `runUnderTest` の外に置きます。kGit の操作だけを
+  包めば、相互運用テストも mutation 対象にできます。
 
 ## パイロット結果 (2026-12-08)
 
@@ -220,6 +249,28 @@ mutflow は timeout をビルド失敗として扱うため、`// mutflow:ignore
 `mutflow.verificationMode` の既定値は `LENIENT` です。survivor でビルドを失敗
 させたいときだけ `-Pmutflow.verificationMode=STRICT` を指定します。
 
+### core services (Stage 9d)
+
+`fs` / `storage` / `pack` / `worktree` / `repo` と root の ObjectId / ObjectType を
+追加しました。重いテストが多いため、`maxMutationRuns=5` でパッケージ単位に
+検証しています。
+
+| 対象 | classes | discovered | tested | killed | survived | timed out |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| fs + storage | 8 | 4,338 | 40 | 26 | 14 | 0 |
+| pack + root | 11 | 6,170 | 50 | 37 | 13 | 0 |
+| worktree | 19 | 18,636 | 95 | 48 | 47 | 0 |
+| repo | 25 | 20,699 | 125 | 66 | 59 | 0 |
+| **合計** | **63** | **49,843** | **310** | **177** | **133** | **0** |
+
+`RefDatabaseConcurrencyTest` と `PackRegistryConcurrencyTest` は複数スレッドで
+操作するため mutation 対象外です。`RefDatabaseConcurrencyTest` には単一スレッドの
+`deleteAll` テストも含まれるため、`RefDatabase.deleteAll` は現時点で mutation
+coverage がありません（将来、単一スレッド部分を分離する予定）。`ObjectTypeTest` は
+enum のため mutflow の mutation point が 0 です（baseline のみ）。
+`ObjectDatabase.kt:493` の展開上限チェックは、ガードを外す変異が inflate を
+非現実的な時間にするため `// mutflow:ignore` で抑制しています。
+
 ### kgit-cli (JVM)
 
 CLI は JVM の `jvmTest` だけを mutation 対象にしています。
@@ -285,12 +336,15 @@ MinGW x64 は同じ設定で CI ジョブを用意していますが、Windows �
 
 `.github/workflows/mutation.yml` が週次 (月曜 18:00 UTC) と手動実行で動きます。
 
-- JVM core: `:kgit-core:mutflowJvmTest` (`profile=full`, default 50/class)
+- JVM core pure: `:kgit-core:mutflowJvmTest` (`profile=pure`, default 50/class)
+- JVM core services: `:kgit-core:mutflowJvmTest` (`profile=services`, default 5/class)
 - CLI JVM: `:kgit-cli:mutflowJvmTest` (default 5/class、上限 20)
 - Linux x64: `mutflowLinuxX64Test` (`profile=native`, default 5/target)
 - MinGW x64: `mutflowMingwX64Test` (`profile=native`, experimental, default 5)
-- `max_runs` / `native_max_runs` / `cli_max_runs` と `verification_mode` は手動実行時に上書き可能
-- CLI は 5/class で約12分だったため、20/class 以上は実行時間に注意
+- `max_runs` / `service_max_runs` / `native_max_runs` / `cli_max_runs` と
+  `verification_mode` は手動実行時に上書き可能
+- CI で検証済みなのは core pure 50/class、core services 5/class、CLI 5/class、
+  Native 5/target です。それ以上の値は実行時間・timeout を未検証です
 - テスト結果と Native の `build/mutflow` を artifact に保存
 
 ## 制限

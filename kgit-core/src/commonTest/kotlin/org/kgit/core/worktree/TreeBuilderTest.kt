@@ -1,5 +1,9 @@
 package org.kgit.core.worktree
 
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertTrue
 import org.kgit.core.ObjectId
 import org.kgit.core.ObjectType
 import org.kgit.core.fs.MemoryFileStore
@@ -9,11 +13,10 @@ import org.kgit.core.objects.FileMode
 import org.kgit.core.objects.Tree
 import org.kgit.core.objects.TreeFlattener
 import org.kgit.core.repo.Repository
-import kotlin.test.Test
-import kotlin.test.assertEquals
-import kotlin.test.assertFailsWith
-import kotlin.test.assertTrue
+import org.kgit.core.testing.MutationTest
+import org.kgit.core.testing.runUnderTest
 
+@MutationTest
 class TreeBuilderTest {
     private fun repository(): Repository =
         Repository.init(MemoryFileStore(), MemoryFileStore())
@@ -34,7 +37,7 @@ class TreeBuilderTest {
             )
         )
 
-        val root = TreeBuilder(objects).writeTree(index)
+        val root = runUnderTest { TreeBuilder(objects).writeTree(index) }
         val rootTree = objects.read(root) as Tree
         val dir = rootTree.entries.single { it.name == "dir" }
         val dirTree = objects.read(dir.id) as Tree
@@ -42,7 +45,7 @@ class TreeBuilderTest {
         assertTrue(dir.mode.isTree)
         assertTrue(sub.mode.isTree)
 
-        val flattened = TreeFlattener(objects).flatten(root)
+        val flattened = runUnderTest { TreeFlattener(objects).flatten(root) }
         assertEquals(
             listOf("a.txt", "dir/b.txt", "dir/sub/c.txt", "日本語.txt"),
             flattened.map { it.path }
@@ -54,13 +57,15 @@ class TreeBuilderTest {
     @Test
     fun emptyIndexUsesGitCanonicalEmptyTreeId() {
         val repository = repository()
-        val id = TreeBuilder(repository.objectDatabase).writeTree(DirCache(emptyList()))
+        val id = runUnderTest {
+            TreeBuilder(repository.objectDatabase).writeTree(DirCache(emptyList()))
+        }
         assertEquals(
             ObjectId.fromString("4b825dc642cb6eb9a060e54bf8d69288fbee4904"),
             id
         )
         assertTrue(repository.objectDatabase.has(id))
-        assertTrue(TreeFlattener(repository.objectDatabase).flatten(id).isEmpty())
+        assertTrue(runUnderTest { TreeFlattener(repository.objectDatabase).flatten(id) }.isEmpty())
     }
 
     @Test
@@ -76,7 +81,7 @@ class TreeBuilderTest {
         )
 
         val failure = assertFailsWith<UnmergedIndexException> {
-            TreeBuilder(repository.objectDatabase).writeTree(index)
+            runUnderTest { TreeBuilder(repository.objectDatabase).writeTree(index) }
         }
         assertEquals(listOf("conflict.txt", "other.txt"), failure.paths)
         assertTrue(failure.message!!.contains("conflict.txt"))
@@ -92,7 +97,7 @@ class TreeBuilderTest {
             listOf(DirCacheEntry(pathBytes = name, objectId = blob, mode = FileMode.REGULAR_FILE))
         )
 
-        val root = TreeBuilder(repository.objectDatabase).writeTree(index)
+        val root = runUnderTest { TreeBuilder(repository.objectDatabase).writeTree(index) }
         val tree = repository.objectDatabase.read(root) as Tree
         assertTrue(tree.entries.single().nameBytes.contentEquals(name))
     }
@@ -105,7 +110,7 @@ class TreeBuilderTest {
             listOf(DirCacheEntry("missing.txt", missing, FileMode.REGULAR_FILE))
         )
         assertFailsWith<org.kgit.core.errors.NoSuchObjectException> {
-            TreeBuilder(repository.objectDatabase).writeTree(index)
+            runUnderTest { TreeBuilder(repository.objectDatabase).writeTree(index) }
         }
     }
 
@@ -122,8 +127,11 @@ class TreeBuilderTest {
                 )
             )
         )
-        val root = TreeBuilder(repository.objectDatabase).writeTree(index)
-        assertEquals(listOf("real.txt"), TreeFlattener(repository.objectDatabase).flatten(root).map { it.path })
+        val root = runUnderTest { TreeBuilder(repository.objectDatabase).writeTree(index) }
+        assertEquals(
+            listOf("real.txt"),
+            runUnderTest { TreeFlattener(repository.objectDatabase).flatten(root) }.map { it.path }
+        )
     }
 
     @Test
@@ -133,13 +141,13 @@ class TreeBuilderTest {
         val index = DirCache(
             listOf(DirCacheEntry("submodule", commitId, FileMode.GITLINK))
         )
-        val root = TreeBuilder(repository.objectDatabase).writeTree(index)
+        val root = runUnderTest { TreeBuilder(repository.objectDatabase).writeTree(index) }
         val entry = (repository.objectDatabase.read(root) as Tree).entries.single()
         assertEquals(FileMode.GITLINK, entry.mode)
         assertEquals(commitId, entry.id)
 
         assertFailsWith<IllegalArgumentException> {
-            DirCacheEntry("bad", commitId, FileMode.TREE)
+            runUnderTest { DirCacheEntry("bad", commitId, FileMode.TREE) }
         }
     }
 }

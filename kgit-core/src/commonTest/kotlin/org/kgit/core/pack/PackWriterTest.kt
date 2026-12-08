@@ -6,6 +6,8 @@ import org.kgit.core.errors.CorruptObjectException
 import org.kgit.core.errors.NoSuchObjectException
 import org.kgit.core.objects.GitObjectCodec
 import org.kgit.core.repo.Reachability
+import org.kgit.core.testing.MutationTest
+import org.kgit.core.testing.runUnderTest
 import org.kgit.core.util.Sha1
 import org.kgit.core.worktree.TestFile
 import org.kgit.core.worktree.WorktreeFixture
@@ -15,6 +17,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
 
+@MutationTest
 class PackWriterTest {
     @Test
     fun writesAPackThatTheStrictReaderCanReadBack() {
@@ -22,7 +25,7 @@ class PackWriterTest {
         val reachable = Reachability(fixture.repository).collectAll()
         assertTrue(reachable.size >= 4, "fixture should have commits, trees and blobs")
 
-        val result = PackWriter(fixture.objects, fixture.gitStore).write(reachable)
+        val result = runUnderTest { PackWriter(fixture.objects, fixture.gitStore).write(reachable) }
 
         assertEquals(reachable.size, result.objectCount)
         assertEquals("objects/pack/pack-${result.packChecksum.name()}.pack", result.packPath)
@@ -42,15 +45,15 @@ class PackWriterTest {
             Sha1.digest(packBytes, 0, packBytes.size - 20)
         )
 
-        val pack = PackFile.open(fixture.gitStore, result.indexPath)
-        assertEquals(reachable.size, pack.objectCount)
+        val pack = runUnderTest { PackFile.open(fixture.gitStore, result.indexPath) }
+        assertEquals(reachable.size, runUnderTest { pack.objectCount })
         for (id in reachable) {
             val source = fixture.objects.readRaw(id)
-            val packed = pack.readRaw(id)
+            val packed = runUnderTest { pack.readRaw(id) }
             assertEquals(source.type, packed.type)
             assertContentEquals(source.data, packed.data)
         }
-        val infos = pack.entryInfos()
+        val infos = runUnderTest { pack.entryInfos() }
         assertEquals(reachable.size, infos.size)
         assertTrue(infos.all { it.deltaDepth == 0 })
         assertTrue(infos.all { it.compressedSize > 0 && it.offset >= 12 })
@@ -59,7 +62,7 @@ class PackWriterTest {
     @Test
     fun writesAnEmptyPackThatGitAcceptsAsAValidEmptyPack() {
         val fixture = newFixture()
-        val result = PackWriter(fixture.objects, fixture.gitStore).write(emptyList())
+        val result = runUnderTest { PackWriter(fixture.objects, fixture.gitStore).write(emptyList()) }
 
         assertEquals(0, result.objectCount)
         assertEquals(32, result.packSize)
@@ -67,9 +70,9 @@ class PackWriterTest {
         // SHA-1("PACK" + version 2 + object count 0), the same empty pack Git's
         // pack-objects creates when fed no objects.
         assertEquals("029d08823bd8a8eab510ad6ac75c823cfd3ed31e", result.packChecksum.name())
-        val pack = PackFile.open(fixture.gitStore, result.indexPath)
-        assertEquals(0, pack.objectCount)
-        assertTrue(pack.entryInfos().isEmpty())
+        val pack = runUnderTest { PackFile.open(fixture.gitStore, result.indexPath) }
+        assertEquals(0, runUnderTest { pack.objectCount })
+        assertTrue(runUnderTest { pack.entryInfos().isEmpty() })
     }
 
     @Test
@@ -78,8 +81,8 @@ class PackWriterTest {
         val ids = Reachability(fixture.repository).collectAll().toList()
         val writer = PackWriter(fixture.objects, fixture.gitStore)
 
-        val first = writer.write(ids + ids.take(2))
-        val second = writer.write(ids.reversed())
+        val first = runUnderTest { writer.write(ids + ids.take(2)) }
+        val second = runUnderTest { writer.write(ids.reversed()) }
 
         assertEquals(first.packChecksum, second.packChecksum)
         assertEquals(first.packPath, second.packPath)
@@ -91,26 +94,30 @@ class PackWriterTest {
         val fixture = newFixture()
         val missing = ObjectId(ByteArray(20) { 0x5A })
         assertFailsWith<NoSuchObjectException> {
-            PackWriter(fixture.objects, fixture.gitStore).write(listOf(missing))
+            runUnderTest { PackWriter(fixture.objects, fixture.gitStore).write(listOf(missing)) }
         }
 
         val blob = fixture.objects.insert(org.kgit.core.ObjectType.BLOB, "payload\n".encodeToByteArray())
         assertFailsWith<IllegalArgumentException> {
-            PackWriter(
-                fixture.objects,
-                fixture.gitStore,
-                maxPackSizeBytes = 40
-            ).write(listOf(blob))
+            runUnderTest {
+                PackWriter(
+                    fixture.objects,
+                    fixture.gitStore,
+                    maxPackSizeBytes = 40
+                ).write(listOf(blob))
+            }
         }
         assertFailsWith<IllegalArgumentException> {
-            PackWriter(
-                fixture.objects,
-                fixture.gitStore,
-                maxObjectCount = 0
-            ).write(listOf(blob))
+            runUnderTest {
+                PackWriter(
+                    fixture.objects,
+                    fixture.gitStore,
+                    maxObjectCount = 0
+                ).write(listOf(blob))
+            }
         }
         assertFailsWith<IllegalArgumentException> {
-            PackWriter(fixture.objects, fixture.gitStore).write(listOf(blob), 10)
+            runUnderTest { PackWriter(fixture.objects, fixture.gitStore).write(listOf(blob), 10) }
         }
 
         val corruptContent = "corrupt me\n".encodeToByteArray()
@@ -121,7 +128,7 @@ class PackWriterTest {
             byteArrayOf(0x78, 0x9C.toByte(), 0x00, 0x01)
         )
         assertFailsWith<CorruptObjectException> {
-            PackWriter(fixture.objects, fixture.gitStore).write(listOf(corruptId))
+            runUnderTest { PackWriter(fixture.objects, fixture.gitStore).write(listOf(corruptId)) }
         }
     }
 

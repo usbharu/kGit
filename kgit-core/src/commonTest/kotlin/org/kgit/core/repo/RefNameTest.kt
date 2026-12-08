@@ -1,10 +1,13 @@
 package org.kgit.core.repo
 
-import org.kgit.core.fs.MemoryFileStore
 import kotlin.test.Test
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+import org.kgit.core.fs.MemoryFileStore
+import org.kgit.core.testing.MutationTest
+import org.kgit.core.testing.runUnderTest
 
+@MutationTest
 class RefNameTest {
     private val database = RefDatabase(MemoryFileStore())
 
@@ -21,7 +24,7 @@ class RefNameTest {
             "refs/heads/x./y"
         )
         for (name in valid) {
-            assertTrue(database.isValidRefName(name), "expected '$name' to be valid")
+            assertTrue(runUnderTest { database.isValidRefName(name) }, "expected '$name' to be valid")
         }
     }
 
@@ -58,7 +61,7 @@ class RefNameTest {
             "refs/heads/foo/."
         )
         for (name in invalid) {
-            assertFalse(database.isValidRefName(name), "expected '$name' to be invalid")
+            assertFalse(runUnderTest { database.isValidRefName(name) }, "expected '$name' to be invalid")
         }
     }
 }

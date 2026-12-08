@@ -1,19 +1,21 @@
 package org.kgit.core.repo
 
-import org.kgit.core.ObjectId
-import org.kgit.core.errors.NoSuchObjectException
-import org.kgit.core.fs.MemoryFileStore
-import org.kgit.core.revwalk.MergeBase
-import org.kgit.core.revwalk.RevSort
-import org.kgit.core.revwalk.RevWalk
-import org.kgit.core.worktree.TestFile
-import org.kgit.core.worktree.WorktreeFixture
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import org.kgit.core.ObjectId
+import org.kgit.core.errors.NoSuchObjectException
+import org.kgit.core.fs.MemoryFileStore
+import org.kgit.core.revwalk.MergeBase
+import org.kgit.core.revwalk.RevSort
+import org.kgit.core.revwalk.RevWalk
+import org.kgit.core.testing.MutationTest
+import org.kgit.core.testing.runUnderTest
+import org.kgit.core.worktree.TestFile
+import org.kgit.core.worktree.WorktreeFixture
 
 /**
  * A shallow repository keeps its boundary commits in `.git/shallow` and
@@ -21,30 +23,31 @@ import kotlin.test.assertTrue
  * parent is a well-formed id that has no object, which is exactly what a walk
  * sees after `git clone --depth=...`.
  */
+@MutationTest
 class ShallowRepositoryTest {
     @Test
     fun readsShallowBoundariesAndRejectsMalformedLines() {
         val gitDir = MemoryFileStore()
         val workTree = MemoryFileStore()
         Repository.init(gitDir, workTree)
-        assertEquals(emptySet(), Repository.open(gitDir, workTree).shallowCommits)
+        assertEquals(emptySet(), runUnderTest { Repository.open(gitDir, workTree).shallowCommits })
 
         val first = ObjectId(ByteArray(20) { 0x11 })
         val second = ObjectId(ByteArray(20) { 0x22 })
         gitDir.write("shallow", "${first.name()}\r\n${second.name()}\n".encodeToByteArray())
 
-        val repository = Repository.open(gitDir, workTree)
+        val repository = runUnderTest { Repository.open(gitDir, workTree) }
         assertEquals(setOf(first, second), repository.shallowCommits)
-        assertTrue(repository.isShallowBoundary(first))
-        assertFalse(repository.isShallowBoundary(ObjectId(ByteArray(20) { 0x33 })))
+        assertTrue(runUnderTest { repository.isShallowBoundary(first) })
+        assertFalse(runUnderTest { repository.isShallowBoundary(ObjectId(ByteArray(20) { 0x33 })) })
 
         // An empty boundary file is the same as no boundary file.
         gitDir.write("shallow", "\n".encodeToByteArray())
-        assertEquals(emptySet(), Repository.open(gitDir, workTree).shallowCommits)
+        assertEquals(emptySet(), runUnderTest { Repository.open(gitDir, workTree).shallowCommits })
 
         gitDir.write("shallow", "${first.name()}\nnot-an-object-id\n".encodeToByteArray())
         val failure = assertFailsWith<IllegalStateException> {
-            Repository.open(gitDir, workTree)
+            runUnderTest { Repository.open(gitDir, workTree) }
         }
         assertTrue(
             failure.message.orEmpty().contains("line 2"),
@@ -59,34 +62,38 @@ class ShallowRepositoryTest {
 
         assertEquals(
             listOf(shallow.tip, shallow.boundary),
-            drain(RevWalk(repository).apply { markStart(shallow.tip) })
+            runUnderTest { drain(RevWalk(repository).apply { markStart(shallow.tip) }) }
         )
         assertEquals(
             listOf(shallow.tip, shallow.boundary),
-            drain(
-                RevWalk(repository).apply {
-                    markStart(shallow.tip)
-                    sort(RevSort.TOPO)
-                }
-            )
+            runUnderTest {
+                drain(
+                    RevWalk(repository).apply {
+                        markStart(shallow.tip)
+                        sort(RevSort.TOPO)
+                    }
+                )
+            }
         )
         assertEquals(
             listOf(shallow.boundary, shallow.tip),
-            drain(
-                RevWalk(repository).apply {
-                    markStart(shallow.tip)
-                    sort(RevSort.REVERSE)
-                }
-            )
+            runUnderTest {
+                drain(
+                    RevWalk(repository).apply {
+                        markStart(shallow.tip)
+                        sort(RevSort.REVERSE)
+                    }
+                )
+            }
         )
 
         // The same object database without the shallow metadata really is
         // incomplete. The walk must fail there, so the test above proves the
         // boundary is honored rather than missing objects being swallowed.
         val unshallow = RevWalk(shallow.fixture.repository)
-        unshallow.markStart(shallow.tip)
-        assertEquals(shallow.tip, unshallow.next()?.id)
-        assertFailsWith<NoSuchObjectException> { unshallow.next() }
+        runUnderTest { unshallow.markStart(shallow.tip) }
+        assertEquals(shallow.tip, runUnderTest { unshallow.next()?.id })
+        assertFailsWith<NoSuchObjectException> { runUnderTest { unshallow.next() } }
     }
 
     @Test
@@ -96,18 +103,18 @@ class ShallowRepositoryTest {
 
         // Excluding the boundary must not expand its absent parent.
         val walk = RevWalk(repository)
-        walk.markStart(shallow.tip)
-        walk.markUninteresting(shallow.boundary)
-        assertEquals(shallow.tip, walk.next()?.id)
-        assertNull(walk.next())
+        runUnderTest { walk.markStart(shallow.tip) }
+        runUnderTest { walk.markUninteresting(shallow.boundary) }
+        assertEquals(shallow.tip, runUnderTest { walk.next()?.id })
+        assertNull(runUnderTest { walk.next() })
 
         assertEquals(
             listOf(shallow.boundary),
-            MergeBase.findBest(repository, shallow.tip, shallow.boundary)
+            runUnderTest { MergeBase.findBest(repository, shallow.tip, shallow.boundary) }
         )
-        assertTrue(MergeBase.isAncestor(repository, shallow.boundary, shallow.tip))
-        assertEquals(1, MergeBase.distance(repository, shallow.boundary, shallow.tip))
-        assertEquals(1, MergeBase.generationNumber(repository, shallow.tip))
+        assertTrue(runUnderTest { MergeBase.isAncestor(repository, shallow.boundary, shallow.tip) })
+        assertEquals(1, runUnderTest { MergeBase.distance(repository, shallow.boundary, shallow.tip) })
+        assertEquals(1, runUnderTest { MergeBase.generationNumber(repository, shallow.tip) })
     }
 
     @Test
@@ -115,7 +122,7 @@ class ShallowRepositoryTest {
         val shallow = ShallowFixture()
         val repository = shallow.open()
 
-        val reachable = Reachability(repository).collectAll()
+        val reachable = runUnderTest { Reachability(repository).collectAll() }
         assertTrue(shallow.tip in reachable)
         assertTrue(shallow.boundary in reachable)
         assertTrue(shallow.firstTree in reachable)
@@ -125,7 +132,7 @@ class ShallowRepositoryTest {
         // Without the boundary file the same graph is broken, not silently
         // treated as a root.
         assertFailsWith<NoSuchObjectException> {
-            Reachability(shallow.fixture.repository).collect(listOf(shallow.tip))
+            runUnderTest { Reachability(shallow.fixture.repository).collect(listOf(shallow.tip)) }
         }
     }
 
@@ -134,14 +141,14 @@ class ShallowRepositoryTest {
         val shallow = ShallowFixture()
         val repository = shallow.open()
 
-        val result = GcService(repository).gc()
+        val result = runUnderTest { GcService(repository).gc() }
 
         assertTrue(result.packedObjects > 0)
         assertTrue(repository.objectDatabase.has(shallow.tip))
         assertTrue(repository.objectDatabase.has(shallow.boundary))
         assertEquals(
             listOf(shallow.tip, shallow.boundary),
-            drain(RevWalk(repository).apply { markStart(shallow.tip) })
+            runUnderTest { drain(RevWalk(repository).apply { markStart(shallow.tip) }) }
         )
     }
 
@@ -152,13 +159,15 @@ class ShallowRepositoryTest {
         val targetGit = MemoryFileStore()
         val targetWork = MemoryFileStore()
 
-        val result = CloneService.clone(
-            source = source,
-            targetGitDir = targetGit,
-            targetWorkTree = targetWork,
-            bare = false,
-            sourceUrl = "/source/shallow"
-        )
+        val result = runUnderTest {
+            CloneService.clone(
+                source = source,
+                targetGitDir = targetGit,
+                targetWorkTree = targetWork,
+                bare = false,
+                sourceUrl = "/source/shallow"
+            )
+        }
         val target = result.repository
 
         assertEquals(setOf(shallow.boundary), target.shallowCommits)
@@ -170,7 +179,7 @@ class ShallowRepositoryTest {
         assertFalse(target.objectDatabase.has(shallow.missingParent))
         assertEquals(
             listOf(shallow.tip, shallow.boundary),
-            drain(RevWalk(target).apply { markStart(shallow.tip) })
+            runUnderTest { drain(RevWalk(target).apply { markStart(shallow.tip) }) }
         )
         assertEquals("two\n", targetWork.read("two.txt").decodeToString())
     }

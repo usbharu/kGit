@@ -1,12 +1,15 @@
 package org.kgit.core.worktree
 
-import org.kgit.core.fs.MemoryFileStore
-import org.kgit.core.fs.MemoryFileStore.SpecialFileType
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
+import org.kgit.core.fs.MemoryFileStore
+import org.kgit.core.fs.MemoryFileStore.SpecialFileType
+import org.kgit.core.testing.MutationTest
+import org.kgit.core.testing.runUnderTest
 
+@MutationTest
 class WorktreeTransactionsTest {
     @Test
     fun captureRecursesThroughDirectoriesWithoutReadingSpecialFiles() {
@@ -15,7 +18,7 @@ class WorktreeTransactionsTest {
         store.write("tree/file.txt", "kept".encodeToByteArray())
         store.writeSpecialFile("tree/pipe", SpecialFileType.FIFO)
 
-        val snapshots = WorktreeTransactions.capture(store, listOf("tree"))
+        val snapshots = runUnderTest { WorktreeTransactions.capture(store, listOf("tree")) }
 
         assertEquals(WorktreeSnapshot.Directory, snapshots["tree"])
         assertContentEquals(
@@ -38,7 +41,7 @@ class WorktreeTransactionsTest {
         store.deleteRecursively("tree")
         store.write("tree", "replacement".encodeToByteArray())
 
-        val errors = WorktreeTransactions.rollback(store, snapshots, listOf("tree"))
+        val errors = runUnderTest { WorktreeTransactions.rollback(store, snapshots, listOf("tree")) }
 
         assertTrue(
             errors.any { "cannot recreate" in it },
@@ -57,7 +60,10 @@ class WorktreeTransactionsTest {
 
         store.writeSymbolicLinkBytes("link", byteArrayOf('x'.code.toByte()))
 
-        assertEquals(emptyList(), WorktreeTransactions.rollback(store, snapshots, listOf("link")))
+        assertEquals(
+            emptyList(),
+            runUnderTest { WorktreeTransactions.rollback(store, snapshots, listOf("link")) }
+        )
         assertContentEquals(original, store.readSymbolicLinkBytes("link"))
     }
 }

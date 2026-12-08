@@ -1,16 +1,19 @@
 package org.kgit.core.worktree
 
-import org.kgit.core.ObjectType
-import org.kgit.core.index.DirCache
-import org.kgit.core.index.DirCacheEntry
-import org.kgit.core.objects.FileMode
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
+import org.kgit.core.ObjectType
+import org.kgit.core.index.DirCache
+import org.kgit.core.index.DirCacheEntry
+import org.kgit.core.objects.FileMode
+import org.kgit.core.testing.MutationTest
+import org.kgit.core.testing.runUnderTest
 
+@MutationTest
 class WorktreeUpdaterTest {
     @Test
     fun updatesAddedModifiedAndDeletedPathsAndFillsStatData() {
@@ -32,7 +35,7 @@ class WorktreeUpdaterTest {
                 TestFile.text("run.sh", "#!/bin/sh\n", executable = true)
             )
         )
-        val result = WorktreeUpdater(fixture.repository).updateToTree(target)
+        val result = runUnderTest { WorktreeUpdater(fixture.repository).updateToTree(target) }
 
         assertEquals(4, result.updated)
         assertEquals(1, result.removed)
@@ -88,16 +91,18 @@ class WorktreeUpdaterTest {
 
         fixture.workTree.write("a.txt", "local\n".encodeToByteArray())
         val local = assertFailsWith<WorktreeConflictException> {
-            WorktreeUpdater(fixture.repository).updateToTree(changed)
+            runUnderTest { WorktreeUpdater(fixture.repository).updateToTree(changed) }
         }
         assertTrue(local.message!!.contains("local changes"))
         assertTrue(local.message!!.contains("a.txt"))
         assertEquals("local\n", fixture.read("a.txt"))
 
-        WorktreeUpdater(fixture.repository).updateToTree(
-            changed,
-            WorktreeUpdatePolicy(force = true)
-        )
+        runUnderTest {
+            WorktreeUpdater(fixture.repository).updateToTree(
+                changed,
+                WorktreeUpdatePolicy(force = true)
+            )
+        }
         assertEquals("two\n", fixture.read("a.txt"))
 
         // Start from the base again and place an untracked file in the way.
@@ -105,16 +110,18 @@ class WorktreeUpdaterTest {
         fixture.workTree.write("u.txt", "untracked\n".encodeToByteArray())
         fixture.workTree.write("unrelated.txt", "keep\n".encodeToByteArray())
         val untracked = assertFailsWith<WorktreeConflictException> {
-            WorktreeUpdater(fixture.repository).updateToTree(withUntracked)
+            runUnderTest { WorktreeUpdater(fixture.repository).updateToTree(withUntracked) }
         }
         assertTrue(untracked.message!!.contains("untracked"))
         assertTrue(untracked.message!!.contains("u.txt"))
         assertEquals("untracked\n", fixture.read("u.txt"))
 
-        WorktreeUpdater(fixture.repository).updateToTree(
-            withUntracked,
-            WorktreeUpdatePolicy(force = true)
-        )
+        runUnderTest {
+            WorktreeUpdater(fixture.repository).updateToTree(
+                withUntracked,
+                WorktreeUpdatePolicy(force = true)
+            )
+        }
         assertEquals("committed\n", fixture.read("u.txt"))
         assertEquals("keep\n", fixture.read("unrelated.txt"))
     }
@@ -138,7 +145,7 @@ class WorktreeUpdaterTest {
         )
         fixture.workTree.write("a.txt", "local\n".encodeToByteArray())
 
-        val result = WorktreeUpdater(fixture.repository).updateToTree(target)
+        val result = runUnderTest { WorktreeUpdater(fixture.repository).updateToTree(target) }
 
         assertEquals(1, result.updated)
         assertEquals("local\n", fixture.read("a.txt"))
@@ -170,7 +177,7 @@ class WorktreeUpdaterTest {
         fixture.workTree.write("a.txt", "staged\n".encodeToByteArray())
         IndexOperations(fixture.repository).add(listOf("a.txt"))
 
-        WorktreeUpdater(fixture.repository).updateToTree(target)
+        runUnderTest { WorktreeUpdater(fixture.repository).updateToTree(target) }
 
         assertEquals("staged\n", fixture.read("a.txt"))
         assertEquals(
@@ -179,10 +186,12 @@ class WorktreeUpdaterTest {
         )
         assertEquals("updated\n", fixture.read("b.txt"))
 
-        WorktreeUpdater(fixture.repository).updateToTree(
-            target,
-            WorktreeUpdatePolicy(force = true)
-        )
+        runUnderTest {
+            WorktreeUpdater(fixture.repository).updateToTree(
+                target,
+                WorktreeUpdatePolicy(force = true)
+            )
+        }
         assertEquals("one\n", fixture.read("a.txt"))
         assertEquals(
             fixture.objects.insert(ObjectType.BLOB, "one\n".encodeToByteArray()),
@@ -202,16 +211,18 @@ class WorktreeUpdaterTest {
         val target = fixture.tree(listOf(TestFile.text("a.txt", "two\n")))
 
         val refused = assertFailsWith<WorktreeConflictException> {
-            WorktreeUpdater(fixture.repository).updateToTree(target)
+            runUnderTest { WorktreeUpdater(fixture.repository).updateToTree(target) }
         }
         assertTrue(refused.message!!.contains("a.txt"))
         assertEquals(null, fixture.indexEntry("a.txt"))
         assertFalse(fixture.exists("a.txt"))
 
-        WorktreeUpdater(fixture.repository).updateToTree(
-            target,
-            WorktreeUpdatePolicy(force = true)
-        )
+        runUnderTest {
+            WorktreeUpdater(fixture.repository).updateToTree(
+                target,
+                WorktreeUpdatePolicy(force = true)
+            )
+        }
         assertEquals("two\n", fixture.read("a.txt"))
         assertEquals(
             fixture.objects.insert(ObjectType.BLOB, "two\n".encodeToByteArray()),
@@ -240,10 +251,12 @@ class WorktreeUpdaterTest {
         )
         fixture.repository.indexFile.update { DirCache(listOf(stageOne, stageTwo)) }
 
-        val result = WorktreeUpdater(fixture.repository).updateToTree(
-            base,
-            WorktreeUpdatePolicy(force = true)
-        )
+        val result = runUnderTest {
+            WorktreeUpdater(fixture.repository).updateToTree(
+                base,
+                WorktreeUpdatePolicy(force = true)
+            )
+        }
 
         assertFalse(fixture.exists("conflict.txt"))
         assertTrue(fixture.repository.indexFile.read().entries.none { it.path == "conflict.txt" })
@@ -268,10 +281,12 @@ class WorktreeUpdaterTest {
         fixture.workTree.write("a/keep.txt", "keep\n".encodeToByteArray())
         val target = fixture.tree(listOf(TestFile.text("b.txt", "bee\n")))
 
-        val result = WorktreeUpdater(fixture.repository).updateToTree(
-            target,
-            WorktreeUpdatePolicy(force = true)
-        )
+        val result = runUnderTest {
+            WorktreeUpdater(fixture.repository).updateToTree(
+                target,
+                WorktreeUpdatePolicy(force = true)
+            )
+        }
 
         assertFalse(fixture.exists("a") && fixture.workTree.isFile("a"))
         assertTrue(fixture.workTree.isDirectory("a"))
@@ -303,7 +318,7 @@ class WorktreeUpdaterTest {
                 TestFile.text("b.txt", "bee\n")
             )
         )
-        val result = WorktreeUpdater(fixture.repository).updateToTree(target)
+        val result = runUnderTest { WorktreeUpdater(fixture.repository).updateToTree(target) }
 
         assertEquals("two\n", fixture.read("a.txt"))
         assertEquals(1, result.updated)
@@ -321,7 +336,7 @@ class WorktreeUpdaterTest {
 
         try {
             assertFailsWith<org.kgit.core.index.IndexLockException> {
-                WorktreeUpdater(fixture.repository).updateToTree(target)
+                runUnderTest { WorktreeUpdater(fixture.repository).updateToTree(target) }
             }
             assertEquals("one\n", fixture.read("a.txt"))
             assertEquals(
@@ -350,13 +365,13 @@ class WorktreeUpdaterTest {
                 TestFile.symlink("x", "target.txt")
             )
         )
-        WorktreeUpdater(fixture.repository).updateToTree(linkTree)
+        runUnderTest { WorktreeUpdater(fixture.repository).updateToTree(linkTree) }
         assertTrue(fixture.workTree.isSymbolicLink("x"))
         assertEquals("target.txt", fixture.workTree.readSymbolicLink("x"))
         assertEquals(FileMode.SYMLINK, fixture.indexEntry("x")!!.mode)
 
         fixture.setMain(fixture.commit(linkTree, listOf(baseCommit), message = "link"))
-        WorktreeUpdater(fixture.repository).updateToTree(base)
+        runUnderTest { WorktreeUpdater(fixture.repository).updateToTree(base) }
         assertTrue(fixture.workTree.isFile("x"))
         assertEquals("regular\n", fixture.read("x"))
         assertEquals(FileMode.REGULAR_FILE, fixture.indexEntry("x")!!.mode)
@@ -379,7 +394,7 @@ class WorktreeUpdaterTest {
         fixture.workTree.write("a.txt", "changed\n".encodeToByteArray())
         fixture.workTree.delete("dir/b.txt")
         val updater = WorktreeUpdater(fixture.repository)
-        updater.restorePaths(listOf("a.txt", "dir"))
+        runUnderTest { updater.restorePaths(listOf("a.txt", "dir")) }
 
         assertEquals("one\n", fixture.read("a.txt"))
         assertEquals("bee\n", fixture.read("dir/b.txt"))
@@ -397,7 +412,7 @@ class WorktreeUpdaterTest {
                 TestFile.text("dir/c.txt", "see\n")
             )
         )
-        updater.restorePaths(listOf("a.txt"), otherTree)
+        runUnderTest { updater.restorePaths(listOf("a.txt"), otherTree) }
         assertEquals("other\n", fixture.read("a.txt"))
         assertEquals(
             fixture.objects.insert(ObjectType.BLOB, "other\n".encodeToByteArray()),
@@ -410,14 +425,14 @@ class WorktreeUpdaterTest {
         // The path is staged but absent from the source tree. Git rejects the
         // pathspec rather than treating the index entry as a deletion.
         val notInSource = assertFailsWith<PathspecNotMatchedException> {
-            updater.restorePaths(listOf("extra.txt"), base)
+            runUnderTest { updater.restorePaths(listOf("extra.txt"), base) }
         }
         assertTrue(notInSource.message!!.contains("did not match"))
         assertEquals("extra\n", fixture.read("extra.txt"))
         assertNotNull(fixture.indexEntry("extra.txt"))
 
         val missing = assertFailsWith<PathspecNotMatchedException> {
-            updater.restorePaths(listOf("does-not-exist"))
+            runUnderTest { updater.restorePaths(listOf("does-not-exist")) }
         }
         assertTrue(missing.message!!.contains("did not match"))
     }
@@ -436,8 +451,10 @@ class WorktreeUpdaterTest {
         fixture.workTree.write("staged-new.txt", "staged\n".encodeToByteArray())
         IndexOperations(fixture.repository).add(listOf("staged-new.txt"))
 
-        val restored = WorktreeUpdater(fixture.repository)
-            .restorePaths(listOf("."), baseCommit)
+        val restored = runUnderTest {
+            WorktreeUpdater(fixture.repository)
+                .restorePaths(listOf("."), baseCommit)
+        }
 
         assertEquals(2, restored)
         assertEquals("staged\n", fixture.read("staged-new.txt"))
@@ -482,7 +499,7 @@ class WorktreeUpdaterTest {
         }
 
         // Restoring an unrelated path must not collapse the conflict stages.
-        WorktreeUpdater(fixture.repository).restorePaths(listOf("a.txt"), null)
+        runUnderTest { WorktreeUpdater(fixture.repository).restorePaths(listOf("a.txt"), null) }
         val preserved = fixture.repository.indexFile.read().getEntries("conflict.txt")
         assertEquals(listOf(1, 2, 3), preserved.map { it.stage })
         assertEquals(
@@ -498,7 +515,9 @@ class WorktreeUpdaterTest {
                 TestFile.text("conflict.txt", "resolved\n")
             )
         )
-        WorktreeUpdater(fixture.repository).restorePaths(listOf("conflict.txt"), resolved)
+        runUnderTest {
+            WorktreeUpdater(fixture.repository).restorePaths(listOf("conflict.txt"), resolved)
+        }
         val replaced = fixture.repository.indexFile.read().getEntries("conflict.txt")
         assertEquals(listOf(0), replaced.map { it.stage })
         assertEquals("resolved\n", fixture.read("conflict.txt"))
@@ -548,8 +567,10 @@ class WorktreeUpdaterTest {
         }
 
         installConflict()
-        val ours = WorktreeUpdater(fixture.repository)
-            .restorePaths(listOf("conflict.txt"), stage = 2)
+        val ours = runUnderTest {
+            WorktreeUpdater(fixture.repository)
+                .restorePaths(listOf("conflict.txt"), stage = 2)
+        }
         assertEquals(1, ours)
         assertEquals("ours\n", fixture.read("conflict.txt"))
         // `checkout --ours` only updates the working tree. The conflict stays
@@ -558,7 +579,9 @@ class WorktreeUpdaterTest {
         assertEquals(listOf(1, 2, 3), afterOurs.map { it.stage })
         assertEquals(stages.map { it.objectId }, afterOurs.map { it.objectId })
 
-        WorktreeUpdater(fixture.repository).restorePaths(listOf("conflict.txt"), stage = 3)
+        runUnderTest {
+            WorktreeUpdater(fixture.repository).restorePaths(listOf("conflict.txt"), stage = 3)
+        }
         assertEquals("theirs\n", fixture.read("conflict.txt"))
         val afterTheirs = fixture.repository.indexFile.read().getEntries("conflict.txt")
         assertEquals(listOf(1, 2, 3), afterTheirs.map { it.stage })
@@ -570,7 +593,9 @@ class WorktreeUpdaterTest {
         val beforeUnmerged = fixture.repository.indexFile.read()
         assertEquals(
             0,
-            WorktreeUpdater(fixture.repository).restorePaths(listOf("a.txt"), stage = 2)
+            runUnderTest {
+                WorktreeUpdater(fixture.repository).restorePaths(listOf("a.txt"), stage = 2)
+            }
         )
         assertEquals("one\n", fixture.read("a.txt"))
         assertEquals(beforeUnmerged, fixture.repository.indexFile.read())
@@ -612,7 +637,9 @@ class WorktreeUpdaterTest {
         val before = fixture.repository.indexFile.read()
 
         val failure = assertFailsWith<WorktreeConflictException> {
-            WorktreeUpdater(fixture.repository).restorePaths(listOf("deleted.txt"), stage = 2)
+            runUnderTest {
+                WorktreeUpdater(fixture.repository).restorePaths(listOf("deleted.txt"), stage = 2)
+            }
         }
         assertTrue(failure.message!!.contains("does not have our version"), failure.message)
         assertEquals(before, fixture.repository.indexFile.read())
@@ -621,7 +648,9 @@ class WorktreeUpdaterTest {
         // The same path can still be checked out from the stage it does have.
         assertEquals(
             1,
-            WorktreeUpdater(fixture.repository).restorePaths(listOf("deleted.txt"), stage = 3)
+            runUnderTest {
+                WorktreeUpdater(fixture.repository).restorePaths(listOf("deleted.txt"), stage = 3)
+            }
         )
         assertEquals("theirs\n", fixture.read("deleted.txt"))
         assertEquals(
@@ -645,7 +674,7 @@ class WorktreeUpdaterTest {
         fixture.workTree.write("sub/a.txt", "changed\n".encodeToByteArray())
         fixture.workTree.write("sub/deep/b.txt", "changed\n".encodeToByteArray())
 
-        WorktreeUpdater(fixture.repository).restorePaths(listOf("sub"), null)
+        runUnderTest { WorktreeUpdater(fixture.repository).restorePaths(listOf("sub"), null) }
 
         assertEquals("a\n", fixture.read("sub/a.txt"))
         assertEquals("b\n", fixture.read("sub/deep/b.txt"))
@@ -679,7 +708,7 @@ class WorktreeUpdaterTest {
             )
         )
 
-        val result = WorktreeUpdater(fixture.repository).updateToTree(target)
+        val result = runUnderTest { WorktreeUpdater(fixture.repository).updateToTree(target) }
 
         assertTrue(fixture.workTree.isDirectory("sub"))
         assertFalse(fixture.exists("sub/.git"))
@@ -701,7 +730,7 @@ class WorktreeUpdaterTest {
         fixture.repository.config.setString("core", null, "filemode", "false")
         val target = fixture.tree(listOf(TestFile.text("a.txt", "two\n")))
 
-        val result = WorktreeUpdater(fixture.repository).updateToTree(target)
+        val result = runUnderTest { WorktreeUpdater(fixture.repository).updateToTree(target) }
 
         assertEquals(1, result.updated)
         assertEquals("two\n", fixture.read("a.txt"))
@@ -722,7 +751,7 @@ class WorktreeUpdaterTest {
         fixture.workTree.write(".gitignore", "ignored*\n".encodeToByteArray())
         fixture.workTree.write("ignored-file", "local ignored\n".encodeToByteArray())
 
-        WorktreeUpdater(fixture.repository).updateToTree(target)
+        runUnderTest { WorktreeUpdater(fixture.repository).updateToTree(target) }
 
         assertEquals("from target\n", fixture.read("ignored-file"))
     }
@@ -742,7 +771,7 @@ class WorktreeUpdaterTest {
         fixture.workTree.write(".gitignore", "*.tmp\n".encodeToByteArray())
         fixture.workTree.write("dir/ignored.tmp", "ignored\n".encodeToByteArray())
 
-        WorktreeUpdater(fixture.repository).updateToTree(target)
+        runUnderTest { WorktreeUpdater(fixture.repository).updateToTree(target) }
 
         assertEquals("from target\n", fixture.read("dir"))
         assertFalse(fixture.exists("dir/ignored.tmp"))
@@ -765,7 +794,7 @@ class WorktreeUpdaterTest {
         fixture.workTree.write("dir/keep.txt", "keep\n".encodeToByteArray())
 
         val failure = assertFailsWith<WorktreeConflictException> {
-            WorktreeUpdater(fixture.repository).updateToTree(target)
+            runUnderTest { WorktreeUpdater(fixture.repository).updateToTree(target) }
         }
         assertTrue(failure.message!!.contains("untracked"), failure.message)
         assertTrue(fixture.exists("dir/keep.txt"))
@@ -781,8 +810,10 @@ class WorktreeUpdaterTest {
         fixture.workTree.delete("f")
         fixture.workTree.write("f/block.txt", "blocking\n".encodeToByteArray())
 
-        val restored = WorktreeUpdater(fixture.repository)
-            .restorePaths(listOf("f"), baseCommit)
+        val restored = runUnderTest {
+            WorktreeUpdater(fixture.repository)
+                .restorePaths(listOf("f"), baseCommit)
+        }
 
         assertEquals(1, restored)
         assertEquals("tracked\n", fixture.read("f"))
@@ -801,7 +832,7 @@ class WorktreeUpdaterTest {
         fixture.initialise(baseCommit, base)
 
         val target = fixture.tree(listOf(TestFile.text("file.txt", "two\n")))
-        val result = WorktreeUpdater(fixture.repository).updateToTree(target)
+        val result = runUnderTest { WorktreeUpdater(fixture.repository).updateToTree(target) }
 
         assertEquals(1, result.updated)
         // The old spelling is deleted rather than overwritten in place, so the
@@ -823,7 +854,7 @@ class WorktreeUpdaterTest {
         fixture.initialise(baseCommit, base)
 
         val target = fixture.tree(listOf(TestFile.text("file.txt", "same\n")))
-        WorktreeUpdater(fixture.repository).updateToTree(target)
+        runUnderTest { WorktreeUpdater(fixture.repository).updateToTree(target) }
 
         assertFalse(fixture.exists("File.txt"))
         assertEquals("same\n", fixture.read("file.txt"))
@@ -843,7 +874,7 @@ class WorktreeUpdaterTest {
 
         val target = fixture.tree(listOf(TestFile.text("file.txt", "two\n")))
         val failure = assertFailsWith<WorktreeConflictException> {
-            WorktreeUpdater(fixture.repository).updateToTree(target)
+            runUnderTest { WorktreeUpdater(fixture.repository).updateToTree(target) }
         }
         assertTrue(failure.message!!.contains("File.txt"), failure.message)
         assertEquals("local\n", fixture.read("File.txt"))
@@ -870,8 +901,10 @@ class WorktreeUpdaterTest {
         fixture.workTree.delete("deep/x")
         val before = fixture.repository.indexFile.read()
 
-        val result = WorktreeUpdater(fixture.repository)
-            .updateToTree(base, WorktreeUpdatePolicy(force = true))
+        val result = runUnderTest {
+            WorktreeUpdater(fixture.repository)
+                .updateToTree(base, WorktreeUpdatePolicy(force = true))
+        }
 
         // Only the non-skipped path is written by the force update.
         assertEquals(1, result.updated)
@@ -887,8 +920,10 @@ class WorktreeUpdaterTest {
 
         // Local content on a skipped path is never overwritten.
         fixture.workTree.write("f", "local\n".encodeToByteArray())
-        WorktreeUpdater(fixture.repository)
-            .updateToTree(base, WorktreeUpdatePolicy(force = true))
+        runUnderTest {
+            WorktreeUpdater(fixture.repository)
+                .updateToTree(base, WorktreeUpdatePolicy(force = true))
+        }
         assertEquals("local\n", fixture.read("f"))
         assertTrue(fixture.indexEntry("f")!!.skipWorktree)
     }
@@ -917,7 +952,7 @@ class WorktreeUpdaterTest {
         fixture.workTree.write("f", "local\n".encodeToByteArray())
         fixture.workTree.write("deep/x", "local\n".encodeToByteArray())
 
-        WorktreeUpdater(fixture.repository).updateToTree(target)
+        runUnderTest { WorktreeUpdater(fixture.repository).updateToTree(target) }
 
         assertEquals("local\n", fixture.read("f"))
         assertEquals("local\n", fixture.read("deep/x"))
@@ -948,7 +983,9 @@ class WorktreeUpdaterTest {
         fixture.workTree.write("a.txt", "local\n".encodeToByteArray())
         fixture.workTree.write("f", "local\n".encodeToByteArray())
 
-        val restored = WorktreeUpdater(fixture.repository).restorePaths(listOf("."), null)
+        val restored = runUnderTest {
+            WorktreeUpdater(fixture.repository).restorePaths(listOf("."), null)
+        }
 
         assertEquals(1, restored)
         assertEquals("a\n", fixture.read("a.txt"))
@@ -958,14 +995,16 @@ class WorktreeUpdaterTest {
         // A pathspec that selects only skip-worktree paths is not a match, as
         // in Git, and must not write the skipped file.
         assertFailsWith<PathspecNotMatchedException> {
-            WorktreeUpdater(fixture.repository).restorePaths(listOf("f"), null)
+            runUnderTest { WorktreeUpdater(fixture.repository).restorePaths(listOf("f"), null) }
         }
         assertEquals("local\n", fixture.read("f"))
         assertTrue(fixture.indexEntry("f")!!.skipWorktree)
 
         fixture.workTree.write("f", "local2\n".encodeToByteArray())
-        val fromTree = WorktreeUpdater(fixture.repository)
-            .restorePaths(listOf("."), baseCommit)
+        val fromTree = runUnderTest {
+            WorktreeUpdater(fixture.repository)
+                .restorePaths(listOf("."), baseCommit)
+        }
         assertEquals(1, fromTree)
         assertEquals("local2\n", fixture.read("f"))
         assertTrue(fixture.indexEntry("f")!!.skipWorktree)
@@ -985,8 +1024,10 @@ class WorktreeUpdaterTest {
         fixture.setIndexFlags(setOf("f"), assumeValid = true)
         fixture.workTree.write("f", "local\n".encodeToByteArray())
 
-        WorktreeUpdater(fixture.repository)
-            .updateToTree(base, WorktreeUpdatePolicy(force = true))
+        runUnderTest {
+            WorktreeUpdater(fixture.repository)
+                .updateToTree(base, WorktreeUpdatePolicy(force = true))
+        }
 
         assertEquals("one\n", fixture.read("f"))
         val afterReset = fixture.indexEntry("f")!!
@@ -994,7 +1035,7 @@ class WorktreeUpdaterTest {
         assertFalse(afterReset.skipWorktree)
 
         fixture.workTree.write("f", "local2\n".encodeToByteArray())
-        WorktreeUpdater(fixture.repository).restorePaths(listOf("f"), null)
+        runUnderTest { WorktreeUpdater(fixture.repository).restorePaths(listOf("f"), null) }
 
         assertEquals("one\n", fixture.read("f"))
         val afterRestore = fixture.indexEntry("f")!!
@@ -1023,7 +1064,7 @@ class WorktreeUpdaterTest {
 
         // Restoring from the index writes the empty intent-to-add blob but
         // keeps the intent flag, so the path is still not staged content.
-        WorktreeUpdater(fixture.repository).restorePaths(listOf("n"), null)
+        runUnderTest { WorktreeUpdater(fixture.repository).restorePaths(listOf("n"), null) }
         assertEquals("", fixture.read("n"))
         assertTrue(fixture.indexEntry("n")!!.intentToAdd)
 
@@ -1033,7 +1074,7 @@ class WorktreeUpdaterTest {
                 TestFile.text("n", "committed\n")
             )
         )
-        WorktreeUpdater(fixture.repository).restorePaths(listOf("n"), target)
+        runUnderTest { WorktreeUpdater(fixture.repository).restorePaths(listOf("n"), target) }
 
         assertEquals("committed\n", fixture.read("n"))
         assertFalse(fixture.indexEntry("n")!!.intentToAdd)

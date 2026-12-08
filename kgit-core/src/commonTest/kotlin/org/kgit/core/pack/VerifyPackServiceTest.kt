@@ -8,6 +8,8 @@ import org.kgit.core.fs.RootedFileStore
 import org.kgit.core.repo.Repository
 import org.kgit.core.repo.RepositoryLimits
 import org.kgit.core.storage.ObjectDatabase
+import org.kgit.core.testing.MutationTest
+import org.kgit.core.testing.runUnderTest
 import org.kgit.core.worktree.TestFile
 import org.kgit.core.worktree.WorktreeFixture
 import kotlin.test.Test
@@ -15,6 +17,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
 
+@MutationTest
 class VerifyPackServiceTest {
     @Test
     fun verifiesANonDeltaPackAndRendersEntriesAndSummary() {
@@ -26,7 +29,9 @@ class VerifyPackServiceTest {
             org.kgit.core.repo.Reachability(fixture.repository).collectAll()
         )
 
-        val result = VerifyPackService(fixture.gitStore).verify(packed.indexPath)
+        val result = runUnderTest {
+            VerifyPackService(fixture.gitStore).verify(packed.indexPath)
+        }
         assertEquals(packed.indexPath, result.indexPath)
         assertEquals(packed.packPath, result.packPath)
         assertEquals(packed.objectCount, result.entries.size)
@@ -35,16 +40,16 @@ class VerifyPackServiceTest {
         assertEquals(packed.packChecksum, result.packChecksum)
         assertTrue(result.entries.all { it.deltaDepth == 0 && it.baseId == null })
 
-        val verbose = VerifyPackService.render(result, verbose = true)
+        val verbose = runUnderTest { VerifyPackService.render(result, verbose = true) }
         assertTrue("non delta: ${packed.objectCount} objects\n" in verbose, verbose)
         assertTrue(": ok\n" in verbose, verbose)
         assertTrue(verbose.contains(commit.name()), verbose)
         assertTrue(verbose.contains("commit"), verbose)
 
-        val summary = VerifyPackService.render(result, summaryOnly = true)
+        val summary = runUnderTest { VerifyPackService.render(result, summaryOnly = true) }
         assertTrue(summary.startsWith("non delta: "), summary)
         assertTrue(": ok" !in summary, summary)
-        assertEquals("", VerifyPackService.render(result))
+        assertEquals("", runUnderTest { VerifyPackService.render(result) })
     }
 
     @Test
@@ -62,7 +67,7 @@ class VerifyPackServiceTest {
         val fixture = builder.build()
         fixture.writeTo(store, "pack-delta")
 
-        val result = VerifyPackService(store).verify("objects/pack/pack-delta.idx")
+        val result = runUnderTest { VerifyPackService(store).verify("objects/pack/pack-delta.idx") }
         assertEquals(3, result.entries.size)
         assertEquals(1, result.nonDeltaCount)
         assertEquals(mapOf(1 to 1, 2 to 1), result.chainLengths)
@@ -80,7 +85,7 @@ class VerifyPackServiceTest {
         assertEquals(secondResult.size.toLong(), second.size)
         assertTrue(second.offset > firstOffset)
 
-        val verbose = VerifyPackService.render(result, verbose = true)
+        val verbose = runUnderTest { VerifyPackService.render(result, verbose = true) }
         assertTrue(verbose.contains(secondId.name()), verbose)
         assertTrue(verbose.contains(firstId.name()), verbose)
         assertTrue("chain length = 1: 1 object\n" in verbose, verbose)
@@ -100,7 +105,7 @@ class VerifyPackServiceTest {
         badTrailerStore.write("objects/pack/pack-bad.pack", badTrailer)
         badTrailerStore.write("objects/pack/pack-bad.idx", fixture.index)
         assertFailsWith<CorruptPackException> {
-            VerifyPackService(badTrailerStore).verify("objects/pack/pack-bad.idx")
+            runUnderTest { VerifyPackService(badTrailerStore).verify("objects/pack/pack-bad.idx") }
         }
 
         val badCrcStore = MemoryFileStore()
@@ -113,7 +118,7 @@ class VerifyPackServiceTest {
             PackTestData.resealIndex(badCrc)
         )
         assertFailsWith<CorruptPackException> {
-            VerifyPackService(badCrcStore).verify("objects/pack/pack-bad.idx")
+            runUnderTest { VerifyPackService(badCrcStore).verify("objects/pack/pack-bad.idx") }
         }
 
         val truncatedStore = MemoryFileStore()
@@ -123,7 +128,7 @@ class VerifyPackServiceTest {
             fixture.index.copyOfRange(0, fixture.index.size - 8)
         )
         assertFailsWith<CorruptPackException> {
-            VerifyPackService(truncatedStore).verify("objects/pack/pack-bad.idx")
+            runUnderTest { VerifyPackService(truncatedStore).verify("objects/pack/pack-bad.idx") }
         }
     }
 
@@ -132,21 +137,24 @@ class VerifyPackServiceTest {
         val store = MemoryFileStore()
         val fixture = WorktreeFixture()
         val empty = PackWriter(fixture.objects, store).write(emptyList())
-        val emptyResult = VerifyPackService(store).verify(empty.indexPath)
+        val emptyResult = runUnderTest { VerifyPackService(store).verify(empty.indexPath) }
         assertEquals(0, emptyResult.entries.size)
         assertEquals(0, emptyResult.nonDeltaCount)
 
         val database = ObjectDatabase(store)
         val blob = database.insert(ObjectType.BLOB, "hello\n".encodeToByteArray())
         val written = PackWriter(database, store).write(listOf(blob))
-        val readBack = VerifyPackService(store).verify(written.indexPath)
+        val readBack = runUnderTest { VerifyPackService(store).verify(written.indexPath) }
         assertEquals(1, readBack.entries.size)
         assertEquals(blob, readBack.entries.single().id)
 
-        assertEquals("", VerifyPackService.render(emptyResult, summaryOnly = true))
+        assertEquals(
+            "",
+            runUnderTest { VerifyPackService.render(emptyResult, summaryOnly = true) }
+        )
         assertEquals(
             "${emptyResult.packPath}: ok\n",
-            VerifyPackService.render(emptyResult, verbose = true)
+            runUnderTest { VerifyPackService.render(emptyResult, verbose = true) }
         )
     }
 
@@ -165,17 +173,17 @@ class VerifyPackServiceTest {
         fixture.writeTo(store)
         val deepest = PackTestData.objectId(ObjectType.BLOB, payload)
 
-        val result = VerifyPackService(store).verify("objects/pack/pack-test.idx")
+        val result = runUnderTest { VerifyPackService(store).verify("objects/pack/pack-test.idx") }
         assertEquals(60, result.entries.first { it.id == deepest }.deltaDepth)
 
         val shallow = VerifyPackService(store, RepositoryLimits(maxDeltaDepth = 50))
         assertFailsWith<CorruptPackException> {
-            shallow.verify("objects/pack/pack-test.idx")
+            runUnderTest { shallow.verify("objects/pack/pack-test.idx") }
         }
 
         val tinyIndex = VerifyPackService(store, RepositoryLimits(maxIndexSizeBytes = 8))
         val indexFailure = assertFailsWith<CorruptPackException> {
-            tinyIndex.verify("objects/pack/pack-test.idx")
+            runUnderTest { tinyIndex.verify("objects/pack/pack-test.idx") }
         }
         assertTrue("cannot read pack index" in (indexFailure.message ?: ""), indexFailure.message)
     }
@@ -195,10 +203,10 @@ class VerifyPackServiceTest {
         val packed = repository.createPackWriter().write(listOf(id))
 
         assertFailsWith<CorruptPackException> {
-            VerifyPackService(repository).verify(packed.indexPath)
+            runUnderTest { VerifyPackService(repository).verify(packed.indexPath) }
         }
         assertFailsWith<CorruptPackException> {
-            VerifyPackService.verify(repository, packed.indexPath)
+            runUnderTest { VerifyPackService.verify(repository, packed.indexPath) }
         }
     }
 
@@ -212,20 +220,23 @@ class VerifyPackServiceTest {
         delegate.write("pack-rooted.idx", fixture.index)
         val store = RootedMemoryStore("/tmp/example/.git/objects/pack", delegate)
 
-        val result = VerifyPackService(store).verify("pack-rooted.idx")
+        val result = runUnderTest { VerifyPackService(store).verify("pack-rooted.idx") }
         assertEquals(
             "/tmp/example/.git/objects/pack/pack-rooted.pack",
             result.packPath
         )
         assertTrue(
-            "${result.packPath}: ok\n" in VerifyPackService.render(result, verbose = true)
+            "${result.packPath}: ok\n" in
+                runUnderTest { VerifyPackService.render(result, verbose = true) }
         )
 
         // A caller that already supplies a directory component keeps it verbatim.
         delegate.mkdirs("objects/pack")
         delegate.write("objects/pack/pack-relative.pack", fixture.pack)
         delegate.write("objects/pack/pack-relative.idx", fixture.index)
-        val relative = VerifyPackService(store).verify("objects/pack/pack-relative.idx")
+        val relative = runUnderTest {
+            VerifyPackService(store).verify("objects/pack/pack-relative.idx")
+        }
         assertEquals("objects/pack/pack-relative.pack", relative.packPath)
     }
 

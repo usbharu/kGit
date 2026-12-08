@@ -1,20 +1,23 @@
 package org.kgit.core.repo
 
-import org.kgit.core.ObjectId
-import org.kgit.core.ObjectType
-import org.kgit.core.index.DirCache
-import org.kgit.core.index.DirCacheEntry
-import org.kgit.core.objects.FileMode
-import org.kgit.core.worktree.IndexOperations
-import org.kgit.core.worktree.TestFile
-import org.kgit.core.worktree.WorktreeFixture
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import org.kgit.core.ObjectId
+import org.kgit.core.ObjectType
+import org.kgit.core.index.DirCache
+import org.kgit.core.index.DirCacheEntry
+import org.kgit.core.objects.FileMode
+import org.kgit.core.testing.MutationTest
+import org.kgit.core.testing.runUnderTest
+import org.kgit.core.worktree.IndexOperations
+import org.kgit.core.worktree.TestFile
+import org.kgit.core.worktree.WorktreeFixture
 
+@MutationTest
 class ResetServiceTest {
     private class Fixture {
         val base = WorktreeFixture()
@@ -46,12 +49,12 @@ class ResetServiceTest {
     @Test
     fun softResetOnlyMovesTheBranch() {
         val fixture = Fixture()
-        val result = fixture.service().reset(
+        val result = runUnderTest { fixture.service().reset(
             ResetMode.SOFT,
             fixture.commitA,
             "HEAD~1",
             fixture.base.ident
-        )
+        ) }
 
         assertEquals(fixture.commitA, fixture.base.repository.refDatabase.resolve("refs/heads/main"))
         assertEquals(fixture.commitA, fixture.base.headId())
@@ -74,12 +77,12 @@ class ResetServiceTest {
         val fixture = Fixture()
         fixture.service().reset(ResetMode.SOFT, fixture.commitA, "HEAD~1", fixture.base.ident)
 
-        val result = fixture.service().reset(
+        val result = runUnderTest { fixture.service().reset(
             ResetMode.MIXED,
             fixture.commitA,
             "HEAD",
             fixture.base.ident
-        )
+        ) }
 
         assertEquals(fixture.commitA, fixture.base.headId())
         assertEquals("B\n", fixture.base.read("a.txt"))
@@ -99,7 +102,7 @@ class ResetServiceTest {
             fixture.base.indexEntry("a.txt")!!.objectId
         )
 
-        val result = fixture.service().resetPaths("HEAD", listOf("a.txt"))
+        val result = runUnderTest { fixture.service().resetPaths("HEAD", listOf("a.txt")) }
 
         assertEquals(head, fixture.base.headId())
         assertEquals(fixture.commitB, fixture.base.repository.refDatabase.resolve("refs/heads/main"))
@@ -120,13 +123,13 @@ class ResetServiceTest {
             fixture.base.indexEntry("new.txt")!!.objectId
         )
 
-        val removed = fixture.service().resetPaths("HEAD", listOf("new.txt"))
+        val removed = runUnderTest { fixture.service().resetPaths("HEAD", listOf("new.txt")) }
         assertEquals(1, removed.removed)
         assertEquals(null, fixture.base.indexEntry("new.txt"))
         assertEquals("new\n", fixture.base.read("new.txt"))
         assertEquals(fixture.commitB, fixture.base.headId())
 
-        val older = fixture.service().resetPaths("HEAD~1", listOf("a.txt"))
+        val older = runUnderTest { fixture.service().resetPaths("HEAD~1", listOf("a.txt")) }
         assertEquals(fixture.commitB, fixture.base.headId())
         assertEquals(fixture.aBlob("A\n"), fixture.base.indexEntry("a.txt")!!.objectId)
     }
@@ -156,8 +159,10 @@ class ResetServiceTest {
             )
         }
 
-        val restoredNested = ResetService(nestedHead.repository)
-            .resetPaths("HEAD", listOf("a/b"))
+        val restoredNested = runUnderTest {
+            ResetService(nestedHead.repository)
+                .resetPaths("HEAD", listOf("a/b"))
+        }
 
         assertNull(nestedHead.indexEntry("a"))
         assertEquals(
@@ -189,8 +194,10 @@ class ResetServiceTest {
             )
         }
 
-        val restoredFile = ResetService(fileHead.repository)
-            .resetPaths("HEAD", listOf("a"))
+        val restoredFile = runUnderTest {
+            ResetService(fileHead.repository)
+                .resetPaths("HEAD", listOf("a"))
+        }
 
         assertNull(fileHead.indexEntry("a/b"))
         assertEquals(
@@ -206,7 +213,7 @@ class ResetServiceTest {
         val fixture = Fixture()
         val head = fixture.base.headId()
 
-        val result = fixture.service().resetPaths("HEAD", listOf("does-not-exist"))
+        val result = runUnderTest { fixture.service().resetPaths("HEAD", listOf("does-not-exist")) }
 
         assertEquals(0, result.updated)
         assertEquals(0, result.removed)
@@ -221,12 +228,12 @@ class ResetServiceTest {
         fixture.base.workTree.delete("b.txt")
         fixture.base.workTree.write("untracked.txt", "keep\n".encodeToByteArray())
 
-        val result = fixture.service().reset(
+        val result = runUnderTest { fixture.service().reset(
             ResetMode.HARD,
             fixture.commitB,
             "main",
             fixture.base.ident
-        )
+        ) }
 
         assertEquals(fixture.commitB, fixture.base.headId())
         assertEquals("B\n", fixture.base.read("a.txt"))
@@ -244,12 +251,12 @@ class ResetServiceTest {
         IndexOperations(fixture.base.repository).add(listOf("a.txt"))
         assertEquals(fixture.aBlob("staged\n"), fixture.base.indexEntry("a.txt")!!.objectId)
 
-        val result = fixture.service().reset(
+        val result = runUnderTest { fixture.service().reset(
             ResetMode.MIXED,
             fixture.commitB,
             "HEAD",
             fixture.base.ident
-        )
+        ) }
 
         assertEquals(fixture.aBlob("B\n"), fixture.base.indexEntry("a.txt")!!.objectId)
         assertEquals("staged\n", fixture.base.read("a.txt"))
@@ -280,12 +287,12 @@ class ResetServiceTest {
             val blobBefore = fixture.base.indexEntry("a.txt")!!.objectId
 
             val failure = assertFailsWith<ResetNotUpToDateException> {
-                fixture.service().reset(
+                runUnderTest { fixture.service().reset(
                     ResetMode.HARD,
                     fixture.commitA,
                     "HEAD~1",
                     fixture.base.ident
-                )
+                ) }
             }
 
             assertEquals("a.txt", failure.path)
@@ -308,12 +315,12 @@ class ResetServiceTest {
         val fixture = Fixture()
         fixture.base.setDetached(fixture.commitB)
 
-        fixture.service().reset(
+        runUnderTest { fixture.service().reset(
             ResetMode.HARD,
             fixture.commitA,
             "HEAD~1",
             fixture.base.ident
-        )
+        ) }
 
         assertEquals(fixture.commitA, fixture.base.headId())
         assertEquals(fixture.commitB, fixture.base.repository.refDatabase.resolve("refs/heads/main"))
@@ -339,7 +346,7 @@ class ResetServiceTest {
         fixture.base.repository.indexFile.update { DirCache(listOf(stageOne, stageTwo)) }
 
         assertFailsWith<IllegalStateException> {
-            fixture.service().reset(ResetMode.SOFT, fixture.commitA, "HEAD~1", fixture.base.ident)
+            runUnderTest { fixture.service().reset(ResetMode.SOFT, fixture.commitA, "HEAD~1", fixture.base.ident) }
         }
         assertEquals(fixture.commitB, fixture.base.headId())
         assertEquals(2, fixture.base.repository.indexFile.read().size)
@@ -352,12 +359,12 @@ class ResetServiceTest {
         assertTrue(fixture.base.gitStore.createNew("index.lock", ByteArray(0)))
         try {
             assertFailsWith<org.kgit.core.index.IndexLockException> {
-                fixture.service().reset(
+                runUnderTest { fixture.service().reset(
                     ResetMode.MIXED,
                     fixture.commitA,
                     "HEAD~1",
                     fixture.base.ident
-                )
+                ) }
             }
             assertEquals(fixture.commitB, fixture.base.headId())
             assertEquals(
@@ -393,12 +400,12 @@ class ResetServiceTest {
             listOf(fixture.commitA),
             message = "remove a"
         )
-        fixture.service().reset(
+        runUnderTest { fixture.service().reset(
             ResetMode.HARD,
             commitWithoutA,
             "remove-a",
             fixture.base.ident
-        )
+        ) }
 
         assertTrue(fixture.base.workTree.isDirectory("a.txt"))
         assertEquals("keep\n", fixture.base.read("a.txt/keep.txt"))
@@ -438,7 +445,7 @@ class ResetServiceTest {
         installConflictedMerge(fixture)
 
         assertFailsWith<IllegalStateException> {
-            fixture.service().reset(ResetMode.SOFT, fixture.commitA, "HEAD~1", fixture.base.ident)
+            runUnderTest { fixture.service().reset(ResetMode.SOFT, fixture.commitA, "HEAD~1", fixture.base.ident) }
         }
         assertEquals(fixture.commitB, fixture.base.headId())
         assertTrue(fixture.base.gitStore.isFile("MERGE_HEAD"))
@@ -447,12 +454,12 @@ class ResetServiceTest {
         fixture.base.gitStore.delete("MERGE_HEAD")
         fixture.base.gitStore.delete("MERGE_MSG")
         fixture.base.setIndex(fixture.treeB)
-        val result = fixture.service().reset(
+        val result = runUnderTest { fixture.service().reset(
             ResetMode.SOFT,
             fixture.commitA,
             "HEAD~1",
             fixture.base.ident
-        )
+        ) }
         assertEquals(fixture.commitB, result.previousHead)
         assertEquals(
             fixture.commitB,
@@ -467,12 +474,12 @@ class ResetServiceTest {
             val fixture = Fixture()
             installConflictedMerge(fixture)
 
-            val result = fixture.service().reset(
+            val result = runUnderTest { fixture.service().reset(
                 mode,
                 fixture.commitB,
                 "main",
                 fixture.base.ident
-            )
+            ) }
 
             assertEquals(fixture.commitB, result.previousHead)
             assertEquals(
@@ -488,11 +495,11 @@ class ResetServiceTest {
 
             fixture.base.workTree.write("after-reset.txt", "after\n".encodeToByteArray())
             IndexOperations(fixture.base.repository).add(listOf("after-reset.txt"))
-            val commit = CommitService(fixture.base.repository).commit(
+            val commit = runUnderTest { CommitService(fixture.base.repository).commit(
                 author = fixture.base.ident,
                 committer = fixture.base.ident,
                 messageBytes = "after reset\n".encodeToByteArray()
-            )
+            ) }
             assertEquals(listOf(fixture.commitB), commit.parents)
         }
     }
@@ -503,12 +510,12 @@ class ResetServiceTest {
         fixture.base.setDetached(fixture.commitB)
         installConflictedMerge(fixture)
 
-        fixture.service().reset(
+        runUnderTest { fixture.service().reset(
             ResetMode.HARD,
             fixture.commitA,
             "HEAD~1",
             fixture.base.ident
-        )
+        ) }
 
         assertEquals(fixture.commitB, fixture.base.repository.refDatabase.resolve("refs/heads/main"))
         assertEquals(

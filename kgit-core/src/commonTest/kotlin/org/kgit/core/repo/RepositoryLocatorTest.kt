@@ -1,17 +1,20 @@
 package org.kgit.core.repo
 
-import org.kgit.core.errors.RepositoryNotFoundException
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import org.kgit.core.errors.RepositoryNotFoundException
+import org.kgit.core.testing.MutationTest
+import org.kgit.core.testing.runUnderTest
 
 /**
  * The common locator is not wired into the JVM host yet, but Phase 2 hosts will
  * rely on it for JS / Native / Wasm discovery. These tests pin the Git rules
  * rather than any host path implementation.
  */
+@MutationTest
 class RepositoryLocatorTest {
     @Test
     fun discoversWorkingTreeFromNestedDirectory() {
@@ -26,7 +29,7 @@ class RepositoryLocatorTest {
             files = mapOf("/work/.git/HEAD" to "ref: refs/heads/main\n")
         )
 
-        val location = RepositoryLocator.locate(fs.path("/work/sub"))
+        val location = runUnderTest { RepositoryLocator.locate(fs.path("/work/sub")) }
 
         assertEquals("/work/.git", location.gitDir.value)
         assertEquals("/work", location.workTree?.value)
@@ -48,7 +51,7 @@ class RepositoryLocatorTest {
             )
         )
 
-        val location = RepositoryLocator.locate(fs.path("/work/sub"))
+        val location = runUnderTest { RepositoryLocator.locate(fs.path("/work/sub")) }
 
         assertEquals("/actual.git", location.gitDir.value)
         assertEquals("/work", location.workTree?.value)
@@ -70,7 +73,7 @@ class RepositoryLocatorTest {
             )
         )
 
-        val location = RepositoryLocator.locate(fs.path("/work/sub"))
+        val location = runUnderTest { RepositoryLocator.locate(fs.path("/work/sub")) }
 
         assertEquals("/actual.git", location.gitDir.value)
         assertEquals("/work", location.workTree?.value)
@@ -89,12 +92,12 @@ class RepositoryLocatorTest {
             files = mapOf("/work/.git/HEAD" to "ref: refs/heads/main\n")
         )
 
-        val location = RepositoryLocator.locateAt(fs.path("/work"))
+        val location = runUnderTest { RepositoryLocator.locateAt(fs.path("/work")) }
         assertEquals("/work/.git", location.gitDir.value)
         assertEquals("/work", location.workTree?.value)
 
         assertFailsWith<RepositoryNotFoundException> {
-            RepositoryLocator.locateAt(fs.path("/plain"))
+            runUnderTest { RepositoryLocator.locateAt(fs.path("/plain")) }
         }
     }
 
@@ -109,7 +112,7 @@ class RepositoryLocatorTest {
             files = mapOf("/bare/HEAD" to "ref: refs/heads/main\n")
         )
 
-        val location = RepositoryLocator.locate(fs.path("/bare"))
+        val location = runUnderTest { RepositoryLocator.locate(fs.path("/bare")) }
 
         assertEquals("/bare", location.gitDir.value)
         assertNull(location.workTree)
@@ -127,7 +130,7 @@ class RepositoryLocatorTest {
             files = mapOf("/work/.git/HEAD" to "ref: refs/heads/main\n")
         )
 
-        val location = RepositoryLocator.locate(fs.path("/work/.git"))
+        val location = runUnderTest { RepositoryLocator.locate(fs.path("/work/.git")) }
 
         assertEquals("/work/.git", location.gitDir.value)
         assertEquals("/work", location.workTree?.value)
@@ -150,7 +153,7 @@ class RepositoryLocatorTest {
         )
 
         val failure = assertFailsWith<RepositoryNotFoundException> {
-            RepositoryLocator.locate(fs.path("/work/sub"))
+            runUnderTest { RepositoryLocator.locate(fs.path("/work/sub")) }
         }
 
         assertTrue(failure.message!!.contains("/work/sub/.git"), failure.message)
@@ -170,7 +173,7 @@ class RepositoryLocatorTest {
             files = mapOf("/work/.git/HEAD" to "ref: refs/heads/main\n")
         )
 
-        val location = RepositoryLocator.locate(fs.path("/work/sub"))
+        val location = runUnderTest { RepositoryLocator.locate(fs.path("/work/sub")) }
 
         assertEquals("/work/.git", location.gitDir.value)
         assertEquals("/work", location.workTree?.value)
@@ -181,7 +184,7 @@ class RepositoryLocatorTest {
         val fs = FakeFs(directories = emptySet(), files = emptyMap())
 
         assertFailsWith<RepositoryNotFoundException> {
-            RepositoryLocator.locate(fs.path("/missing"))
+            runUnderTest { RepositoryLocator.locate(fs.path("/missing")) }
         }
     }
 }

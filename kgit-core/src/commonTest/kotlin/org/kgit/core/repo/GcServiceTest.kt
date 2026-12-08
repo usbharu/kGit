@@ -1,5 +1,11 @@
 package org.kgit.core.repo
 
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
+import kotlin.test.assertTrue
 import org.kgit.core.ObjectId
 import org.kgit.core.ObjectType
 import org.kgit.core.fs.FileStore
@@ -10,15 +16,12 @@ import org.kgit.core.pack.PackWriter
 import org.kgit.core.repo.CommitBuilder
 import org.kgit.core.repo.Repository
 import org.kgit.core.repo.RepositoryLimits
+import org.kgit.core.testing.MutationTest
+import org.kgit.core.testing.runUnderTest
 import org.kgit.core.worktree.TestFile
 import org.kgit.core.worktree.WorktreeFixture
-import kotlin.test.Test
-import kotlin.test.assertEquals
-import kotlin.test.assertFailsWith
-import kotlin.test.assertFalse
-import kotlin.test.assertNotNull
-import kotlin.test.assertTrue
 
+@MutationTest
 class GcServiceTest {
     @Test
     fun packsReachableObjectsRemovesTheirLooseCopiesAndKeepsUnreachableOnes() {
@@ -54,7 +57,7 @@ class GcServiceTest {
         assertTrue(before.count > before.inPack)
         assertEquals(0L, before.inPack)
 
-        val result = GcService(fixture.repository).gc()
+        val result = runUnderTest { GcService(fixture.repository).gc() }
 
         assertTrue(result.packedObjects > 0)
         assertEquals(result.reachableObjects, result.packedObjects)
@@ -99,12 +102,12 @@ class GcServiceTest {
         fixture.setMain(commit)
         val service = GcService(fixture.repository)
 
-        val first = service.gc()
+        val first = runUnderTest { service.gc() }
         val packsAfterFirst = fixture.gitStore.list("objects/pack").map { it.name }.sorted()
         assertEquals(first.reachableObjects, first.packedObjects)
 
-        val second = service.gc()
-        val aggressive = service.gc(aggressive = true)
+        val second = runUnderTest { service.gc() }
+        val aggressive = runUnderTest { service.gc(aggressive = true) }
 
         // All reachable objects are already in the pack written above, so later
         // runs must not write another copy.
@@ -140,7 +143,7 @@ class GcServiceTest {
         }
         val packsBefore = fixture.gitStore.list("objects/pack").map { it.name }.sorted()
 
-        val result = GcService(fixture.repository).gc()
+        val result = runUnderTest { GcService(fixture.repository).gc() }
 
         assertEquals(reachable.size, result.reachableObjects)
         assertEquals(0, result.packedObjects)
@@ -175,7 +178,7 @@ class GcServiceTest {
         val missing = allReachable - firstReachable
         assertTrue(missing.isNotEmpty())
 
-        val result = GcService(fixture.repository).gc()
+        val result = runUnderTest { GcService(fixture.repository).gc() }
 
         assertEquals(missing.size, result.packedObjects)
         assertEquals(missing.size, result.removedLoose)
@@ -204,7 +207,7 @@ class GcServiceTest {
             fixture.objects.readRaw(stagedTree).data
         ).entries.single().id
 
-        val result = GcService(fixture.repository).gc()
+        val result = runUnderTest { GcService(fixture.repository).gc() }
 
         assertEquals(1, result.packedObjects)
         assertEquals(1, result.reachableObjects)
@@ -237,7 +240,7 @@ class GcServiceTest {
         val before = CountObjects(fixture.repository).count()
 
         val failure = assertFailsWith<GcPruneNotSupportedException> {
-            GcService(fixture.repository).gc(pruneNow = true)
+            runUnderTest { GcService(fixture.repository).gc(pruneNow = true) }
         }
 
         assertTrue("not supported" in failure.message.orEmpty(), failure.message)
@@ -269,7 +272,7 @@ class GcServiceTest {
 
         val reachable = Reachability(fixture.repository).collectAll()
         assertTrue(oldCommit in reachable)
-        val result = GcService(fixture.repository).gc()
+        val result = runUnderTest { GcService(fixture.repository).gc() }
         assertTrue(result.packedObjects > 0)
         assertEquals(oldCommit, fixture.objects.readRaw(oldCommit).id)
         assertTrue(fixture.objects.has(oldCommit))
@@ -308,7 +311,7 @@ class GcServiceTest {
         repository.refDatabase.update("refs/heads/main", commit, ObjectId.ZERO)
 
         val failure = assertFailsWith<IllegalStateException> {
-            GcService(repository).gc()
+            runUnderTest { GcService(repository).gc() }
         }
         assertTrue("kgit.maxPackSizeBytes" in (failure.message ?: ""), failure.message)
         assertFalse(
@@ -327,7 +330,7 @@ class GcServiceTest {
         assertTrue(fixture.gitStore.isFile(ObjectStorageScan.loosePath(unreachable)))
 
         assertFailsWith<GcPruneNotSupportedException> {
-            GcService(fixture.repository).gc(pruneNow = true)
+            runUnderTest { GcService(fixture.repository).gc(pruneNow = true) }
         }
 
         assertTrue(fixture.gitStore.isFile(ObjectStorageScan.loosePath(unreachable)))
@@ -337,7 +340,7 @@ class GcServiceTest {
     @Test
     fun emptyRepositoryIsANoOp() {
         val fixture = WorktreeFixture()
-        val result = GcService(fixture.repository).gc()
+        val result = runUnderTest { GcService(fixture.repository).gc() }
 
         assertEquals(0, result.reachableObjects)
         assertEquals(0, result.packedObjects)
@@ -363,7 +366,7 @@ class GcServiceTest {
             val rescue = fixture.commit(rescueTree, message = "rescue")
             fixture.gitStore.write(path, "${rescue.name()}\n".encodeToByteArray())
 
-            val result = GcService(fixture.repository).gc()
+            val result = runUnderTest { GcService(fixture.repository).gc() }
 
             assertTrue(result.reachableObjects > 0, path)
             assertTrue(fixture.objects.has(rescue), "$path: rescue commit was lost")
@@ -405,7 +408,7 @@ class GcServiceTest {
         )
         val repository = Repository.open(git, fixture.workTree)
 
-        val result = GcService(repository).gc()
+        val result = runUnderTest { GcService(repository).gc() }
 
         assertTrue(changed)
         assertTrue(result.packedObjects > 0)

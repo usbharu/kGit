@@ -1,5 +1,12 @@
 package org.kgit.core.repo
 
+import kotlin.test.Test
+import kotlin.test.assertContentEquals
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
 import org.kgit.core.ObjectId
 import org.kgit.core.ObjectType
 import org.kgit.core.errors.NoSuchObjectException
@@ -12,17 +19,13 @@ import org.kgit.core.objects.FileMode
 import org.kgit.core.objects.Tag
 import org.kgit.core.objects.Tree
 import org.kgit.core.objects.TreeFlattener
+import org.kgit.core.testing.MutationTest
+import org.kgit.core.testing.runUnderTest
 import org.kgit.core.worktree.TestFile
 import org.kgit.core.worktree.TreeBuilder
 import org.kgit.core.worktree.WorktreeFixture
-import kotlin.test.Test
-import kotlin.test.assertContentEquals
-import kotlin.test.assertEquals
-import kotlin.test.assertFailsWith
-import kotlin.test.assertFalse
-import kotlin.test.assertNull
-import kotlin.test.assertTrue
 
+@MutationTest
 class CloneServiceTest {
     @Test
     fun clonesBranchesTagsRefsConfigWorktreeAndIndex() {
@@ -42,13 +45,13 @@ class CloneServiceTest {
 
         val targetGit = MemoryFileStore()
         val targetWork = MemoryFileStore()
-        val result = CloneService.clone(
+        val result = runUnderTest { CloneService.clone(
             source = source.fixture.repository,
             targetGitDir = targetGit,
             targetWorkTree = targetWork,
             bare = false,
             sourceUrl = "/source/repo"
-        )
+        ) }
         val target = result.repository
 
         assertEquals("main", result.headBranch)
@@ -138,13 +141,13 @@ class CloneServiceTest {
 
         val targetGit = MemoryFileStore()
         val targetWork = MemoryFileStore()
-        val result = CloneService.clone(
+        val result = runUnderTest { CloneService.clone(
             source = source.fixture.repository,
             targetGitDir = targetGit,
             targetWorkTree = targetWork,
             bare = false,
             sourceUrl = "/source/repo"
-        )
+        ) }
 
         assertEquals(gitlinkCommit, result.headCommitId)
         assertEquals("second\n", targetWork.read("file.txt").decodeToString())
@@ -159,13 +162,13 @@ class CloneServiceTest {
     fun clonesBareRepositoriesWithoutAWorktreeOrIndex() {
         val source = repositoryWithHistory()
         val targetGit = MemoryFileStore()
-        val result = CloneService.clone(
+        val result = runUnderTest { CloneService.clone(
             source = source.fixture.repository,
             targetGitDir = targetGit,
             targetWorkTree = null,
             bare = true,
             sourceUrl = "/source/repo"
-        )
+        ) }
         val target = result.repository
 
         assertTrue(target.isBare)
@@ -196,13 +199,13 @@ class CloneServiceTest {
 
         val targetGit = MemoryFileStore()
         val targetWork = MemoryFileStore()
-        val result = CloneService.clone(
+        val result = runUnderTest { CloneService.clone(
             source = source.fixture.repository,
             targetGitDir = targetGit,
             targetWorkTree = targetWork,
             bare = false,
             sourceUrl = "/source/repo"
-        )
+        ) }
 
         assertEquals("side", result.headBranch)
         assertEquals("refs/heads/side", (result.repository.refDatabase.head() as SymbolicRef).target)
@@ -236,13 +239,13 @@ class CloneServiceTest {
 
         val targetGit = MemoryFileStore()
         val targetWork = MemoryFileStore()
-        val result = CloneService.clone(
+        val result = runUnderTest { CloneService.clone(
             source = bare,
             targetGitDir = targetGit,
             targetWorkTree = targetWork,
             bare = false,
             sourceUrl = "/source/bare.git"
-        )
+        ) }
 
         assertEquals(source.second, result.headCommitId)
         assertEquals("main", result.headBranch)
@@ -266,13 +269,13 @@ class CloneServiceTest {
 
         val targetGit = MemoryFileStore()
         val targetWork = MemoryFileStore()
-        val result = CloneService.clone(
+        val result = runUnderTest { CloneService.clone(
             source = source.fixture.repository,
             targetGitDir = targetGit,
             targetWorkTree = targetWork,
             bare = false,
             sourceUrl = "/source/repo"
-        )
+        ) }
 
         assertNull(result.headBranch)
         assertEquals(detachedCommit, result.headCommitId)
@@ -288,26 +291,26 @@ class CloneServiceTest {
         val targetWork = MemoryFileStore()
         targetWork.write("occupied.txt", "occupied\n".encodeToByteArray())
         assertFailsWith<IllegalArgumentException> {
-            CloneService.clone(
+            runUnderTest { CloneService.clone(
                 source = source.fixture.repository,
                 targetGitDir = targetGit,
                 targetWorkTree = targetWork,
                 bare = false,
                 sourceUrl = "/source/repo"
-            )
+            ) }
         }
         assertEquals("occupied\n", targetWork.read("occupied.txt").decodeToString())
 
         val emptySource = Repository.init(MemoryFileStore(), MemoryFileStore())
         val emptyTargetGit = MemoryFileStore()
         val emptyTargetWork = MemoryFileStore()
-        val empty = CloneService.clone(
+        val empty = runUnderTest { CloneService.clone(
             source = emptySource,
             targetGitDir = emptyTargetGit,
             targetWorkTree = emptyTargetWork,
             bare = false,
             sourceUrl = "/empty"
-        )
+        ) }
         assertNull(empty.headCommitId)
         assertEquals("main", empty.headBranch)
         assertEquals(0, empty.copiedObjects)
@@ -319,13 +322,13 @@ class CloneServiceTest {
     fun rejectsUrlsInTheServiceAsWellAsTheCli() {
         val source = repositoryWithHistory()
         assertFailsWith<IllegalArgumentException> {
-            CloneService.clone(
+            runUnderTest { CloneService.clone(
                 source = source.fixture.repository,
                 targetGitDir = MemoryFileStore(),
                 targetWorkTree = MemoryFileStore(),
                 bare = false,
                 sourceUrl = "https://example.com/repo.git"
-            )
+            ) }
         }
     }
 
@@ -351,13 +354,13 @@ class CloneServiceTest {
 
         val targetGit = MemoryFileStore()
         val targetWork = MemoryFileStore()
-        val result = CloneService.clone(
+        val result = runUnderTest { CloneService.clone(
             source = source.fixture.repository,
             targetGitDir = targetGit,
             targetWorkTree = targetWork,
             bare = false,
             sourceUrl = "/source/repo"
-        )
+        ) }
 
         assertEquals(
             listOf("refs/heads/main"),
@@ -388,14 +391,14 @@ class CloneServiceTest {
         val targetWork = MemoryFileStore()
 
         assertFailsWith<NoSuchObjectException> {
-            CloneService.clone(
+            runUnderTest { CloneService.clone(
                 source = source.fixture.repository,
                 targetGitDir = targetGit,
                 targetWorkTree = targetWork,
                 bare = false,
                 sourceUrl = "/source/repo",
                 ownsDestination = true
-            )
+            ) }
         }
         assertTrue(targetGit.list("").isEmpty())
         assertTrue(targetWork.list("").isEmpty())
@@ -410,14 +413,14 @@ class CloneServiceTest {
         val targetWork = MemoryFileStore()
 
         assertFailsWith<IllegalStateException> {
-            CloneService.clone(
+            runUnderTest { CloneService.clone(
                 source = source.fixture.repository,
                 targetGitDir = targetGit,
                 targetWorkTree = targetWork,
                 bare = false,
                 sourceUrl = "/source/repo",
                 ownsDestination = true
-            )
+            ) }
         }
         assertTrue(targetGit.list("").isEmpty())
         assertTrue(targetWork.list("").isEmpty())
@@ -432,14 +435,14 @@ class CloneServiceTest {
         }
 
         assertFailsWith<RuntimeException> {
-            CloneService.clone(
+            runUnderTest { CloneService.clone(
                 source = source.fixture.repository,
                 targetGitDir = targetGit,
                 targetWorkTree = targetWork,
                 bare = false,
                 sourceUrl = "/source/repo",
                 ownsDestination = true
-            )
+            ) }
         }
         assertTrue(targetGit.list("").isEmpty())
         assertTrue(targetWork.list("").isEmpty())
@@ -458,13 +461,13 @@ class CloneServiceTest {
         val targetWork = MemoryFileStore()
 
         val failure = assertFailsWith<CloneDestinationNotOwnedException> {
-            CloneService.clone(
+            runUnderTest { CloneService.clone(
                 source = source.fixture.repository,
                 targetGitDir = targetGit,
                 targetWorkTree = targetWork,
                 bare = false,
                 sourceUrl = "/source/repo"
-            )
+            ) }
         }
 
         assertEquals("keep\n", delegateGit.read("concurrent.txt").decodeToString())
@@ -489,13 +492,13 @@ class CloneServiceTest {
         )
 
         val failure = assertFailsWith<CloneDestinationNotOwnedException> {
-            CloneService.clone(
+            runUnderTest { CloneService.clone(
                 source = source.fixture.repository,
                 targetGitDir = targetGit,
                 targetWorkTree = targetWork,
                 bare = false,
                 sourceUrl = "/source/repo"
-            )
+            ) }
         }
 
         assertEquals("keep\n", delegateWork.read("intruder.txt").decodeToString())

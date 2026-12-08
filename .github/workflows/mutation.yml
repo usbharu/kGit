@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       max_runs:
-        description: Maximum mutation runs per test class (JVM)
+        description: Maximum mutation runs per test class (core pure)
         required: false
         default: '50'
         type: choice
@@ -16,6 +16,14 @@ on:
           - '20'
           - '50'
           - '100'
+      service_max_runs:
+        description: Maximum mutation runs per test class (core services)
+        required: false
+        default: '5'
+        type: choice
+        options:
+          - '5'
+          - '20'
       native_max_runs:
         description: Maximum mutation runs per target (Native)
         required: false
@@ -51,13 +59,14 @@ concurrency:
 
 env:
   MAX_RUNS: ${{ github.event.inputs.max_runs || '50' }}
+  SERVICE_MAX_RUNS: ${{ github.event.inputs.service_max_runs || '5' }}
   NATIVE_MAX_RUNS: ${{ github.event.inputs.native_max_runs || '5' }}
   CLI_MAX_RUNS: ${{ github.event.inputs.cli_max_runs || '5' }}
   VERIFICATION_MODE: ${{ github.event.inputs.verification_mode || 'LENIENT' }}
 
 jobs:
-  jvm:
-    name: JVM (full)
+  core-pure:
+    name: Core pure JVM
     runs-on: ubuntu-latest
     timeout-minutes: 240
     steps:
@@ -67,18 +76,47 @@ jobs:
           distribution: temurin
           java-version: '17'
       - uses: gradle/actions/setup-gradle@v4
-      - name: Run JVM mutation testing
+      - name: Run core pure mutation testing
         run: >-
           ./gradlew :kgit-core:mutflowJvmTest
           -Pmutflow.enabled=true
-          -Pmutflow.profile=full
+          -Pmutflow.profile=pure
           -Pmutflow.maxMutationRuns=${{ env.MAX_RUNS }}
           -Pmutflow.verificationMode=${{ env.VERIFICATION_MODE }}
           --console=plain
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: mutation-jvm
+          name: mutation-core-pure
+          path: |
+            kgit-core/build/test-results/mutflowJvmTest/
+            kgit-core/build/reports/tests/mutflowJvmTest/
+            build/reports/problems/
+          if-no-files-found: ignore
+
+  core-services:
+    name: Core services JVM
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Run core services mutation testing
+        run: >-
+          ./gradlew :kgit-core:mutflowJvmTest
+          -Pmutflow.enabled=true
+          -Pmutflow.profile=services
+          -Pmutflow.maxMutationRuns=${{ env.SERVICE_MAX_RUNS }}
+          -Pmutflow.verificationMode=${{ env.VERIFICATION_MODE }}
+          --console=plain
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mutation-core-services
           path: |
             kgit-core/build/test-results/mutflowJvmTest/
             kgit-core/build/reports/tests/mutflowJvmTest/

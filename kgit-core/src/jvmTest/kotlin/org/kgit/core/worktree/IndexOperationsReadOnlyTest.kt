@@ -4,6 +4,8 @@ import org.junit.jupiter.api.Assumptions.assumeTrue
 import org.kgit.core.objects.PersonIdent
 import org.kgit.core.repo.CommitService
 import org.kgit.core.repo.JvmRepository
+import org.kgit.core.testing.MutationTest
+import org.kgit.core.testing.runUnderTest
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.attribute.PosixFileAttributeView
@@ -20,6 +22,7 @@ import kotlin.test.assertTrue
  * write-protected directory makes unlinking a tracked file fail after the
  * removal plan is known but before the index is published.
  */
+@MutationTest
 class IndexOperationsReadOnlyTest {
     @Test
     fun rmLeavesTheIndexAndFilesAloneWhenAWorktreeDeletionFails() {
@@ -57,11 +60,13 @@ class IndexOperationsReadOnlyTest {
                 PosixFilePermissions.fromString("r-xr-xr-x")
             )
             assertFailsWith<Exception> {
-                operations.remove(
-                    pathspecs = listOf("d"),
-                    recursive = true,
-                    onRemoved = { reported.add(it) }
-                )
+                runUnderTest {
+                    operations.remove(
+                        pathspecs = listOf("d"),
+                        recursive = true,
+                        onRemoved = { reported.add(it) }
+                    )
+                }
             }
 
             assertEquals(before, repository.indexFile.read())

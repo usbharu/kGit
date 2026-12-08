@@ -1,15 +1,18 @@
 package org.kgit.core.repo
 
-import org.kgit.core.ObjectType
-import org.kgit.core.objects.Tag
-import org.kgit.core.worktree.TestFile
-import org.kgit.core.worktree.WorktreeFixture
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNotEquals
 import kotlin.test.assertTrue
+import org.kgit.core.ObjectType
+import org.kgit.core.objects.Tag
+import org.kgit.core.testing.MutationTest
+import org.kgit.core.testing.runUnderTest
+import org.kgit.core.worktree.TestFile
+import org.kgit.core.worktree.WorktreeFixture
 
+@MutationTest
 class TagServiceTest {
     private class Fixture {
         val base = WorktreeFixture()
@@ -27,7 +30,7 @@ class TagServiceTest {
     @Test
     fun createsLightweightTagsPointingAtTheTargetObject() {
         val fixture = Fixture()
-        val result = fixture.service().createLightweight("v1", fixture.commit)
+        val result = runUnderTest { fixture.service().createLightweight("v1", fixture.commit) }
 
         assertEquals(fixture.commit, result.refObjectId)
         assertEquals(fixture.commit, result.targetId)
@@ -36,18 +39,20 @@ class TagServiceTest {
             fixture.commit,
             fixture.base.repository.refDatabase.resolve("refs/tags/v1")
         )
-        assertEquals(listOf("v1"), fixture.service().list().map { it.name })
+        assertEquals(listOf("v1"), runUnderTest { fixture.service().list() }.map { it.name })
     }
 
     @Test
     fun createsAnAnnotatedTagObjectWithCleanMessageAndTagger() {
         val fixture = Fixture()
-        val result = fixture.service().createAnnotated(
-            name = "v2",
-            target = fixture.commit,
-            messageBytes = "  spaced  ".encodeToByteArray(),
-            tagger = fixture.base.ident
-        )
+        val result = runUnderTest {
+            fixture.service().createAnnotated(
+                name = "v2",
+                target = fixture.commit,
+                messageBytes = "  spaced  ".encodeToByteArray(),
+                tagger = fixture.base.ident
+            )
+        }
 
         assertNotEquals(fixture.commit, result.refObjectId)
         assertEquals(fixture.commit, result.targetId)
@@ -69,14 +74,14 @@ class TagServiceTest {
     fun duplicateTagsRequireForceAndForceReportsThePreviousId() {
         val fixture = Fixture()
         val service = fixture.service()
-        val first = service.createLightweight("v1", fixture.commit)
+        val first = runUnderTest { service.createLightweight("v1", fixture.commit) }
 
         assertFailsWith<TagAlreadyExistsException> {
-            service.createLightweight("v1", fixture.commit)
+            runUnderTest { service.createLightweight("v1", fixture.commit) }
         }
         val secondTree = fixture.base.tree(listOf(TestFile.text("a.txt", "other\n")))
         val secondCommit = fixture.base.commit(secondTree, listOf(fixture.commit), message = "other")
-        val forced = service.createLightweight("v1", secondCommit, force = true)
+        val forced = runUnderTest { service.createLightweight("v1", secondCommit, force = true) }
         assertEquals(first.refObjectId, forced.previousId)
         assertEquals(secondCommit, forced.refObjectId)
         assertTrue(forced.forced)
@@ -86,51 +91,57 @@ class TagServiceTest {
     fun listsFiltersAndDeletesTags() {
         val fixture = Fixture()
         val service = fixture.service()
-        service.createLightweight("v1", fixture.commit)
-        service.createLightweight("v2", fixture.commit)
-        service.createAnnotated(
-            "release/1.0",
-            fixture.commit,
-            "message".encodeToByteArray(),
-            fixture.base.ident
-        )
+        runUnderTest { service.createLightweight("v1", fixture.commit) }
+        runUnderTest { service.createLightweight("v2", fixture.commit) }
+        runUnderTest {
+            service.createAnnotated(
+                "release/1.0",
+                fixture.commit,
+                "message".encodeToByteArray(),
+                fixture.base.ident
+            )
+        }
 
         assertEquals(
             listOf("release/1.0", "v1", "v2"),
-            service.list().map { it.name }
+            runUnderTest { service.list() }.map { it.name }
         )
-        assertEquals(listOf("v2"), service.list("v2").map { it.name })
+        assertEquals(listOf("v2"), runUnderTest { service.list("v2") }.map { it.name })
         assertEquals(
             listOf("release/1.0"),
-            service.list("release/*").map { it.name }
+            runUnderTest { service.list("release/*") }.map { it.name }
         )
 
-        assertEquals(fixture.commit, service.delete("v1"))
+        assertEquals(fixture.commit, runUnderTest { service.delete("v1") })
         assertEquals(null, fixture.base.repository.refDatabase.resolve("refs/tags/v1"))
-        assertFailsWith<TagNotFoundException> { service.delete("missing") }
+        assertFailsWith<TagNotFoundException> { runUnderTest { service.delete("missing") } }
     }
 
     @Test
     fun tagsCanPointAtOtherTags() {
         val fixture = Fixture()
         val service = fixture.service()
-        val annotated = service.createAnnotated(
-            "inner",
-            fixture.commit,
-            "inner message".encodeToByteArray(),
-            fixture.base.ident
-        )
-        val nested = service.createAnnotated(
-            "outer",
-            annotated.refObjectId,
-            "outer message".encodeToByteArray(),
-            fixture.base.ident
-        )
+        val annotated = runUnderTest {
+            service.createAnnotated(
+                "inner",
+                fixture.commit,
+                "inner message".encodeToByteArray(),
+                fixture.base.ident
+            )
+        }
+        val nested = runUnderTest {
+            service.createAnnotated(
+                "outer",
+                annotated.refObjectId,
+                "outer message".encodeToByteArray(),
+                fixture.base.ident
+            )
+        }
         val outer = Tag.parse(fixture.base.objects.readRaw(nested.refObjectId).data)
         assertEquals(annotated.refObjectId, outer.objectId)
         assertEquals(ObjectType.TAG, outer.objectType)
 
-        val lightweight = service.createLightweight("light-outer", annotated.refObjectId)
+        val lightweight = runUnderTest { service.createLightweight("light-outer", annotated.refObjectId) }
         assertEquals(annotated.refObjectId, lightweight.refObjectId)
     }
 
@@ -140,14 +151,16 @@ class TagServiceTest {
         val service = fixture.service()
         val blob = fixture.base.objects.insert(ObjectType.BLOB, "blob\n".encodeToByteArray())
 
-        val lightweight = service.createLightweight("blob-tag", blob)
+        val lightweight = runUnderTest { service.createLightweight("blob-tag", blob) }
         assertEquals(blob, lightweight.refObjectId)
-        val annotated = service.createAnnotated(
-            "tree-tag",
-            fixture.tree,
-            "tree message".encodeToByteArray(),
-            fixture.base.ident
-        )
+        val annotated = runUnderTest {
+            service.createAnnotated(
+                "tree-tag",
+                fixture.tree,
+                "tree message".encodeToByteArray(),
+                fixture.base.ident
+            )
+        }
         assertEquals(fixture.tree, annotated.targetId)
         val tag = Tag.parse(fixture.base.objects.readRaw(annotated.refObjectId).data)
         assertEquals(ObjectType.TREE, tag.objectType)

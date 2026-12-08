@@ -1,5 +1,10 @@
 package org.kgit.core.worktree
 
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
 import org.kgit.core.ObjectType
 import org.kgit.core.errors.RefUpdateException
 import org.kgit.core.fs.FileStore
@@ -7,16 +12,14 @@ import org.kgit.core.repo.ConcurrentHeadChangeException
 import org.kgit.core.repo.DirectRef
 import org.kgit.core.repo.Repository
 import org.kgit.core.repo.SymbolicRef
-import kotlin.test.Test
-import kotlin.test.assertEquals
-import kotlin.test.assertFailsWith
-import kotlin.test.assertFalse
-import kotlin.test.assertTrue
+import org.kgit.core.testing.MutationTest
+import org.kgit.core.testing.runUnderTest
 
 /**
  * Checkout must take its ref/reflog locks before touching the worktree and
  * restore the previous HEAD tree if publication later fails.
  */
+@MutationTest
 class CheckoutPublicationOrderingTest {
     private class Fixture {
         val base = WorktreeFixture()
@@ -100,7 +103,9 @@ class CheckoutPublicationOrderingTest {
         assertTrue(fixture.base.gitStore.createNew("HEAD.lock", ByteArray(0)))
 
         assertFailsWith<RefUpdateException> {
-            fixture.service().checkoutBranch("side", ident = fixture.base.ident)
+            runUnderTest {
+                fixture.service().checkoutBranch("side", ident = fixture.base.ident)
+            }
         }
 
         assertMainState(fixture)
@@ -114,12 +119,14 @@ class CheckoutPublicationOrderingTest {
         assertTrue(fixture.base.gitStore.createNew("refs/heads/feature.lock", ByteArray(0)))
 
         assertFailsWith<RefUpdateException> {
-            fixture.service().checkoutBranch(
-                "feature",
-                create = true,
-                startPoint = "main",
-                ident = fixture.base.ident
-            )
+            runUnderTest {
+                fixture.service().checkoutBranch(
+                    "feature",
+                    create = true,
+                    startPoint = "main",
+                    ident = fixture.base.ident
+                )
+            }
         }
 
         assertMainState(fixture)
@@ -134,7 +141,9 @@ class CheckoutPublicationOrderingTest {
         assertTrue(fixture.base.gitStore.createNew("logs/HEAD.lock", ByteArray(0)))
 
         assertFailsWith<RefUpdateException> {
-            fixture.service().checkoutBranch("side", ident = fixture.base.ident)
+            runUnderTest {
+                fixture.service().checkoutBranch("side", ident = fixture.base.ident)
+            }
         }
 
         assertMainState(fixture)
@@ -152,7 +161,9 @@ class CheckoutPublicationOrderingTest {
         val repository = Repository.open(git, fixture.base.workTree)
 
         val failure = assertFailsWith<RefUpdateException> {
-            fixture.service(repository).checkoutBranch("side", ident = fixture.base.ident)
+            runUnderTest {
+                fixture.service(repository).checkoutBranch("side", ident = fixture.base.ident)
+            }
         }
         assertTrue(
             failure.message!!.contains("injected move failure"),
@@ -174,12 +185,14 @@ class CheckoutPublicationOrderingTest {
         val repository = Repository.open(git, fixture.base.workTree)
 
         assertFailsWith<RefUpdateException> {
-            fixture.service(repository).checkoutBranch(
-                "feature",
-                create = true,
-                startPoint = "main",
-                ident = fixture.base.ident
-            )
+            runUnderTest {
+                fixture.service(repository).checkoutBranch(
+                    "feature",
+                    create = true,
+                    startPoint = "main",
+                    ident = fixture.base.ident
+                )
+            }
         }
 
         assertMainState(fixture)
@@ -198,10 +211,12 @@ class CheckoutPublicationOrderingTest {
         val repository = Repository.open(git, fixture.base.workTree)
 
         assertFailsWith<RefUpdateException> {
-            fixture.service(repository).checkoutDetached(
-                fixture.commitA,
-                ident = fixture.base.ident
-            )
+            runUnderTest {
+                fixture.service(repository).checkoutDetached(
+                    fixture.commitA,
+                    ident = fixture.base.ident
+                )
+            }
         }
 
         assertMainState(fixture)
@@ -228,7 +243,9 @@ class CheckoutPublicationOrderingTest {
         val repository = Repository.open(git, fixture.base.workTree)
 
         assertFailsWith<ConcurrentHeadChangeException> {
-            fixture.service(repository).checkoutBranch("side", ident = fixture.base.ident)
+            runUnderTest {
+                fixture.service(repository).checkoutBranch("side", ident = fixture.base.ident)
+            }
         }
 
         // The worktree and index were never touched. HEAD itself was moved by
@@ -259,7 +276,9 @@ class CheckoutPublicationOrderingTest {
         val sideId = fixture.base.repository.refDatabase.resolve("refs/heads/side")!!
 
         assertFailsWith<RefUpdateException> {
-            fixture.service(repository).checkoutBranch("side", ident = fixture.base.ident)
+            runUnderTest {
+                fixture.service(repository).checkoutBranch("side", ident = fixture.base.ident)
+            }
         }
 
         assertMainState(fixture)
@@ -279,7 +298,9 @@ class CheckoutPublicationOrderingTest {
         assertTrue(fixture.base.gitStore.createNew("HEAD.lock", ByteArray(0)))
 
         assertFailsWith<RefUpdateException> {
-            fixture.service().checkoutDetached(fixture.commitA, ident = fixture.base.ident)
+            runUnderTest {
+                fixture.service().checkoutDetached(fixture.commitA, ident = fixture.base.ident)
+            }
         }
 
         assertMainState(fixture)
@@ -298,7 +319,9 @@ class CheckoutPublicationOrderingTest {
         val before = fixture.base.repository.refDatabase.resolve("HEAD")
 
         assertFailsWith<RefUpdateException> {
-            fixture.service(repository).checkoutBranch("side", ident = fixture.base.ident)
+            runUnderTest {
+                fixture.service(repository).checkoutBranch("side", ident = fixture.base.ident)
+            }
         }
 
         assertEquals(before, fixture.base.repository.refDatabase.resolve("HEAD"))

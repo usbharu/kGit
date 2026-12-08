@@ -1,20 +1,23 @@
 package org.kgit.core.repo
 
-import org.kgit.core.ObjectId
-import org.kgit.core.errors.RefUpdateException
-import org.kgit.core.fs.FileStore
-import org.kgit.core.fs.MemoryFileStore
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+import org.kgit.core.ObjectId
+import org.kgit.core.errors.RefUpdateException
+import org.kgit.core.fs.FileStore
+import org.kgit.core.fs.MemoryFileStore
+import org.kgit.core.testing.MutationTest
+import org.kgit.core.testing.runUnderTest
 
 /**
  * A ref transaction must release every lock it acquired exactly once. These
  * tests simulate another writer recreating an expectation lock immediately after
  * the first release; a second release must not delete that replacement.
  */
+@MutationTest
 class RefTransactionLockOwnershipTest {
     @Test
     fun abortReleasesAnExpectationLockOnlyOnce() {
@@ -30,7 +33,7 @@ class RefTransactionLockOwnershipTest {
                 RefChange.Expect("refs/heads/main", DirectRef("refs/heads/main", id))
             )
         )
-        transaction.abort()
+        runUnderTest { transaction.abort() }
 
         assertEquals(1, store.replacements, "the lock was deleted more than once")
         assertTrue(backing.isFile(lock), "a replacement lock created after the first release was lost")
@@ -54,7 +57,7 @@ class RefTransactionLockOwnershipTest {
             )
         )
 
-        assertFailsWith<RefUpdateException> { transaction.publish() }
+        assertFailsWith<RefUpdateException> { runUnderTest { transaction.publish() } }
 
         assertEquals(1, store.replacements, "the guard lock was deleted more than once")
         assertTrue(

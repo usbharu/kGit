@@ -7,6 +7,8 @@ import org.kgit.core.errors.CorruptObjectException
 import org.kgit.core.errors.CorruptPackException
 import org.kgit.core.fs.NioFileStore
 import org.kgit.core.pack.VerifyPackService
+import org.kgit.core.testing.MutationTest
+import org.kgit.core.testing.runUnderTest
 import org.kgit.core.util.Sha1
 import java.nio.file.Files
 import java.nio.file.Path
@@ -25,6 +27,7 @@ import kotlin.test.assertTrue
  * valid packed object, trailing bytes after a loose zlib stream, and CRC-only
  * index damage.
  */
+@MutationTest
 class ObjectRobustnessInteropTest {
     @Test
     fun corruptLooseObjectFallsBackToPackedCopyLikeGit() {
@@ -50,10 +53,10 @@ class ObjectRobustnessInteropTest {
             )
 
             val database = ObjectDatabase(NioFileStore(repo.resolve(".git")))
-            val raw = database.readRaw(id)
+            val raw = runUnderTest { database.readRaw(id) }
             assertEquals(ObjectType.BLOB, raw.type)
             assertContentEquals(payload, raw.data)
-            assertFailsWith<CorruptObjectException> { database.readRawStrict(id) }
+            assertFailsWith<CorruptObjectException> { runUnderTest { database.readRawStrict(id) } }
         }
     }
 
@@ -74,9 +77,9 @@ class ObjectRobustnessInteropTest {
             assertNotEquals(0, before.exitCode, "the fixture must be corrupt before the repair")
 
             val database = ObjectDatabase(NioFileStore(repo.resolve(".git")))
-            assertEquals(id, database.insert(ObjectType.BLOB, payload))
+            assertEquals(id, runUnderTest { database.insert(ObjectType.BLOB, payload) })
 
-            assertContentEquals(payload, database.readRaw(id).data)
+            assertContentEquals(payload, runUnderTest { database.readRaw(id).data })
             assertContentEquals(payload, git(repo, "cat-file", "blob", id.name()))
             assertEquals(
                 0,
@@ -103,9 +106,9 @@ class ObjectRobustnessInteropTest {
             assertContentEquals(payload, git(repo, "cat-file", "blob", id.name()))
 
             val database = ObjectDatabase(NioFileStore(repo.resolve(".git")))
-            assertContentEquals(payload, database.readRaw(id).data)
+            assertContentEquals(payload, runUnderTest { database.readRaw(id).data })
             val failure = assertFailsWith<CorruptObjectException> {
-                database.readRawStrict(id)
+                runUnderTest { database.readRawStrict(id) }
             }
             assertTrue("trailing byte" in (failure.message ?: ""), failure.message)
 
@@ -148,13 +151,13 @@ class ObjectRobustnessInteropTest {
 
             val store = NioFileStore(repo.resolve(".git"))
             val database = ObjectDatabase(store)
-            assertContentEquals(payload, database.readRaw(id).data)
+            assertContentEquals(payload, runUnderTest { database.readRaw(id).data })
             val strictRead = assertFailsWith<CorruptPackException> {
-                database.readRawStrict(id)
+                runUnderTest { database.readRawStrict(id) }
             }
             assertTrue("CRC-32" in (strictRead.message ?: ""), strictRead.message)
             val verification = assertFailsWith<CorruptPackException> {
-                VerifyPackService(store).verify("objects/pack/${index.fileName}")
+                runUnderTest { VerifyPackService(store).verify("objects/pack/${index.fileName}") }
             }
             assertTrue("CRC-32" in (verification.message ?: ""), verification.message)
         }

@@ -1,7 +1,5 @@
 package org.kgit.core.repo
 
-import org.kgit.core.errors.RepositoryNotFoundException
-import org.kgit.core.fs.MemoryFileStore
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -9,13 +7,18 @@ import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import org.kgit.core.errors.RepositoryNotFoundException
+import org.kgit.core.fs.MemoryFileStore
+import org.kgit.core.testing.MutationTest
+import org.kgit.core.testing.runUnderTest
 
+@MutationTest
 class RepositoryTest {
     @Test
     fun initCreatesTheStandardLayoutAndConfig() {
         val gitDir = MemoryFileStore()
         val workTree = MemoryFileStore()
-        val repository = Repository.init(gitDir, workTree)
+        val repository = runUnderTest { Repository.init(gitDir, workTree) }
 
         assertFalse(repository.isBare)
         assertNotNull(repository.workTree)
@@ -39,13 +42,13 @@ class RepositoryTest {
         }
         assertTrue(gitDir.isFile("description"))
         assertTrue(gitDir.isFile("info/exclude"))
-        assertTrue(Repository.isGitDir(gitDir))
+        assertTrue(runUnderTest { Repository.isGitDir(gitDir) })
     }
 
     @Test
     fun bareRepositoriesHaveNoWorkTreeAndBareConfig() {
         val gitDir = MemoryFileStore()
-        val repository = Repository.init(gitDir, null)
+        val repository = runUnderTest { Repository.init(gitDir, null) }
         assertTrue(repository.isBare)
         assertNull(repository.workTree)
 
@@ -59,7 +62,7 @@ class RepositoryTest {
     @Test
     fun customInitialBranchIsWrittenToHead() {
         val gitDir = MemoryFileStore()
-        Repository.init(gitDir, MemoryFileStore(), initialBranch = "trunk")
+        runUnderTest { Repository.init(gitDir, MemoryFileStore(), initialBranch = "trunk") }
         assertEquals("ref: refs/heads/trunk\n", gitDir.read("HEAD").decodeToString())
     }
 
@@ -73,7 +76,7 @@ class RepositoryTest {
         first.saveConfig()
         gitDir.write("description", "my project\n".encodeToByteArray())
 
-        val second = Repository.init(gitDir, workTree)
+        val second = runUnderTest { Repository.init(gitDir, workTree) }
         assertEquals("ref: refs/heads/topic\n", gitDir.read("HEAD").decodeToString())
         assertEquals("Alice", second.config.getString("user", null, "name"))
         assertEquals("my project\n", gitDir.read("description").decodeToString())
@@ -92,7 +95,9 @@ class RepositoryTest {
         first.config.setString("user", null, "name", "Alice")
         first.saveConfig()
 
-        val second = Repository.init(gitDir, workTree, initialBranch = "main", reinitialize = true)
+        val second = runUnderTest {
+            Repository.init(gitDir, workTree, initialBranch = "main", reinitialize = true)
+        }
         assertEquals("ref: refs/heads/main\n", gitDir.read("HEAD").decodeToString())
         assertNull(second.config.getString("user", null, "name"))
         assertEquals(0, second.config.getInt("core", null, "repositoryformatversion"))
@@ -101,7 +106,7 @@ class RepositoryTest {
     @Test
     fun openRejectsNonRepositoriesAndUnsupportedFormats() {
         assertFailsWith<RepositoryNotFoundException> {
-            Repository.open(MemoryFileStore())
+            runUnderTest { Repository.open(MemoryFileStore()) }
         }
 
         val gitDir = MemoryFileStore()
@@ -111,7 +116,7 @@ class RepositoryTest {
             "[core]\n\trepositoryformatversion = 2\n".encodeToByteArray()
         )
         val failure = assertFailsWith<IllegalStateException> {
-            Repository.open(gitDir, MemoryFileStore())
+            runUnderTest { Repository.open(gitDir, MemoryFileStore()) }
         }
         assertTrue(failure.message.orEmpty().contains("format version"))
     }
@@ -125,7 +130,7 @@ class RepositoryTest {
             "config",
             "[core]\n\trepositoryformatversion = 1\n".encodeToByteArray()
         )
-        val withoutExtensions = Repository.open(gitDir, workTree)
+        val withoutExtensions = runUnderTest { Repository.open(gitDir, workTree) }
         assertFalse(withoutExtensions.isBare)
 
         gitDir.write(
@@ -135,7 +140,7 @@ class RepositoryTest {
                     "[extensions]\n\tnoop = true\n\tworktreeConfig = true\n"
                 ).encodeToByteArray()
         )
-        val withExtensions = Repository.open(gitDir, workTree)
+        val withExtensions = runUnderTest { Repository.open(gitDir, workTree) }
         assertFalse(withExtensions.isBare)
     }
 
@@ -152,7 +157,7 @@ class RepositoryTest {
                 ).encodeToByteArray()
         )
         val unknown = assertFailsWith<IllegalStateException> {
-            Repository.open(gitDir, workTree)
+            runUnderTest { Repository.open(gitDir, workTree) }
         }
         assertTrue(unknown.message.orEmpty().contains("unknown repository extension"))
 
@@ -164,7 +169,7 @@ class RepositoryTest {
                 ).encodeToByteArray()
         )
         val sha256 = assertFailsWith<IllegalStateException> {
-            Repository.open(gitDir, workTree)
+            runUnderTest { Repository.open(gitDir, workTree) }
         }
         assertTrue(sha256.message.orEmpty().contains("object format"))
     }
@@ -173,11 +178,11 @@ class RepositoryTest {
     fun coreBareTrueRemovesTheWorkTreeEvenWhenOneWasSupplied() {
         val gitDir = MemoryFileStore()
         val workTree = MemoryFileStore()
-        val repository = Repository.init(gitDir, workTree)
+        val repository = runUnderTest { Repository.init(gitDir, workTree) }
         repository.config.setString("core", null, "bare", "true")
         repository.saveConfig()
 
-        val reopened = Repository.open(gitDir, workTree)
+        val reopened = runUnderTest { Repository.open(gitDir, workTree) }
 
         assertTrue(reopened.isBare)
         assertNull(reopened.workTree)
@@ -188,7 +193,7 @@ class RepositoryTest {
         val gitDir = MemoryFileStore()
         gitDir.write("HEAD", "ref: refs/heads/topic\n".encodeToByteArray())
 
-        val repository = Repository.init(gitDir, MemoryFileStore())
+        val repository = runUnderTest { Repository.init(gitDir, MemoryFileStore()) }
 
         assertEquals("ref: refs/heads/topic\n", gitDir.read("HEAD").decodeToString())
         assertTrue(gitDir.isDirectory("objects"))
@@ -200,7 +205,7 @@ class RepositoryTest {
     fun limitsCanComeFromConfigurationOrAnExplicitOverride() {
         val gitDir = MemoryFileStore()
         val workTree = MemoryFileStore()
-        val repository = Repository.init(gitDir, workTree)
+        val repository = runUnderTest { Repository.init(gitDir, workTree) }
         repository.config.setString("kgit", null, "maxObjectSizeBytes", "1024")
         repository.config.setString("kgit", null, "maxIndexSizeBytes", "2048")
         repository.config.setString("kgit", null, "maxDeltaDepth", "7")
@@ -209,7 +214,7 @@ class RepositoryTest {
         repository.config.setString("kgit", null, "maxPackObjects", "11")
         repository.saveConfig()
 
-        val reopened = Repository.open(gitDir, workTree)
+        val reopened = runUnderTest { Repository.open(gitDir, workTree) }
         assertEquals(1024, reopened.limits.maxObjectSizeBytes)
         assertEquals(2048L, reopened.limits.maxIndexSizeBytes)
         assertEquals(7, reopened.limits.maxDeltaDepth)
@@ -221,11 +226,13 @@ class RepositoryTest {
         assertEquals(7, reopened.objectDatabase.maxDeltaDepth)
         assertEquals(4096L, reopened.objectDatabase.maxCumulativeDeltaBytes)
 
-        val explicit = Repository.open(
-            gitDir,
-            workTree,
-            RepositoryLimits(maxObjectSizeBytes = 2048, maxPackSizeBytes = 4096)
-        )
+        val explicit = runUnderTest {
+            Repository.open(
+                gitDir,
+                workTree,
+                RepositoryLimits(maxObjectSizeBytes = 2048, maxPackSizeBytes = 4096)
+            )
+        }
         assertEquals(2048, explicit.limits.maxObjectSizeBytes)
         assertEquals(4096L, explicit.limits.maxPackSizeBytes)
         assertEquals(2048, explicit.objectDatabase.maxObjectSizeBytes)
@@ -242,16 +249,18 @@ class RepositoryTest {
             setString("core", null, "quotepath", "false")
         }
 
-        val repository = Repository.open(
-            gitDir,
-            workTree,
-            externalConfigs = listOf(global)
-        )
+        val repository = runUnderTest {
+            Repository.open(
+                gitDir,
+                workTree,
+                externalConfigs = listOf(global)
+            )
+        }
         assertEquals("Global Name", repository.config.getString("user", null, "name"))
         assertEquals(false, repository.config.getBoolean("core", null, "quotepath"))
 
-        repository.config.setString("user", null, "name", "Local Name")
-        repository.saveConfig()
+        runUnderTest { repository.config.setString("user", null, "name", "Local Name") }
+        runUnderTest { repository.saveConfig() }
 
         val saved = GitConfig.load(gitDir, "config")
         assertEquals("Local Name", saved.getString("user", null, "name"))
@@ -263,25 +272,27 @@ class RepositoryTest {
     fun explicitCaseSettingsAreWrittenDuringInit() {
         val gitDir = MemoryFileStore()
         val workTree = MemoryFileStore()
-        val repository = Repository.init(
-            gitDir,
-            workTree,
-            ignoreCase = true,
-            precomposeUnicode = true
-        )
+        val repository = runUnderTest {
+            Repository.init(
+                gitDir,
+                workTree,
+                ignoreCase = true,
+                precomposeUnicode = true
+            )
+        }
 
         val config = GitConfig.load(gitDir, "config")
         assertEquals(true, config.getBoolean("core", null, "ignorecase"))
         assertEquals(true, config.getBoolean("core", null, "precomposeunicode"))
         assertEquals(true, repository.ignoreCase)
 
-        val reopened = Repository.open(gitDir, workTree)
+        val reopened = runUnderTest { Repository.open(gitDir, workTree) }
         assertEquals(true, reopened.ignoreCase)
     }
 
     @Test
     fun ignoreCaseDefaultsToFalseWhenNotConfigured() {
-        val repository = Repository.init(MemoryFileStore(), MemoryFileStore())
+        val repository = runUnderTest { Repository.init(MemoryFileStore(), MemoryFileStore()) }
         assertEquals(false, repository.ignoreCase)
     }
 
@@ -289,8 +300,8 @@ class RepositoryTest {
     fun configCanBeMutatedAndSaved() {
         val gitDir = MemoryFileStore()
         val repository = Repository.init(gitDir, MemoryFileStore())
-        repository.config.setString("user", null, "email", "alice@example.com")
-        repository.saveConfig()
+        runUnderTest { repository.config.setString("user", null, "email", "alice@example.com") }
+        runUnderTest { repository.saveConfig() }
 
         assertEquals(
             "alice@example.com",
@@ -299,7 +310,7 @@ class RepositoryTest {
 
         val replacement = GitConfig()
         replacement.setString("user", null, "name", "Bob")
-        repository.config = replacement
+        runUnderTest { repository.config = replacement }
         assertEquals(
             "Bob",
             GitConfig.load(gitDir, "config").getString("user", null, "name")

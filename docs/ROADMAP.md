@@ -238,7 +238,9 @@ gitattributes の filter / merge driver、octopus の conflict state は未対�
 へ更新し、Stage 7b で mutflow 1.9.0 を opt-in (`-Pmutflow.enabled=true`) で
 `kgit-core` に配線した。`commonTest` を維持するため、`runUnderTest` と
 `@MutationTest` の expect/actual ラッパーを使う。JVM では util / objects /
-index / diff / revwalk を mutation 対象にした。Linux x64 Native は
+index / diff / revwalk / fs / storage / pack / worktree / repo と root の
+ObjectId / ObjectType を mutation 対象にした。実行時間を抑えるため、CI は
+`profile=pure` と `profile=services` に分けている。Linux x64 Native は
 `profile=native` で index / revwalk のみ動作を確認済み。mutflow 1.9.0 の
 Kotlin/Native バックエンドは util / objects / diff の Char・mixed numeric 演算の
 変異で内部エラーになるため、これらは Native の対象外としている。
@@ -250,7 +252,7 @@ Kotlin/Native バックエンドは util / objects / diff の Char・mixed numer
 - [x] core util 全体への拡大
 - [x] core objects 全体への拡大
 - [x] index / diff / revwalk への拡大
-- [ ] worktree / pack / repo への拡大
+- [x] worktree / pack / repo / fs / storage への拡大 (survivor triage は継続)
 - [x] kgit-cli JVM への配線とベースライン (survivor triage は継続)
 - [ ] kgit-cli Native への拡大
 - [ ] Linux x64 Native weekly CI (workflow 追加済み、初回 GitHub Actions 実行待ち)

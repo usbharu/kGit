@@ -5,7 +5,10 @@ import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+import org.kgit.core.testing.MutationTest
+import org.kgit.core.testing.runUnderTest
 
+@MutationTest
 class WorktreeFileStoreTest {
     @Test
     fun routesPrivateAndSharedPathsToTheirOwners() {
@@ -13,18 +16,18 @@ class WorktreeFileStoreTest {
         val common = MemoryFileStore()
         val store = WorktreeFileStore(worktree, common)
 
-        store.write("HEAD", "ref: refs/heads/linked\n".encodeToByteArray())
-        store.write("index", byteArrayOf(1, 2, 3))
-        store.write("ORIG_HEAD", "a".repeat(40).encodeToByteArray())
-        store.write("COMMIT_EDITMSG", "message\n".encodeToByteArray())
-        store.write("logs/HEAD", "head log\n".encodeToByteArray())
-        store.write("refs/bisect/good", "b".repeat(40).encodeToByteArray())
+        runUnderTest { store.write("HEAD", "ref: refs/heads/linked\n".encodeToByteArray()) }
+        runUnderTest { store.write("index", byteArrayOf(1, 2, 3)) }
+        runUnderTest { store.write("ORIG_HEAD", "a".repeat(40).encodeToByteArray()) }
+        runUnderTest { store.write("COMMIT_EDITMSG", "message\n".encodeToByteArray()) }
+        runUnderTest { store.write("logs/HEAD", "head log\n".encodeToByteArray()) }
+        runUnderTest { store.write("refs/bisect/good", "b".repeat(40).encodeToByteArray()) }
 
-        store.write("config", "[core]\n\tbare = false\n".encodeToByteArray())
-        store.write("refs/heads/main", "c".repeat(40).encodeToByteArray())
-        store.write("logs/refs/heads/main", "branch log\n".encodeToByteArray())
-        store.write("packed-refs", "# pack-refs\n".encodeToByteArray())
-        store.write("objects/info/alternates", "/objects\n".encodeToByteArray())
+        runUnderTest { store.write("config", "[core]\n\tbare = false\n".encodeToByteArray()) }
+        runUnderTest { store.write("refs/heads/main", "c".repeat(40).encodeToByteArray()) }
+        runUnderTest { store.write("logs/refs/heads/main", "branch log\n".encodeToByteArray()) }
+        runUnderTest { store.write("packed-refs", "# pack-refs\n".encodeToByteArray()) }
+        runUnderTest { store.write("objects/info/alternates", "/objects\n".encodeToByteArray()) }
 
         assertTrue(worktree.isFile("HEAD"))
         assertFalse(common.isFile("HEAD"))
@@ -34,7 +37,7 @@ class WorktreeFileStoreTest {
         assertTrue(worktree.isFile("COMMIT_EDITMSG"))
         assertTrue(worktree.isFile("logs/HEAD"))
         assertTrue(worktree.isFile("refs/bisect/good"))
-        assertEquals("head log\n", store.read("logs/HEAD").decodeToString())
+        assertEquals("head log\n", runUnderTest { store.read("logs/HEAD").decodeToString() })
 
         assertTrue(common.isFile("config"))
         assertFalse(worktree.isFile("config"))
@@ -46,7 +49,7 @@ class WorktreeFileStoreTest {
         assertTrue(common.isFile("objects/info/alternates"))
         assertContentEquals(
             "c".repeat(40).encodeToByteArray(),
-            store.read("refs/heads/main")
+            runUnderTest { store.read("refs/heads/main") }
         )
     }
 
@@ -65,19 +68,19 @@ class WorktreeFileStoreTest {
 
         assertEquals(
             listOf("HEAD", "config", "logs", "refs"),
-            store.list("").map { it.name }
+            runUnderTest { store.list("") }.map { it.name }
         )
         assertEquals(
             listOf("bisect", "heads"),
-            store.list("refs").map { it.name }
+            runUnderTest { store.list("refs") }.map { it.name }
         )
         assertEquals(
             listOf("HEAD", "refs"),
-            store.list("logs").map { it.name }
+            runUnderTest { store.list("logs") }.map { it.name }
         )
-        assertTrue(store.isDirectory("refs"))
-        assertTrue(store.isDirectory("refs/bisect"))
-        assertTrue(store.isDirectory("refs/heads"))
+        assertTrue(runUnderTest { store.isDirectory("refs") })
+        assertTrue(runUnderTest { store.isDirectory("refs/bisect") })
+        assertTrue(runUnderTest { store.isDirectory("refs/heads") })
     }
 
     @Test
@@ -86,17 +89,17 @@ class WorktreeFileStoreTest {
         val common = MemoryFileStore()
         val store = WorktreeFileStore(worktree, common)
 
-        store.write("config", "[user]\n".encodeToByteArray())
+        runUnderTest { store.write("config", "[user]\n".encodeToByteArray()) }
         assertEquals("[user]\n", common.read("config").decodeToString())
         assertFalse(worktree.exists("config"))
 
-        store.write("index", byteArrayOf(9))
+        runUnderTest { store.write("index", byteArrayOf(9)) }
         assertContentEquals(byteArrayOf(9), worktree.read("index"))
         assertFalse(common.exists("index"))
 
-        store.delete("config")
+        runUnderTest { store.delete("config") }
         assertFalse(common.exists("config"))
-        store.delete("index")
+        runUnderTest { store.delete("index") }
         assertFalse(worktree.exists("index"))
     }
 }

@@ -6,6 +6,8 @@ import org.kgit.core.ObjectType
 import org.kgit.core.index.DirCache
 import org.kgit.core.index.DirCacheEntry
 import org.kgit.core.repo.JvmRepository
+import org.kgit.core.testing.MutationTest
+import org.kgit.core.testing.runUnderTest
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.Comparator
@@ -22,6 +24,7 @@ import kotlin.test.assertTrue
  * mode (one directory entry serving several spellings) cannot be reproduced
  * there.
  */
+@MutationTest
 class CaseInsensitiveInteropTest {
     @Test
     fun directoryPathspecMatchesDifferentCaseOnDisk() {
@@ -37,7 +40,7 @@ class CaseInsensitiveInteropTest {
             // Git records the pathspec prefix spelling (`dir/file`) rather
             // than the on-disk spelling (`Dir/file`).
             val repository = JvmRepository.open(root)
-            IndexOperations(repository).add(listOf("dir/"))
+            runUnderTest { IndexOperations(repository).add(listOf("dir/")) }
             assertEquals(
                 listOf("dir/file"),
                 repository.indexFile.read().entries.map { it.path }
@@ -63,7 +66,7 @@ class CaseInsensitiveInteropTest {
             Files.writeString(root.resolve("Dir/new"), "new\n")
 
             val repository = JvmRepository.open(root)
-            IndexOperations(repository).add(listOf("dir/new"))
+            runUnderTest { IndexOperations(repository).add(listOf("dir/new")) }
             assertEquals(
                 listOf("Dir/new", "Dir/old"),
                 repository.indexFile.read().entries.map { it.path }.sorted()
@@ -101,7 +104,7 @@ class CaseInsensitiveInteropTest {
             }
 
             assertFailsWith<IllegalStateException> {
-                IndexOperations(repository).add(emptyList(), all = true)
+                runUnderTest { IndexOperations(repository).add(emptyList(), all = true) }
             }
             assertEquals(
                 listOf("File", "file"),
@@ -129,22 +132,24 @@ class CaseInsensitiveInteropTest {
             assertEquals("", git(root, "status", "--porcelain"))
             val repository = JvmRepository.open(root)
             assertTrue(repository.ignoreCase, "git init should record core.ignorecase=true")
-            assertEquals(emptyList(), StatusService(repository).compute().entries)
+            assertEquals(
+                emptyList(),
+                runUnderTest { StatusService(repository).compute() }.entries
+            )
 
             Files.writeString(root.resolve("file.txt"), "two\n")
             val expectedStatus = git(root, "status", "--porcelain")
             assertEquals(" M File.txt\n", expectedStatus)
             assertEquals(
                 expectedStatus.lineSequence().filter { it.isNotEmpty() }.toList(),
-                StatusService(repository)
-                    .compute()
+                runUnderTest { StatusService(repository).compute() }
                     .entries
                     .map { "${it.indexStatus}${it.workTreeStatus} ${it.path}" }
             )
 
             // kGit's add must update the existing index entry, not append
             // `file.txt` next to `File.txt`.
-            IndexOperations(repository).add(emptyList(), all = true)
+            runUnderTest { IndexOperations(repository).add(emptyList(), all = true) }
             val blob = git(root, "hash-object", "-w", "file.txt").trim()
             assertEquals(
                 "100644 $blob 0\tFile.txt\n",
@@ -166,7 +171,7 @@ class CaseInsensitiveInteropTest {
             git(root, "checkout", "-q", "main")
             assertEquals("File.txt\n", git(root, "ls-files"))
 
-            WorktreeUpdater(repository).updateToTree(targetTree)
+            runUnderTest { WorktreeUpdater(repository).updateToTree(targetTree) }
             // A checkout also advances HEAD; update it so Git compares the
             // index against the same tree kGit just applied.
             git(root, "update-ref", "refs/heads/main", lowerCommit)
@@ -199,14 +204,14 @@ class CaseInsensitiveInteropTest {
             val expected = git(root, "status", "--porcelain")
             assertEquals("?? .gitignore\n?? kept.txt\n", expected)
             val repository = JvmRepository.open(root)
-            val status = StatusService(repository).compute()
+            val status = runUnderTest { StatusService(repository).compute() }
             assertEquals(emptyList(), status.changed)
             assertEquals(
                 listOf(".gitignore", "kept.txt"),
                 status.untracked.map { it.path }
             )
 
-            IndexOperations(repository).add(listOf("."))
+            runUnderTest { IndexOperations(repository).add(listOf(".")) }
             assertEquals(".gitignore\nkept.txt\n", git(root, "ls-files"))
             repository.close()
 
@@ -225,7 +230,7 @@ class CaseInsensitiveInteropTest {
 
             val caseSensitiveRepository = JvmRepository.open(root)
             assertFalse(caseSensitiveRepository.ignoreCase)
-            val sensitiveStatus = StatusService(caseSensitiveRepository).compute()
+            val sensitiveStatus = runUnderTest { StatusService(caseSensitiveRepository).compute() }
             assertEquals(emptyList(), sensitiveStatus.changed)
             // The ignore pattern also becomes case-sensitive, so FOO is no
             // longer hidden by the `foo` entry in .gitignore.
@@ -237,7 +242,9 @@ class CaseInsensitiveInteropTest {
             // Git adds `tracked.txt` as a second index entry in this mode;
             // kGit must follow the configured case sensitivity, not the
             // filesystem's.
-            IndexOperations(caseSensitiveRepository).add(listOf("tracked.txt"))
+            runUnderTest {
+                IndexOperations(caseSensitiveRepository).add(listOf("tracked.txt"))
+            }
             assertEquals(
                 ".gitignore\nTracked.txt\nkept.txt\ntracked.txt\n",
                 git(root, "ls-files")

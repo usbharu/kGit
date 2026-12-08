@@ -1,14 +1,17 @@
 package org.kgit.core.worktree
 
-import org.kgit.core.fs.MemoryFileStore
-import org.kgit.core.repo.GitConfig
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+import org.kgit.core.fs.MemoryFileStore
+import org.kgit.core.repo.GitConfig
+import org.kgit.core.testing.MutationTest
+import org.kgit.core.testing.runUnderTest
 
+@MutationTest
 class GitAttributesTest {
     private val store = MemoryFileStore()
 
@@ -30,7 +33,7 @@ class GitAttributesTest {
         eol: LineEnding,
         text: Boolean = true
     ) {
-        val resolved = attributes.attributesFor(path, "line\n".encodeToByteArray())
+        val resolved = runUnderTest { attributes.attributesFor(path, "line\n".encodeToByteArray()) }
         assertEquals(text, resolved.isText, "isText for $path")
         assertEquals(if (text) eol else null, resolved.eol, "eol for $path")
     }
@@ -71,7 +74,7 @@ class GitAttributesTest {
         assertConverted(attributes, "sub/x.log", LineEnding.LF, text = false)
         assertConverted(attributes, "x.log", LineEnding.LF)
         // Negative patterns are forbidden in attributes files and are ignored.
-        assertFalse(attributes.attributesFor("keep.md").isText)
+        assertFalse(runUnderTest { attributes.attributesFor("keep.md") }.isText)
     }
 
     @Test
@@ -89,32 +92,35 @@ class GitAttributesTest {
         val crlf = "a\r\nb\r\n".encodeToByteArray()
         val lf = "a\nb\n".encodeToByteArray()
 
-        assertContentEquals(crlf, attributes.clean("x.bin", crlf))
-        assertContentEquals(crlf, attributes.clean("x.raw", crlf))
-        assertContentEquals(lf, attributes.clean("x.auto", crlf))
-        assertContentEquals(lf, attributes.clean("x.text", crlf))
+        assertContentEquals(crlf, runUnderTest { attributes.clean("x.bin", crlf) })
+        assertContentEquals(crlf, runUnderTest { attributes.clean("x.raw", crlf) })
+        assertContentEquals(lf, runUnderTest { attributes.clean("x.auto", crlf) })
+        assertContentEquals(lf, runUnderTest { attributes.clean("x.text", crlf) })
 
         val binary = byteArrayOf('a'.code.toByte(), 0, '\r'.code.toByte(), '\n'.code.toByte())
-        assertContentEquals(binary, attributes.clean("x.auto", binary))
-        assertContentEquals(binary, attributes.smudge("x.auto", binary))
+        assertContentEquals(binary, runUnderTest { attributes.clean("x.auto", binary) })
+        assertContentEquals(binary, runUnderTest { attributes.smudge("x.auto", binary) })
 
-        assertFalse(attributes.attributesFor("x.bin", crlf).isText)
-        assertFalse(attributes.attributesFor("x.raw", crlf).isText)
-        assertTrue(attributes.attributesFor("x.auto", crlf).isText)
-        assertFalse(attributes.attributesFor("x.auto", binary).isText)
+        assertFalse(runUnderTest { attributes.attributesFor("x.bin", crlf) }.isText)
+        assertFalse(runUnderTest { attributes.attributesFor("x.raw", crlf) }.isText)
+        assertTrue(runUnderTest { attributes.attributesFor("x.auto", crlf) }.isText)
+        assertFalse(runUnderTest { attributes.attributesFor("x.auto", binary) }.isText)
         // The binary macro also implies -diff even without NUL bytes.
-        assertTrue(attributes.isDiffDisabled("x.bin"))
-        assertFalse(attributes.isDiffDisabled("x.text"))
+        assertTrue(runUnderTest { attributes.isDiffDisabled("x.bin") })
+        assertFalse(runUnderTest { attributes.isDiffDisabled("x.text") })
 
         // eol=crlf enables conversion on its own, even with autocrlf=false.
         write("eol/.gitattributes", "*.dat eol=crlf\n")
         val eolAttributes = attributes()
-        assertContentEquals("a\r\nb\r\n".encodeToByteArray(), eolAttributes.smudge("eol/x.dat", lf))
-        assertContentEquals(lf, eolAttributes.clean("eol/x.dat", crlf))
+        assertContentEquals(
+            "a\r\nb\r\n".encodeToByteArray(),
+            runUnderTest { eolAttributes.smudge("eol/x.dat", lf) }
+        )
+        assertContentEquals(lf, runUnderTest { eolAttributes.clean("eol/x.dat", crlf) })
         // -text wins over an eol attribute regardless of order.
         write("eol/.gitattributes", "*.dat eol=crlf -text\n")
         val minusTextAttributes = attributes()
-        assertContentEquals(lf, minusTextAttributes.smudge("eol/x.dat", lf))
+        assertContentEquals(lf, runUnderTest { minusTextAttributes.smudge("eol/x.dat", lf) })
     }
 
     @Test
@@ -126,45 +132,48 @@ class GitAttributesTest {
             setString("core", null, "autocrlf", "true")
         }
         val trueAttributes = GitAttributes(store, trueConfig)
-        assertContentEquals(lf, trueAttributes.clean("f.txt", crlf))
-        assertContentEquals(crlf, trueAttributes.smudge("f.txt", lf))
+        assertContentEquals(lf, runUnderTest { trueAttributes.clean("f.txt", crlf) })
+        assertContentEquals(crlf, runUnderTest { trueAttributes.smudge("f.txt", lf) })
         assertContentEquals(
             "a\r\nb\r\n".encodeToByteArray(),
-            trueAttributes.smudge("f.txt", "a\r\nb\n".encodeToByteArray())
+            runUnderTest { trueAttributes.smudge("f.txt", "a\r\nb\n".encodeToByteArray()) }
         )
         // NUL bytes mark the content as binary when text comes from autocrlf.
         val binary = byteArrayOf('a'.code.toByte(), 0, '\r'.code.toByte(), '\n'.code.toByte())
-        assertContentEquals(binary, trueAttributes.clean("b.bin", binary))
+        assertContentEquals(binary, runUnderTest { trueAttributes.clean("b.bin", binary) })
 
         val inputConfig = GitConfig().apply {
             setString("core", null, "autocrlf", "input")
         }
         val inputAttributes = GitAttributes(store, inputConfig)
-        assertContentEquals(lf, inputAttributes.clean("f.txt", crlf))
-        assertContentEquals(lf, inputAttributes.smudge("f.txt", lf))
+        assertContentEquals(lf, runUnderTest { inputAttributes.clean("f.txt", crlf) })
+        assertContentEquals(lf, runUnderTest { inputAttributes.smudge("f.txt", lf) })
 
         val falseConfig = GitConfig().apply {
             setString("core", null, "autocrlf", "false")
         }
         val falseAttributes = GitAttributes(store, falseConfig)
-        assertContentEquals(crlf, falseAttributes.clean("f.txt", crlf))
-        assertContentEquals(lf, falseAttributes.smudge("f.txt", lf))
+        assertContentEquals(crlf, runUnderTest { falseAttributes.clean("f.txt", crlf) })
+        assertContentEquals(lf, runUnderTest { falseAttributes.smudge("f.txt", lf) })
 
         // core.eol does not override autocrlf=true for explicitly text paths.
         trueConfig.setString("core", null, "eol", "lf")
         write(".gitattributes", "*.txt text\n")
-        assertContentEquals(crlf, GitAttributes(store, trueConfig).smudge("a.txt", lf))
+        assertContentEquals(
+            crlf,
+            runUnderTest { GitAttributes(store, trueConfig).smudge("a.txt", lf) }
+        )
 
         // core.eol applies to explicitly text paths when autocrlf is false.
         store.write(".gitattributes", "*.txt text\n".encodeToByteArray())
         falseConfig.setString("core", null, "eol", "crlf")
         val coreEolAttributes = GitAttributes(store, falseConfig)
-        assertContentEquals(crlf, coreEolAttributes.smudge("a.txt", lf))
-        assertContentEquals(lf, coreEolAttributes.clean("a.txt", crlf))
+        assertContentEquals(crlf, runUnderTest { coreEolAttributes.smudge("a.txt", lf) })
+        assertContentEquals(lf, runUnderTest { coreEolAttributes.clean("a.txt", crlf) })
 
         // The platform default is used when core.eol is unset.
         val windows = GitAttributes(store, GitConfig(), isWindows = true)
-        assertContentEquals(crlf, windows.smudge("a.txt", lf))
+        assertContentEquals(crlf, runUnderTest { windows.smudge("a.txt", lf) })
     }
 
     @Test
@@ -214,9 +223,9 @@ class GitAttributesTest {
         val lf = "*.css text\n".encodeToByteArray()
         val crlf = "*.css text\r\n".encodeToByteArray()
 
-        assertTrue(attributes.attributesFor(".gitattributes", crlf).isText)
-        assertContentEquals(lf, attributes.clean(".gitattributes", crlf))
-        assertContentEquals(crlf, attributes.smudge(".gitattributes", lf))
+        assertTrue(runUnderTest { attributes.attributesFor(".gitattributes", crlf) }.isText)
+        assertContentEquals(lf, runUnderTest { attributes.clean(".gitattributes", crlf) })
+        assertContentEquals(crlf, runUnderTest { attributes.smudge(".gitattributes", lf) })
     }
 
     @Test
@@ -235,7 +244,7 @@ class GitAttributesTest {
         val data = "hello\r\n".encodeToByteArray()
 
         val filterFailure = assertFailsWith<UnsupportedGitAttributeException> {
-            attributes.clean("f.dat", data)
+            runUnderTest { attributes.clean("f.dat", data) }
         }
         assertEquals("f.dat", filterFailure.path)
         assertEquals("filter", filterFailure.attribute)
@@ -248,30 +257,33 @@ class GitAttributesTest {
         assertEquals(
             "filter",
             assertFailsWith<UnsupportedGitAttributeException> {
-                attributes.smudge("f.dat", data)
+                runUnderTest { attributes.smudge("f.dat", data) }
             }.attribute
         )
         assertEquals(
             "",
             assertFailsWith<UnsupportedGitAttributeException> {
-                attributes.clean("f.bare-filter", data)
+                runUnderTest { attributes.clean("f.bare-filter", data) }
             }.value
         )
         assertEquals(
             "working-tree-encoding=UTF-16",
             assertFailsWith<UnsupportedGitAttributeException> {
-                attributes.clean("f.enc", data)
+                runUnderTest { attributes.clean("f.enc", data) }
             }.let { "${it.attribute}=${it.value}" }
         )
         assertEquals(
             "",
             assertFailsWith<UnsupportedGitAttributeException> {
-                attributes.clean("f.enc2", data)
+                runUnderTest { attributes.clean("f.enc2", data) }
             }.value
         )
 
         // Unaffected paths keep their ordinary end-of-line conversion.
-        assertContentEquals("hello\n".encodeToByteArray(), attributes.clean("f.plain", data))
+        assertContentEquals(
+            "hello\n".encodeToByteArray(),
+            runUnderTest { attributes.clean("f.plain", data) }
+        )
 
         // Git's attribute stack lets a later line unset the unsupported value.
         write(
@@ -284,8 +296,8 @@ class GitAttributesTest {
             """.trimIndent()
         )
         val unset = attributes()
-        assertContentEquals(data, unset.clean("f.dat", data))
-        assertContentEquals(data, unset.clean("f.enc", data))
+        assertContentEquals(data, runUnderTest { unset.clean("f.dat", data) })
+        assertContentEquals(data, runUnderTest { unset.clean("f.enc", data) })
     }
 
     @Test
@@ -303,19 +315,19 @@ class GitAttributesTest {
         // info/attributes wins over the root .gitattributes, even when the
         // latter unsets the filter.
         val filterFailure = assertFailsWith<UnsupportedGitAttributeException> {
-            attributes.clean("deep/f.dat", data)
+            runUnderTest { attributes.clean("deep/f.dat", data) }
         }
         assertEquals("filter", filterFailure.attribute)
         assertEquals("up", filterFailure.value)
         assertEquals(
             "working-tree-encoding",
             assertFailsWith<UnsupportedGitAttributeException> {
-                attributes.clean("f.enc", data)
+                runUnderTest { attributes.clean("f.enc", data) }
             }.attribute
         )
         // The same precedence applies to ordinary attributes: info's -text
         // overrides the working tree's eol=crlf.
-        assertFalse(attributes.attributesFor("a.txt").isText)
+        assertFalse(runUnderTest { attributes.attributesFor("a.txt") }.isText)
 
         // A later -filter in info/attributes clears a filter set by the
         // working-tree file, not just one set by the same info file.
@@ -323,7 +335,7 @@ class GitAttributesTest {
         gitDir.write("info/attributes", "*.dat -filter\n".encodeToByteArray())
         assertContentEquals(
             data,
-            GitAttributes(store, GitConfig(), gitDir = gitDir).clean("f.dat", data)
+            runUnderTest { GitAttributes(store, GitConfig(), gitDir = gitDir).clean("f.dat", data) }
         )
     }
 }

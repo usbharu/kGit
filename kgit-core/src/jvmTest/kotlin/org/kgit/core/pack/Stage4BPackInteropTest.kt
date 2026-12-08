@@ -9,6 +9,8 @@ import org.kgit.core.repo.JvmRepository
 import org.kgit.core.repo.Reachability
 import org.kgit.core.repo.Repository
 import org.kgit.core.fs.NioFileStore
+import org.kgit.core.testing.MutationTest
+import org.kgit.core.testing.runUnderTest
 import org.kgit.core.util.Sha1
 import java.nio.file.Files
 import java.nio.file.Path
@@ -23,6 +25,7 @@ import kotlin.test.assertTrue
  * Git must still read a repository after kGit gc, and verify-pack metadata must
  * agree with Git for packs containing real delta chains.
  */
+@MutationTest
 class Stage4BPackInteropTest {
     @Test
     fun gitAcceptsKgitPackAndAllObjectsSurviveLooseRemoval() {
@@ -38,18 +41,19 @@ class Stage4BPackInteropTest {
             )
             val objects = table.lineSequence().filter { it.isNotBlank() }.map { line ->
                 val fields = line.split(' ')
-                Triple(ObjectId.fromString(fields[0]), fields[1], fields[2].toInt())
+                Triple(runUnderTest { ObjectId.fromString(fields[0]) }, fields[1], fields[2].toInt())
             }.toList()
             assertTrue(objects.size > 10)
 
-            val result = PackWriter(repository.objectDatabase, repository.gitDir)
-                .write(objects.map { it.first })
+            val result = runUnderTest {
+                PackWriter(repository.objectDatabase, repository.gitDir)
+                    .write(objects.map { it.first })
+            }
 
             assertEquals(objects.size, result.objectCount)
             assertTrue(result.packSize > 32)
-            val index = PackIndex.parse(
-                repository.gitDir.read(result.indexPath)
-            )
+            val indexBytes = repository.gitDir.read(result.indexPath)
+            val index = runUnderTest { PackIndex.parse(indexBytes) }
             assertEquals(result.packChecksum, index.packChecksum)
             val packBytes = repository.gitDir.read(result.packPath)
             assertContentEquals(
@@ -92,9 +96,14 @@ class Stage4BPackInteropTest {
         withTempDirectory { root ->
             val repoPath = createRepositoryWithHistory(root)
             val repository = JvmRepository.open(repoPath)
-            val result = PackWriter(repository.objectDatabase, repository.gitDir).write(emptyList())
+            val result = runUnderTest {
+                PackWriter(repository.objectDatabase, repository.gitDir).write(emptyList())
+            }
             assertEquals(32, result.packSize)
-            assertEquals("029d08823bd8a8eab510ad6ac75c823cfd3ed31e", result.packChecksum.name())
+            assertEquals(
+                "029d08823bd8a8eab510ad6ac75c823cfd3ed31e",
+                runUnderTest { result.packChecksum.name() }
+            )
             val verify = runGit(repoPath, "verify-pack", "-v", ".git/${result.indexPath}")
             assertEquals(0, verify.exitCode, verify.stderr)
             assertTrue(": ok" in verify.stdoutText(), verify.stdoutText())
@@ -119,13 +128,16 @@ class Stage4BPackInteropTest {
             val statusBefore = git(repoPath, "status", "--porcelain")
 
             val repository = JvmRepository.open(repoPath)
-            val before = CountObjects(repository).count()
-            val result = GcService(repository).gc()
+            val countObjects = CountObjects(repository)
+            val before = runUnderTest { countObjects.count() }
+            val gc = GcService(repository)
+            val result = runUnderTest { gc.gc() }
             assertTrue(result.packedObjects > 0)
 
             val packIndex = requireNotNull(result.packPath).removeSuffix(".pack") + ".idx"
-            val pack = PackFile.open(repository.gitDir, packIndex)
-            assertTrue(pack.has(ObjectId.fromString(stagedId)))
+            val stagedObjectId = ObjectId.fromString(stagedId)
+            val pack = runUnderTest { PackFile.open(repository.gitDir, packIndex) }
+            assertTrue(runUnderTest { pack.has(stagedObjectId) })
             assertEquals(stagedListBefore, git(repoPath, "ls-files", "-s"))
             assertEquals(statusBefore, git(repoPath, "status", "--porcelain"))
             assertTrue(Files.isRegularFile(loosePath(repoPath, ObjectId.fromString(unreachable))))
@@ -137,7 +149,8 @@ class Stage4BPackInteropTest {
             assertEquals(0, runGit(repoPath, "fsck", "--strict", "--no-dangling").exitCode)
 
             // Repeated gc is safe and does not delete the unreachable object.
-            val second = GcService(repository).gc()
+            val secondGc = GcService(repository)
+            val second = runUnderTest { secondGc.gc() }
             assertEquals(0, second.removedLoose)
             assertTrue(Files.isRegularFile(loosePath(repoPath, ObjectId.fromString(unreachable))))
 
@@ -160,13 +173,14 @@ class Stage4BPackInteropTest {
             git(repoPath, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "later")
 
             val repository = JvmRepository.open(repoPath)
-            val result = GcService(repository).gc()
+            val gc = GcService(repository)
+            val result = runUnderTest { gc.gc() }
             assertTrue(Files.isRegularFile(oldPack), "old packs must not be removed")
             assertEquals(0, runGit(repoPath, "fsck", "--strict", "--no-dangling").exitCode)
             assertTrue(Files.isRegularFile(repoPath.resolve(".git").resolve(requireNotNull(result.packPath))))
             assertEquals(
                 git(repoPath, "rev-parse", "HEAD").trim(),
-                repository.headCommitId()?.name()
+                runUnderTest { repository.headCommitId()?.name() }
             )
         }
     }
@@ -179,9 +193,10 @@ class Stage4BPackInteropTest {
             assertEquals(0, runGit(repoPath, "gc", "--aggressive", "--prune=now").exitCode)
             val index = singleIndex(repoPath)
             val repository = JvmRepository.open(repoPath)
-            val result = VerifyPackService(repository.gitDir).verify(
-                "objects/pack/${index.fileName}"
-            )
+            val verifyService = VerifyPackService(repository.gitDir)
+            val result = runUnderTest {
+                verifyService.verify("objects/pack/${index.fileName}")
+            }
             val gitVerify = git(repoPath, "verify-pack", "-v", index.toString())
             val gitLines = gitVerify.lineSequence()
                 .filter { it.isNotBlank() && !it.startsWith("non delta:") && !it.startsWith("chain length") && !it.endsWith(": ok") }
@@ -222,15 +237,18 @@ class Stage4BPackInteropTest {
             val repoPath = createRepositoryWithHistory(root)
             assertEquals(0, runGit(repoPath, "gc", "--prune=now").exitCode)
             val repository = JvmRepository.open(repoPath)
-            val reachable = Reachability(repository).collectAll()
+            val reachability = Reachability(repository)
+            val reachable = runUnderTest { reachability.collectAll() }
             val allObjects = git(
                 repoPath,
                 "cat-file", "--batch-all-objects", "--batch-check=%(objectname)"
-            ).lineSequence().filter { it.isNotBlank() }.map { ObjectId.fromString(it) }.toSet()
+            ).lineSequence().filter { it.isNotBlank() }
+                .map { runUnderTest { ObjectId.fromString(it) } }.toSet()
             assertEquals(allObjects, reachable)
 
             val gitCounts = parseGitCounts(git(repoPath, "count-objects", "-v"))
-            val counts = CountObjects(repository).count()
+            val countObjects = CountObjects(repository)
+            val counts = runUnderTest { countObjects.count() }
             assertEquals(gitCounts.getValue("count").toLong(), counts.count)
             assertEquals(gitCounts.getValue("in-pack").toLong(), counts.inPack)
             assertEquals(gitCounts.getValue("packs").toInt(), counts.packs)

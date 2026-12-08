@@ -84,6 +84,22 @@ if (mutflowEnabled) {
     apply(plugin = "io.github.anschnapp.mutflow")
     extensions.configure<MutflowExtension> {
         commonDependencies = false
+        val pureTargets = listOf(
+            "org.kgit.core.util.**",
+            "org.kgit.core.objects.**",
+            "org.kgit.core.index.**",
+            "org.kgit.core.diff.**",
+            "org.kgit.core.revwalk.**",
+        )
+        val serviceTargets = listOf(
+            "org.kgit.core.ObjectId",
+            "org.kgit.core.ObjectType",
+            "org.kgit.core.fs.**",
+            "org.kgit.core.storage.**",
+            "org.kgit.core.pack.**",
+            "org.kgit.core.worktree.**",
+            "org.kgit.core.repo.**",
+        )
         targets = when (val profile = mutflowProfile.get()) {
             // mutflow 1.9.0 currently crashes the Kotlin/Native backend on
             // mixed Char/Long/Int mutations in util/objects/diff. Keep the
@@ -92,17 +108,21 @@ if (mutflowEnabled) {
                 "org.kgit.core.index.**",
                 "org.kgit.core.revwalk.**",
             )
-            "full" -> listOf(
-                "org.kgit.core.util.**",
-                "org.kgit.core.objects.**",
-                "org.kgit.core.index.**",
-                "org.kgit.core.diff.**",
-                "org.kgit.core.revwalk.**",
-            )
-            else -> error("unknown mutflow.profile: $profile (expected full or native)")
+            "pure" -> pureTargets
+            "services" -> serviceTargets
+            "full" -> pureTargets + serviceTargets
+            else -> error("unknown mutflow.profile: $profile (expected pure, services, full, or native)")
         }
         verificationMode = mutflowVerificationMode.get()
         maxMutationRuns = mutflowMaxRuns.get()
+    }
+
+    // Threaded tests cannot see the thread-local mutflow session, and their
+    // baseline is a known flake source in CI. Keep them in the normal suite.
+    tasks.named<Test>("mutflowJvmTest") {
+        filter {
+            excludeTestsMatching("*ConcurrencyTest")
+        }
     }
 }
 

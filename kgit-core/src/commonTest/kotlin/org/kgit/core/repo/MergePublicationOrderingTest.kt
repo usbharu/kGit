@@ -1,19 +1,22 @@
 package org.kgit.core.repo
 
-import org.kgit.core.ObjectId
-import org.kgit.core.ObjectType
-import org.kgit.core.errors.RefUpdateException
-import org.kgit.core.fs.FileStore
-import org.kgit.core.worktree.TestFile
-import org.kgit.core.worktree.WorktreeFixture
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+import org.kgit.core.ObjectId
+import org.kgit.core.ObjectType
+import org.kgit.core.errors.RefUpdateException
+import org.kgit.core.fs.FileStore
+import org.kgit.core.testing.MutationTest
+import org.kgit.core.testing.runUnderTest
+import org.kgit.core.worktree.TestFile
+import org.kgit.core.worktree.WorktreeFixture
 
 /** Merge publication must be ordered around ref locks and merge-state files. */
+@MutationTest
 class MergePublicationOrderingTest {
     private class Fixture {
         val base = WorktreeFixture()
@@ -134,7 +137,7 @@ class MergePublicationOrderingTest {
         assertTrue(base.gitStore.createNew("refs/heads/main.lock", ByteArray(0)))
 
         assertFailsWith<RefUpdateException> {
-            merge(base.repository, fixture, side)
+            runUnderTest { merge(base.repository, fixture, side) }
         }
 
         assertEquals(baseCommit, base.headId())
@@ -176,7 +179,7 @@ class MergePublicationOrderingTest {
         val repository = Repository.open(git, fixture.base.workTree)
 
         assertFailsWith<RefUpdateException> {
-            merge(repository, fixture, side)
+            runUnderTest { merge(repository, fixture, side) }
         }
 
         assertContentEquals(beforeIndex, base.gitStore.read("index"))
@@ -206,7 +209,7 @@ class MergePublicationOrderingTest {
         val repository = Repository.open(git, fixture.base.workTree)
 
         val failure = assertFailsWith<RefUpdateException> {
-            merge(repository, fixture, side)
+            runUnderTest { merge(repository, fixture, side) }
         }
         assertTrue(failure.message!!.contains("injected move failure"), failure.message)
 
@@ -224,7 +227,7 @@ class MergePublicationOrderingTest {
         assertTrue(fixture.base.gitStore.createNew("logs/HEAD.lock", ByteArray(0)))
 
         assertFailsWith<RefUpdateException> {
-            merge(fixture.base.repository, fixture, side)
+            runUnderTest { merge(fixture.base.repository, fixture, side) }
         }
 
         assertOursState(fixture, ours)
@@ -243,7 +246,7 @@ class MergePublicationOrderingTest {
             val repository = Repository.open(git, fixture.base.workTree)
 
             val failure = assertFailsWith<RefUpdateException>(path) {
-                merge(repository, fixture, side)
+                runUnderTest { merge(repository, fixture, side) }
             }
             assertTrue(
                 failure.message!!.contains("injected write failure"),
@@ -271,7 +274,7 @@ class MergePublicationOrderingTest {
         val repository = Repository.open(git, fixture.base.workTree)
 
         assertFailsWith<org.kgit.core.worktree.WorktreeUpdateException> {
-            merge(repository, fixture, side)
+            runUnderTest { merge(repository, fixture, side) }
         }
 
         assertOursState(fixture, ours, "a\nOURS\nc\n")
@@ -290,7 +293,7 @@ class MergePublicationOrderingTest {
             val repository = Repository.open(git, fixture.base.workTree)
 
             assertFailsWith<RefUpdateException>(path) {
-                merge(repository, fixture, side, commit = false)
+                runUnderTest { merge(repository, fixture, side, commit = false) }
             }
 
             assertOursState(fixture, ours, expectOrigHead = path != "ORIG_HEAD")
@@ -309,7 +312,7 @@ class MergePublicationOrderingTest {
         val repository = Repository.open(git, fixture.base.workTree)
 
         assertFailsWith<org.kgit.core.worktree.WorktreeUpdateException> {
-            merge(repository, fixture, side, commit = false)
+            runUnderTest { merge(repository, fixture, side, commit = false) }
         }
 
         assertOursState(fixture, ours)
@@ -333,7 +336,7 @@ class MergePublicationOrderingTest {
         assertEquals("a\nOURS\nc\n", fixture.base.read("f.txt"))
         assertTrue(fixture.base.gitStore.isFile("MERGE_HEAD"))
 
-        val result = MergeService(fixture.base.repository).abort(fixture.base.ident)
+        val result = runUnderTest { MergeService(fixture.base.repository).abort(fixture.base.ident) }
 
         assertEquals(ours, result.restoredHead)
         assertEquals(ours, fixture.base.headId())

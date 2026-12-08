@@ -1,14 +1,5 @@
 package org.kgit.core.repo
 
-import org.kgit.core.ObjectId
-import org.kgit.core.ObjectType
-import org.kgit.core.fs.FileStore
-import org.kgit.core.fs.MemoryFileStore
-import org.kgit.core.objects.Commit
-import org.kgit.core.objects.PersonIdent
-import org.kgit.core.objects.Tree
-import org.kgit.core.util.GitDate
-import org.kgit.core.worktree.IndexOperations
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
@@ -17,7 +8,19 @@ import kotlin.test.assertFalse
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
+import org.kgit.core.ObjectId
+import org.kgit.core.ObjectType
+import org.kgit.core.fs.FileStore
+import org.kgit.core.fs.MemoryFileStore
+import org.kgit.core.objects.Commit
+import org.kgit.core.objects.PersonIdent
+import org.kgit.core.objects.Tree
+import org.kgit.core.testing.MutationTest
+import org.kgit.core.testing.runUnderTest
+import org.kgit.core.util.GitDate
+import org.kgit.core.worktree.IndexOperations
 
+@MutationTest
 class CommitServiceTest {
     private val author = PersonIdent("Alice", "alice@example.com", 1_700_000_000, 540)
     private val committer = PersonIdent("Bob", "bob@example.com", 1_700_000_100, -330)
@@ -50,7 +53,9 @@ class CommitServiceTest {
         fixture.workTree.write("dir/b.txt", "b\n".encodeToByteArray())
         fixture.stageAll()
 
-        val result = fixture.commit("initial subject\n", reflog = "commit (initial): initial subject")
+        val result = runUnderTest {
+            fixture.commit("initial subject\n", reflog = "commit (initial): initial subject")
+        }
         assertTrue(result.isRoot)
         assertEquals(null, result.previousHead)
         assertEquals(result.id, fixture.repository.headCommitId())
@@ -78,7 +83,9 @@ class CommitServiceTest {
         fixture.workTree.write("a.txt", "a\n".encodeToByteArray())
         fixture.stageAll()
 
-        val result = fixture.commit("first\n", reflog = "commit (initial): first")
+        val result = runUnderTest {
+            fixture.commit("first\n", reflog = "commit (initial): first")
+        }
 
         assertEquals(result.id, fixture.repository.headCommitId())
         assertFalse(fixture.gitStore.exists("logs/HEAD"))
@@ -94,7 +101,7 @@ class CommitServiceTest {
 
         fixture.workTree.write("a.txt", "two\n".encodeToByteArray())
         fixture.stageAll()
-        val second = fixture.commit("second\n", reflog = "commit: second")
+        val second = runUnderTest { fixture.commit("second\n", reflog = "commit: second") }
         assertEquals(listOf(first.id), second.parents)
         assertEquals(first.id, second.previousHead)
 
@@ -119,10 +126,12 @@ class CommitServiceTest {
 
         fixture.workTree.write("b.txt", "new\n".encodeToByteArray())
         fixture.stageAll()
-        val amended = fixture.service.amend(
-            committer = fixture.committer,
-            messageBytes = "amended\n".encodeToByteArray()
-        )
+        val amended = runUnderTest {
+            fixture.service.amend(
+                committer = fixture.committer,
+                messageBytes = "amended\n".encodeToByteArray()
+            )
+        }
 
         assertEquals(second.id, amended.previousHead)
         assertEquals(listOf(first.id), amended.parents)
@@ -153,11 +162,13 @@ class CommitServiceTest {
         val first = fixture.commit("first\n", reflog = "commit (initial): first")
         val explicit = PersonIdent("Carol", "carol@example.com", 1_600_000_000, 0)
 
-        val amended = fixture.service.amend(
-            author = explicit,
-            committer = fixture.committer,
-            messageBytes = "same tree\n".encodeToByteArray()
-        )
+        val amended = runUnderTest {
+            fixture.service.amend(
+                author = explicit,
+                committer = fixture.committer,
+                messageBytes = "same tree\n".encodeToByteArray()
+            )
+        }
 
         assertEquals(emptyList(), amended.parents)
         assertEquals(first.tree, amended.tree)
@@ -177,18 +188,22 @@ class CommitServiceTest {
         val emptyHead = fixture.repository.headCommitId()!!
 
         assertFailsWith<org.kgit.core.repo.NothingToCommitException> {
-            fixture.service.amend(
-                committer = fixture.committer,
-                messageBytes = "amended\n".encodeToByteArray()
-            )
+            runUnderTest {
+                fixture.service.amend(
+                    committer = fixture.committer,
+                    messageBytes = "amended\n".encodeToByteArray()
+                )
+            }
         }
         assertEquals(emptyHead, fixture.repository.headCommitId())
 
-        val amended = fixture.service.amend(
-            committer = fixture.committer,
-            messageBytes = "amended\n".encodeToByteArray(),
-            allowEmpty = true
-        )
+        val amended = runUnderTest {
+            fixture.service.amend(
+                committer = fixture.committer,
+                messageBytes = "amended\n".encodeToByteArray(),
+                allowEmpty = true
+            )
+        }
         assertNotEquals(emptyHead, amended.id)
         assertEquals(amended.id, fixture.repository.headCommitId())
     }
@@ -197,10 +212,12 @@ class CommitServiceTest {
     fun amendRefusesAnUnbornHeadOrAnInProgressMerge() {
         val fixture = Fixture()
         assertFailsWith<NothingToAmendException> {
-            fixture.service.amend(
-                committer = fixture.committer,
-                messageBytes = "no head\n".encodeToByteArray()
-            )
+            runUnderTest {
+                fixture.service.amend(
+                    committer = fixture.committer,
+                    messageBytes = "no head\n".encodeToByteArray()
+                )
+            }
         }
 
         fixture.workTree.write("a.txt", "one\n".encodeToByteArray())
@@ -209,10 +226,12 @@ class CommitServiceTest {
         fixture.gitStore.write("MERGE_HEAD", "${ObjectId.ZERO.name()}\n".encodeToByteArray())
 
         assertFailsWith<IllegalStateException> {
-            fixture.service.amend(
-                committer = fixture.committer,
-                messageBytes = "during merge\n".encodeToByteArray()
-            )
+            runUnderTest {
+                fixture.service.amend(
+                    committer = fixture.committer,
+                    messageBytes = "during merge\n".encodeToByteArray()
+                )
+            }
         }
         assertEquals(first.id, fixture.repository.headCommitId())
     }
@@ -225,9 +244,11 @@ class CommitServiceTest {
         val first = fixture.commit("first\n", reflog = "commit (initial): first")
 
         assertFailsWith<NothingToCommitException> {
-            fixture.commit("second\n", reflog = "commit: second")
+            runUnderTest { fixture.commit("second\n", reflog = "commit: second") }
         }
-        val empty = fixture.commit("empty\n", allowEmpty = true, reflog = "commit: empty")
+        val empty = runUnderTest {
+            fixture.commit("empty\n", allowEmpty = true, reflog = "commit: empty")
+        }
         assertEquals(listOf(first.id), empty.parents)
         assertEquals(first.tree, empty.tree)
         assertEquals(empty.id, fixture.repository.headCommitId())
@@ -243,7 +264,7 @@ class CommitServiceTest {
         fixture.repository.refDatabase.setHeadDetached(first.id)
         fixture.workTree.write("a.txt", "two\n".encodeToByteArray())
         fixture.stageAll()
-        val detached = fixture.commit("detached\n", reflog = "commit: detached")
+        val detached = runUnderTest { fixture.commit("detached\n", reflog = "commit: detached") }
 
         assertEquals(first.id, fixture.repository.refDatabase.resolve("refs/heads/main"))
         assertEquals(detached.id, fixture.repository.headCommitId())
@@ -274,7 +295,7 @@ class CommitServiceTest {
         )
 
         assertFailsWith<org.kgit.core.errors.RefUpdateException> {
-            fixture.commit("first\n", reflog = "commit (initial): first")
+            runUnderTest { fixture.commit("first\n", reflog = "commit (initial): first") }
         }
         assertEquals(null, fixture.repository.headCommitId())
         assertTrue(!fixture.gitStore.exists("logs/refs/heads/main"))
@@ -295,12 +316,14 @@ class CommitServiceTest {
         // The first reflog move (the branch log) succeeds; the second (HEAD)
         // fails after the branch ref has already advanced.
         store.failOnReflogMove = 2
-        val result = service.commit(
-            author,
-            committer,
-            "first\n".encodeToByteArray(),
-            reflogMessage = "commit (initial): first"
-        )
+        val result = runUnderTest {
+            service.commit(
+                author,
+                committer,
+                "first\n".encodeToByteArray(),
+                reflogMessage = "commit (initial): first"
+            )
+        }
 
         assertEquals(result.id, repository.headCommitId())
         assertEquals(result.id, repository.refDatabase.resolve("refs/heads/main"))
@@ -333,12 +356,14 @@ class CommitServiceTest {
         workTree.write("a.txt", "two\n".encodeToByteArray())
         IndexOperations(repository).add(listOf("."))
         store.failOnReflogMove = 1
-        val detached = service.commit(
-            author,
-            committer,
-            "detached\n".encodeToByteArray(),
-            reflogMessage = "commit: detached"
-        )
+        val detached = runUnderTest {
+            service.commit(
+                author,
+                committer,
+                "detached\n".encodeToByteArray(),
+                reflogMessage = "commit: detached"
+            )
+        }
 
         assertEquals(detached.id, repository.headCommitId())
         assertEquals(first.id, repository.refDatabase.resolve("refs/heads/main"))
@@ -368,7 +393,7 @@ class CommitServiceTest {
             )
         )
         assertFailsWith<org.kgit.core.errors.RefUpdateException> {
-            fixture.commit("first\n", reflog = "commit (initial): first")
+            runUnderTest { fixture.commit("first\n", reflog = "commit (initial): first") }
         }
         assertEquals(null, fixture.repository.headCommitId())
         assertTrue(!fixture.gitStore.exists("logs/HEAD"))
@@ -383,11 +408,13 @@ class CommitServiceTest {
         val first = fixture.commit("first\n", reflog = "commit (initial): first")
 
         assertFailsWith<org.kgit.core.errors.RefUpdateException> {
-            fixture.repository.refDatabase.update(
-                "refs/heads/main",
-                first.id,
-                expectedOld = ObjectId.ZERO
-            )
+            runUnderTest {
+                fixture.repository.refDatabase.update(
+                    "refs/heads/main",
+                    first.id,
+                    expectedOld = ObjectId.ZERO
+                )
+            }
         }
         assertEquals(first.id, fixture.repository.refDatabase.resolve("refs/heads/main"))
     }
@@ -399,10 +426,14 @@ class CommitServiceTest {
         val blob = fixture.objects.insert(ObjectType.BLOB, "x".encodeToByteArray())
         val tree = fixture.objects.insert(Tree(emptyList()))
         assertFailsWith<IllegalArgumentException> {
-            builder.createCommit(blob, emptyList(), fixture.author, fixture.committer, ByteArray(0))
+            runUnderTest {
+                builder.createCommit(blob, emptyList(), fixture.author, fixture.committer, ByteArray(0))
+            }
         }
         assertFailsWith<IllegalArgumentException> {
-            builder.createCommit(tree, listOf(tree), fixture.author, fixture.committer, ByteArray(0))
+            runUnderTest {
+                builder.createCommit(tree, listOf(tree), fixture.author, fixture.committer, ByteArray(0))
+            }
         }
     }
 
@@ -410,70 +441,70 @@ class CommitServiceTest {
     fun commitTreeMessageAssemblyAndWhitespaceCleanupMatchGitRules() {
         assertContentEquals(
             "one\n\ntwo\n".encodeToByteArray(),
-            CommitMessage.fromMessages(listOf("one", "two"))
+            runUnderTest { CommitMessage.fromMessages(listOf("one", "two")) }
         )
-        assertContentEquals(ByteArray(0), CommitMessage.fromMessages(listOf("")))
+        assertContentEquals(ByteArray(0), runUnderTest { CommitMessage.fromMessages(listOf("")) })
         assertContentEquals(
             "a\n\n".encodeToByteArray(),
-            CommitMessage.fromMessages(listOf("a", ""))
+            runUnderTest { CommitMessage.fromMessages(listOf("a", "")) }
         )
         assertContentEquals(
             "a\n".encodeToByteArray(),
-            CommitMessage.fromMessages(listOf("", "a"))
+            runUnderTest { CommitMessage.fromMessages(listOf("", "a")) }
         )
         assertContentEquals(
             "file\n\na\n".encodeToByteArray(),
-            CommitMessage.compose(
+            runUnderTest { CommitMessage.compose(
                 listOf(
                     CommitMessage.fileContent("file\n".encodeToByteArray()),
                     CommitMessage.message("a")
                 )
-            )
+            ) }
         )
         assertContentEquals(
             "one".encodeToByteArray(),
-            CommitMessage.compose(
+            runUnderTest { CommitMessage.compose(
                 listOf(CommitMessage.fileContent("one".encodeToByteArray()))
-            )
+            ) }
         )
         // A -F part without a final newline is separated from the next part by
         // a single newline, not a blank line (git commit-tree behavior).
         assertContentEquals(
             "nonl\nm2\n".encodeToByteArray(),
-            CommitMessage.compose(
+            runUnderTest { CommitMessage.compose(
                 listOf(
                     CommitMessage.fileContent("nonl".encodeToByteArray()),
                     CommitMessage.message("m2")
                 )
-            )
+            ) }
         )
         assertContentEquals(
             "m1\n\nnonl".encodeToByteArray(),
-            CommitMessage.compose(
+            runUnderTest { CommitMessage.compose(
                 listOf(
                     CommitMessage.message("m1"),
                     CommitMessage.fileContent("nonl".encodeToByteArray())
                 )
-            )
+            ) }
         )
         assertContentEquals(
             "f1\nf2".encodeToByteArray(),
-            CommitMessage.compose(
+            runUnderTest { CommitMessage.compose(
                 listOf(
                     CommitMessage.fileContent("f1".encodeToByteArray()),
                     CommitMessage.fileContent("f2".encodeToByteArray())
                 )
-            )
+            ) }
         )
 
         assertContentEquals(
             "  leading\n\n  trailing\n".encodeToByteArray(),
-            CommitMessage.cleanupWhitespace(
+            runUnderTest { CommitMessage.cleanupWhitespace(
                 "\n\n  leading  \n\n\n  trailing  \n\n\n".encodeToByteArray()
-            )
+            ) }
         )
-        assertEquals("Fix the bug", CommitMessage.subject("Fix the bug\n\nBody"))
-        assertEquals("One two", CommitMessage.subject("One\ntwo\n\nBody"))
+        assertEquals("Fix the bug", runUnderTest { CommitMessage.subject("Fix the bug\n\nBody") })
+        assertEquals("One two", runUnderTest { CommitMessage.subject("One\ntwo\n\nBody") })
     }
 
     private class FailingReflogMoveStore(private val delegate: FileStore) :
@@ -498,7 +529,7 @@ class CommitServiceTest {
     fun commitDatesRenderLikeGitInTheIdentityTimezone() {
         assertEquals(
             "Tue Nov 14 22:13:20 2023 +0000",
-            GitDate.formatDefault(1_700_000_000, 0)
+            runUnderTest { GitDate.formatDefault(1_700_000_000, 0) }
         )
         val commit = Commit(
             tree = ObjectId.ZERO,

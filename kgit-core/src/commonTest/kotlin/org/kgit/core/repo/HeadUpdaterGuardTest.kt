@@ -1,14 +1,17 @@
 package org.kgit.core.repo
 
-import org.kgit.core.fs.FileStore
-import org.kgit.core.worktree.TestFile
-import org.kgit.core.worktree.WorktreeFixture
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import org.kgit.core.fs.FileStore
+import org.kgit.core.testing.MutationTest
+import org.kgit.core.testing.runUnderTest
+import org.kgit.core.worktree.TestFile
+import org.kgit.core.worktree.WorktreeFixture
 
 /** Guards against moving a branch that changed between planning and ref update. */
+@MutationTest
 class HeadUpdaterGuardTest {
     private class HookStore(
         private val delegate: FileStore,
@@ -58,7 +61,7 @@ class HeadUpdaterGuardTest {
         val git = HookStore(fixture.gitStore)
         val repository = Repository.open(git, fixture.workTree)
         val updater = HeadUpdater(repository)
-        val snapshot = updater.state()
+        val snapshot = runUnderTest { updater.state() }
         assertEquals("refs/heads/main", (snapshot.ref as SymbolicRef).target)
 
         // Simulate a competing process retargeting HEAD after planning.
@@ -72,12 +75,14 @@ class HeadUpdaterGuardTest {
             }
         }
         assertFailsWith<ConcurrentHeadChangeException> {
-            updater.moveCurrent(
-                main,
-                fixture.ident,
-                "reset: moving to main",
-                expected = snapshot
-            )
+            runUnderTest {
+                updater.moveCurrent(
+                    main,
+                    fixture.ident,
+                    "reset: moving to main",
+                    expected = snapshot
+                )
+            }
         }
 
         assertEquals(
@@ -96,17 +101,19 @@ class HeadUpdaterGuardTest {
         fixture.initialise(first, tree)
         val second = fixture.commit(tree, listOf(first), "two")
         val updater = HeadUpdater(fixture.repository)
-        val snapshot = updater.state()
+        val snapshot = runUnderTest { updater.state() }
 
         fixture.setMain(second)
 
         assertFailsWith<ConcurrentHeadChangeException> {
-            updater.moveCurrent(
-                first,
-                fixture.ident,
-                "reset: moving to first",
-                expected = snapshot
-            )
+            runUnderTest {
+                updater.moveCurrent(
+                    first,
+                    fixture.ident,
+                    "reset: moving to first",
+                    expected = snapshot
+                )
+            }
         }
         assertEquals(second, fixture.headId())
     }
