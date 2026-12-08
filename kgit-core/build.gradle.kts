@@ -9,6 +9,11 @@ plugins {
 val mutflowEnabled = providers.gradleProperty("mutflow.enabled")
     .map { it.toBoolean() }
     .getOrElse(false)
+val mutflowMaxRuns = providers.gradleProperty("mutflow.maxMutationRuns")
+    .map { it.toInt() }
+    .orElse(50)
+val mutflowVerificationMode = providers.gradleProperty("mutflow.verificationMode")
+    .orElse("LENIENT")
 
 kotlin {
     jvmToolchain(17)
@@ -81,8 +86,8 @@ if (mutflowEnabled) {
             "org.kgit.core.util.**",
             "org.kgit.core.objects.**",
         )
-        verificationMode = "LENIENT"
-        maxMutationRuns = 50
+        verificationMode = mutflowVerificationMode.get()
+        maxMutationRuns = mutflowMaxRuns.get()
     }
 }
 

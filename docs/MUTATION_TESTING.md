@@ -47,8 +47,8 @@ if (mutflowEnabled) {
             "org.kgit.core.util.**",
             "org.kgit.core.objects.**",
         )
-        verificationMode = "LENIENT"
-        maxMutationRuns = 50
+        verificationMode = mutflowVerificationMode.get() // default: LENIENT
+        maxMutationRuns = mutflowMaxRuns.get()           // default: 50
     }
 }
 ```
@@ -136,6 +136,38 @@ survivor は次の 3 種類に分類して扱います。
 `quote` が内部で builder を使うためで、テストクラス単位の verdict では別クラスの
 テストが殺す変異も survivor として残ります。最終的なスコアは `ACCUMULATE` で
 マージして評価します。
+
+### objects 全体 (Stage 9b)
+
+`--tests 'org.kgit.core.objects.*'` の結果です。
+
+| テストクラス | discovered | tested | killed | survived | remaining |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| CommitTest | 229 | 50 | 27 | 23 | 179 |
+| FileModeTest | 18 | 18 | 18 | 0 | 0 |
+| GitObjectCodecTest | 270 | 50 | 36 | 14 | 220 |
+| PersonIdentTest | 80 | 50 | 43 | 7 | 30 |
+| TagTest | 224 | 50 | 24 | 26 | 174 |
+| TreeFlattenerTest | 75 | 50 | 36 | 14 | 25 |
+| TreeTest | 208 | 50 | 26 | 24 | 158 |
+
+FileModeTest は 18/18 killed です。他のクラスは `maxMutationRuns = 50` の上限と
+テストクラス単位の verdict のため、未実行・他クラスで殺される変異を含みます。
+survivor の triage と ACCUMULATE での再評価は次のステップです。
+TreeFlattenerTest は FakeReader が flatten 中に `GitObjectCodec.decode` を呼ぶため、
+Tree / FileMode の変異も含む統合的な測定になっています。
+
+### プロパティ上書き
+
+実行時間を調整するときは Gradle プロパティで上書きできます。
+
+```sh
+./gradlew :kgit-core:mutflowJvmTest -Pmutflow.enabled=true \
+  -Pmutflow.maxMutationRuns=20
+```
+
+`mutflow.verificationMode` の既定値は `LENIENT` です。survivor でビルドを失敗
+させたいときだけ `-Pmutflow.verificationMode=STRICT` を指定します。
 
 ## 制限
 

@@ -1,15 +1,18 @@
 package org.kgit.core.objects
 
-import org.kgit.core.ObjectId
-import org.kgit.core.ObjectType
-import org.kgit.core.util.ByteArrayBuilder
-import org.kgit.core.util.Hex
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
+import org.kgit.core.ObjectId
+import org.kgit.core.ObjectType
+import org.kgit.core.testing.MutationTest
+import org.kgit.core.testing.runUnderTest
+import org.kgit.core.util.ByteArrayBuilder
+import org.kgit.core.util.Hex
 
+@MutationTest
 class TreeTest {
     private val blob = ObjectId.fromString("ce013625030ba8dba906f756967f9e9ca394464a")
     private val emptyTree = ObjectId.fromString("4b825dc642cb6eb9a060e54bf8d69288fbee4904")
@@ -28,12 +31,15 @@ class TreeTest {
                 TreeEntry(FileMode.REGULAR_FILE, "a.txt", blob)
             )
         )
-        assertContentEquals(expected, tree.encode())
-        assertEquals("2ae804d931a3b3d9b8c5425e601264cc9c0d23af", GitObjectCodec.hashObject(tree).name())
+        assertContentEquals(expected, runUnderTest { tree.encode() })
+        assertEquals(
+            "2ae804d931a3b3d9b8c5425e601264cc9c0d23af",
+            runUnderTest { GitObjectCodec.hashObject(tree).name() }
+        )
 
-        val parsed = Tree.parse(expected)
+        val parsed = runUnderTest { Tree.parse(expected) }
         assertEquals(listOf("a.txt", "dir"), parsed.entries.map { it.name })
-        assertContentEquals(expected, parsed.encode())
+        assertContentEquals(expected, runUnderTest { parsed.encode() })
     }
 
     @Test
@@ -41,14 +47,16 @@ class TreeTest {
         // Git compares UTF-8 bytes, with a trailing slash for directories. 'foo.txt'
         // starts with 'foo.' (0x2E) and therefore sorts before 'foo/' (0x2F).
         // Verified against `git hash-object -t tree --stdin`.
-        val tree = Tree(
-            listOf(
-                TreeEntry(FileMode.TREE, "foo", emptyTree),
-                TreeEntry(FileMode.REGULAR_FILE, "foo.txt", blob)
-            )
+        val entries = listOf(
+            TreeEntry(FileMode.TREE, "foo", emptyTree),
+            TreeEntry(FileMode.REGULAR_FILE, "foo.txt", blob)
         )
+        val tree = runUnderTest { Tree(entries) }
         assertEquals(listOf("foo.txt", "foo"), tree.entries.map { it.name })
-        assertEquals("b4e0bb83c18339e21aca81462b53a3eea00e3c09", GitObjectCodec.hashObject(tree).name())
+        assertEquals(
+            "b4e0bb83c18339e21aca81462b53a3eea00e3c09",
+            runUnderTest { GitObjectCodec.hashObject(tree).name() }
+        )
     }
 
     @Test
@@ -57,15 +65,17 @@ class TreeTest {
         // "foo-" (0x2D) sorts before it. Without the synthetic slash, "foo" would
         // be a prefix of "foo-" and would sort first. Verified with
         // `git hash-object -t tree --stdin`.
-        val tree = Tree(
-            listOf(
-                TreeEntry(FileMode.TREE, "foo", emptyTree),
-                TreeEntry(FileMode.REGULAR_FILE, "foo-", emptyBlob)
-            )
+        val entries = listOf(
+            TreeEntry(FileMode.TREE, "foo", emptyTree),
+            TreeEntry(FileMode.REGULAR_FILE, "foo-", emptyBlob)
         )
+        val tree = runUnderTest { Tree(entries) }
         assertEquals(listOf("foo-", "foo"), tree.entries.map { it.name })
-        assertEquals("f6fd215c56995279f3c3cf3979b3b91db07ee574", GitObjectCodec.hashObject(tree).name())
-        assertEquals(tree.entries, Tree.parse(tree.encode()).entries)
+        assertEquals(
+            "f6fd215c56995279f3c3cf3979b3b91db07ee574",
+            runUnderTest { GitObjectCodec.hashObject(tree).name() }
+        )
+        assertEquals(tree.entries, runUnderTest { Tree.parse(tree.encode()).entries })
     }
 
     @Test
@@ -80,10 +90,13 @@ class TreeTest {
                 TreeEntry(FileMode.REGULAR_FILE, "é.txt", blob)
             )
         )
-        assertContentEquals(expected, tree.encode())
-        assertEquals("f7442c2224c50038e2aa9058e433310004bde6a1", GitObjectCodec.hashObject(tree).name())
+        assertContentEquals(expected, runUnderTest { tree.encode() })
+        assertEquals(
+            "f7442c2224c50038e2aa9058e433310004bde6a1",
+            runUnderTest { GitObjectCodec.hashObject(tree).name() }
+        )
 
-        val parsed = Tree.parse(tree.encode())
+        val parsed = runUnderTest { Tree.parse(tree.encode()) }
         assertEquals(tree.entries, parsed.entries)
     }
 
@@ -96,14 +109,13 @@ class TreeTest {
         val supplementary = "\uD800\uDC00"
         assertTrue(supplementary < privateUse, "precondition: UTF-16 ordering differs")
 
-        val tree = Tree(
-            listOf(
-                TreeEntry(FileMode.REGULAR_FILE, supplementary, emptyBlob),
-                TreeEntry(FileMode.REGULAR_FILE, privateUse, emptyBlob)
-            )
+        val entries = listOf(
+            TreeEntry(FileMode.REGULAR_FILE, supplementary, emptyBlob),
+            TreeEntry(FileMode.REGULAR_FILE, privateUse, emptyBlob)
         )
+        val tree = runUnderTest { Tree(entries) }
         assertEquals(listOf(privateUse, supplementary), tree.entries.map { it.name })
-        assertEquals(tree.entries, Tree.parse(tree.encode()).entries)
+        assertEquals(tree.entries, runUnderTest { Tree.parse(tree.encode()).entries })
     }
 
     @Test
@@ -125,20 +137,20 @@ class TreeTest {
             write(blob.toByteArray())
         }.toByteArray()
 
-        val tree = Tree.parse(payload)
+        val tree = runUnderTest { Tree.parse(payload) }
         val entry = tree.entries.single()
         assertContentEquals(rawName, entry.nameBytes)
         assertTrue('\uFFFD' in entry.name, "display name should use replacement characters")
-        assertContentEquals(payload, tree.encode())
+        assertContentEquals(payload, runUnderTest { tree.encode() })
         assertEquals(
             GitObjectCodec.hashObject(ObjectType.TREE, payload),
-            GitObjectCodec.hashObject(tree)
+            runUnderTest { GitObjectCodec.hashObject(tree) }
         )
     }
 
     @Test
     fun stringConstructedEntriesUseUtf8Bytes() {
-        val entry = TreeEntry(FileMode.REGULAR_FILE, "é.txt", blob)
+        val entry = runUnderTest { TreeEntry(FileMode.REGULAR_FILE, "é.txt", blob) }
         assertContentEquals("é.txt".encodeToByteArray(), entry.nameBytes)
         assertEquals("é.txt", entry.name)
     }
@@ -148,64 +160,69 @@ class TreeTest {
         val first = TreeEntry(FileMode.REGULAR_FILE, byteArrayOf(0xFF.toByte()), emptyBlob)
         val second = TreeEntry(FileMode.REGULAR_FILE, byteArrayOf(0xFE.toByte()), emptyBlob)
         assertEquals(first.name, second.name)
+        val duplicates = listOf(
+            TreeEntry(FileMode.REGULAR_FILE, byteArrayOf(0xFF.toByte()), emptyBlob),
+            TreeEntry(FileMode.REGULAR_FILE, byteArrayOf(0xFF.toByte()), emptyBlob)
+        )
         assertFailsWith<IllegalArgumentException> {
-            Tree(
-                listOf(
-                    TreeEntry(FileMode.REGULAR_FILE, byteArrayOf(0xFF.toByte()), emptyBlob),
-                    TreeEntry(FileMode.REGULAR_FILE, byteArrayOf(0xFF.toByte()), emptyBlob)
-                )
-            )
+            runUnderTest { Tree(duplicates) }
         }
     }
 
     @Test
     fun constructorSortsAndRejectsDuplicateNames() {
-        val tree = Tree(
-            listOf(
-                TreeEntry(FileMode.REGULAR_FILE, "z", emptyBlob),
-                TreeEntry(FileMode.REGULAR_FILE, "a", emptyBlob),
-                TreeEntry(FileMode.TREE, "m", emptyTree)
-            )
+        val entries = listOf(
+            TreeEntry(FileMode.REGULAR_FILE, "z", emptyBlob),
+            TreeEntry(FileMode.REGULAR_FILE, "a", emptyBlob),
+            TreeEntry(FileMode.TREE, "m", emptyTree)
         )
+        val tree = runUnderTest { Tree(entries) }
         assertEquals(listOf("a", "m", "z"), tree.entries.map { it.name })
 
+        val duplicateFiles = listOf(
+            TreeEntry(FileMode.REGULAR_FILE, "same", emptyBlob),
+            TreeEntry(FileMode.REGULAR_FILE, "same", emptyBlob)
+        )
         assertFailsWith<IllegalArgumentException> {
-            Tree(
-                listOf(
-                    TreeEntry(FileMode.REGULAR_FILE, "same", emptyBlob),
-                    TreeEntry(FileMode.REGULAR_FILE, "same", emptyBlob)
-                )
-            )
+            runUnderTest { Tree(duplicateFiles) }
         }
+        val duplicateFileAndTree = listOf(
+            TreeEntry(FileMode.REGULAR_FILE, "same", emptyBlob),
+            TreeEntry(FileMode.TREE, "same", emptyTree)
+        )
         assertFailsWith<IllegalArgumentException> {
-            Tree(
-                listOf(
-                    TreeEntry(FileMode.REGULAR_FILE, "same", emptyBlob),
-                    TreeEntry(FileMode.TREE, "same", emptyTree)
-                )
-            )
+            runUnderTest { Tree(duplicateFileAndTree) }
         }
     }
 
     @Test
     fun treeEntryValidatesNames() {
-        assertFailsWith<IllegalArgumentException> { TreeEntry(FileMode.REGULAR_FILE, "", emptyBlob) }
-        assertFailsWith<IllegalArgumentException> { TreeEntry(FileMode.REGULAR_FILE, "a/b", emptyBlob) }
-        assertFailsWith<IllegalArgumentException> { TreeEntry(FileMode.REGULAR_FILE, "a\u0000b", emptyBlob) }
+        assertFailsWith<IllegalArgumentException> {
+            runUnderTest { TreeEntry(FileMode.REGULAR_FILE, "", emptyBlob) }
+        }
+        assertFailsWith<IllegalArgumentException> {
+            runUnderTest { TreeEntry(FileMode.REGULAR_FILE, "a/b", emptyBlob) }
+        }
+        assertFailsWith<IllegalArgumentException> {
+            runUnderTest { TreeEntry(FileMode.REGULAR_FILE, "a\u0000b", emptyBlob) }
+        }
 
         // Git's raw tree format can represent these names; rejecting them belongs to
         // a work-tree/path layer, not the object codec.
-        TreeEntry(FileMode.REGULAR_FILE, ".", emptyBlob)
-        TreeEntry(FileMode.REGULAR_FILE, "..", emptyBlob)
-        TreeEntry(FileMode.REGULAR_FILE, ".git", emptyBlob)
+        runUnderTest { TreeEntry(FileMode.REGULAR_FILE, ".", emptyBlob) }
+        runUnderTest { TreeEntry(FileMode.REGULAR_FILE, "..", emptyBlob) }
+        runUnderTest { TreeEntry(FileMode.REGULAR_FILE, ".git", emptyBlob) }
     }
 
     @Test
     fun emptyTreeSerializesToNothingAndHasTheKnownId() {
         val tree = Tree(emptyList())
-        assertEquals(0, tree.encode().size)
-        assertEquals("4b825dc642cb6eb9a060e54bf8d69288fbee4904", GitObjectCodec.hashObject(tree).name())
-        assertEquals(0, Tree.parse(ByteArray(0)).entries.size)
+        assertEquals(0, runUnderTest { tree.encode().size })
+        assertEquals(
+            "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+            runUnderTest { GitObjectCodec.hashObject(tree).name() }
+        )
+        assertEquals(0, runUnderTest { Tree.parse(ByteArray(0)).entries.size })
     }
 
     @Test
@@ -218,7 +235,7 @@ class TreeTest {
             writeByte(0)
             write(blob.toByteArray())
         }.toByteArray()
-        assertFailsWith<IllegalArgumentException> { Tree.parse(unsorted) }
+        assertFailsWith<IllegalArgumentException> { runUnderTest { Tree.parse(unsorted) } }
     }
 
     @Test
@@ -237,7 +254,7 @@ class TreeTest {
             writeByte(0)
             write(emptyTree.toByteArray())
         }.toByteArray()
-        assertFailsWith<IllegalArgumentException> { Tree.parse(duplicate) }
+        assertFailsWith<IllegalArgumentException> { runUnderTest { Tree.parse(duplicate) } }
     }
 
     @Test
@@ -249,32 +266,42 @@ class TreeTest {
                 write(emptyBlob.toByteArray())
             }
         }.toByteArray()
-        assertFailsWith<IllegalArgumentException> { Tree.parse(duplicate) }
+        assertFailsWith<IllegalArgumentException> { runUnderTest { Tree.parse(duplicate) } }
 
         val unknownMode = ByteArrayBuilder().apply {
             writeAscii("100664 bad")
             writeByte(0)
             write(emptyBlob.toByteArray())
         }.toByteArray()
-        assertFailsWith<IllegalArgumentException> { Tree.parse(unknownMode) }
+        assertFailsWith<IllegalArgumentException> { runUnderTest { Tree.parse(unknownMode) } }
 
-        assertFailsWith<IllegalArgumentException> { Tree.parse("100644 bad".encodeToByteArray()) }
-        assertFailsWith<IllegalArgumentException> { Tree.parse("100644 bad\u0000".encodeToByteArray()) }
         assertFailsWith<IllegalArgumentException> {
-            Tree.parse("100644 \u0000".encodeToByteArray() + ByteArray(20))
+            runUnderTest { Tree.parse("100644 bad".encodeToByteArray()) }
         }
         assertFailsWith<IllegalArgumentException> {
-            Tree.parse("100644 bad\u0000".encodeToByteArray() + ByteArray(19))
+            runUnderTest { Tree.parse("100644 bad\u0000".encodeToByteArray()) }
         }
         assertFailsWith<IllegalArgumentException> {
-            Tree.parse("100644 bad\u0000".encodeToByteArray() + ByteArray(21))
+            runUnderTest {
+                Tree.parse("100644 \u0000".encodeToByteArray() + ByteArray(20))
+            }
+        }
+        assertFailsWith<IllegalArgumentException> {
+            runUnderTest {
+                Tree.parse("100644 bad\u0000".encodeToByteArray() + ByteArray(19))
+            }
+        }
+        assertFailsWith<IllegalArgumentException> {
+            runUnderTest {
+                Tree.parse("100644 bad\u0000".encodeToByteArray() + ByteArray(21))
+            }
         }
     }
 
     @Test
     fun mutatingReturnedNameBytesCannotChangeTheEntryOrTree() {
         val input = "a".encodeToByteArray()
-        val entry = TreeEntry(FileMode.REGULAR_FILE, input, emptyBlob)
+        val entry = runUnderTest { TreeEntry(FileMode.REGULAR_FILE, input, emptyBlob) }
         val other = TreeEntry(FileMode.REGULAR_FILE, "a", emptyBlob)
         input[0] = 'z'.code.toByte()
 
@@ -291,7 +318,7 @@ class TreeTest {
         val encodedBefore = tree.encode()
         val orderBefore = tree.entries.map { it.name }
 
-        entry.nameBytes[0] = 'z'.code.toByte()
+        runUnderTest { entry.nameBytes[0] = 'z'.code.toByte() }
 
         assertContentEquals(encodedBefore, tree.encode())
         assertEquals(orderBefore, tree.entries.map { it.name })
@@ -302,6 +329,7 @@ class TreeTest {
 
     @Test
     fun typeIsTree() {
-        assertEquals(ObjectType.TREE, Tree(emptyList()).type)
+        val tree = Tree(emptyList())
+        assertEquals(ObjectType.TREE, runUnderTest { tree.type })
     }
 }
