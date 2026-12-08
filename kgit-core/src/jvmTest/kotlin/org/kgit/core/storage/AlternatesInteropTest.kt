@@ -452,7 +452,7 @@ class AlternatesInteropTest {
     }
 
     private fun <T> withTempDirectory(block: (Path) -> T): T {
-        val directory = Files.createTempDirectory("kgit-alternates-")
+        val directory = Files.createTempDirectory("kgit-alternates-").toRealPath()
         try {
             return block(directory)
         } finally {
