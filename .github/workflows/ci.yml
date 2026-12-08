@@ -82,3 +82,19 @@ jobs:
       - name: Run tests
         shell: bash
         run: ./gradlew --continue ${{ matrix.tasks }}
+
+  status:
+    name: CI Status
+    runs-on: ubuntu-latest
+    needs: test
+    if: always()
+    steps:
+      - name: Verify all test jobs succeeded
+        env:
+          TEST_RESULT: ${{ needs.test.result }}
+        run: |
+          echo "test matrix result: $TEST_RESULT"
+          if [ "$TEST_RESULT" != "success" ]; then
+            echo "::error::One or more test jobs did not succeed."
+            exit 1
+          fi
