@@ -2,7 +2,10 @@ package org.kgit.core.util
 
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import org.kgit.core.testing.MutationTest
+import org.kgit.core.testing.runUnderTest
 
+@MutationTest
 class Sha1Test {
     private val knownVectors = listOf(
         "" to "da39a3ee5e6b4b0d3255bfef95601890afd80709",
@@ -23,14 +26,16 @@ class Sha1Test {
     @Test
     fun knownVectorsMatchFipsExamples() {
         for ((input, expected) in knownVectors) {
-            assertEquals(expected, Hex.encode(Sha1.digest(input.encodeToByteArray())), "input length ${input.length}")
+            val actual = runUnderTest { Sha1.digest(input.encodeToByteArray()) }
+            assertEquals(expected, Hex.encode(actual), "input length ${input.length}")
         }
     }
 
     @Test
     fun oneMillionAs() {
         val million = ByteArray(1_000_000) { 'a'.code.toByte() }
-        assertEquals("34aa973cd4c4daa4f61eeb2bdbad27316534016f", Hex.encode(Sha1.digest(million)))
+        val actual = runUnderTest { Sha1.digest(million) }
+        assertEquals("34aa973cd4c4daa4f61eeb2bdbad27316534016f", Hex.encode(actual))
     }
 
     @Test
@@ -38,32 +43,42 @@ class Sha1Test {
         val data = ByteArray(300) { index -> (index * 37 + 11).toByte() }
         val expected = Sha1.digest(data)
         for (split in 0..data.size) {
-            val digest = Sha1Digest()
-            digest.update(data, 0, split)
-            digest.update(data, split, data.size - split)
-            assertEquals(Hex.encode(expected), Hex.encode(digest.digest()), "split at $split")
+            val actual = runUnderTest {
+                val digest = Sha1Digest()
+                digest.update(data, 0, split)
+                digest.update(data, split, data.size - split)
+                digest.digest()
+            }
+            assertEquals(Hex.encode(expected), Hex.encode(actual), "split at $split")
         }
     }
 
     @Test
     fun streamingByteAtATime() {
         val data = "streaming byte at a time ".repeat(20).encodeToByteArray()
-        val digest = Sha1Digest()
-        for (byte in data) digest.update(byteArrayOf(byte))
-        assertEquals(Hex.encode(Sha1.digest(data)), Hex.encode(digest.digest()))
+        val expected = Sha1.digest(data)
+        val actual = runUnderTest {
+            val digest = Sha1Digest()
+            for (byte in data) digest.update(byteArrayOf(byte))
+            digest.digest()
+        }
+        assertEquals(Hex.encode(expected), Hex.encode(actual))
     }
 
     @Test
     fun digestDoesNotDestroyState() {
-        val digest = Sha1Digest()
-        digest.update("abc".encodeToByteArray())
-        val first = digest.digest()
-        val second = digest.digest()
+        val (first, second, afterUpdate) = runUnderTest {
+            val digest = Sha1Digest()
+            digest.update("abc".encodeToByteArray())
+            val first = digest.digest()
+            val second = digest.digest()
+            digest.update("def".encodeToByteArray())
+            Triple(first, second, digest.digest())
+        }
         assertEquals(Hex.encode(first), Hex.encode(second))
-        digest.update("def".encodeToByteArray())
         assertEquals(
             "1f8ac10f23c5b5bc1167bda84b833e5c057a77d2",
-            Hex.encode(digest.digest())
+            Hex.encode(afterUpdate)
         )
     }
 
@@ -71,9 +86,10 @@ class Sha1Test {
     fun offsetDigestIgnoresSurroundingBytes() {
         val payload = "abc".encodeToByteArray()
         val buffer = byteArrayOf(1, 2, 3) + payload + byteArrayOf(4, 5)
+        val actual = runUnderTest { Sha1.digest(buffer, 3, payload.size) }
         assertEquals(
             "a9993e364706816aba3e25717850c26c9cd0d89d",
-            Hex.encode(Sha1.digest(buffer, 3, payload.size))
+            Hex.encode(actual)
         )
     }
 
@@ -81,9 +97,8 @@ class Sha1Test {
     fun varargDigestConcatenatesParts() {
         val first = "hello ".encodeToByteArray()
         val second = "world".encodeToByteArray()
-        assertEquals(
-            Hex.encode(Sha1.digest("hello world".encodeToByteArray())),
-            Hex.encode(Sha1.digest(first, second))
-        )
+        val expected = Hex.encode(Sha1.digest("hello world".encodeToByteArray()))
+        val actual = runUnderTest { Sha1.digest(first, second) }
+        assertEquals(expected, Hex.encode(actual))
     }
 }

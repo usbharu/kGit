@@ -231,3 +231,29 @@ gitattributes の filter / merge driver、octopus の conflict state は未対�
 - JS / WasmJs / macOS Arm64 のテストと Linux x64 / MinGW x64 のコンパイルが成功
 - `scripts/interop-smoke.sh` が成功
 - レビューの修正必須指摘が解消されている
+
+## Stage 7: Mutation testing (mutflow)
+
+状態: 進行中 (2026-12-08)。Stage 7a で Kotlin 2.5.0 / Gradle 9.8.1 / JUnit 6.1.3
+へ更新し、Stage 7b で mutflow 1.9.0 を opt-in (`-Pmutflow.enabled=true`) で
+`kgit-core` に配線した。`commonTest` を維持するため、`runUnderTest` と
+`@MutationTest` の expect/actual ラッパーを使う。`util` / `objects` のパイロット
+として Crc32Test / Sha1Test を mutation 対象にした。
+
+- [x] Stage 7a: ツールチェーン更新 (Kotlin 2.5.0 / Gradle 9.8.1 / JUnit 6.1.3)
+- [x] Stage 7b: mutflow 1.9.0 の opt-in KMP 配線 (JVM / linuxX64 / mingwX64)
+- [x] `commonTest` 用の `runUnderTest` / `@MutationTest` ラッパー
+- [x] Crc32Test / Sha1Test のパイロット
+- [ ] core util / objects 全体への拡大
+- [ ] index / diff / revwalk への拡大
+- [ ] worktree / pack / repo への拡大
+- [ ] kgit-cli への拡大
+- [ ] Linux / MinGW Native の weekly CI
+- [ ] mutation score のベースライン記録と閾値
+
+受け入れ条件:
+- `-Pmutflow.enabled` なしの通常ビルドと全ターゲットのテストが成功する
+- `./gradlew :kgit-core:mutflowJvmTest -Pmutflow.enabled=true` が mutation を discover する
+- Linux x64 / MinGW x64 の mutation task が CI で実行できる
+- survivor の分類と等価変異の抑制理由が [MUTATION_TESTING.md](MUTATION_TESTING.md) に記録されている
+- レビューの修正必須指摘が解消されている
