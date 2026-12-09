@@ -303,7 +303,7 @@ private class Parser(
 
     private fun parseStars(tokens: MutableList<WildToken>): Int {
         val start = index
-        var end = start + 1
+        var end = start + 1 // mutflow:ignore decrementing end makes parseStars return a negative index and stall the parser
         while (end < pattern.size && pattern[end] == STAR) end++
         if (pathname && end - start >= 2) {
             val componentStart = start == 0 || pattern[start - 1] == SLASH

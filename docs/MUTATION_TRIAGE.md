@@ -1,33 +1,38 @@
 # Mutation survivor triage
 
 2026-12-09 時点の JVM ACCUMULATE 結果と survivor の初期分類です。
-`maxMutationRuns` は core pure / services / CLI とも 5 で実行しているため、
-discovered の大部分は untested です。ここでの score は「実行した mutation のうち
-kill できた割合」であり、コード全体の mutation score ではありません。
+`maxMutationRuns` は core pure 50 / services 5 / CLI 5 で実行しています。
+ここでの score は「実行した mutation のうち kill できた割合」であり、コード全体の
+mutation score ではありません。
+
+> 初版のパッケージ別スコアは、閾値スクリプトが `UNTESTED` の後にある `SURVIVED` を
+> マージしないバグで過大でした。2026-12-09 に merge を
+> `KILLED > TIMED_OUT > SURVIVED > UNTESTED` に修正し、下記の値へ再計算しています。
 
 ## ACCUMULATE スナップショット
 
-| 対象 | mutations | killed | survived | untested | score |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| core pure | 2,951 | 157 | 112 | 2,682 | 58% |
-| core services | 4,324 | 165 | 98 | 4,061 | 62% |
-| CLI JVM | 4,384 | 90 | 49 | 4,245 | 64% |
+| 対象 | mutations | tested | killed | survived | timed out | score |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| core pure (max 50) | 2,951 | 1,694 | 1,072 | 621 | 1 | 63% |
+| core services (max 5) | 4,324 | 263 | 165 | 98 | 0 | 62% |
+| CLI JVM (max 5) | 4,384 | 139 | 90 | 49 | 0 | 64% |
 
 ### パッケージ別スコア（閾値検証より）
 
 | profile | package | score | threshold |
 | --- | --- | ---: | ---: |
-| pure | `org.kgit.core.util` | 80.0% | 70% |
-| pure | `org.kgit.core.objects` | 97.6% | 90% |
-| pure | `org.kgit.core.index` | 93.9% | 80% |
-| pure | `org.kgit.core.diff` | 65.4% | 40% |
-| pure | `org.kgit.core.revwalk` | 75.0% | 50% |
-| services | `org.kgit.core.fs` | 87.3% | 75% |
-| services | `org.kgit.core.pack` | 93.1% | 75% |
-| services | `org.kgit.core.repo` | 78.9% | 65% |
-| services | `org.kgit.core.storage` | 100.0% | 60% |
-| services | `org.kgit.core.worktree` | 85.7% | 75% |
-| cli | `org.kgit.cli.Cli` | 81.1% | 70% |
+| pure | `org.kgit.core.util` | 70.3% | 65% |
+| pure | `org.kgit.core.objects` | 72.9% | 70% |
+| pure | `org.kgit.core.index` | 55.8% | 50% |
+| pure | `org.kgit.core.diff` | 45.4% | 40% |
+| pure | `org.kgit.core.revwalk` | 71.1% | 50% |
+| services | `org.kgit.core.ObjectId` | 100.0% | 90% |
+| services | `org.kgit.core.fs` | 60.8% | 55% |
+| services | `org.kgit.core.pack` | 64.3% | 60% |
+| services | `org.kgit.core.repo` | 62.2% | 55% |
+| services | `org.kgit.core.storage` | 46.7% | 40% |
+| services | `org.kgit.core.worktree` | 70.6% | 65% |
+| cli | `org.kgit.cli` | 64.7% | 60% |
 
 ## 分類
 
@@ -83,13 +88,15 @@ services / CLI も同様です。閾値は現在のベースラインを下回�
 CLI Native は mutflow 1.9.0 の mutated native link が
 `actual type is kotlin.Char, expected kotlin.Int` で失敗するため、配線していません。
 core の util / objects / diff を Native 対象外にしているのと同じバックエンド制約です。
-MinGW x64 の実行検証と初回 GitHub Actions weekly run は、それぞれ Windows ホストと
-リモートCIが必要なため未実施です。
+初回 GitHub Actions run (2026-12-09) では core services / CLI JVM / Linux x64 /
+MinGW x64 が成功しました。core pure は max 50 で `Zlib.kt` と `WildMatch.kt` の
+非停止変異が timeout したため、該当行を `// mutflow:ignore` で抑制して再実行します。
+MinGW x64 は `windows-latest` で 627 discovered / 5 tested / 2 killed / 3 survived
+/ timeout 0 を確認しました。`continue-on-error` は再現性確認まで残します。
 
 ## 次のアクション
 
 1. `diff` と `WildMatch` の survivor を追加テストで減らす
 2. CLI の formatting survivor を分類し、必要なら `runKg` の setup を分離する
-3. maxMutationRuns を pure 50 / services 20 に上げた実行時間を測る
-4. 初回 GitHub Actions 実行を確認する
-5. MinGW x64 の experimental job を実機確認する
+3. core pure の timeout 抑制後の CI 再実行を確認する
+4. services の maxMutationRuns を 20 に上げた実行時間を測る

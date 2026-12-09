@@ -96,7 +96,6 @@ if (mutflowEnabled) {
         )
         val serviceTargets = listOf(
             "org.kgit.core.ObjectId",
-            "org.kgit.core.ObjectType",
             "org.kgit.core.fs.**",
             "org.kgit.core.storage.**",
             "org.kgit.core.pack.**",

@@ -63,7 +63,6 @@ if (mutflowEnabled) {
             // services: I/O・リポジトリサービス
             "services" -> listOf(
                 "org.kgit.core.ObjectId",
-                "org.kgit.core.ObjectType",
                 "org.kgit.core.fs.**",
                 "org.kgit.core.storage.**",
                 "org.kgit.core.pack.**",
@@ -78,7 +77,6 @@ if (mutflowEnabled) {
                 "org.kgit.core.diff.**",
                 "org.kgit.core.revwalk.**",
                 "org.kgit.core.ObjectId",
-                "org.kgit.core.ObjectType",
                 "org.kgit.core.fs.**",
                 "org.kgit.core.storage.**",
                 "org.kgit.core.pack.**",
@@ -227,6 +225,8 @@ mutflow は timeout をビルド失敗として扱うため、`// mutflow:ignore
 
 - `MyersDiff.kt:462`, `474`, `483`, `484`, `492`, `498`, `500`, `506`, `508`
 - `DirCache.kt:180`, `585`
+- `Zlib.kt:429`, `432`, `443`, `670`, `680` (max 50 実行で timeout を確認)
+- `WildMatch.kt:306` (CI の max 50 実行で timeout を確認)
 
 `// mutflow:ignore` は行単位で効くため、同じ行の有限な変異も一緒に抑制されます。
 複数条件の行 (`MyersDiff.kt:471`, `477`) は条件を物理行に分割し、非停止になる
@@ -251,23 +251,22 @@ mutflow は timeout をビルド失敗として扱うため、`// mutflow:ignore
 
 ### core services (Stage 9d)
 
-`fs` / `storage` / `pack` / `worktree` / `repo` と root の ObjectId / ObjectType を
-追加しました。重いテストが多いため、`maxMutationRuns=5` でパッケージ単位に
-検証しています。
+`fs` / `storage` / `pack` / `worktree` / `repo` と root の ObjectId を追加しました。
+`ObjectType` は enum で mutation point が 0 のため対象から外しています。重いテストが
+多いため、`maxMutationRuns=5` でパッケージ単位に検証しています。
 
-| 対象 | classes | discovered | tested | killed | survived | timed out |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| fs + storage | 8 | 4,338 | 40 | 26 | 14 | 0 |
-| pack + root | 11 | 6,170 | 50 | 37 | 13 | 0 |
-| worktree | 19 | 18,636 | 95 | 48 | 47 | 0 |
-| repo | 26 | 20,809 | 130 | 70 | 60 | 0 |
-| **合計** | **64** | **49,953** | **315** | **181** | **134** | **0** |
+| 指標 | 値 |
+| --- | ---: |
+| discovered | 4,324 |
+| tested | 263 |
+| killed | 165 |
+| survived | 98 |
+| timed out | 0 |
 
 `RefDatabaseConcurrencyTest` と `PackRegistryConcurrencyTest` は複数スレッドで
 操作するため mutation 対象外です。`RefDatabaseConcurrencyTest` の単一スレッド
 `deleteAll` テストは `RefDatabaseDeleteAllTest` に分離し、mutation 対象にしました
-（110 discovered / 5 tested / 4 killed / 1 survived）。`ObjectTypeTest` は enum の
-ため mutflow の mutation point が 0 です（baseline のみ）。
+（110 discovered / 5 tested / 4 killed / 1 survived）。
 `ObjectDatabase.kt:493` の展開上限チェックは、ガードを外す変異が inflate を
 非現実的な時間にするため `// mutflow:ignore` で抑制しています。
 
@@ -294,17 +293,17 @@ CLI 呼び出しも同じヘルパーを使う場合があるため、JVM core �
 | 指標 | 値 |
 | --- | ---: |
 | mutation active なテストクラス | 40 |
-| discovered | 19,188 |
-| tested | 200 |
-| killed | 116 |
-| survived | 84 |
+| discovered | 4,384 |
+| tested | 139 |
+| killed | 90 |
+| survived | 49 |
 | timed out | 0 |
 
 `CommonSourcePurityTest` は mutation 操作を持たないため baseline のみ、
 `CliNonRegularFileInteropTest` はスレッド分離のため mutation 実行から除外しています。
 `org.kgit.cli.fs.HostPath` など JVM の `Cli.execute` から到達しないコードは
 mutation point として発見されません。JVM CLI のスコアは「CLI 実行から到達した
-コード」のスコアです。84 survivor の triage は次のステップに残しています。
+コード」のスコアです。49 survivor の triage は次のステップに残しています。
 
 シード固定の差分 fuzz (`CliDifferentialFuzzInteropTest` / `CliFuzzRegressionInteropTest`)
 は決定的なので mutation 対象に含めています。非決定的な fuzz は対象外です。
@@ -328,11 +327,12 @@ Linux x86_64 (Docker, JDK 21 + toolchain 17) で以下を確認済みです。
   -Pmutflow.profile=native -Pmutflow.maxMutationRuns=5
 ```
 
-- 582 mutations discovered、5 tested、2 killed、3 survived、timeout 0
+- 627 mutations discovered、5 tested、2 killed、3 survived、timeout 0
 - baseline と mutation 実行、結果出力まで成功
 
-MinGW x64 は同じ設定で CI ジョブを用意していますが、Windows ホストでの実行は
-未検証のため `continue-on-error` の experimental ジョブです。JVM では
+MinGW x64 は GitHub Actions の `windows-latest` で同じ設定を実行し、627 discovered
+/ 5 tested / 2 killed / 3 survived / timeout 0 で成功しました。再現性を確認するまで
+`continue-on-error` の experimental ジョブとして残します。JVM では
 `profile=full` が既定で、全対象パッケージを mutation します。
 
 ## CI
@@ -340,6 +340,7 @@ MinGW x64 は同じ設定で CI ジョブを用意していますが、Windows �
 `.github/workflows/mutation.yml` が週次 (月曜 18:00 UTC) と手動実行で動きます。
 PR 上で全ジョブを確認するときは `mutation-testing` ラベルを付けます
 （`workflow_dispatch` は workflow がデフォルトブランチに無いと使えないため）。
+ラベルが付いている間は、PR への push でも自動的に再実行されます。
 
 - JVM core pure: `:kgit-core:mutflowJvmAccumulateReport` (`profile=pure`, default 50/class)
 - JVM core services: `:kgit-core:mutflowJvmAccumulateReport` (`profile=services`, default 5/class)
@@ -347,6 +348,7 @@ PR 上で全ジョブを確認するときは `mutation-testing` ラベルを付
 - Linux x64: `mutflowLinuxX64Test` (`profile=native`, default 5/target)
 - MinGW x64: `mutflowMingwX64Test` (`profile=native`, experimental, default 5)
 - JVM は ACCUMULATE の後、`scripts/mutation-thresholds.py` でパッケージ閾値を検証
+- `scripts/test_mutation_thresholds.py` の回帰テストを独立ジョブで実行
 - `max_runs` / `service_max_runs` / `native_max_runs` / `cli_max_runs` は手動実行時に上書き可能
 - CI で検証済みなのは core pure 50/class、core services 5/class、CLI 5/class、
   Native 5/target です。それ以上の値は実行時間・timeout を未検証です
@@ -359,16 +361,25 @@ JVM の package score は ACCUMULATE でマージした結果で検証します�
 ```sh
 ./gradlew :kgit-core:mutflowJvmAccumulateReport \
   -Pmutflow.enabled=true -Pmutflow.profile=pure \
-  -Pmutflow.verificationMode=ACCUMULATE -Pmutflow.maxMutationRuns=5
+  -Pmutflow.verificationMode=ACCUMULATE -Pmutflow.maxMutationRuns=50
 python3 scripts/mutation-thresholds.py --profile pure \
   --results kgit-core/build/mutflow/jvm/results
 ```
 
 - 閾値: [mutation-thresholds.json](../mutation-thresholds.json)
 - 検証: [scripts/mutation-thresholds.py](../scripts/mutation-thresholds.py)
-- profile: `pure` (util/objects/index/diff/revwalk), `services` (fs/storage/pack/worktree/repo)
+- 回帰テスト: [scripts/test_mutation_thresholds.py](../scripts/test_mutation_thresholds.py)
+- merge は `KILLED > TIMED_OUT > SURVIVED > UNTESTED` の順で強い status を採用します。
+  各テストクラスの結果ファイルは全 mutation point を含むため、単純な上書きでは
+  survivor が untested に隠れます。
+- 設定した package に tested mutation が 1 つも無い場合は失敗します（設定ミスや
+  対象テストの消失を検出するため）。
+- profile: `pure` (util/objects/index/diff/revwalk), `services` (ObjectId/fs/storage/pack/worktree/repo), `cli` (`org.kgit.cli` 全体)
 - `maxMutationRuns` は JVMではテストクラスごとの上限です。ACCUMULATE の untested は
-  スコアに含めません。
+  スコアに含めません。閾値は CI と同じ実行予算（pure 50 / services 5 / cli 5）で
+  較正しています。
+- services / CLI の max 5 はパッケージごとのサンプルに対する回帰検出です。全 mutation
+  のスコアを保証するものではないため、強化する場合は runs を増やして再較正します。
 
 survivor の初期分類とバックログは [MUTATION_TRIAGE.md](MUTATION_TRIAGE.md) に
 記録しています。

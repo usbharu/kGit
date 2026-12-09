@@ -255,8 +255,8 @@ Kotlin/Native バックエンドは util / objects / diff の Char・mixed numer
 - [x] worktree / pack / repo / fs / storage への拡大 (survivor triage は継続)
 - [x] kgit-cli JVM への配線とベースライン (survivor triage は継続)
 - [ ] kgit-cli Native への拡大 (blocked: mutflow 1.9.0 Kotlin/Native backend の Char/Int エラー)
-- [ ] Linux x64 Native weekly CI (workflow 追加済み、初回 GitHub Actions 実行待ち)
-- [ ] MinGW x64 Native の実験的 CI 検証
+- [x] Linux x64 Native weekly CI (2026-12-09 初回 GitHub Actions 実行成功)
+- [x] MinGW x64 Native の実験的 CI 検証 (2026-12-09 `windows-latest` で成功、`continue-on-error` は継続)
 - [x] mutation score のベースライン記録とパッケージ閾値
 - [x] survivor の初期 triage ([MUTATION_TRIAGE.md](MUTATION_TRIAGE.md))
 
