@@ -75,7 +75,7 @@ mutation score ではありません。
 ```sh
 ./gradlew :kgit-core:mutflowJvmAccumulateReport \
   -Pmutflow.enabled=true -Pmutflow.profile=pure \
-  -Pmutflow.verificationMode=ACCUMULATE -Pmutflow.maxMutationRuns=5
+  -Pmutflow.verificationMode=ACCUMULATE -Pmutflow.maxMutationRuns=50
 python3 scripts/mutation-thresholds.py --profile pure \
   --results kgit-core/build/mutflow/jvm/results
 ```
