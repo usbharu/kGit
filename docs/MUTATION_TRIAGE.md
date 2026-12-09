@@ -78,6 +78,14 @@ python3 scripts/mutation-thresholds.py --profile pure \
 services / CLI も同様です。閾値は現在のベースラインを下回らないように設定して
 おり、実装変更でスコアが下がった場合に週次CIで検出します。
 
+## 上流ブロッカー
+
+CLI Native は mutflow 1.9.0 の mutated native link が
+`actual type is kotlin.Char, expected kotlin.Int` で失敗するため、配線していません。
+core の util / objects / diff を Native 対象外にしているのと同じバックエンド制約です。
+MinGW x64 の実行検証と初回 GitHub Actions weekly run は、それぞれ Windows ホストと
+リモートCIが必要なため未実施です。
+
 ## 次のアクション
 
 1. `diff` と `WildMatch` の survivor を追加テストで減らす

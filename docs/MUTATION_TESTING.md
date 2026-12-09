@@ -309,7 +309,10 @@ mutation point として発見されません。JVM CLI のスコアは「CLI �
 シード固定の差分 fuzz (`CliDifferentialFuzzInteropTest` / `CliFuzzRegressionInteropTest`)
 は決定的なので mutation 対象に含めています。非決定的な fuzz は対象外です。
 
-CLI の Native mutation はまだ配線していません。JVM の CLI 配線を先に安定させます。
+CLI の Native mutation は配線していません。mutflow 1.9.0 の mutated native
+リンクを Docker Linux x64 で試すと、`actual type is kotlin.Char, expected
+kotlin.Int` で失敗します（core の util/objects/diff と同じバックエンド制約）。
+上流の修正待ちです。
 
 ## Native プロファイル
 
@@ -379,8 +382,9 @@ survivor の初期分類とバックログは [MUTATION_TRIAGE.md](MUTATION_TRIA
   `mutflowJvmTest` / `mutflowLinuxX64Test` / `mutflowMingwX64Test` を直接実行します。
 - `mutflowJvmTest` はモジュール内の全テストを baseline として実行します。対象を
   絞るときは `--tests` を使います。
-- CLI の mutation は JVM のみです。CLI の Native テストバイナリはまだ mutation
-  配線していません。
+- CLI の mutation は JVM のみです。CLI の Native テストバイナリは mutflow 1.9.0
+  の Kotlin/Native バックエンドエラー（Char/Int）のため配線できません。
+- MinGW x64 と初回 GitHub Actions weekly run は外部環境での確認待ちです。
 - `maxMutationRuns` は JVM ではテストクラスごと、Native ではターゲットごとの上限です。
   最初は小さく設定し、実行時間を測ってから増やします。
 - `plugins { id(...) apply false }` のため、プロパティなしのビルドでも Gradle は
