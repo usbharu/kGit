@@ -260,14 +260,14 @@ mutflow は timeout をビルド失敗として扱うため、`// mutflow:ignore
 | fs + storage | 8 | 4,338 | 40 | 26 | 14 | 0 |
 | pack + root | 11 | 6,170 | 50 | 37 | 13 | 0 |
 | worktree | 19 | 18,636 | 95 | 48 | 47 | 0 |
-| repo | 25 | 20,699 | 125 | 66 | 59 | 0 |
-| **合計** | **63** | **49,843** | **310** | **177** | **133** | **0** |
+| repo | 26 | 20,809 | 130 | 70 | 60 | 0 |
+| **合計** | **64** | **49,953** | **315** | **181** | **134** | **0** |
 
 `RefDatabaseConcurrencyTest` と `PackRegistryConcurrencyTest` は複数スレッドで
-操作するため mutation 対象外です。`RefDatabaseConcurrencyTest` には単一スレッドの
-`deleteAll` テストも含まれるため、`RefDatabase.deleteAll` は現時点で mutation
-coverage がありません（将来、単一スレッド部分を分離する予定）。`ObjectTypeTest` は
-enum のため mutflow の mutation point が 0 です（baseline のみ）。
+操作するため mutation 対象外です。`RefDatabaseConcurrencyTest` の単一スレッド
+`deleteAll` テストは `RefDatabaseDeleteAllTest` に分離し、mutation 対象にしました
+（110 discovered / 5 tested / 4 killed / 1 survived）。`ObjectTypeTest` は enum の
+ため mutflow の mutation point が 0 です（baseline のみ）。
 `ObjectDatabase.kt:493` の展開上限チェックは、ガードを外す変異が inflate を
 非現実的な時間にするため `// mutflow:ignore` で抑制しています。
 
@@ -336,16 +336,37 @@ MinGW x64 は同じ設定で CI ジョブを用意していますが、Windows �
 
 `.github/workflows/mutation.yml` が週次 (月曜 18:00 UTC) と手動実行で動きます。
 
-- JVM core pure: `:kgit-core:mutflowJvmTest` (`profile=pure`, default 50/class)
-- JVM core services: `:kgit-core:mutflowJvmTest` (`profile=services`, default 5/class)
-- CLI JVM: `:kgit-cli:mutflowJvmTest` (default 5/class、上限 20)
+- JVM core pure: `:kgit-core:mutflowJvmAccumulateReport` (`profile=pure`, default 50/class)
+- JVM core services: `:kgit-core:mutflowJvmAccumulateReport` (`profile=services`, default 5/class)
+- CLI JVM: `:kgit-cli:mutflowJvmAccumulateReport` (default 5/class、上限 20)
 - Linux x64: `mutflowLinuxX64Test` (`profile=native`, default 5/target)
 - MinGW x64: `mutflowMingwX64Test` (`profile=native`, experimental, default 5)
-- `max_runs` / `service_max_runs` / `native_max_runs` / `cli_max_runs` と
-  `verification_mode` は手動実行時に上書き可能
+- JVM は ACCUMULATE の後、`scripts/mutation-thresholds.py` でパッケージ閾値を検証
+- `max_runs` / `service_max_runs` / `native_max_runs` / `cli_max_runs` は手動実行時に上書き可能
 - CI で検証済みなのは core pure 50/class、core services 5/class、CLI 5/class、
   Native 5/target です。それ以上の値は実行時間・timeout を未検証です
-- テスト結果と Native の `build/mutflow` を artifact に保存
+- テスト結果・ACCUMULATE レポート・Native の `build/mutflow` を artifact に保存
+
+## ACCUMULATE とパッケージ閾値
+
+JVM の package score は ACCUMULATE でマージした結果で検証します。
+
+```sh
+./gradlew :kgit-core:mutflowJvmAccumulateReport \
+  -Pmutflow.enabled=true -Pmutflow.profile=pure \
+  -Pmutflow.verificationMode=ACCUMULATE -Pmutflow.maxMutationRuns=5
+python3 scripts/mutation-thresholds.py --profile pure \
+  --results kgit-core/build/mutflow/jvm/results
+```
+
+- 閾値: [mutation-thresholds.json](../mutation-thresholds.json)
+- 検証: [scripts/mutation-thresholds.py](../scripts/mutation-thresholds.py)
+- profile: `pure` (util/objects/index/diff/revwalk), `services` (fs/storage/pack/worktree/repo)
+- `maxMutationRuns` は JVMではテストクラスごとの上限です。ACCUMULATE の untested は
+  スコアに含めません。
+
+survivor の初期分類とバックログは [MUTATION_TRIAGE.md](MUTATION_TRIAGE.md) に
+記録しています。
 
 ## 制限
 

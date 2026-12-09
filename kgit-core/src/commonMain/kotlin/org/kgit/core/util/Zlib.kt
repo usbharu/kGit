@@ -577,7 +577,7 @@ object Zlib {
             require(count in 0..24) { "invalid bit count: $count" }
             bits = bits or ((value and ((1 shl count) - 1)) shl bitCount)
             bitCount += count
-            while (bitCount >= 8) {
+            while (bitCount >= 8) { // mutflow:ignore flipping the bit-count bound makes deflate loop forever
                 output.writeByte(bits and 0xFF)
                 bits = bits ushr 8
                 bitCount -= 8

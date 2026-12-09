@@ -1,6 +1,8 @@
 package org.kgit.core.diff
 
 import org.junit.jupiter.api.Assumptions.assumeTrue
+import java.io.IOException
+import java.io.UncheckedIOException
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.Comparator
@@ -495,8 +497,21 @@ class ThreeWayMergeInteropTest {
             return block(directory)
         } finally {
             if (Files.exists(directory)) {
-                Files.walk(directory).use { stream ->
-                    stream.sorted(Comparator.reverseOrder()).forEach { Files.deleteIfExists(it) }
+                try {
+                    Files.walk(directory).use { stream ->
+                        stream.sorted(Comparator.reverseOrder()).forEach {
+                            try {
+                                Files.deleteIfExists(it)
+                            } catch (_: IOException) {
+                                // Git's background maintenance can remove lock files
+                                // while the directory is being cleaned up.
+                            }
+                        }
+                    }
+                } catch (_: IOException) {
+                    // The temporary directory can disappear concurrently.
+                } catch (_: UncheckedIOException) {
+                    // Files.walk can discover an entry that disappears before deletion.
                 }
             }
         }

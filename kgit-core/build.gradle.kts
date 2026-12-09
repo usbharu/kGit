@@ -14,6 +14,9 @@ val mutflowMaxRuns = providers.gradleProperty("mutflow.maxMutationRuns")
     .orElse(50)
 val mutflowVerificationMode = providers.gradleProperty("mutflow.verificationMode")
     .orElse("LENIENT")
+val mutflowFailOnSurvivors = providers.gradleProperty("mutflow.failOnSurvivors")
+    .map { it.toBoolean() }
+    .orElse(false)
 val mutflowProfile = providers.gradleProperty("mutflow.profile")
     .orElse("full")
 
@@ -114,6 +117,7 @@ if (mutflowEnabled) {
             else -> error("unknown mutflow.profile: $profile (expected pure, services, full, or native)")
         }
         verificationMode = mutflowVerificationMode.get()
+        failOnSurvivors = mutflowFailOnSurvivors.get()
         maxMutationRuns = mutflowMaxRuns.get()
     }
 

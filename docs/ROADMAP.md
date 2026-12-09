@@ -257,7 +257,8 @@ Kotlin/Native バックエンドは util / objects / diff の Char・mixed numer
 - [ ] kgit-cli Native への拡大
 - [ ] Linux x64 Native weekly CI (workflow 追加済み、初回 GitHub Actions 実行待ち)
 - [ ] MinGW x64 Native の実験的 CI 検証
-- [ ] mutation score のベースライン記録と閾値
+- [x] mutation score のベースライン記録とパッケージ閾値
+- [x] survivor の初期 triage ([MUTATION_TRIAGE.md](MUTATION_TRIAGE.md))
 
 受け入れ条件:
 - `-Pmutflow.enabled` なしの通常ビルドと全ターゲットのテストが成功する

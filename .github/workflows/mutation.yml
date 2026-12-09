@@ -41,15 +41,6 @@ on:
         options:
           - '5'
           - '20'
-      verification_mode:
-        description: LENIENT keeps survivors non-fatal; STRICT fails on survivors
-        required: false
-        default: LENIENT
-        type: choice
-        options:
-          - LENIENT
-          - STRICT
-
 permissions:
   contents: read
 
@@ -62,7 +53,6 @@ env:
   SERVICE_MAX_RUNS: ${{ github.event.inputs.service_max_runs || '5' }}
   NATIVE_MAX_RUNS: ${{ github.event.inputs.native_max_runs || '5' }}
   CLI_MAX_RUNS: ${{ github.event.inputs.cli_max_runs || '5' }}
-  VERIFICATION_MODE: ${{ github.event.inputs.verification_mode || 'LENIENT' }}
 
 jobs:
   core-pure:
@@ -78,19 +68,24 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
       - name: Run core pure mutation testing
         run: >-
-          ./gradlew :kgit-core:mutflowJvmTest
+          ./gradlew :kgit-core:mutflowJvmAccumulateReport
           -Pmutflow.enabled=true
           -Pmutflow.profile=pure
           -Pmutflow.maxMutationRuns=${{ env.MAX_RUNS }}
-          -Pmutflow.verificationMode=${{ env.VERIFICATION_MODE }}
+          -Pmutflow.verificationMode=ACCUMULATE
           --console=plain
+      - name: Verify core pure thresholds
+        run: >-
+          python3 scripts/mutation-thresholds.py
+          --profile pure
+          --results kgit-core/build/mutflow/jvm/results
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: mutation-core-pure
           path: |
             kgit-core/build/test-results/mutflowJvmTest/
-            kgit-core/build/reports/tests/mutflowJvmTest/
+            kgit-core/build/reports/mutflow/
             build/reports/problems/
           if-no-files-found: ignore
 
@@ -107,19 +102,24 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
       - name: Run core services mutation testing
         run: >-
-          ./gradlew :kgit-core:mutflowJvmTest
+          ./gradlew :kgit-core:mutflowJvmAccumulateReport
           -Pmutflow.enabled=true
           -Pmutflow.profile=services
           -Pmutflow.maxMutationRuns=${{ env.SERVICE_MAX_RUNS }}
-          -Pmutflow.verificationMode=${{ env.VERIFICATION_MODE }}
+          -Pmutflow.verificationMode=ACCUMULATE
           --console=plain
+      - name: Verify core services thresholds
+        run: >-
+          python3 scripts/mutation-thresholds.py
+          --profile services
+          --results kgit-core/build/mutflow/jvm/results
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: mutation-core-services
           path: |
             kgit-core/build/test-results/mutflowJvmTest/
-            kgit-core/build/reports/tests/mutflowJvmTest/
+            kgit-core/build/reports/mutflow/
             build/reports/problems/
           if-no-files-found: ignore
 
@@ -136,18 +136,23 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
       - name: Run CLI JVM mutation testing
         run: >-
-          ./gradlew :kgit-cli:mutflowJvmTest
+          ./gradlew :kgit-cli:mutflowJvmAccumulateReport
           -Pmutflow.enabled=true
           -Pmutflow.maxMutationRuns=${{ env.CLI_MAX_RUNS }}
-          -Pmutflow.verificationMode=${{ env.VERIFICATION_MODE }}
+          -Pmutflow.verificationMode=ACCUMULATE
           --console=plain
+      - name: Verify CLI thresholds
+        run: >-
+          python3 scripts/mutation-thresholds.py
+          --profile cli
+          --results kgit-cli/build/mutflow/jvm/results
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: mutation-cli-jvm
           path: |
             kgit-cli/build/test-results/mutflowJvmTest/
-            kgit-cli/build/reports/tests/mutflowJvmTest/
+            kgit-cli/build/reports/mutflow/
             build/reports/problems/
           if-no-files-found: ignore
 
@@ -168,7 +173,7 @@ jobs:
           -Pmutflow.enabled=true
           -Pmutflow.profile=native
           -Pmutflow.maxMutationRuns=${{ env.NATIVE_MAX_RUNS }}
-          -Pmutflow.verificationMode=${{ env.VERIFICATION_MODE }}
+          -Pmutflow.verificationMode=LENIENT
           --console=plain
       - uses: actions/upload-artifact@v4
         if: always()
@@ -198,7 +203,7 @@ jobs:
           -Pmutflow.enabled=true
           -Pmutflow.profile=native
           -Pmutflow.maxMutationRuns=${{ env.NATIVE_MAX_RUNS }}
-          -Pmutflow.verificationMode=${{ env.VERIFICATION_MODE }}
+          -Pmutflow.verificationMode=LENIENT
           --console=plain
       - uses: actions/upload-artifact@v4
         if: always()

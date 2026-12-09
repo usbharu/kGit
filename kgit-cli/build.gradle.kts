@@ -14,6 +14,9 @@ val mutflowMaxRuns = providers.gradleProperty("mutflow.maxMutationRuns")
     .orElse(50)
 val mutflowVerificationMode = providers.gradleProperty("mutflow.verificationMode")
     .orElse("LENIENT")
+val mutflowFailOnSurvivors = providers.gradleProperty("mutflow.failOnSurvivors")
+    .map { it.toBoolean() }
+    .orElse(false)
 
 kotlin {
     jvmToolchain(17)
@@ -162,6 +165,7 @@ if (mutflowEnabled) {
         commonDependencies = false
         targets = listOf("org.kgit.cli.**")
         verificationMode = mutflowVerificationMode.get()
+        failOnSurvivors = mutflowFailOnSurvivors.get()
         maxMutationRuns = mutflowMaxRuns.get()
     }
 
