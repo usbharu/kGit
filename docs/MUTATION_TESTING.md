@@ -258,9 +258,9 @@ mutflow は timeout をビルド失敗として扱うため、`// mutflow:ignore
 | 指標 | 値 |
 | --- | ---: |
 | discovered | 4,324 |
-| tested | 263 |
-| killed | 165 |
-| survived | 98 |
+| tested | 258 |
+| killed | 164 |
+| survived | 94 |
 | timed out | 0 |
 
 `RefDatabaseConcurrencyTest` と `PackRegistryConcurrencyTest` は複数スレッドで
@@ -350,8 +350,9 @@ PR 上で全ジョブを確認するときは `mutation-testing` ラベルを付
 - JVM は ACCUMULATE の後、`scripts/mutation-thresholds.py` でパッケージ閾値を検証
 - `scripts/test_mutation_thresholds.py` の回帰テストを独立ジョブで実行
 - `max_runs` / `service_max_runs` / `native_max_runs` / `cli_max_runs` は手動実行時に上書き可能
-- CI で検証済みなのは core pure 50/class、core services 5/class、CLI 5/class、
-  Native 5/target です。それ以上の値は実行時間・timeout を未検証です
+- 2026-12-09 の GitHub Actions で core pure 50/class、core services 5/class、
+  CLI 5/class、Linux / MinGW Native 5/target と閾値ゲートがすべて成功しています。
+  それ以上の値は実行時間・timeout を未検証です
 - テスト結果・ACCUMULATE レポート・Native の `build/mutflow` を artifact に保存
 
 ## ACCUMULATE とパッケージ閾値

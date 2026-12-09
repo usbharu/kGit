@@ -13,23 +13,23 @@ mutation score ではありません。
 
 | 対象 | mutations | tested | killed | survived | timed out | score |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| core pure (max 50) | 2,951 | 1,694 | 1,072 | 621 | 1 | 63% |
-| core services (max 5) | 4,324 | 263 | 165 | 98 | 0 | 62% |
-| CLI JVM (max 5) | 4,384 | 139 | 90 | 49 | 0 | 64% |
+| core pure (max 50) | 2,951 | 1,692 | 1,075 | 617 | 0 | 63.5% |
+| core services (max 5) | 4,324 | 258 | 164 | 94 | 0 | 63.6% |
+| CLI JVM (max 5) | 4,384 | 139 | 90 | 49 | 0 | 64.7% |
 
 ### パッケージ別スコア（閾値検証より）
 
 | profile | package | score | threshold |
 | --- | --- | ---: | ---: |
-| pure | `org.kgit.core.util` | 70.3% | 65% |
-| pure | `org.kgit.core.objects` | 72.9% | 70% |
+| pure | `org.kgit.core.util` | 70.6% | 65% |
+| pure | `org.kgit.core.objects` | 73.2% | 70% |
 | pure | `org.kgit.core.index` | 55.8% | 50% |
-| pure | `org.kgit.core.diff` | 45.4% | 40% |
+| pure | `org.kgit.core.diff` | 45.7% | 40% |
 | pure | `org.kgit.core.revwalk` | 71.1% | 50% |
 | services | `org.kgit.core.ObjectId` | 100.0% | 90% |
-| services | `org.kgit.core.fs` | 60.8% | 55% |
+| services | `org.kgit.core.fs` | 62.7% | 55% |
 | services | `org.kgit.core.pack` | 64.3% | 60% |
-| services | `org.kgit.core.repo` | 62.2% | 55% |
+| services | `org.kgit.core.repo` | 62.9% | 55% |
 | services | `org.kgit.core.storage` | 46.7% | 40% |
 | services | `org.kgit.core.worktree` | 70.6% | 65% |
 | cli | `org.kgit.cli` | 64.7% | 60% |
@@ -90,13 +90,13 @@ CLI Native は mutflow 1.9.0 の mutated native link が
 core の util / objects / diff を Native 対象外にしているのと同じバックエンド制約です。
 初回 GitHub Actions run (2026-12-09) では core services / CLI JVM / Linux x64 /
 MinGW x64 が成功しました。core pure は max 50 で `Zlib.kt` と `WildMatch.kt` の
-非停止変異が timeout したため、該当行を `// mutflow:ignore` で抑制して再実行します。
-MinGW x64 は `windows-latest` で 627 discovered / 5 tested / 2 killed / 3 survived
-/ timeout 0 を確認しました。`continue-on-error` は再現性確認まで残します。
+非停止変異が timeout したため、該当行を `// mutflow:ignore` で抑制しました。再実行
+では core pure を含む全ジョブと閾値ゲートが成功しています。MinGW x64 は
+`windows-latest` で 627 discovered / 5 tested / 2 killed / 3 survived / timeout 0
+を確認しました。`continue-on-error` は再現性確認まで残します。
 
 ## 次のアクション
 
 1. `diff` と `WildMatch` の survivor を追加テストで減らす
 2. CLI の formatting survivor を分類し、必要なら `runKg` の setup を分離する
-3. core pure の timeout 抑制後の CI 再実行を確認する
-4. services の maxMutationRuns を 20 に上げた実行時間を測る
+3. services の maxMutationRuns を 20 に上げた実行時間を測る

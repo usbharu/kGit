@@ -234,16 +234,17 @@ gitattributes の filter / merge driver、octopus の conflict state は未対�
 
 ## Stage 7: Mutation testing (mutflow)
 
-状態: 進行中 (2026-12-08)。Stage 7a で Kotlin 2.5.0 / Gradle 9.8.1 / JUnit 6.1.3
-へ更新し、Stage 7b で mutflow 1.9.0 を opt-in (`-Pmutflow.enabled=true`) で
-`kgit-core` に配線した。`commonTest` を維持するため、`runUnderTest` と
-`@MutationTest` の expect/actual ラッパーを使う。JVM では util / objects /
-index / diff / revwalk / fs / storage / pack / worktree / repo と root の
-ObjectId / ObjectType を mutation 対象にした。実行時間を抑えるため、CI は
-`profile=pure` と `profile=services` に分けている。Linux x64 Native は
+状態: 完了 (2026-12-09、kgit-cli Native のみ mutflow 上流待ち)。Stage 7a で
+Kotlin 2.5.0 / Gradle 9.8.1 / JUnit 6.1.3 へ更新し、Stage 7b で mutflow 1.9.0 を
+opt-in (`-Pmutflow.enabled=true`) で `kgit-core` に配線した。`commonTest` を
+維持するため、`runUnderTest` と `@MutationTest` の expect/actual ラッパーを使う。
+JVM では util / objects / index / diff / revwalk / fs / storage / pack / worktree /
+repo と root の ObjectId を mutation 対象にした。実行時間を抑えるため、CI は
+`profile=pure` と `profile=services` に分けている。Linux / MinGW x64 Native は
 `profile=native` で index / revwalk のみ動作を確認済み。mutflow 1.9.0 の
 Kotlin/Native バックエンドは util / objects / diff の Char・mixed numeric 演算の
-変異で内部エラーになるため、これらは Native の対象外としている。
+変異で内部エラーになるため、これらは Native の対象外としている。2026-12-09 の
+GitHub Actions では全 mutation ジョブと閾値ゲートが成功した。
 
 - [x] Stage 7a: ツールチェーン更新 (Kotlin 2.5.0 / Gradle 9.8.1 / JUnit 6.1.3)
 - [x] Stage 7b: mutflow 1.9.0 の opt-in KMP 配線 (JVM / linuxX64 / mingwX64)
