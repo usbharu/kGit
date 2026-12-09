@@ -3,6 +3,8 @@ package org.kgit.core.fs
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assumptions.assumeTrue
 import org.kgit.core.errors.FileTooLargeException
+import org.kgit.core.testing.MutationTest
+import org.kgit.core.testing.runUnderTest
 import java.io.IOException
 import java.nio.file.FileSystems
 import java.nio.file.Files
@@ -15,6 +17,7 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
+@MutationTest
 class NioFileStoreTest : FileStoreContractTest() {
     private val temporaryDirectories = mutableListOf<Path>()
 
@@ -47,11 +50,11 @@ class NioFileStoreTest : FileStoreContractTest() {
         temporaryDirectories.add(root)
         val store = NioFileStore(root)
 
-        store.write("run.sh", "#!/bin/sh\n".encodeToByteArray(), executable = true)
+        runUnderTest { store.write("run.sh", "#!/bin/sh\n".encodeToByteArray(), executable = true) }
         assertTrue(Files.isExecutable(root.resolve("run.sh")))
-        store.setExecutable("run.sh", false)
+        runUnderTest { store.setExecutable("run.sh", false) }
         assertFalse(Files.isExecutable(root.resolve("run.sh")))
-        store.setExecutable("run.sh", true)
+        runUnderTest { store.setExecutable("run.sh", true) }
         assertTrue(Files.isExecutable(root.resolve("run.sh")))
     }
 
@@ -66,23 +69,23 @@ class NioFileStoreTest : FileStoreContractTest() {
 
         Files.createSymbolicLink(root.resolve("escape"), outside)
         assertFailsWith<IOException> {
-            store.write("escape/planted", "bad".encodeToByteArray())
+            runUnderTest { store.write("escape/planted", "bad".encodeToByteArray()) }
         }
         assertFalse(Files.exists(outside.resolve("planted")))
 
         Files.writeString(outside.resolve("victim"), "keep me")
         assertFailsWith<IOException> {
-            store.delete("escape/victim")
+            runUnderTest { store.delete("escape/victim") }
         }
         assertTrue(Files.exists(outside.resolve("victim")))
         assertFailsWith<IOException> {
-            store.list("escape")
+            runUnderTest { store.list("escape") }
         }
 
         Files.writeString(outside.resolve("target"), "outside")
         Files.createSymbolicLink(root.resolve("link"), outside.resolve("target"))
         assertFailsWith<IOException> {
-            store.write("link", "overwrite".encodeToByteArray())
+            runUnderTest { store.write("link", "overwrite".encodeToByteArray()) }
         }
         assertEquals("outside", Files.readString(outside.resolve("target")))
     }
@@ -96,27 +99,27 @@ class NioFileStoreTest : FileStoreContractTest() {
         val store = NioFileStore(root)
 
         val raw = byteArrayOf(0xFF.toByte())
-        store.writeSymbolicLinkBytes("raw", raw)
-        assertContentEquals(raw, store.readSymbolicLinkBytes("raw"))
-        assertEquals(1L, store.size("raw"))
-        assertFalse(store.isRegularFile("raw"))
-        val rawInfo = store.list("").first { it.name == "raw" }
+        runUnderTest { store.writeSymbolicLinkBytes("raw", raw) }
+        assertContentEquals(raw, runUnderTest { store.readSymbolicLinkBytes("raw") })
+        assertEquals(1L, runUnderTest { store.size("raw") })
+        assertFalse(runUnderTest { store.isRegularFile("raw") })
+        val rawInfo = runUnderTest { store.list("") }.first { it.name == "raw" }
         assertTrue(rawInfo.isSymbolicLink)
         assertFalse(rawInfo.isRegularFile)
         assertEquals(1L, rawInfo.size)
 
         // Dot segments are part of the stored target and must not be normalized.
         val dotted = "a/../b".encodeToByteArray()
-        store.writeSymbolicLinkBytes("dotted", dotted)
-        assertContentEquals(dotted, store.readSymbolicLinkBytes("dotted"))
+        runUnderTest { store.writeSymbolicLinkBytes("dotted", dotted) }
+        assertContentEquals(dotted, runUnderTest { store.readSymbolicLinkBytes("dotted") })
 
         val mixed = byteArrayOf('d'.code.toByte(), 0xFF.toByte(), '/'.code.toByte(), 0xFE.toByte())
-        store.writeSymbolicLinkBytes("mixed", mixed)
-        assertContentEquals(mixed, store.readSymbolicLinkBytes("mixed"))
+        runUnderTest { store.writeSymbolicLinkBytes("mixed", mixed) }
+        assertContentEquals(mixed, runUnderTest { store.readSymbolicLinkBytes("mixed") })
 
         val absolute = byteArrayOf('/'.code.toByte(), 't'.code.toByte(), 0xFF.toByte())
-        store.writeSymbolicLinkBytes("absolute", absolute)
-        assertContentEquals(absolute, store.readSymbolicLinkBytes("absolute"))
+        runUnderTest { store.writeSymbolicLinkBytes("absolute", absolute) }
+        assertContentEquals(absolute, runUnderTest { store.readSymbolicLinkBytes("absolute") })
     }
 
     @Test
@@ -135,16 +138,16 @@ class NioFileStoreTest : FileStoreContractTest() {
 
         // NIO adds a trailing slash to the URI of an existing directory. The
         // link must still read back as the exact target Git recorded.
-        assertContentEquals("d".encodeToByteArray(), store.readSymbolicLinkBytes("linkD"))
-        assertEquals("d", store.readSymbolicLink("linkD"))
-        assertContentEquals(".".encodeToByteArray(), store.readSymbolicLinkBytes("linkDot"))
+        assertContentEquals("d".encodeToByteArray(), runUnderTest { store.readSymbolicLinkBytes("linkD") })
+        assertEquals("d", runUnderTest { store.readSymbolicLink("linkD") })
+        assertContentEquals(".".encodeToByteArray(), runUnderTest { store.readSymbolicLinkBytes("linkDot") })
         assertContentEquals(
             "../d".encodeToByteArray(),
-            store.readSymbolicLinkBytes("sub/linkUp")
+            runUnderTest { store.readSymbolicLinkBytes("sub/linkUp") }
         )
         assertContentEquals(
             root.resolve("d").toString().encodeToByteArray(),
-            store.readSymbolicLinkBytes("linkAbsolute")
+            runUnderTest { store.readSymbolicLinkBytes("linkAbsolute") }
         )
     }
 
@@ -156,7 +159,7 @@ class NioFileStoreTest : FileStoreContractTest() {
         val store = NioFileStore(root)
         store.write("real", "content".encodeToByteArray())
         Files.createSymbolicLink(root.resolve("alias"), root.resolve("real"))
-        assertContentEquals("content".encodeToByteArray(), store.read("alias"))
+        assertContentEquals("content".encodeToByteArray(), runUnderTest { store.read("alias") })
     }
 
     @Test
@@ -175,13 +178,13 @@ class NioFileStoreTest : FileStoreContractTest() {
         val output = process.inputStream.readBytes().decodeToString()
         assumeTrue(process.waitFor() == 0, "mkfifo failed: $output")
 
-        val info = store.list("").single()
+        val info = runUnderTest { store.list("") }.single()
         assertEquals("pipe", info.name)
         assertFalse(info.isDirectory)
         assertFalse(info.isSymbolicLink)
         assertFalse(info.isRegularFile)
-        assertFalse(store.isRegularFile("pipe"))
-        assertFalse(store.isFile("pipe"))
+        assertFalse(runUnderTest { store.isRegularFile("pipe") })
+        assertFalse(runUnderTest { store.isFile("pipe") })
     }
 
     @Test
@@ -193,7 +196,7 @@ class NioFileStoreTest : FileStoreContractTest() {
         store.write("dir/b", byteArrayOf(4))
         store.mkdirs("dir/empty")
 
-        val entries = store.list("dir")
+        val entries = runUnderTest { store.list("dir") }
         assertEquals(listOf("a", "b", "empty"), entries.map { it.name })
         assertEquals(3L, entries.first { it.name == "a" }.size)
         assertEquals(0L, entries.first { it.name == "empty" }.size)
@@ -208,7 +211,7 @@ class NioFileStoreTest : FileStoreContractTest() {
         store.write("large", ByteArray(100_000) { (it * 17).toByte() })
 
         val failure = assertFailsWith<FileTooLargeException> {
-            store.readLimited("large", 4096)
+            runUnderTest { store.readLimited("large", 4096) }
         }
         assertEquals(4097L, failure.size, "the reader must stop at maxBytes + 1")
         assertEquals(4096L, failure.maxBytes)

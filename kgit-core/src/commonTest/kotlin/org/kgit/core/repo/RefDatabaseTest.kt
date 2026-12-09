@@ -1,9 +1,5 @@
 package org.kgit.core.repo
 
-import org.kgit.core.ObjectId
-import org.kgit.core.errors.RefUpdateException
-import org.kgit.core.fs.FileStore
-import org.kgit.core.fs.MemoryFileStore
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
@@ -11,7 +7,14 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import org.kgit.core.ObjectId
+import org.kgit.core.errors.RefUpdateException
+import org.kgit.core.fs.FileStore
+import org.kgit.core.fs.MemoryFileStore
+import org.kgit.core.testing.MutationTest
+import org.kgit.core.testing.runUnderTest
 
+@MutationTest
 class RefDatabaseTest {
     private fun id(value: Int): ObjectId =
         ObjectId.fromString(value.toString(16).padStart(40, '0'))
@@ -20,36 +23,36 @@ class RefDatabaseTest {
     fun headSupportsSymbolicAndDetachedForms() {
         val store = MemoryFileStore()
         val database = RefDatabase(store)
-        assertNull(database.head())
+        assertNull(runUnderTest { database.head() })
 
-        database.setHeadSymbolic("refs/heads/main")
-        assertEquals(SymbolicRef("HEAD", "refs/heads/main"), database.head())
-        assertNull(database.resolve("HEAD"))
+        runUnderTest { database.setHeadSymbolic("refs/heads/main") }
+        assertEquals(SymbolicRef("HEAD", "refs/heads/main"), runUnderTest { database.head() })
+        assertNull(runUnderTest { database.resolve("HEAD") })
 
         store.write("refs/heads/main", "${id(1).name()}\n".encodeToByteArray())
-        assertEquals(id(1), database.resolve("HEAD"))
+        assertEquals(id(1), runUnderTest { database.resolve("HEAD") })
 
-        database.setHeadDetached(id(2))
-        assertEquals(DirectRef("HEAD", id(2)), database.head())
-        assertEquals(id(2), database.resolve("HEAD"))
+        runUnderTest { database.setHeadDetached(id(2)) }
+        assertEquals(DirectRef("HEAD", id(2)), runUnderTest { database.head() })
+        assertEquals(id(2), runUnderTest { database.resolve("HEAD") })
     }
 
     @Test
     fun symbolicRefsAreFollowedAndCyclesAreDetected() {
         val store = MemoryFileStore()
         val database = RefDatabase(store)
-        database.link("refs/heads/a", "refs/heads/b")
-        database.link("refs/heads/b", "refs/heads/c")
-        database.update("refs/heads/c", id(3))
-        assertEquals(id(3), database.resolve("refs/heads/a"))
-        assertEquals(id(3), database.resolve("refs/heads/b"))
+        runUnderTest { database.link("refs/heads/a", "refs/heads/b") }
+        runUnderTest { database.link("refs/heads/b", "refs/heads/c") }
+        runUnderTest { database.update("refs/heads/c", id(3)) }
+        assertEquals(id(3), runUnderTest { database.resolve("refs/heads/a") })
+        assertEquals(id(3), runUnderTest { database.resolve("refs/heads/b") })
 
-        database.link("refs/heads/c", "refs/heads/a")
-        assertFailsWith<IllegalStateException> { database.resolve("refs/heads/a") }
+        runUnderTest { database.link("refs/heads/c", "refs/heads/a") }
+        assertFailsWith<IllegalStateException> { runUnderTest { database.resolve("refs/heads/a") } }
 
-        database.delete("refs/heads/c")
-        database.setHeadSymbolic("refs/heads/missing")
-        assertNull(database.resolve("HEAD"))
+        runUnderTest { database.delete("refs/heads/c") }
+        runUnderTest { database.setHeadSymbolic("refs/heads/missing") }
+        assertNull(runUnderTest { database.resolve("HEAD") })
     }
 
     @Test
@@ -57,17 +60,17 @@ class RefDatabaseTest {
         val store = MemoryFileStore()
         val database = RefDatabase(store)
         for (index in 0 until RefDatabase.MAX_SYMBOLIC_DEPTH) {
-            database.link("refs/heads/r$index", "refs/heads/r${index + 1}")
+            runUnderTest { database.link("refs/heads/r$index", "refs/heads/r${index + 1}") }
         }
-        database.update("refs/heads/r${RefDatabase.MAX_SYMBOLIC_DEPTH}", id(1))
-        assertEquals(id(1), database.resolve("refs/heads/r0"))
+        runUnderTest { database.update("refs/heads/r${RefDatabase.MAX_SYMBOLIC_DEPTH}", id(1)) }
+        assertEquals(id(1), runUnderTest { database.resolve("refs/heads/r0") })
 
-        database.link(
+        runUnderTest { database.link(
             "refs/heads/r${RefDatabase.MAX_SYMBOLIC_DEPTH}",
             "refs/heads/r${RefDatabase.MAX_SYMBOLIC_DEPTH + 1}"
-        )
-        database.update("refs/heads/r${RefDatabase.MAX_SYMBOLIC_DEPTH + 1}", id(2))
-        assertFailsWith<IllegalStateException> { database.resolve("refs/heads/r0") }
+        ) }
+        runUnderTest { database.update("refs/heads/r${RefDatabase.MAX_SYMBOLIC_DEPTH + 1}", id(2)) }
+        assertFailsWith<IllegalStateException> { runUnderTest { database.resolve("refs/heads/r0") } }
     }
 
     @Test
@@ -85,17 +88,17 @@ class RefDatabaseTest {
         )
         val database = RefDatabase(store)
 
-        assertEquals(DirectRef("refs/heads/main", id(1)), database.get("refs/heads/main"))
+        assertEquals(DirectRef("refs/heads/main", id(1)), runUnderTest { database.get("refs/heads/main") })
         assertEquals(
             DirectRef("refs/tags/v1.0.0", id(2), id(3)),
-            database.get("refs/tags/v1.0.0")
+            runUnderTest { database.get("refs/tags/v1.0.0") }
         )
 
         store.write("refs/heads/main", "${id(4).name()}\n".encodeToByteArray())
-        assertEquals(DirectRef("refs/heads/main", id(4)), database.get("refs/heads/main"))
+        assertEquals(DirectRef("refs/heads/main", id(4)), runUnderTest { database.get("refs/heads/main") })
         assertEquals(
             listOf("refs/heads/main", "refs/tags/v1.0.0"),
-            database.list().map { it.name }
+            runUnderTest { database.list() }.map { it.name }
         )
     }
 
@@ -103,22 +106,22 @@ class RefDatabaseTest {
     fun listHonoursPrefixesAndExcludesHeadByDefault() {
         val store = MemoryFileStore()
         val database = RefDatabase(store)
-        database.setHeadSymbolic("refs/heads/b")
-        database.update("refs/heads/b", id(2))
-        database.update("refs/heads/a", id(1))
-        database.update("refs/tags/v1", id(3))
+        runUnderTest { database.setHeadSymbolic("refs/heads/b") }
+        runUnderTest { database.update("refs/heads/b", id(2)) }
+        runUnderTest { database.update("refs/heads/a", id(1)) }
+        runUnderTest { database.update("refs/tags/v1", id(3)) }
 
         assertEquals(
             listOf("refs/heads/a", "refs/heads/b", "refs/tags/v1"),
-            database.list().map { it.name }
+            runUnderTest { database.list() }.map { it.name }
         )
         assertEquals(
             listOf("refs/heads/a", "refs/heads/b"),
-            database.list("refs/heads/").map { it.name }
+            runUnderTest { database.list("refs/heads/") }.map { it.name }
         )
-        assertEquals(listOf("refs/tags/v1"), database.list("refs/tags/").map { it.name })
-        assertEquals(listOf("refs/heads/a"), database.list("refs/heads/a").map { it.name })
-        assertEquals(listOf("HEAD"), database.list("HEAD").map { it.name })
+        assertEquals(listOf("refs/tags/v1"), runUnderTest { database.list("refs/tags/") }.map { it.name })
+        assertEquals(listOf("refs/heads/a"), runUnderTest { database.list("refs/heads/a") }.map { it.name })
+        assertEquals(listOf("HEAD"), runUnderTest { database.list("HEAD") }.map { it.name })
     }
 
     @Test
@@ -126,24 +129,24 @@ class RefDatabaseTest {
         val store = MemoryFileStore()
         val database = RefDatabase(store)
 
-        database.update("ORIG_HEAD", id(1))
-        assertEquals(DirectRef("ORIG_HEAD", id(1)), database.get("ORIG_HEAD"))
-        assertEquals(id(1), database.resolve("ORIG_HEAD"))
-        assertEquals(listOf("ORIG_HEAD"), database.list("ORIG_HEAD").map { it.name })
+        runUnderTest { database.update("ORIG_HEAD", id(1)) }
+        assertEquals(DirectRef("ORIG_HEAD", id(1)), runUnderTest { database.get("ORIG_HEAD") })
+        assertEquals(id(1), runUnderTest { database.resolve("ORIG_HEAD") })
+        assertEquals(listOf("ORIG_HEAD"), runUnderTest { database.list("ORIG_HEAD") }.map { it.name })
 
-        database.update("ORIG_HEAD", id(2), expectedOld = id(1))
-        assertEquals(id(2), database.resolve("ORIG_HEAD"))
+        runUnderTest { database.update("ORIG_HEAD", id(2), expectedOld = id(1)) }
+        assertEquals(id(2), runUnderTest { database.resolve("ORIG_HEAD") })
         assertFailsWith<RefUpdateException> {
-            database.update("ORIG_HEAD", id(3), expectedOld = id(1))
+            runUnderTest { database.update("ORIG_HEAD", id(3), expectedOld = id(1)) }
         }
 
-        database.writeDirect("AUTO_MERGE", id(4))
-        assertEquals(id(4), database.resolve("AUTO_MERGE"))
+        runUnderTest { database.writeDirect("AUTO_MERGE", id(4)) }
+        assertEquals(id(4), runUnderTest { database.resolve("AUTO_MERGE") })
 
-        database.delete("ORIG_HEAD", expectedOld = id(2))
-        assertNull(database.get("ORIG_HEAD"))
-        assertFailsWith<RefUpdateException> { database.update("bad name", id(1)) }
-        assertFailsWith<RefUpdateException> { database.update("lowercase", id(1)) }
+        runUnderTest { database.delete("ORIG_HEAD", expectedOld = id(2)) }
+        assertNull(runUnderTest { database.get("ORIG_HEAD") })
+        assertFailsWith<RefUpdateException> { runUnderTest { database.update("bad name", id(1)) } }
+        assertFailsWith<RefUpdateException> { runUnderTest { database.update("lowercase", id(1)) } }
     }
 
     @Test
@@ -158,35 +161,35 @@ class RefDatabaseTest {
         )
         val database = RefDatabase(store)
 
-        assertEquals(DirectRef("FETCH_HEAD", id(1)), database.get("FETCH_HEAD"))
-        assertEquals(id(1), database.resolve("FETCH_HEAD"))
+        assertEquals(DirectRef("FETCH_HEAD", id(1)), runUnderTest { database.get("FETCH_HEAD") })
+        assertEquals(id(1), runUnderTest { database.resolve("FETCH_HEAD") })
     }
 
     @Test
     fun detachedHeadCannotBeDeleted() {
         val store = MemoryFileStore()
         val database = RefDatabase(store)
-        database.setHeadDetached(id(1))
+        runUnderTest { database.setHeadDetached(id(1)) }
 
-        assertFailsWith<RefUpdateException> { database.delete("HEAD") }
-        assertEquals(DirectRef("HEAD", id(1)), database.get("HEAD"))
+        assertFailsWith<RefUpdateException> { runUnderTest { database.delete("HEAD") } }
+        assertEquals(DirectRef("HEAD", id(1)), runUnderTest { database.get("HEAD") })
     }
 
     @Test
     fun expectedZeroRejectsAnExistingSymbolicRef() {
         val store = MemoryFileStore()
         val database = RefDatabase(store)
-        database.update("refs/heads/main", id(1))
-        database.link("refs/heads/alias", "refs/heads/main")
+        runUnderTest { database.update("refs/heads/main", id(1)) }
+        runUnderTest { database.link("refs/heads/alias", "refs/heads/main") }
 
         assertFailsWith<RefUpdateException> {
-            database.writeDirect("refs/heads/alias", id(2), expectedOld = ObjectId.ZERO)
+            runUnderTest { database.writeDirect("refs/heads/alias", id(2), expectedOld = ObjectId.ZERO) }
         }
         // A non-zero expected value cannot be compared with a symbolic ref.
         assertFailsWith<RefUpdateException> {
-            database.writeDirect("refs/heads/alias", id(2), expectedOld = id(1))
+            runUnderTest { database.writeDirect("refs/heads/alias", id(2), expectedOld = id(1)) }
         }
-        assertEquals(SymbolicRef("refs/heads/alias", "refs/heads/main"), database.get("refs/heads/alias"))
+        assertEquals(SymbolicRef("refs/heads/alias", "refs/heads/main"), runUnderTest { database.get("refs/heads/alias") })
     }
 
     @Test
@@ -194,64 +197,64 @@ class RefDatabaseTest {
         val store = MemoryFileStore()
         val database = RefDatabase(store)
 
-        database.update("refs/heads/main", id(1))
+        runUnderTest { database.update("refs/heads/main", id(1)) }
         assertEquals("${id(1).name()}\n", store.read("refs/heads/main").decodeToString())
 
-        database.update("refs/heads/main", id(2), expectedOld = id(1))
-        assertEquals(id(2), database.resolve("refs/heads/main"))
+        runUnderTest { database.update("refs/heads/main", id(2), expectedOld = id(1)) }
+        assertEquals(id(2), runUnderTest { database.resolve("refs/heads/main") })
 
         assertFailsWith<RefUpdateException> {
-            database.update("refs/heads/main", id(3), expectedOld = id(1))
+            runUnderTest { database.update("refs/heads/main", id(3), expectedOld = id(1)) }
         }
-        assertEquals(id(2), database.resolve("refs/heads/main"))
+        assertEquals(id(2), runUnderTest { database.resolve("refs/heads/main") })
         assertFalse(store.exists("refs/heads/main.lock"), "failed update must remove its own lock")
 
-        database.update("refs/heads/new", id(4), expectedOld = ObjectId.ZERO)
-        assertEquals(id(4), database.resolve("refs/heads/new"))
+        runUnderTest { database.update("refs/heads/new", id(4), expectedOld = ObjectId.ZERO) }
+        assertEquals(id(4), runUnderTest { database.resolve("refs/heads/new") })
         assertFailsWith<RefUpdateException> {
-            database.update("refs/heads/new", id(5), expectedOld = ObjectId.ZERO)
+            runUnderTest { database.update("refs/heads/new", id(5), expectedOld = ObjectId.ZERO) }
         }
         assertFalse(store.exists("refs/heads/new.lock"))
 
-        assertFailsWith<RefUpdateException> { database.update("bad name", id(1)) }
+        assertFailsWith<RefUpdateException> { runUnderTest { database.update("bad name", id(1)) } }
     }
 
     @Test
     fun updateRefusesSymbolicRefsAndExistingLocks() {
         val store = MemoryFileStore()
         val database = RefDatabase(store)
-        database.update("refs/heads/main", id(1))
-        database.link("refs/heads/alias", "refs/heads/main")
+        runUnderTest { database.update("refs/heads/main", id(1)) }
+        runUnderTest { database.link("refs/heads/alias", "refs/heads/main") }
 
         assertFailsWith<RefUpdateException> {
-            database.update("refs/heads/alias", id(2))
+            runUnderTest { database.update("refs/heads/alias", id(2)) }
         }
-        assertEquals(id(1), database.resolve("refs/heads/alias"))
+        assertEquals(id(1), runUnderTest { database.resolve("refs/heads/alias") })
 
         store.write("refs/heads/main.lock", "someone-else".encodeToByteArray())
         assertFailsWith<RefUpdateException> {
-            database.update("refs/heads/main", id(2))
+            runUnderTest { database.update("refs/heads/main", id(2)) }
         }
-        assertEquals(id(1), database.resolve("refs/heads/main"))
+        assertEquals(id(1), runUnderTest { database.resolve("refs/heads/main") })
         assertContentEquals(
             "someone-else".encodeToByteArray(),
             store.read("refs/heads/main.lock"),
             "a lock owned by another process must never be deleted or overwritten"
         )
         store.delete("refs/heads/main.lock")
-        database.update("refs/heads/main", id(2))
-        assertEquals(id(2), database.resolve("refs/heads/main"))
+        runUnderTest { database.update("refs/heads/main", id(2)) }
+        assertEquals(id(2), runUnderTest { database.resolve("refs/heads/main") })
     }
 
     @Test
     fun writeDirectOverwritesSymbolicRefsForNoDerefUse() {
         val store = MemoryFileStore()
         val database = RefDatabase(store)
-        database.setHeadSymbolic("refs/heads/main")
+        runUnderTest { database.setHeadSymbolic("refs/heads/main") }
 
-        database.writeDirect("HEAD", id(7))
-        assertEquals(DirectRef("HEAD", id(7)), database.get("HEAD"))
-        assertEquals(id(7), database.resolve("HEAD"))
+        runUnderTest { database.writeDirect("HEAD", id(7)) }
+        assertEquals(DirectRef("HEAD", id(7)), runUnderTest { database.get("HEAD") })
+        assertEquals(id(7), runUnderTest { database.resolve("HEAD") })
     }
 
     @Test
@@ -267,24 +270,23 @@ class RefDatabaseTest {
         )
         val database = RefDatabase(store)
 
-        database.delete("refs/heads/main", expectedOld = id(1))
-        assertNull(database.get("refs/heads/main"))
-        assertTrue(store.exists("refs/tags/v1") || database.get("refs/tags/v1") != null)
-        assertEquals(id(2), database.resolve("refs/tags/v1"))
-        assertEquals(id(3), (database.get("refs/tags/v1") as DirectRef).peeledObjectId)
+        runUnderTest { database.delete("refs/heads/main", expectedOld = id(1)) }
+        assertNull(runUnderTest { database.get("refs/heads/main") })
+        assertEquals(id(2), runUnderTest { database.resolve("refs/tags/v1") })
+        assertEquals(id(3), (runUnderTest { database.get("refs/tags/v1") } as DirectRef).peeledObjectId)
 
         assertFailsWith<RefUpdateException> {
-            database.delete("refs/tags/v1", expectedOld = id(1))
+            runUnderTest { database.delete("refs/tags/v1", expectedOld = id(1)) }
         }
-        assertEquals(id(2), database.resolve("refs/tags/v1"))
+        assertEquals(id(2), runUnderTest { database.resolve("refs/tags/v1") })
 
-        database.delete("refs/tags/v1", expectedOld = id(2))
-        assertNull(database.get("refs/tags/v1"))
+        runUnderTest { database.delete("refs/tags/v1", expectedOld = id(2)) }
+        assertNull(runUnderTest { database.get("refs/tags/v1") })
         assertFalse(store.exists("packed-refs"))
 
-        database.delete("refs/heads/missing")
+        runUnderTest { database.delete("refs/heads/missing") }
         assertFailsWith<RefUpdateException> {
-            database.delete("refs/heads/missing", expectedOld = id(1))
+            runUnderTest { database.delete("refs/heads/missing", expectedOld = id(1)) }
         }
     }
 
@@ -299,7 +301,7 @@ class RefDatabaseTest {
         )
         val database = RefDatabase(store)
 
-        database.delete("refs/heads/main", expectedOld = id(1))
+        runUnderTest { database.delete("refs/heads/main", expectedOld = id(1)) }
         assertFalse(store.exists("logs/refs/heads/main"))
 
         store.write(
@@ -307,7 +309,7 @@ class RefDatabaseTest {
             "${"0".repeat(40)} ${id(1).name()} A <a@example.com> 1700000000 +0000\tstale\n"
                 .encodeToByteArray()
         )
-        database.delete("refs/heads/stale")
+        runUnderTest { database.delete("refs/heads/stale") }
         assertFalse(store.exists("logs/refs/heads/stale"))
 
         // A failed expected-old check must leave both the ref and its log.
@@ -318,7 +320,7 @@ class RefDatabaseTest {
                 .encodeToByteArray()
         )
         assertFailsWith<RefUpdateException> {
-            database.delete("refs/heads/kept", expectedOld = id(1))
+            runUnderTest { database.delete("refs/heads/kept", expectedOld = id(1)) }
         }
         assertTrue(store.exists("refs/heads/kept"))
         assertTrue(store.exists("logs/refs/heads/kept"))
@@ -334,32 +336,32 @@ class RefDatabaseTest {
         store.write("refs/heads/main", "${id(2).name()}\n".encodeToByteArray())
         val database = RefDatabase(store)
 
-        database.delete("refs/heads/main", expectedOld = id(2))
-        assertNull(database.get("refs/heads/main"))
+        runUnderTest { database.delete("refs/heads/main", expectedOld = id(2)) }
+        assertNull(runUnderTest { database.get("refs/heads/main") })
         assertFalse(store.exists("packed-refs"))
     }
 
     @Test
     fun linkValidatesNameAndTarget() {
         val database = RefDatabase(MemoryFileStore())
-        database.link("HEAD", "refs/heads/main")
-        assertEquals(SymbolicRef("HEAD", "refs/heads/main"), database.get("HEAD"))
+        runUnderTest { database.link("HEAD", "refs/heads/main") }
+        assertEquals(SymbolicRef("HEAD", "refs/heads/main"), runUnderTest { database.get("HEAD") })
 
-        assertFailsWith<RefUpdateException> { database.link("HEAD", "bad name") }
-        assertFailsWith<RefUpdateException> { database.link("bad name", "refs/heads/main") }
-        assertFailsWith<RefUpdateException> { database.link("HEAD", "HEAD") }
+        assertFailsWith<RefUpdateException> { runUnderTest { database.link("HEAD", "bad name") } }
+        assertFailsWith<RefUpdateException> { runUnderTest { database.link("bad name", "refs/heads/main") } }
+        assertFailsWith<RefUpdateException> { runUnderTest { database.link("HEAD", "HEAD") } }
     }
 
     @Test
     fun updateComparesExpectedOldAfterAcquiringTheLock() {
         val store = MemoryFileStore()
         val database = RefDatabase(store)
-        database.update("refs/heads/main", id(1))
+        runUnderTest { database.update("refs/heads/main", id(1)) }
 
         assertFailsWith<RefUpdateException> {
-            database.update("refs/heads/main", id(2), expectedOld = id(9))
+            runUnderTest { database.update("refs/heads/main", id(2), expectedOld = id(9)) }
         }
-        assertEquals(DirectRef("refs/heads/main", id(1)), database.get("refs/heads/main"))
+        assertEquals(DirectRef("refs/heads/main", id(1)), runUnderTest { database.get("refs/heads/main") })
         assertFalse(store.exists("refs/heads/main.lock"))
     }
 
@@ -378,7 +380,7 @@ class RefDatabaseTest {
         )
         val database = RefDatabase(store)
 
-        database.delete("refs/tags/v1", expectedOld = id(2))
+        runUnderTest { database.delete("refs/tags/v1", expectedOld = id(2)) }
 
         val text = store.read("packed-refs").decodeToString()
         assertTrue("# pack-refs with: peeled fully-peeled sorted" in text)
@@ -387,8 +389,8 @@ class RefDatabaseTest {
         assertFalse("refs/tags/v1" in text)
         assertFalse("^${id(3).name()}" in text)
         assertFalse(store.exists("packed-refs.lock"))
-        assertNull(database.get("refs/tags/v1"))
-        assertEquals(DirectRef("refs/heads/main", id(1)), database.get("refs/heads/main"))
+        assertNull(runUnderTest { database.get("refs/tags/v1") })
+        assertEquals(DirectRef("refs/heads/main", id(1)), runUnderTest { database.get("refs/heads/main") })
     }
 
     @Test
@@ -400,12 +402,12 @@ class RefDatabaseTest {
         )
         val database = RefDatabase(store)
 
-        database.update("refs/heads/main", id(2), expectedOld = id(1))
-        assertEquals(DirectRef("refs/heads/main", id(2)), database.get("refs/heads/main"))
+        runUnderTest { database.update("refs/heads/main", id(2), expectedOld = id(1)) }
+        assertEquals(DirectRef("refs/heads/main", id(2)), runUnderTest { database.get("refs/heads/main") })
         assertTrue("# keep me" in store.read("packed-refs").decodeToString())
 
-        database.delete("refs/heads/main", expectedOld = id(2))
-        assertNull(database.get("refs/heads/main"))
+        runUnderTest { database.delete("refs/heads/main", expectedOld = id(2)) }
+        assertNull(runUnderTest { database.get("refs/heads/main") })
         assertEquals("# keep me\n", store.read("packed-refs").decodeToString())
     }
 
@@ -417,9 +419,9 @@ class RefDatabaseTest {
         val database = RefDatabase(store)
 
         assertFailsWith<RefUpdateException> {
-            database.delete("refs/heads/main", expectedOld = id(1))
+            runUnderTest { database.delete("refs/heads/main", expectedOld = id(1)) }
         }
-        assertEquals(DirectRef("refs/heads/main", id(1)), database.get("refs/heads/main"))
+        assertEquals(DirectRef("refs/heads/main", id(1)), runUnderTest { database.get("refs/heads/main") })
         assertContentEquals("other-owner".encodeToByteArray(), store.read("packed-refs.lock"))
         assertFalse(store.exists("refs/heads/main.lock"))
     }
@@ -432,7 +434,7 @@ class RefDatabaseTest {
         val observing = ObservingFileStore(store, onCreated = { created.add(it) })
         val database = RefDatabase(observing)
 
-        database.delete("refs/heads/main", expectedOld = id(1))
+        runUnderTest { database.delete("refs/heads/main", expectedOld = id(1)) }
 
         assertEquals(
             listOf("refs/heads/main.lock", "packed-refs.lock"),
@@ -467,7 +469,7 @@ class RefDatabaseTest {
         )
         val database = RefDatabase(observing)
 
-        database.delete("refs/heads/main", expectedOld = id(2))
+        runUnderTest { database.delete("refs/heads/main", expectedOld = id(2)) }
 
         assertTrue(observedPublish, "the rewrite should publish through a rename")
         assertContentEquals(
@@ -475,8 +477,8 @@ class RefDatabaseTest {
             store.read("packed-refs.lock"),
             "a lock acquired after our rename must not be deleted by cleanup"
         )
-        assertNull(database.get("refs/heads/main"))
-        assertEquals(id(1), database.resolve("refs/heads/keep"))
+        assertNull(runUnderTest { database.get("refs/heads/main") })
+        assertEquals(id(1), runUnderTest { database.resolve("refs/heads/keep") })
     }
 
     @Test
@@ -495,7 +497,7 @@ class RefDatabaseTest {
         )
         val database = RefDatabase(observing)
 
-        database.delete("refs/heads/only", expectedOld = id(1))
+        runUnderTest { database.delete("refs/heads/only", expectedOld = id(1)) }
 
         assertTrue(observedLockDelete, "an empty rewrite should consume the lock")
         assertFalse(store.exists("packed-refs"))
@@ -512,8 +514,8 @@ class RefDatabaseTest {
         store.write("refs/heads/broken", byteArrayOf(0xFF.toByte(), 0xFE.toByte()))
         val database = RefDatabase(store)
 
-        assertFailsWith<IllegalStateException> { database.get("refs/heads/broken") }
-        assertFailsWith<IllegalStateException> { database.list("refs/heads/") }
+        assertFailsWith<IllegalStateException> { runUnderTest { database.get("refs/heads/broken") } }
+        assertFailsWith<IllegalStateException> { runUnderTest { database.list("refs/heads/") } }
     }
 }
 

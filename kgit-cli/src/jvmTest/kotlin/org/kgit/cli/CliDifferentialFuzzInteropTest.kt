@@ -14,6 +14,7 @@ import java.util.Comparator
 import kotlin.random.Random
 import kotlin.test.Test
 import kotlin.test.fail
+import org.kgit.cli.testing.MutationTest
 
 /**
  * Seeded differential fuzzing against the real Git CLI.
@@ -40,6 +41,7 @@ import kotlin.test.fail
  * Override the campaign with `KGIT_FUZZ_SEEDS` / `KGIT_FUZZ_STEPS`, or reproduce
  * one seed with `KGIT_FUZZ_SEED`.
  */
+@MutationTest
 class CliDifferentialFuzzInteropTest {
     @Test
     fun seededRandomOperationsMatchGit() {

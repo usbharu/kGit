@@ -4,7 +4,9 @@ import java.nio.file.Files
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
+import org.kgit.cli.testing.MutationTest
 
+@MutationTest
 class CliStage3AUnitTest {
     @Test
     fun diffWithoutChangesAndWithBadArguments() {

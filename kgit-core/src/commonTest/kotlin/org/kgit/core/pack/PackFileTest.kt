@@ -7,6 +7,8 @@ import org.kgit.core.errors.NoSuchObjectException
 import org.kgit.core.errors.UnsupportedPackException
 import org.kgit.core.fs.MemoryFileStore
 import org.kgit.core.storage.RawObject
+import org.kgit.core.testing.MutationTest
+import org.kgit.core.testing.runUnderTest
 import org.kgit.core.util.Sha1
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
@@ -15,6 +17,7 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
+@MutationTest
 class PackFileTest {
     private val maxSize = 1024 * 1024
 
@@ -29,10 +32,10 @@ class PackFileTest {
         store.write("objects/pack/pack-v1.pack", fixture.pack)
         store.write("objects/pack/pack-v1.idx", v1Index)
 
-        val pack = PackFile.open(store, "objects/pack/pack-v1.idx", maxSize)
-        assertEquals(1, pack.index.version)
+        val pack = runUnderTest { PackFile.open(store, "objects/pack/pack-v1.idx", maxSize) }
+        assertEquals(1, runUnderTest { pack.index.version })
         val id = PackTestData.objectId(ObjectType.BLOB, payload)
-        assertContentEquals(payload, pack.readRaw(id).data)
+        assertContentEquals(payload, runUnderTest { pack.readRaw(id).data })
     }
 
     @Test
@@ -49,30 +52,33 @@ class PackFileTest {
         val store = MemoryFileStore()
         fixture.writeTo(store)
 
-        val pack = PackFile.open(store, "objects/pack/pack-test.idx", maxSize)
-        assertEquals(3, pack.objectCount)
-        assertEquals(fixture.pack.size.toLong(), pack.packSize)
-        assertTrue(pack.has(baseId))
-        assertFalse(pack.has(ObjectId.fromString("f".repeat(40))))
+        val missingId = ObjectId.fromString("f".repeat(40))
+        val ofsId = PackTestData.objectId(ObjectType.BLOB, ofsPayload)
+        val refId = PackTestData.objectId(ObjectType.BLOB, refPayload)
+        val pack = runUnderTest { PackFile.open(store, "objects/pack/pack-test.idx", maxSize) }
+        assertEquals(3, runUnderTest { pack.objectCount })
+        assertEquals(fixture.pack.size.toLong(), runUnderTest { pack.packSize })
+        assertTrue(runUnderTest { pack.has(baseId) })
+        assertFalse(runUnderTest { pack.has(missingId) })
 
-        val base = pack.readRaw(baseId)
+        val base = runUnderTest { pack.readRaw(baseId) }
         assertEquals(ObjectType.BLOB, base.type)
-        assertEquals(baseOffset, pack.index.offsetOf(baseId))
+        assertEquals(baseOffset, runUnderTest { pack.index.offsetOf(baseId) })
         assertContentEquals(basePayload, base.data)
 
-        val ofs = pack.readRaw(PackTestData.objectId(ObjectType.BLOB, ofsPayload))
+        val ofs = runUnderTest { pack.readRaw(ofsId) }
         assertEquals(ObjectType.BLOB, ofs.type)
         assertContentEquals(ofsPayload, ofs.data)
-        assertEquals(ofsOffset, pack.index.offsetOf(ofs.id))
+        assertEquals(ofsOffset, runUnderTest { pack.index.offsetOf(ofs.id) })
 
-        val ref = pack.readRaw(PackTestData.objectId(ObjectType.BLOB, refPayload))
+        val ref = runUnderTest { pack.readRaw(refId) }
         assertEquals(ObjectType.BLOB, ref.type)
         assertContentEquals(refPayload, ref.data)
-        assertEquals(refOffset, pack.index.offsetOf(ref.id))
+        assertEquals(refOffset, runUnderTest { pack.index.offsetOf(ref.id) })
 
-        assertContentEquals(basePayload, pack.readRawAtOffset(baseOffset).data)
+        assertContentEquals(basePayload, runUnderTest { pack.readRawAtOffset(baseOffset).data })
         assertFailsWith<NoSuchObjectException> {
-            pack.readRaw(ObjectId.fromString("f".repeat(40)))
+            runUnderTest { pack.readRaw(missingId) }
         }
     }
 
@@ -92,20 +98,25 @@ class PackFileTest {
         val store = MemoryFileStore()
         fixture.writeTo(store)
         val deltaId = PackTestData.objectId(ObjectType.BLOB, resultPayload)
-        val pack = PackFile.open(store, "objects/pack/pack-test.idx", maxSize)
+        val pack = runUnderTest { PackFile.open(store, "objects/pack/pack-test.idx", maxSize) }
+        val wrongBaseId = ObjectId.fromString("1".repeat(40))
 
-        assertFailsWith<CorruptPackException> { pack.readRaw(deltaId) }
+        assertFailsWith<CorruptPackException> { runUnderTest { pack.readRaw(deltaId) } }
 
-        val resolved = pack.readRaw(deltaId) { id ->
-            if (id == looseId) RawObject(looseId, ObjectType.BLOB, loosePayload) else null
+        val resolved = runUnderTest {
+            pack.readRaw(deltaId) { id ->
+                if (id == looseId) RawObject(looseId, ObjectType.BLOB, loosePayload) else null
+            }
         }
         assertContentEquals(resultPayload, resolved.data)
         assertEquals(ObjectType.BLOB, resolved.type)
-        assertEquals(deltaOffset, pack.index.offsetOf(deltaId))
+        assertEquals(deltaOffset, runUnderTest { pack.index.offsetOf(deltaId) })
 
         val wrong = assertFailsWith<CorruptPackException> {
-            pack.readRaw(deltaId) { _ ->
-                RawObject(ObjectId.fromString("1".repeat(40)), ObjectType.BLOB, loosePayload)
+            runUnderTest {
+                pack.readRaw(deltaId) { _ ->
+                    RawObject(wrongBaseId, ObjectType.BLOB, loosePayload)
+                }
             }
         }
         assertTrue("expected" in (wrong.message ?: ""), wrong.message)
@@ -124,7 +135,7 @@ class PackFileTest {
         store.write("objects/pack/pack-test.idx", fixture.index)
 
         val failure = assertFailsWith<CorruptPackException> {
-            PackFile.open(store, "objects/pack/pack-test.idx", maxSize)
+            runUnderTest { PackFile.open(store, "objects/pack/pack-test.idx", maxSize) }
         }
         assertTrue("checksum" in (failure.message ?: ""), failure.message)
     }
@@ -142,7 +153,7 @@ class PackFileTest {
         val body = wrongCount.copyOfRange(0, wrongCount.size - 20)
         store.write("objects/pack/pack-test.pack", body + Sha1.digest(body))
         val countFailure = assertFailsWith<CorruptPackException> {
-            PackFile.open(store, "objects/pack/pack-test.idx", maxSize)
+            runUnderTest { PackFile.open(store, "objects/pack/pack-test.idx", maxSize) }
         }
         assertTrue("contains 2 objects" in (countFailure.message ?: ""), countFailure.message)
 
@@ -151,7 +162,7 @@ class PackFileTest {
         }.build()
         versionFour.writeTo(store, "pack-v4")
         assertFailsWith<UnsupportedPackException> {
-            PackFile.open(store, "objects/pack/pack-v4.idx", maxSize)
+            runUnderTest { PackFile.open(store, "objects/pack/pack-v4.idx", maxSize) }
         }
     }
 
@@ -173,17 +184,19 @@ class PackFileTest {
         val store = MemoryFileStore()
         store.write("objects/pack/pack-test.pack", fixture.pack)
         store.write("objects/pack/pack-test.idx", resealed)
-        val pack = PackFile.open(store, "objects/pack/pack-test.idx", maxSize)
+        val pack = runUnderTest { PackFile.open(store, "objects/pack/pack-test.idx", maxSize) }
 
         // The pack trailer and object hash still agree, so Git's ordinary reader
         // returns the object even though the index CRC field is wrong.
-        assertContentEquals(target.payload, pack.readRaw(target.id).data)
+        assertContentEquals(target.payload, runUnderTest { pack.readRaw(target.id).data })
 
         val strictRead = assertFailsWith<CorruptPackException> {
-            pack.readRawStrict(target.id)
+            runUnderTest { pack.readRawStrict(target.id) }
         }
         assertTrue("CRC-32" in (strictRead.message ?: ""), strictRead.message)
-        val verification = assertFailsWith<CorruptPackException> { pack.entryInfos() }
+        val verification = assertFailsWith<CorruptPackException> {
+            runUnderTest { pack.entryInfos() }
+        }
         assertTrue("CRC-32" in (verification.message ?: ""), verification.message)
     }
 
@@ -206,7 +219,7 @@ class PackFileTest {
         store.write("objects/pack/pack-test.pack", fixture.pack)
         store.write("objects/pack/pack-test.idx", resealed)
         val failure = assertFailsWith<CorruptPackException> {
-            PackFile.open(store, "objects/pack/pack-test.idx", maxSize)
+            runUnderTest { PackFile.open(store, "objects/pack/pack-test.idx", maxSize) }
         }
         assertTrue("outside the pack" in (failure.message ?: ""), failure.message)
     }
@@ -229,7 +242,7 @@ class PackFileTest {
         store.write("objects/pack/pack-junk.pack", pack)
         store.write("objects/pack/pack-junk.idx", index)
         val failure = assertFailsWith<CorruptPackException> {
-            PackFile.open(store, "objects/pack/pack-junk.idx", maxSize)
+            runUnderTest { PackFile.open(store, "objects/pack/pack-junk.idx", maxSize) }
         }
         assertTrue("first object offset" in (failure.message ?: ""), failure.message)
 
@@ -247,7 +260,7 @@ class PackFileTest {
             PackTestData.buildIndexV2(emptyList(), emptyChecksum)
         )
         val emptyFailure = assertFailsWith<CorruptPackException> {
-            PackFile.open(emptyStore, "objects/pack/pack-empty.idx", maxSize)
+            runUnderTest { PackFile.open(emptyStore, "objects/pack/pack-empty.idx", maxSize) }
         }
         assertTrue("empty pack" in (emptyFailure.message ?: ""), emptyFailure.message)
     }
@@ -261,8 +274,12 @@ class PackFileTest {
         val store = MemoryFileStore()
         fixture.writeTo(store)
         val id = PackTestData.objectId(ObjectType.BLOB, payload)
-        val pack = PackFile.open(store, "objects/pack/pack-test.idx", maxObjectSizeBytes = 32)
-        val failure = assertFailsWith<CorruptPackException> { pack.readRaw(id) }
+        val pack = runUnderTest {
+            PackFile.open(store, "objects/pack/pack-test.idx", maxObjectSizeBytes = 32)
+        }
+        val failure = assertFailsWith<CorruptPackException> {
+            runUnderTest { pack.readRaw(id) }
+        }
         assertTrue("exceeding the limit" in (failure.message ?: ""), failure.message)
     }
 
@@ -283,13 +300,15 @@ class PackFileTest {
         )
         val store = MemoryFileStore()
         fixture.writeTo(store)
-        val pack = PackFile.open(
-            store,
-            "objects/pack/pack-test.idx",
-            maxObjectSizeBytes = payload.size
-        )
+        val pack = runUnderTest {
+            PackFile.open(
+                store,
+                "objects/pack/pack-test.idx",
+                maxObjectSizeBytes = payload.size
+            )
+        }
         val id = PackTestData.objectId(ObjectType.BLOB, payload)
-        assertContentEquals(payload, pack.readRaw(id).data)
+        assertContentEquals(payload, runUnderTest { pack.readRaw(id).data })
     }
 
     @Test
@@ -306,13 +325,17 @@ class PackFileTest {
         val store = MemoryFileStore()
         fixture.writeTo(store)
         val deepest = PackTestData.objectId(ObjectType.BLOB, payload)
-        val pack = PackFile.open(
-            store,
-            "objects/pack/pack-test.idx",
-            maxSize,
-            maxDeltaDepth = 2
-        )
-        val failure = assertFailsWith<CorruptPackException> { pack.readRaw(deepest) }
+        val pack = runUnderTest {
+            PackFile.open(
+                store,
+                "objects/pack/pack-test.idx",
+                maxSize,
+                maxDeltaDepth = 2
+            )
+        }
+        val failure = assertFailsWith<CorruptPackException> {
+            runUnderTest { pack.readRaw(deepest) }
+        }
         assertTrue("depth limit" in (failure.message ?: ""), failure.message)
     }
 
@@ -334,19 +357,25 @@ class PackFileTest {
 
         // The declared size of a delta entry is the stream length; the 16-byte
         // result is exactly at the object-size limit and must be accepted.
-        val pack = PackFile.open(
-            store,
-            "objects/pack/pack-test.idx",
-            maxObjectSizeBytes = result.size
-        )
-        assertContentEquals(result, pack.readRaw(id).data)
+        val pack = runUnderTest {
+            PackFile.open(
+                store,
+                "objects/pack/pack-test.idx",
+                maxObjectSizeBytes = result.size
+            )
+        }
+        assertContentEquals(result, runUnderTest { pack.readRaw(id).data })
 
-        val tooSmall = PackFile.open(
-            store,
-            "objects/pack/pack-test.idx",
-            maxObjectSizeBytes = result.size - 1
-        )
-        val failure = assertFailsWith<CorruptPackException> { tooSmall.readRaw(id) }
+        val tooSmall = runUnderTest {
+            PackFile.open(
+                store,
+                "objects/pack/pack-test.idx",
+                maxObjectSizeBytes = result.size - 1
+            )
+        }
+        val failure = assertFailsWith<CorruptPackException> {
+            runUnderTest { tooSmall.readRaw(id) }
+        }
         assertTrue("result size" in (failure.message ?: ""), failure.message)
     }
 
@@ -355,13 +384,17 @@ class PackFileTest {
         val payload = ByteArray(17) { 'a'.code.toByte() }
         val store = MemoryFileStore()
         PackBuilder().apply { addBase(ObjectType.BLOB, payload) }.build().writeTo(store)
-        val pack = PackFile.open(
-            store,
-            "objects/pack/pack-test.idx",
-            maxObjectSizeBytes = 16
-        )
+        val pack = runUnderTest {
+            PackFile.open(
+                store,
+                "objects/pack/pack-test.idx",
+                maxObjectSizeBytes = 16
+            )
+        }
         val id = PackTestData.objectId(ObjectType.BLOB, payload)
-        val failure = assertFailsWith<CorruptPackException> { pack.readRaw(id) }
+        val failure = assertFailsWith<CorruptPackException> {
+            runUnderTest { pack.readRaw(id) }
+        }
         assertTrue("declares 17 bytes" in (failure.message ?: ""), failure.message)
     }
 
@@ -374,14 +407,14 @@ class PackFileTest {
         store.write("objects/pack/pack-test.pack", fixture.pack)
         store.write("objects/pack/pack-test.idx", fixture.index.copyOfRange(0, fixture.index.size - 8))
         assertFailsWith<CorruptPackException> {
-            PackFile.open(store, "objects/pack/pack-test.idx", maxSize)
+            runUnderTest { PackFile.open(store, "objects/pack/pack-test.idx", maxSize) }
         }
 
         val changed = fixture.index.copyOf()
         changed[10] = (changed[10].toInt() xor 1).toByte()
         store.write("objects/pack/pack-test.idx", changed)
         assertFailsWith<CorruptPackException> {
-            PackFile.open(store, "objects/pack/pack-test.idx", maxSize)
+            runUnderTest { PackFile.open(store, "objects/pack/pack-test.idx", maxSize) }
         }
     }
 

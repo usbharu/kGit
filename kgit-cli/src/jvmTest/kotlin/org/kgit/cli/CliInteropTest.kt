@@ -13,7 +13,9 @@ import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertNotEquals
 import kotlin.test.assertTrue
+import org.kgit.cli.testing.MutationTest
 
+@MutationTest
 class CliInteropTest {
     @Test
     fun kgitInitIsAcceptedByGitFsckAndStatus() {

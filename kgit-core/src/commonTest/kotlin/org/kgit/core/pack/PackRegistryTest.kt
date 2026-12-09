@@ -6,6 +6,8 @@ import org.kgit.core.errors.CorruptPackException
 import org.kgit.core.errors.NoSuchObjectException
 import org.kgit.core.fs.MemoryFileStore
 import org.kgit.core.storage.RawObject
+import org.kgit.core.testing.MutationTest
+import org.kgit.core.testing.runUnderTest
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
@@ -13,6 +15,7 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
+@MutationTest
 class PackRegistryTest {
     @Test
     fun discoversSeveralPacksAndRefreshesWhenANewOneAppears() {
@@ -22,26 +25,38 @@ class PackRegistryTest {
         packWithBlob(firstPayload).writeTo(store, "pack-a")
 
         val registry = PackRegistry(store)
-        assertTrue(registry.has(firstId))
-        assertEquals(1, registry.packCount())
-        assertEquals("objects/pack/pack-a.pack", registry.packPaths().single())
-        assertContentEquals(firstPayload, registry.readRaw(firstId) { null }.data)
+        assertTrue(runUnderTest { registry.has(firstId) })
+        assertEquals(1, runUnderTest { registry.packCount() })
+        assertEquals("objects/pack/pack-a.pack", runUnderTest { registry.packPaths().single() })
+        assertContentEquals(
+            firstPayload,
+            runUnderTest { registry.readRaw(firstId) { null }.data }
+        )
 
         val secondPayload = "second pack object\n".encodeToByteArray()
         val secondId = PackTestData.objectId(ObjectType.BLOB, secondPayload)
         packWithBlob(secondPayload).writeTo(store, "pack-b")
 
         // No explicit refresh: the next operation must notice the new pack.
-        assertEquals(2, registry.packCount())
-        assertTrue(registry.has(secondId))
-        assertContentEquals(secondPayload, registry.readRaw(secondId) { null }.data)
-        assertContentEquals(firstPayload, registry.readRaw(firstId) { null }.data)
+        assertEquals(2, runUnderTest { registry.packCount() })
+        assertTrue(runUnderTest { registry.has(secondId) })
+        assertContentEquals(
+            secondPayload,
+            runUnderTest { registry.readRaw(secondId) { null }.data }
+        )
+        assertContentEquals(
+            firstPayload,
+            runUnderTest { registry.readRaw(firstId) { null }.data }
+        )
 
         val thirdPayload = "third pack object\n".encodeToByteArray()
         val thirdId = PackTestData.objectId(ObjectType.BLOB, thirdPayload)
         packWithBlob(thirdPayload).writeTo(store, "pack-c")
-        assertContentEquals(thirdPayload, registry.readRaw(thirdId) { null }.data)
-        assertEquals(3, registry.packCount())
+        assertContentEquals(
+            thirdPayload,
+            runUnderTest { registry.readRaw(thirdId) { null }.data }
+        )
+        assertEquals(3, runUnderTest { registry.packCount() })
     }
 
     @Test
@@ -56,13 +71,15 @@ class PackRegistryTest {
         packWithBlob(payloadB).writeTo(store, "pack-b")
 
         val registry = PackRegistry(store)
-        assertEquals(listOf(idA), registry.resolveAbbrev(idA.name().substring(0, 7)))
-        assertEquals(listOf(idB), registry.resolveAbbrev(idB.name().substring(0, 7)))
+        val prefixA = idA.name().substring(0, 7)
+        val prefixB = idB.name().substring(0, 7)
+        assertEquals(listOf(idA), runUnderTest { registry.resolveAbbrev(prefixA) })
+        assertEquals(listOf(idB), runUnderTest { registry.resolveAbbrev(prefixB) })
         assertEquals(
             listOf(idA, idB).sortedBy { it.name() },
-            registry.resolveAbbrev(sharedNibble.toString())
+            runUnderTest { registry.resolveAbbrev(sharedNibble.toString()) }
         )
-        assertTrue(registry.resolveAbbrev("ffff").isEmpty())
+        assertTrue(runUnderTest { registry.resolveAbbrev("ffff").isEmpty() })
     }
 
     private fun payloadWithFirstNibble(nibble: Char, label: String): ByteArray {
@@ -88,9 +105,11 @@ class PackRegistryTest {
         }.build().writeTo(store)
 
         val registry = PackRegistry(store)
-        assertTrue(registry.has(resultId))
-        val resolved = registry.readRaw(resultId) { id ->
-            if (id == looseId) RawObject(looseId, ObjectType.BLOB, loosePayload) else null
+        assertTrue(runUnderTest { registry.has(resultId) })
+        val resolved = runUnderTest {
+            registry.readRaw(resultId) { id ->
+                if (id == looseId) RawObject(looseId, ObjectType.BLOB, loosePayload) else null
+            }
         }
         assertContentEquals(resultPayload, resolved.data)
         assertEquals(ObjectType.BLOB, resolved.type)
@@ -111,8 +130,8 @@ class PackRegistryTest {
         }.build().writeTo(store, "pack-b")
 
         val registry = PackRegistry(store)
-        assertEquals(2, registry.packCount())
-        val resolved = registry.readRaw(resultId) { null }
+        assertEquals(2, runUnderTest { registry.packCount() })
+        val resolved = runUnderTest { registry.readRaw(resultId) { null } }
         assertContentEquals(resultPayload, resolved.data)
         assertEquals(ObjectType.BLOB, resolved.type)
     }
@@ -120,17 +139,19 @@ class PackRegistryTest {
     @Test
     fun missingObjectsAndEmptyDirectoriesAreHandled() {
         val store = MemoryFileStore()
+        val absentId = ObjectId.fromString("a".repeat(40))
         val registry = PackRegistry(store)
-        assertFalse(registry.has(ObjectId.fromString("a".repeat(40))))
-        assertEquals(0, registry.packCount())
-        assertTrue(registry.resolveAbbrev("abcd").isEmpty())
+        assertFalse(runUnderTest { registry.has(absentId) })
+        assertEquals(0, runUnderTest { registry.packCount() })
+        assertTrue(runUnderTest { registry.resolveAbbrev("abcd").isEmpty() })
 
-        val missing = ObjectId.fromString("a".repeat(40))
-        assertFailsWith<NoSuchObjectException> { registry.readRaw(missing) { null } }
+        assertFailsWith<NoSuchObjectException> {
+            runUnderTest { registry.readRaw(absentId) { null } }
+        }
 
         store.mkdirs("objects/pack")
-        assertEquals(0, registry.packCount())
-        assertTrue(registry.packPaths().isEmpty())
+        assertEquals(0, runUnderTest { registry.packCount() })
+        assertTrue(runUnderTest { registry.packPaths().isEmpty() })
     }
 
     @Test
@@ -149,7 +170,7 @@ class PackRegistryTest {
 
         val registry = PackRegistry(store)
         val failure = assertFailsWith<CorruptPackException> {
-            registry.readRaw(idA) { null }
+            runUnderTest { registry.readRaw(idA) { null } }
         }
         assertTrue("cycle" in (failure.message ?: ""), failure.message)
     }
@@ -160,7 +181,7 @@ class PackRegistryTest {
         val (deepest, expected) = writeDeltaChain(store, links = 60)
 
         val registry = PackRegistry(store)
-        assertContentEquals(expected, registry.readRaw(deepest) { null }.data)
+        assertContentEquals(expected, runUnderTest { registry.readRaw(deepest) { null }.data })
     }
 
     @Test
@@ -170,7 +191,7 @@ class PackRegistryTest {
 
         val registry = PackRegistry(store, maxDeltaDepth = 50)
         val failure = assertFailsWith<CorruptPackException> {
-            registry.readRaw(deepest) { null }
+            runUnderTest { registry.readRaw(deepest) { null } }
         }
         assertTrue("depth limit" in (failure.message ?: ""), failure.message)
     }
@@ -191,22 +212,25 @@ class PackRegistryTest {
         store.write("objects/pack/pack-damaged.idx", damaged.index)
 
         val registry = PackRegistry(store)
-        assertTrue(registry.has(goodId))
-        assertContentEquals(goodPayload, registry.readRaw(goodId) { null }.data)
-        assertEquals(1, registry.packCount())
-        assertEquals(listOf("objects/pack/pack-good.pack"), registry.packPaths())
+        assertTrue(runUnderTest { registry.has(goodId) })
+        assertContentEquals(goodPayload, runUnderTest { registry.readRaw(goodId) { null }.data })
+        assertEquals(1, runUnderTest { registry.packCount() })
+        assertEquals(
+            listOf("objects/pack/pack-good.pack"),
+            runUnderTest { registry.packPaths() }
+        )
 
-        val diagnostic = registry.diagnostics().single()
+        val diagnostic = runUnderTest { registry.diagnostics() }.single()
         assertEquals("objects/pack/pack-damaged.idx", diagnostic.indexPath)
         assertTrue("checksum" in diagnostic.message, diagnostic.message)
-        assertEquals(listOf(damagedId), registry.resolveAbbrev(damagedId.name()))
+        assertEquals(listOf(damagedId), runUnderTest { registry.resolveAbbrev(damagedId.name()) })
 
         val missing = assertFailsWith<CorruptPackException> {
-            registry.readRaw(damagedId) { null }
+            runUnderTest { registry.readRaw(damagedId) { null } }
         }
         assertTrue("damaged pack" in (missing.message ?: ""), missing.message)
-        assertFailsWith<CorruptPackException> { registry.has(damagedId) }
-        assertFailsWith<CorruptPackException> { registry.strictPacks() }
+        assertFailsWith<CorruptPackException> { runUnderTest { registry.has(damagedId) } }
+        assertFailsWith<CorruptPackException> { runUnderTest { registry.strictPacks() } }
     }
 
     @Test
@@ -224,11 +248,11 @@ class PackRegistryTest {
         )
 
         val registry = PackRegistry(store)
-        assertTrue(registry.has(goodId))
-        assertContentEquals(goodPayload, registry.readRaw(goodId) { null }.data)
-        assertEquals(1, registry.packCount())
-        assertEquals(1, registry.diagnostics().size)
-        assertFailsWith<CorruptPackException> { registry.strictPacks() }
+        assertTrue(runUnderTest { registry.has(goodId) })
+        assertContentEquals(goodPayload, runUnderTest { registry.readRaw(goodId) { null }.data })
+        assertEquals(1, runUnderTest { registry.packCount() })
+        assertEquals(1, runUnderTest { registry.diagnostics().size })
+        assertFailsWith<CorruptPackException> { runUnderTest { registry.strictPacks() } }
     }
 
     @Test
@@ -245,9 +269,9 @@ class PackRegistryTest {
         store.write("objects/pack/custom.mtimes", ByteArray(4))
 
         val registry = PackRegistry(store)
-        assertTrue(registry.has(id))
-        assertContentEquals(payload, registry.readRaw(id) { null }.data)
-        assertEquals(listOf("objects/pack/custom.pack"), registry.packPaths())
+        assertTrue(runUnderTest { registry.has(id) })
+        assertContentEquals(payload, runUnderTest { registry.readRaw(id) { null }.data })
+        assertEquals(listOf("objects/pack/custom.pack"), runUnderTest { registry.packPaths() })
     }
 
     @Test
@@ -260,7 +284,7 @@ class PackRegistryTest {
             maxCumulativeDeltaBytes = 100
         )
         val failure = assertFailsWith<CorruptPackException> {
-            registry.readRaw(deepest) { null }
+            runUnderTest { registry.readRaw(deepest) { null } }
         }
         assertTrue("cumulative limit" in (failure.message ?: ""), failure.message)
     }
@@ -270,10 +294,10 @@ class PackRegistryTest {
         val store = MemoryFileStore()
         packWithBlob("index limit\n".encodeToByteArray()).writeTo(store)
         val registry = PackRegistry(store, maxIndexSizeBytes = 64)
-        assertEquals(0, registry.packCount())
-        assertEquals(1, registry.diagnostics().size)
+        assertEquals(0, runUnderTest { registry.packCount() })
+        assertEquals(1, runUnderTest { registry.diagnostics().size })
         val failure = assertFailsWith<CorruptPackException> {
-            registry.strictPacks()
+            runUnderTest { registry.strictPacks() }
         }
         assertTrue("cannot read pack index" in (failure.message ?: ""), failure.message)
     }

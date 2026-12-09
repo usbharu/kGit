@@ -5,11 +5,13 @@ import java.nio.file.Path
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
+import org.kgit.cli.testing.MutationTest
 
 /**
  * Compares `kgit rev-list` output with the Git CLI for the syntax kGit
  * implements: walks, ranges, ref selectors, limiting, formatting and paths.
  */
+@MutationTest
 class CliRevListInteropTest {
     private fun dateEnvironment(epoch: Long): Map<String, String> = mapOf(
         "GIT_AUTHOR_DATE" to "@$epoch +0000",

@@ -1,9 +1,5 @@
 package org.kgit.core.index
 
-import org.kgit.core.ObjectId
-import org.kgit.core.objects.FileMode
-import org.kgit.core.util.ByteArrayBuilder
-import org.kgit.core.util.Sha1
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
@@ -12,7 +8,14 @@ import kotlin.test.assertFalse
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import org.kgit.core.ObjectId
+import org.kgit.core.objects.FileMode
+import org.kgit.core.testing.MutationTest
+import org.kgit.core.testing.runUnderTest
+import org.kgit.core.util.ByteArrayBuilder
+import org.kgit.core.util.Sha1
 
+@MutationTest
 class DirCacheTest {
     private fun id(value: Int): ObjectId = ObjectId(ByteArray(20) { (value + it).toByte() })
 
@@ -44,7 +47,8 @@ class DirCacheTest {
             gid = 88,
             size = 99
         )
-        val encoded = DirCache(listOf(entry)).encode()
+        val cache = DirCache(listOf(entry))
+        val encoded = runUnderTest { cache.encode() }
 
         val entryLength = (62 + "a.txt".length + 8) and 0x7FFFFFF8
         assertEquals(12 + entryLength + 20, encoded.size)
@@ -74,7 +78,7 @@ class DirCacheTest {
             encoded.copyOfRange(checksumOffset, encoded.size)
         )
 
-        val decoded = DirCache.read(encoded)
+        val decoded = runUnderTest { DirCache.read(encoded) }
         assertEquals(2, decoded.version)
         assertEquals(listOf(entry), decoded.entries)
     }
@@ -82,7 +86,8 @@ class DirCacheTest {
     @Test
     fun assumeValidFitsInVersionTwoButExtendedFlagsRequireVersionThree() {
         val assume = entry("valid", value = 2).withAssumeValidForTest()
-        val v2 = DirCache.read(DirCache(listOf(assume), version = 2).encode())
+        val v2Cache = DirCache(listOf(assume), version = 2)
+        val v2 = runUnderTest { DirCache.read(v2Cache.encode()) }
         assertTrue(v2.entries.single().assumeValid)
 
         val extended = DirCacheEntry(
@@ -92,14 +97,16 @@ class DirCacheTest {
             skipWorktree = true,
             intentToAdd = true
         )
+        val v2Invalid = DirCache(listOf(extended), version = 2)
         assertFailsWith<IllegalArgumentException> {
-            DirCache(listOf(extended), version = 2).encode()
+            runUnderTest { v2Invalid.encode() }
         }
 
-        val encoded = DirCache(listOf(extended), version = 3).encode()
+        val v3Cache = DirCache(listOf(extended), version = 3)
+        val encoded = runUnderTest { v3Cache.encode() }
         val flags = readShort(encoded, 12 + 60)
         assertTrue(flags and 0x4000 != 0, "extended flag must be set")
-        val decoded = DirCache.read(encoded)
+        val decoded = runUnderTest { DirCache.read(encoded) }
         assertEquals(3, decoded.version)
         assertEquals(extended, decoded.entries.single())
         assertTrue(decoded.entries.single().skipWorktree)
@@ -108,37 +115,40 @@ class DirCacheTest {
 
     @Test
     fun constructorSortsEntriesAndValidatesConflicts() {
-        val cache = DirCache(
-            listOf(
-                entry("b.txt"),
-                entry("a.txt", stage = 2),
-                entry("a.txt", stage = 1)
-            )
+        val entries = listOf(
+            entry("b.txt"),
+            entry("a.txt", stage = 2),
+            entry("a.txt", stage = 1)
         )
+        val cache = runUnderTest { DirCache(entries) }
         assertEquals(
             listOf("a.txt", "a.txt", "b.txt"),
             cache.entries.map { it.path }
         )
-        assertEquals(listOf(1, 2), cache.getEntries("a.txt").map { it.stage })
-        assertNull(cache.getEntry("a.txt", 0))
-        assertNull(cache.getEntry("a.txt", 3))
-        assertEquals(3, cache.size)
-        assertEquals(2, cache.entries("a.txt").size)
-        assertEquals(3, cache.entries(pathspec = "").size)
+        assertEquals(listOf(1, 2), runUnderTest { cache.getEntries("a.txt") }.map { it.stage })
+        assertNull(runUnderTest { cache.getEntry("a.txt", 0) })
+        assertNull(runUnderTest { cache.getEntry("a.txt", 3) })
+        assertEquals(3, runUnderTest { cache.size })
+        assertEquals(2, runUnderTest { cache.entries("a.txt") }.size)
+        assertEquals(3, runUnderTest { cache.entries(pathspec = "") }.size)
 
+        val duplicate = listOf(entry("a"), entry("a"))
         assertFailsWith<IllegalArgumentException> {
-            DirCache(listOf(entry("a"), entry("a")))
+            runUnderTest { DirCache(duplicate) }
         }
+        val fileDirectoryConflict = listOf(entry("a"), entry("a/b"))
         assertFailsWith<IllegalArgumentException> {
-            DirCache(listOf(entry("a"), entry("a/b")))
+            runUnderTest { DirCache(fileDirectoryConflict) }
         }
         // Stage 0 and conflict stages for the same path are mutually exclusive.
+        val stageZeroAndConflict = listOf(entry("a"), entry("a", stage = 1))
         assertFailsWith<IllegalArgumentException> {
-            DirCache(listOf(entry("a"), entry("a", stage = 1)))
+            runUnderTest { DirCache(stageZeroAndConflict) }
         }
         // Conflict stages are allowed to share paths, and only stage 0 takes
         // part in file/directory conflict validation.
-        DirCache(listOf(entry("a", stage = 1), entry("a/b", stage = 0)))
+        val conflictAndFile = listOf(entry("a", stage = 1), entry("a/b", stage = 0))
+        runUnderTest { DirCache(conflictAndFile) }
     }
 
     @Test
@@ -146,14 +156,20 @@ class DirCacheTest {
         val cache = DirCache(
             listOf(entry("a"), entry("dir/a.txt"), entry("dir/sub/b.txt"), entry("other/c.txt"))
         )
-        assertEquals(listOf("dir/a.txt", "dir/sub/b.txt"), cache.entries("dir").map { it.path })
-        assertEquals(listOf("dir/a.txt"), cache.entries("dir/a.txt").map { it.path })
         assertEquals(
             listOf("dir/a.txt", "dir/sub/b.txt"),
-            cache.entries("dir/").map { it.path }
+            runUnderTest { cache.entries("dir") }.map { it.path }
         )
-        assertEquals(cache.entries, cache.entries("."))
-        assertTrue(cache.entries("missing").isEmpty())
+        assertEquals(
+            listOf("dir/a.txt"),
+            runUnderTest { cache.entries("dir/a.txt") }.map { it.path }
+        )
+        assertEquals(
+            listOf("dir/a.txt", "dir/sub/b.txt"),
+            runUnderTest { cache.entries("dir/") }.map { it.path }
+        )
+        assertEquals(cache.entries, runUnderTest { cache.entries(".") })
+        assertTrue(runUnderTest { cache.entries("missing") }.isEmpty())
     }
 
     @Test
@@ -167,16 +183,16 @@ class DirCacheTest {
         val rawPayload = payload + tree + reuc + unknownUpper
         val raw = rawPayload + Sha1.digest(rawPayload)
 
-        val cache = DirCache.read(raw)
+        val cache = runUnderTest { DirCache.read(raw) }
         assertEquals(listOf("TREE", "REUC", "ZZZZ"), cache.extensions.map { it.signature })
 
-        val reencoded = cache.encode()
+        val reencoded = runUnderTest { cache.encode() }
         assertFalse(containsBytes(reencoded, "TREE".encodeToByteArray()))
         assertTrue(containsBytes(reencoded, "REUC".encodeToByteArray()))
         assertTrue(containsBytes(reencoded, "ZZZZ".encodeToByteArray()))
         assertEquals(
             listOf("REUC", "ZZZZ"),
-            DirCache.read(reencoded).extensions.map { it.signature }
+            runUnderTest { DirCache.read(reencoded) }.extensions.map { it.signature }
         )
     }
 
@@ -184,31 +200,32 @@ class DirCacheTest {
     fun optionalUppercaseExtensionsArePreservedButMandatoryLowercaseAreRejected() {
         // Upper-case signatures are optional: Git permits a reader to ignore
         // them, so an unknown one must round-trip unchanged.
-        val optional = DirCache.read(indexWithExtension("QOPT", byteArrayOf(9, 8, 7)))
+        val optional = runUnderTest { DirCache.read(indexWithExtension("QOPT", byteArrayOf(9, 8, 7))) }
         assertEquals(listOf("QOPT"), optional.extensions.map { it.signature })
         assertContentEquals(byteArrayOf(9, 8, 7), optional.extensions.single().data)
+        val optionalEncoded = runUnderTest { optional.encode() }
         assertEquals(
             "QOPT",
-            DirCache.read(optional.encode()).extensions.single().signature
+            runUnderTest { DirCache.read(optionalEncoded) }.extensions.single().signature
         )
 
         // Lower-case signatures are mandatory. Ignoring one would rewrite an
         // index whose semantics kGit does not understand.
         assertFailsWith<CorruptIndexException> {
-            DirCache.read(indexWithExtension("abcd", byteArrayOf(1)))
+            runUnderTest { DirCache.read(indexWithExtension("abcd", byteArrayOf(1))) }
         }.also { assertTrue(it.message!!.contains("unknown mandatory")) }
 
         // `link` is the known mandatory split-index extension and is not
         // supported, so it gets a specific diagnostic.
         assertFailsWith<CorruptIndexException> {
-            DirCache.read(indexWithExtension("link", byteArrayOf(1)))
+            runUnderTest { DirCache.read(indexWithExtension("link", byteArrayOf(1))) }
         }.also { assertTrue(it.message!!.contains("split index")) }
 
         // TREE is a known optional extension and is accepted (then dropped on
         // rewrite because Git regenerates it).
-        val withTree = DirCache.read(indexWithExtension("TREE", byteArrayOf(1, 2)))
+        val withTree = runUnderTest { DirCache.read(indexWithExtension("TREE", byteArrayOf(1, 2))) }
         assertEquals(listOf("TREE"), withTree.extensions.map { it.signature })
-        assertFalse(containsBytes(withTree.encode(), "TREE".encodeToByteArray()))
+        assertFalse(containsBytes(runUnderTest { withTree.encode() }, "TREE".encodeToByteArray()))
     }
 
     @Test
@@ -217,15 +234,15 @@ class DirCacheTest {
 
         val corrupted = encoded.copyOf()
         corrupted[20] = (corrupted[20].toInt() xor 0x01).toByte()
-        assertFailsWith<CorruptIndexException> { DirCache.read(corrupted) }
+        assertFailsWith<CorruptIndexException> { runUnderTest { DirCache.read(corrupted) } }
 
         assertFailsWith<CorruptIndexException> {
-            DirCache.read(encoded.copyOfRange(0, encoded.size - 1))
+            runUnderTest { DirCache.read(encoded.copyOfRange(0, encoded.size - 1)) }
         }
         assertFailsWith<CorruptIndexException> {
-            DirCache.read(encoded + byteArrayOf(0))
+            runUnderTest { DirCache.read(encoded + byteArrayOf(0)) }
         }
-        assertFailsWith<CorruptIndexException> { DirCache.read(ByteArray(0)) }
+        assertFailsWith<CorruptIndexException> { runUnderTest { DirCache.read(ByteArray(0)) } }
     }
 
     @Test
@@ -239,9 +256,9 @@ class DirCacheTest {
             entry("$longPrefix/two.txt", value = 5)
         ).sortedBy { it.path }
         val cache = DirCache(entries, version = 4)
-        val encoded = cache.encode()
+        val encoded = runUnderTest { cache.encode() }
         assertEquals(4, encoded[7].toInt() and 0xFF)
-        val decoded = DirCache.read(encoded)
+        val decoded = runUnderTest { DirCache.read(encoded) }
         assertEquals(4, decoded.version)
         assertEquals(cache, decoded)
     }
@@ -252,29 +269,29 @@ class DirCacheTest {
         val b = entry("b.txt")
 
         assertFailsWith<CorruptIndexException> {
-            DirCache.read(rawIndex(listOf(b, a)))
+            runUnderTest { DirCache.read(rawIndex(listOf(b, a))) }
         }.also { assertTrue(it.message!!.contains("canonical order")) }
 
         val stageOne = entry("a.txt", stage = 1)
         val stageTwo = entry("a.txt", stage = 2)
         assertFailsWith<CorruptIndexException> {
-            DirCache.read(rawIndex(listOf(stageTwo, stageOne)))
+            runUnderTest { DirCache.read(rawIndex(listOf(stageTwo, stageOne))) }
         }
 
         assertFailsWith<CorruptIndexException> {
-            DirCache.read(rawIndex(listOf(a, a)))
+            runUnderTest { DirCache.read(rawIndex(listOf(a, a))) }
         }
 
         // The same conflict stages in canonical order are accepted; stage 0
         // and conflict stages may not coexist for one path, so `a` is omitted.
-        val valid = DirCache.read(rawIndex(listOf(stageOne, stageTwo, b)))
+        val valid = runUnderTest { DirCache.read(rawIndex(listOf(stageOne, stageTwo, b))) }
         assertEquals(listOf("a.txt", "a.txt", "b.txt"), valid.entries.map { it.path })
     }
 
     @Test
     fun stageZeroAndConflictStagesCannotCoexistOnDisk() {
         val failure = assertFailsWith<CorruptIndexException> {
-            DirCache.read(rawIndex(listOf(entry("a.txt"), entry("a.txt", stage = 1))))
+            runUnderTest { DirCache.read(rawIndex(listOf(entry("a.txt"), entry("a.txt", stage = 1)))) }
         }
         assertTrue(failure.message!!.contains("both stage 0 and conflict stages"))
     }
@@ -287,19 +304,20 @@ class DirCacheTest {
         val tooShort = encoded.copyOf()
         writeUInt16(tooShort, flagsOffset, 3)
         rechecksum(tooShort)
-        assertFailsWith<CorruptIndexException> { DirCache.read(tooShort) }
+        assertFailsWith<CorruptIndexException> { runUnderTest { DirCache.read(tooShort) } }
 
         val longMarker = encoded.copyOf()
         writeUInt16(longMarker, flagsOffset, 0x0FFF)
         rechecksum(longMarker)
-        assertFailsWith<CorruptIndexException> { DirCache.read(longMarker) }
+        assertFailsWith<CorruptIndexException> { runUnderTest { DirCache.read(longMarker) } }
     }
 
     @Test
     fun longPathsUseTheLengthMarkerAndRoundTrip() {
         val path = "a".repeat(5000)
         val cache = DirCache(listOf(DirCacheEntry(path, id(5), FileMode.REGULAR_FILE)))
-        val decoded = DirCache.read(cache.encode())
+        val encoded = runUnderTest { cache.encode() }
+        val decoded = runUnderTest { DirCache.read(encoded) }
         assertEquals(path, decoded.entries.single().path)
         assertEquals(5000, decoded.entries.single().pathBytes.size)
     }
@@ -308,23 +326,25 @@ class DirCacheTest {
     fun pathStageModeAndSizeValidationRejectsInvalidEntries() {
         for (path in listOf("", "/absolute", "a//b", "a/", ".", "a/./b", "a/../b")) {
             assertFailsWith<IllegalArgumentException>("path '$path'") {
-                DirCacheEntry(path, id(1), FileMode.REGULAR_FILE)
+                runUnderTest { DirCacheEntry(path, id(1), FileMode.REGULAR_FILE) }
             }
         }
         assertFailsWith<IllegalArgumentException> {
-            DirCacheEntry("a\u0000b", id(1), FileMode.REGULAR_FILE)
+            runUnderTest { DirCacheEntry("a\u0000b", id(1), FileMode.REGULAR_FILE) }
         }
         assertFailsWith<IllegalArgumentException> {
-            DirCacheEntry("a", id(1), FileMode.REGULAR_FILE, stage = 4)
+            runUnderTest { DirCacheEntry("a", id(1), FileMode.REGULAR_FILE, stage = 4) }
         }
         assertFailsWith<IllegalArgumentException> {
-            DirCacheEntry("a", id(1), FileMode.TREE)
+            runUnderTest { DirCacheEntry("a", id(1), FileMode.TREE) }
         }
         assertFailsWith<IllegalArgumentException> {
-            DirCacheEntry("a", id(1), FileMode.REGULAR_FILE, size = -1)
+            runUnderTest { DirCacheEntry("a", id(1), FileMode.REGULAR_FILE, size = -1) }
         }
         assertFailsWith<IllegalArgumentException> {
-            DirCacheEntry("a", id(1), FileMode.REGULAR_FILE, size = DirCacheEntry.MAX_SIZE + 1)
+            runUnderTest {
+                DirCacheEntry("a", id(1), FileMode.REGULAR_FILE, size = DirCacheEntry.MAX_SIZE + 1)
+            }
         }
     }
 
@@ -338,7 +358,7 @@ class DirCacheTest {
             ctimeSeconds = 7,
             ctimeNanos = 8
         )
-        val stat = original.withStat(1_234_567, 42)
+        val stat = runUnderTest { original.withStat(1_234_567, 42) }
         assertEquals(1_234, stat.mtimeSeconds)
         assertEquals(567_000_000, stat.mtimeNanos)
         assertEquals(42, stat.size)
@@ -346,11 +366,11 @@ class DirCacheTest {
         assertEquals(8, stat.ctimeNanos)
         assertTrue(stat.assumeValid)
 
-        val mode = stat.withMode(FileMode.EXECUTABLE_FILE)
+        val mode = runUnderTest { stat.withMode(FileMode.EXECUTABLE_FILE) }
         assertEquals(FileMode.EXECUTABLE_FILE, mode.mode)
         assertEquals(stat.size, mode.size)
 
-        val objectId = mode.withObjectId(id(2))
+        val objectId = runUnderTest { mode.withObjectId(id(2)) }
         assertEquals(id(2), objectId.objectId)
         assertEquals(FileMode.EXECUTABLE_FILE, objectId.mode)
         assertEquals(42, objectId.size)
@@ -363,10 +383,10 @@ class DirCacheTest {
         val right = DirCacheEntry("file", id(1), FileMode.REGULAR_FILE, size = 3)
         assertEquals(left, right)
         assertEquals(left.hashCode(), right.hashCode())
-        assertNotEquals(left, left.withStat(1000, 3))
+        assertNotEquals(left, runUnderTest { left.withStat(1000, 3) })
         assertNotEquals(left, DirCacheEntry("file", id(1), FileMode.EXECUTABLE_FILE, size = 3))
 
-        val bytes = left.pathBytes
+        val bytes = runUnderTest { left.pathBytes }
         bytes[0] = 'X'.code.toByte()
         assertEquals("file", left.path, "pathBytes must return a defensive copy")
     }
@@ -374,12 +394,12 @@ class DirCacheTest {
     @Test
     fun extensionDataIsDefensivelyCopied() {
         val data = byteArrayOf(1, 2, 3)
-        val extension = IndexExtension("ABCD", data)
+        val extension = runUnderTest { IndexExtension("ABCD", data) }
         data[0] = 9
-        assertContentEquals(byteArrayOf(1, 2, 3), extension.data)
-        val copy = extension.data
+        assertContentEquals(byteArrayOf(1, 2, 3), runUnderTest { extension.data })
+        val copy = runUnderTest { extension.data }
         copy[0] = 8
-        assertContentEquals(byteArrayOf(1, 2, 3), extension.data)
+        assertContentEquals(byteArrayOf(1, 2, 3), runUnderTest { extension.data })
     }
 
     private fun DirCacheEntry.withAssumeValidForTest(): DirCacheEntry = DirCacheEntry(

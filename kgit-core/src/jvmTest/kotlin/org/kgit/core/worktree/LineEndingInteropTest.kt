@@ -9,6 +9,8 @@ import org.kgit.core.repo.JvmRepository
 import org.kgit.core.repo.ResetMode
 import org.kgit.core.repo.ResetService
 import org.kgit.core.repo.Repository
+import org.kgit.core.testing.MutationTest
+import org.kgit.core.testing.runUnderTest
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.Comparator
@@ -24,6 +26,7 @@ import kotlin.test.assertTrue
  * with the same isolated environment, so a developer's `core.autocrlf` cannot
  * make these tests host-dependent.
  */
+@MutationTest
 class LineEndingInteropTest {
     private data class GitResult(val exitCode: Int, val stdout: ByteArray, val stderr: String)
 
@@ -49,13 +52,13 @@ class LineEndingInteropTest {
                 val repository = openRepository(root)
                 assertEquals(
                     emptyList(),
-                    StatusService(repository).compute(UntrackedFilesMode.NO)
+                    runUnderTest { StatusService(repository).compute(UntrackedFilesMode.NO) }
                         .changed.map { it.path },
                     "autocrlf=$mode: a CRLF checkout of an LF blob is clean"
                 )
 
                 write(root, "f.txt", "changed1\r\nchanged2\r\n")
-                IndexOperations(repository).add(listOf("f.txt"))
+                runUnderTest { IndexOperations(repository).add(listOf("f.txt")) }
                 val entry = repository.indexFile.read().getEntry("f.txt")!!
                 val stored = repository.objectDatabase.readRaw(entry.objectId).data
                 val expected = if (mode == "false") {
@@ -86,8 +89,9 @@ class LineEndingInteropTest {
                         .stdout.decodeToString(),
                     "autocrlf=$mode: git status after kGit add"
                 )
-                val statusEntry = StatusService(repository)
-                    .compute(UntrackedFilesMode.NO)
+                val statusEntry = runUnderTest {
+                    StatusService(repository).compute(UntrackedFilesMode.NO)
+                }
                     .changed.single { it.path == "f.txt" }
                 assertEquals('M', statusEntry.indexStatus, "autocrlf=$mode: staged")
                 assertEquals(' ', statusEntry.workTreeStatus, "autocrlf=$mode: worktree")
@@ -104,7 +108,7 @@ class LineEndingInteropTest {
             write(root, ".gitattributes", "*.txt text eol=lf\r\n")
 
             val repository = openRepository(root)
-            IndexOperations(repository).add(listOf(".gitattributes"))
+            runUnderTest { IndexOperations(repository).add(listOf(".gitattributes")) }
             val entry = repository.indexFile.read().getEntry(".gitattributes")!!
             val blob = repository.objectDatabase.readRaw(entry.objectId).data
             assertContentEquals(
@@ -197,17 +201,19 @@ class LineEndingInteropTest {
                     Files.delete(root.resolve(path))
                 }
                 val repository = openRepository(root)
-                ResetService(repository).reset(
-                    ResetMode.HARD,
-                    requireNotNull(repository.headCommitId()),
-                    "HEAD",
-                    PersonIdent("Alice", "alice@example.com", 0, 0)
-                )
+                runUnderTest {
+                    ResetService(repository).reset(
+                        ResetMode.HARD,
+                        requireNotNull(repository.headCommitId()),
+                        "HEAD",
+                        PersonIdent("Alice", "alice@example.com", 0, 0)
+                    )
+                }
                 assertWorktreeEquals(expected, root, "${scenario.name}: reset --hard")
                 assertClean(repository, scenario.name)
 
                 for (path in scenario.files.keys) Files.delete(root.resolve(path))
-                WorktreeUpdater(repository).restorePaths(scenario.files.keys.toList())
+                runUnderTest { WorktreeUpdater(repository).restorePaths(scenario.files.keys.toList()) }
                 assertWorktreeEquals(expected, root, "${scenario.name}: path restore")
                 assertClean(repository, scenario.name)
             }
@@ -250,7 +256,7 @@ class LineEndingInteropTest {
 
             git(gitRoot, "add", "-A")
             val repository = openRepository(kgitRoot)
-            IndexOperations(repository).add(listOf("."))
+            runUnderTest { IndexOperations(repository).add(listOf(".")) }
 
             for (path in attributes.keys + files.keys) {
                 val kGitEntry = repository.indexFile.read().getEntry(path)
@@ -270,7 +276,7 @@ class LineEndingInteropTest {
             // Cached diff should be identical before either repository commits.
             val expectedCached = runGit(gitRoot, "diff", "--cached", "--no-color").stdout
             val actualCached = UnifiedDiffFormatter().format(
-                DiffService(repository).headToIndex()
+                runUnderTest { DiffService(repository).headToIndex() }
             )
             assertContentEquals(
                 expectedCached,
@@ -299,7 +305,7 @@ class LineEndingInteropTest {
 
             val expectedDiff = runGit(gitRoot, "diff", "--no-color").stdout
             val actualDiff = UnifiedDiffFormatter().format(
-                DiffService(repository).indexToWorktree()
+                runUnderTest { DiffService(repository).indexToWorktree() }
             )
             assertContentEquals(expectedDiff, actualDiff, actualDiff.decodeToString())
             assertTrue("+changed" in actualDiff.decodeToString(), actualDiff.decodeToString())
@@ -314,12 +320,13 @@ class LineEndingInteropTest {
     private fun assertClean(repository: Repository, context: String) {
         assertEquals(
             emptyList(),
-            StatusService(repository).compute(UntrackedFilesMode.NO).changed.map { it.path },
+            runUnderTest { StatusService(repository).compute(UntrackedFilesMode.NO) }
+                .changed.map { it.path },
             "$context: kGit status"
         )
         assertEquals(
             emptyList(),
-            DiffService(repository).indexToWorktree().map { it.path },
+            runUnderTest { DiffService(repository).indexToWorktree() }.map { it.path },
             "$context: kGit diff"
         )
     }
@@ -339,7 +346,7 @@ class LineEndingInteropTest {
             .stdout.decodeToString()
 
     private fun kgitStatus(repository: Repository): String =
-        StatusService(repository).compute(UntrackedFilesMode.NO).changed.joinToString("") {
+        runUnderTest { StatusService(repository).compute(UntrackedFilesMode.NO) }.changed.joinToString("") {
             "${it.indexStatus}${it.workTreeStatus} ${it.path}\n"
         }
 

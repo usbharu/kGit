@@ -1,13 +1,16 @@
 package org.kgit.core.repo
 
-import org.kgit.core.worktree.TestFile
-import org.kgit.core.worktree.WorktreeFixture
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
+import org.kgit.core.testing.MutationTest
+import org.kgit.core.testing.runUnderTest
+import org.kgit.core.worktree.TestFile
+import org.kgit.core.worktree.WorktreeFixture
 
+@MutationTest
 class BranchServiceTest {
     private class Fixture {
         val base = WorktreeFixture()
@@ -30,7 +33,7 @@ class BranchServiceTest {
     @Test
     fun listsBranchesSortedWithTheCurrentOneMarked() {
         val fixture = Fixture()
-        val branches = fixture.service().list()
+        val branches = runUnderTest { fixture.service().list() }
 
         assertEquals(
             listOf("main", "side", "unmerged"),
@@ -46,7 +49,9 @@ class BranchServiceTest {
         val fixture = Fixture()
         val service = fixture.service()
 
-        val created = service.create("new", startPoint = fixture.commitC.name(), ident = fixture.base.ident)
+        val created = runUnderTest {
+            service.create("new", startPoint = fixture.commitC.name(), ident = fixture.base.ident)
+        }
         assertEquals(fixture.commitC, created.objectId)
         assertEquals(null, created.previousId)
         assertEquals(fixture.commitC, fixture.base.repository.refDatabase.resolve("refs/heads/new"))
@@ -56,19 +61,23 @@ class BranchServiceTest {
         )
 
         assertFailsWith<BranchAlreadyExistsException> {
-            service.create("new", ident = fixture.base.ident)
+            runUnderTest { service.create("new", ident = fixture.base.ident) }
         }
-        val forced = service.create(
-            "new",
-            startPoint = fixture.commitA.name(),
-            force = true,
-            ident = fixture.base.ident
-        )
+        val forced = runUnderTest {
+            service.create(
+                "new",
+                startPoint = fixture.commitA.name(),
+                force = true,
+                ident = fixture.base.ident
+            )
+        }
         assertEquals(fixture.commitC, forced.previousId)
         assertEquals(fixture.commitA, fixture.base.repository.refDatabase.resolve("refs/heads/new"))
 
         assertFailsWith<BranchInUseException> {
-            service.create("main", startPoint = fixture.commitA.name(), force = true, ident = fixture.base.ident)
+            runUnderTest {
+                service.create("main", startPoint = fixture.commitA.name(), force = true, ident = fixture.base.ident)
+            }
         }
     }
 
@@ -78,18 +87,18 @@ class BranchServiceTest {
         val service = fixture.service()
 
         // side points at A, an ancestor of main at B.
-        assertEquals(fixture.commitA, service.delete("side").objectId)
+        assertEquals(fixture.commitA, runUnderTest { service.delete("side").objectId })
         assertEquals(null, fixture.base.repository.refDatabase.resolve("refs/heads/side"))
 
         val notMerged = assertFailsWith<BranchNotMergedException> {
-            service.delete("unmerged")
+            runUnderTest { service.delete("unmerged") }
         }
         assertEquals("unmerged", notMerged.branchName)
         assertNotNull(fixture.base.repository.refDatabase.resolve("refs/heads/unmerged"))
 
-        assertEquals(fixture.commitC, service.delete("unmerged", force = true).objectId)
-        assertFailsWith<BranchInUseException> { service.delete("main") }
-        assertFailsWith<BranchNotFoundException> { service.delete("missing") }
+        assertEquals(fixture.commitC, runUnderTest { service.delete("unmerged", force = true).objectId })
+        assertFailsWith<BranchInUseException> { runUnderTest { service.delete("main") } }
+        assertFailsWith<BranchNotFoundException> { runUnderTest { service.delete("missing") } }
     }
 
     @Test
@@ -108,7 +117,7 @@ class BranchServiceTest {
             "branch", "feat", "merge", "refs/heads/up"
         )
 
-        val deleted = service.delete("feat")
+        val deleted = runUnderTest { service.delete("feat") }
         assertEquals(fixture.commitC, deleted.objectId)
         assertTrue(deleted.warnings.single().contains("merged to"), deleted.warnings.toString())
         assertEquals(null, fixture.base.repository.refDatabase.resolve("refs/heads/feat"))
@@ -122,7 +131,7 @@ class BranchServiceTest {
             "branch", "feat2", "merge", "refs/heads/up"
         )
         val refused = assertFailsWith<BranchNotMergedException> {
-            service.delete("feat2")
+            runUnderTest { service.delete("feat2") }
         }
         assertEquals("feat2", refused.branchName)
         assertNotNull(fixture.base.repository.refDatabase.resolve("refs/heads/feat2"))
@@ -134,11 +143,11 @@ class BranchServiceTest {
         val service = fixture.service()
         assertEquals(
             listOf("side"),
-            service.list(pattern = "s*").map { it.name }
+            runUnderTest { service.list(pattern = "s*") }.map { it.name }
         )
         assertEquals(
             listOf("main"),
-            service.list(pattern = "mai?").map { it.name }
+            runUnderTest { service.list(pattern = "mai?") }.map { it.name }
         )
     }
 }

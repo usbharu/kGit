@@ -1,5 +1,12 @@
 package org.kgit.core.worktree
 
+import kotlin.test.Test
+import kotlin.test.assertContentEquals
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
 import org.kgit.core.ObjectId
 import org.kgit.core.ObjectType
 import org.kgit.core.fs.MemoryFileStore
@@ -9,14 +16,10 @@ import org.kgit.core.objects.FileMode
 import org.kgit.core.objects.PersonIdent
 import org.kgit.core.repo.CommitService
 import org.kgit.core.repo.Repository
-import kotlin.test.Test
-import kotlin.test.assertContentEquals
-import kotlin.test.assertEquals
-import kotlin.test.assertFailsWith
-import kotlin.test.assertFalse
-import kotlin.test.assertNull
-import kotlin.test.assertTrue
+import org.kgit.core.testing.MutationTest
+import org.kgit.core.testing.runUnderTest
 
+@MutationTest
 class IndexOperationsTest {
     private class Fixture(ignoreCase: Boolean = false) {
         val gitDir = MemoryFileStore()
@@ -44,7 +47,7 @@ class IndexOperationsTest {
         f.workTree.write("a.txt", "alpha\n".encodeToByteArray())
         f.workTree.write("dir/b.txt", "beta\n".encodeToByteArray())
 
-        assertEquals(2, f.operations.add(listOf(".")))
+        assertEquals(2, runUnderTest { f.operations.add(listOf(".")) })
 
         val index = f.index
         assertEquals(listOf("a.txt", "dir/b.txt"), index.entries.map { it.path })
@@ -65,7 +68,7 @@ class IndexOperationsTest {
         val before = f.index.getEntry("a.txt")!!
 
         f.workTree.write("changed.txt", "new\n".encodeToByteArray())
-        f.operations.add(listOf("changed.txt"))
+        runUnderTest { f.operations.add(listOf("changed.txt")) }
 
         assertEquals(before, f.index.getEntry("a.txt"))
         assertEquals(3, f.index.size)
@@ -78,7 +81,7 @@ class IndexOperationsTest {
         f.workTree.write("target.txt", "target\n".encodeToByteArray())
         f.workTree.writeSymbolicLink("link.txt", "target.txt")
 
-        assertEquals(3, f.operations.add(listOf(".")))
+        assertEquals(3, runUnderTest { f.operations.add(listOf(".")) })
         assertEquals(FileMode.EXECUTABLE_FILE, f.index.getEntry("run.sh")!!.mode)
         val link = f.index.getEntry("link.txt")!!
         assertEquals(FileMode.SYMLINK, link.mode)
@@ -89,7 +92,7 @@ class IndexOperationsTest {
         )
 
         f.workTree.write("target.txt", "changed\n".encodeToByteArray())
-        assertEquals(1, f.operations.add(listOf("target.txt")))
+        assertEquals(1, runUnderTest { f.operations.add(listOf("target.txt")) })
         val newEntry = f.index.getEntry("target.txt")!!
         assertContentEquals(
             "changed\n".encodeToByteArray(),
@@ -105,7 +108,7 @@ class IndexOperationsTest {
         f.operations.add(listOf("."))
 
         f.workTree.delete("a.txt")
-        assertEquals(1, f.operations.add(emptyList(), all = true))
+        assertEquals(1, runUnderTest { f.operations.add(emptyList(), all = true) })
 
         assertNull(f.index.getEntry("a.txt"))
         assertTrue(f.index.getEntry("b.txt") != null)
@@ -118,7 +121,7 @@ class IndexOperationsTest {
         f.operations.add(listOf("a.txt"))
         f.workTree.delete("a.txt")
 
-        assertEquals(1, f.operations.add(listOf("a.txt")))
+        assertEquals(1, runUnderTest { f.operations.add(listOf("a.txt")) })
         assertTrue(f.index.entries.isEmpty())
     }
 
@@ -130,7 +133,7 @@ class IndexOperationsTest {
 
         f.workTree.write("tracked.txt", "two\n".encodeToByteArray())
         f.workTree.write("untracked.txt", "new\n".encodeToByteArray())
-        assertEquals(1, f.operations.add(emptyList(), updateOnly = true))
+        assertEquals(1, runUnderTest { f.operations.add(emptyList(), updateOnly = true) })
 
         assertContentEquals(
             "two\n".encodeToByteArray(),
@@ -139,7 +142,7 @@ class IndexOperationsTest {
         assertNull(f.index.getEntry("untracked.txt"))
 
         f.workTree.delete("tracked.txt")
-        assertEquals(1, f.operations.add(emptyList(), updateOnly = true))
+        assertEquals(1, runUnderTest { f.operations.add(emptyList(), updateOnly = true) })
         assertNull(f.index.getEntry("tracked.txt"))
     }
 
@@ -158,7 +161,7 @@ class IndexOperationsTest {
         }
         f.workTree.write("conflict.txt", "resolved\n".encodeToByteArray())
 
-        assertEquals(1, f.operations.add(listOf("conflict.txt")))
+        assertEquals(1, runUnderTest { f.operations.add(listOf("conflict.txt")) })
         val entries = f.index.getEntries("conflict.txt")
         assertEquals(1, entries.size)
         assertEquals(0, entries.single().stage)
@@ -171,19 +174,22 @@ class IndexOperationsTest {
         f.workTree.write("debug.log", "ignored\n".encodeToByteArray())
         f.workTree.write("kept.txt", "kept\n".encodeToByteArray())
 
-        assertEquals(2, f.operations.add(listOf(".")))
+        assertEquals(2, runUnderTest { f.operations.add(listOf(".")) })
         assertNull(f.index.getEntry("debug.log"))
         assertTrue(f.index.getEntry("kept.txt") != null)
 
         assertEquals(
             listOf("debug.log"),
-            f.operations.ignoredExplicitPaths(listOf("debug.log"))
+            runUnderTest { f.operations.ignoredExplicitPaths(listOf("debug.log")) }
         )
-        assertEquals(0, f.operations.add(listOf("debug.log")))
+        assertEquals(0, runUnderTest { f.operations.add(listOf("debug.log")) })
         assertNull(f.index.getEntry("debug.log"))
-        assertTrue(f.operations.ignoredExplicitPaths(listOf("debug.log"), force = true).isEmpty())
+        assertTrue(
+            runUnderTest { f.operations.ignoredExplicitPaths(listOf("debug.log"), force = true) }
+                .isEmpty()
+        )
 
-        assertEquals(1, f.operations.add(listOf("debug.log"), force = true))
+        assertEquals(1, runUnderTest { f.operations.add(listOf("debug.log"), force = true) })
         assertTrue(f.index.getEntry("debug.log") != null)
     }
 
@@ -193,7 +199,7 @@ class IndexOperationsTest {
         f.workTree.write("a.txt", "a\n".encodeToByteArray())
         val before = f.index
         assertFailsWith<IllegalArgumentException> {
-            f.operations.add(listOf("missing.txt"))
+            runUnderTest { f.operations.add(listOf("missing.txt")) }
         }
         assertEquals(before, f.index)
         assertFalse(f.gitDir.exists("index.lock"))
@@ -207,7 +213,7 @@ class IndexOperationsTest {
         f.operations.add(listOf("."))
         f.commitAll()
 
-        assertEquals(1, f.operations.remove(listOf("a.txt")))
+        assertEquals(1, runUnderTest { f.operations.remove(listOf("a.txt")) })
         assertFalse(f.workTree.exists("a.txt"))
         assertNull(f.index.getEntry("a.txt"))
         assertTrue(f.index.getEntry("b.txt") != null)
@@ -220,7 +226,7 @@ class IndexOperationsTest {
         f.workTree.write("a.txt", "a\n".encodeToByteArray())
         f.operations.add(listOf("a.txt"))
 
-        assertEquals(1, f.operations.remove(listOf("a.txt"), cached = true))
+        assertEquals(1, runUnderTest { f.operations.remove(listOf("a.txt"), cached = true) })
         assertTrue(f.workTree.exists("a.txt"))
         assertTrue(f.index.entries.isEmpty())
     }
@@ -234,13 +240,13 @@ class IndexOperationsTest {
         f.workTree.write("a.txt", "modified\n".encodeToByteArray())
 
         val failure = assertFailsWith<RemoveRefusedException> {
-            f.operations.remove(listOf("a.txt"))
+            runUnderTest { f.operations.remove(listOf("a.txt")) }
         }
         assertTrue(failure.message!!.contains("local modifications"))
         assertTrue(f.workTree.exists("a.txt"))
         assertTrue(f.index.getEntry("a.txt") != null)
 
-        assertEquals(1, f.operations.remove(listOf("a.txt"), force = true))
+        assertEquals(1, runUnderTest { f.operations.remove(listOf("a.txt"), force = true) })
         assertFalse(f.workTree.exists("a.txt"))
         assertTrue(f.index.entries.isEmpty())
     }
@@ -257,13 +263,13 @@ class IndexOperationsTest {
         val before = f.index.entries.single()
 
         val failure = assertFailsWith<RemoveRefusedException> {
-            f.operations.remove(listOf("a.txt"))
+            runUnderTest { f.operations.remove(listOf("a.txt")) }
         }
         assertTrue(failure.message!!.contains("changes staged in the index"), failure.message)
         assertEquals(before, f.index.getEntry("a.txt"))
         assertContentEquals("staged\n".encodeToByteArray(), f.workTree.read("a.txt"))
 
-        assertEquals(1, f.operations.remove(listOf("a.txt"), cached = true))
+        assertEquals(1, runUnderTest { f.operations.remove(listOf("a.txt"), cached = true) })
         assertTrue(f.workTree.exists("a.txt"))
         assertNull(f.index.getEntry("a.txt"))
     }
@@ -277,7 +283,7 @@ class IndexOperationsTest {
         f.workTree.write("a.txt", "working\n".encodeToByteArray())
 
         val failure = assertFailsWith<RemoveRefusedException> {
-            f.operations.remove(listOf("a.txt"))
+            runUnderTest { f.operations.remove(listOf("a.txt")) }
         }
         assertTrue(failure.message!!.contains("local modifications"), failure.message)
         assertTrue(f.workTree.exists("a.txt"))
@@ -285,7 +291,7 @@ class IndexOperationsTest {
 
         // Verified against git 2.56: --cached ignores working-tree content when
         // the index still matches HEAD.
-        assertEquals(1, f.operations.remove(listOf("a.txt"), cached = true))
+        assertEquals(1, runUnderTest { f.operations.remove(listOf("a.txt"), cached = true) })
         assertTrue(f.workTree.exists("a.txt"))
         assertNull(f.index.getEntry("a.txt"))
 
@@ -294,7 +300,7 @@ class IndexOperationsTest {
         forced.operations.add(listOf("a.txt"))
         forced.commitAll()
         forced.workTree.write("a.txt", "working\n".encodeToByteArray())
-        assertEquals(1, forced.operations.remove(listOf("a.txt"), force = true))
+        assertEquals(1, runUnderTest { forced.operations.remove(listOf("a.txt"), force = true) })
         assertFalse(forced.workTree.exists("a.txt"))
         assertTrue(forced.index.entries.isEmpty())
     }
@@ -312,7 +318,7 @@ class IndexOperationsTest {
             val before = f.index.entries.single()
 
             val failure = assertFailsWith<RemoveRefusedException>("cached=$cached") {
-                f.operations.remove(listOf("a.txt"), cached = cached)
+                runUnderTest { f.operations.remove(listOf("a.txt"), cached = cached) }
             }
             assertTrue(
                 failure.message!!.contains("staged content different from both"),
@@ -334,7 +340,7 @@ class IndexOperationsTest {
         f.workTree.delete("a.txt")
 
         // No working-tree content can be lost, so git records the deletion.
-        assertEquals(1, f.operations.remove(listOf("a.txt")))
+        assertEquals(1, runUnderTest { f.operations.remove(listOf("a.txt")) })
         assertNull(f.index.getEntry("a.txt"))
     }
 
@@ -357,9 +363,11 @@ class IndexOperationsTest {
         val localBefore = f.workTree.read("local.txt")
 
         val failure = assertFailsWith<RemoveRefusedException> {
-            f.operations.remove(
-                listOf("staged.txt", "local.txt", "divergent.txt", "clean.txt")
-            )
+            runUnderTest {
+                f.operations.remove(
+                    listOf("staged.txt", "local.txt", "divergent.txt", "clean.txt")
+                )
+            }
         }
         val message = failure.message!!
         assertTrue("staged.txt" in message, message)
@@ -387,14 +395,14 @@ class IndexOperationsTest {
         f.repository.indexFile.update { DirCache(entries, version = 3) }
         f.workTree.delete("sparse.txt")
 
-        assertEquals(0, f.operations.add(emptyList(), all = true))
+        assertEquals(0, runUnderTest { f.operations.add(emptyList(), all = true) })
         val preserved = f.index.getEntry("sparse.txt")
         assertTrue(preserved != null && preserved.skipWorktree)
         assertTrue(f.index.getEntry("normal.txt") != null)
 
         // The commit -a path uses updateOnly and must preserve it as well.
         f.workTree.write("normal.txt", "changed\n".encodeToByteArray())
-        assertEquals(1, f.operations.add(emptyList(), updateOnly = true))
+        assertEquals(1, runUnderTest { f.operations.add(emptyList(), updateOnly = true) })
         assertTrue(f.index.getEntry("sparse.txt")?.skipWorktree == true)
     }
 
@@ -422,9 +430,9 @@ class IndexOperationsTest {
         f.workTree.write("skip.txt", "changed\n".encodeToByteArray())
         f.workTree.write("assume.txt", "changed\n".encodeToByteArray())
 
-        assertEquals(0, f.operations.add(listOf(".")))
-        assertEquals(0, f.operations.add(emptyList(), updateOnly = true))
-        assertEquals(0, f.operations.add(emptyList(), all = true))
+        assertEquals(0, runUnderTest { f.operations.add(listOf(".")) })
+        assertEquals(0, runUnderTest { f.operations.add(emptyList(), updateOnly = true) })
+        assertEquals(0, runUnderTest { f.operations.add(emptyList(), all = true) })
         assertEquals(before.getValue("skip.txt"), f.index.getEntry("skip.txt"))
         assertEquals(before.getValue("assume.txt"), f.index.getEntry("assume.txt"))
         assertTrue(f.index.getEntry("skip.txt")!!.skipWorktree)
@@ -445,7 +453,7 @@ class IndexOperationsTest {
         }
         f.workTree.delete("assume.txt")
 
-        assertEquals(0, f.operations.add(emptyList(), updateOnly = true))
+        assertEquals(0, runUnderTest { f.operations.add(emptyList(), updateOnly = true) })
         val entry = f.index.getEntry("assume.txt")
         assertTrue(entry != null && entry.assumeValid)
     }
@@ -463,7 +471,7 @@ class IndexOperationsTest {
             )
         }
         val failure = assertFailsWith<RemoveRefusedException> {
-            skip.operations.remove(listOf("skip.txt"), force = true)
+            runUnderTest { skip.operations.remove(listOf("skip.txt"), force = true) }
         }
         assertTrue(failure.message!!.contains("sparse-checkout"), failure.message)
         assertTrue(skip.workTree.exists("skip.txt"))
@@ -481,7 +489,7 @@ class IndexOperationsTest {
         }
         assume.workTree.write("assume.txt", "local change\n".encodeToByteArray())
 
-        assertEquals(1, assume.operations.remove(listOf("assume.txt")))
+        assertEquals(1, runUnderTest { assume.operations.remove(listOf("assume.txt")) })
         assertFalse(assume.workTree.exists("assume.txt"))
         assertNull(assume.index.getEntry("assume.txt"))
     }
@@ -495,9 +503,9 @@ class IndexOperationsTest {
         f.commitAll()
 
         assertFailsWith<IllegalArgumentException> {
-            f.operations.remove(listOf("dir"))
+            runUnderTest { f.operations.remove(listOf("dir")) }
         }
-        assertEquals(2, f.operations.remove(listOf("dir"), recursive = true))
+        assertEquals(2, runUnderTest { f.operations.remove(listOf("dir"), recursive = true) })
         assertTrue(f.index.entries.isEmpty())
         assertFalse(f.workTree.exists("dir/a.txt"))
         assertFalse(f.workTree.exists("dir/sub/b.txt"))
@@ -513,7 +521,7 @@ class IndexOperationsTest {
         f.operations.add(listOf("link.txt"))
         f.commitAll()
 
-        assertEquals(1, f.operations.remove(listOf("link.txt")))
+        assertEquals(1, runUnderTest { f.operations.remove(listOf("link.txt")) })
         assertFalse(f.workTree.isSymbolicLink("link.txt"))
         assertTrue(f.workTree.exists("target.txt"))
     }
@@ -522,10 +530,10 @@ class IndexOperationsTest {
     fun rmUnknownPathAndEmptyPathspecFail() {
         val f = Fixture()
         assertFailsWith<IllegalArgumentException> {
-            f.operations.remove(listOf("missing.txt"))
+            runUnderTest { f.operations.remove(listOf("missing.txt")) }
         }
         assertFailsWith<IllegalArgumentException> {
-            f.operations.remove(emptyList())
+            runUnderTest { f.operations.remove(emptyList()) }
         }
     }
 
@@ -533,8 +541,8 @@ class IndexOperationsTest {
     fun addAndRmReturnZeroWhenNothingChanged() {
         val f = Fixture()
         f.workTree.write("a.txt", "a\n".encodeToByteArray())
-        assertEquals(1, f.operations.add(listOf("a.txt")))
-        assertEquals(0, f.operations.add(listOf("a.txt")))
+        assertEquals(1, runUnderTest { f.operations.add(listOf("a.txt")) })
+        assertEquals(0, runUnderTest { f.operations.add(listOf("a.txt")) })
         assertTrue(f.index.getEntry("a.txt") != null)
     }
 
@@ -561,17 +569,17 @@ class IndexOperationsTest {
         f.commitAll(message = "add submodule\n")
         f.workTree.write("sub/inner.txt", "inner\n".encodeToByteArray())
 
-        assertEquals(0, f.operations.add(emptyList(), updateOnly = true))
+        assertEquals(0, runUnderTest { f.operations.add(emptyList(), updateOnly = true) })
         assertEquals(FileMode.GITLINK, f.index.getEntry("sub")!!.mode)
         assertEquals(gitlinkId, f.index.getEntry("sub")!!.objectId)
         assertNull(f.index.getEntry("sub/inner.txt"))
 
-        assertEquals(0, f.operations.add(listOf("."), all = true))
+        assertEquals(0, runUnderTest { f.operations.add(listOf("."), all = true) })
         assertEquals(FileMode.GITLINK, f.index.getEntry("sub")!!.mode)
         assertEquals(gitlinkId, f.index.getEntry("sub")!!.objectId)
         assertNull(f.index.getEntry("sub/inner.txt"))
 
-        assertEquals(0, f.operations.add(listOf("sub")))
+        assertEquals(0, runUnderTest { f.operations.add(listOf("sub")) })
         assertEquals(gitlinkId, f.index.getEntry("sub")!!.objectId)
     }
 
@@ -590,10 +598,10 @@ class IndexOperationsTest {
         f.workTree.write("embedded/inner.txt", "inner\n".encodeToByteArray())
         f.workTree.write("top.txt", "top\n".encodeToByteArray())
 
-        assertEquals(0, f.operations.add(emptyList(), updateOnly = true))
+        assertEquals(0, runUnderTest { f.operations.add(emptyList(), updateOnly = true) })
         assertTrue(f.index.entries.isEmpty())
 
-        assertEquals(2, f.operations.add(listOf("."), all = true))
+        assertEquals(2, runUnderTest { f.operations.add(listOf("."), all = true) })
 
         val entry = f.index.getEntry("embedded")!!
         assertEquals(FileMode.GITLINK, entry.mode)
@@ -613,7 +621,7 @@ class IndexOperationsTest {
         f.workTree.write("unborn/inner.txt", "inner\n".encodeToByteArray())
 
         val failure = assertFailsWith<IllegalArgumentException> {
-            f.operations.add(listOf("."), all = true)
+            runUnderTest { f.operations.add(listOf("."), all = true) }
         }
         assertTrue(failure.message!!.contains("does not have a commit checked out"), failure.message)
         assertEquals(before, f.index)
@@ -642,7 +650,7 @@ class IndexOperationsTest {
         f.commitAll(message = "add submodule\n")
         f.workTree.write("sub/inner.txt", "inner\n".encodeToByteArray())
 
-        assertEquals(1, f.operations.remove(listOf("sub")))
+        assertEquals(1, runUnderTest { f.operations.remove(listOf("sub")) })
 
         assertNull(f.index.getEntry("sub"))
         assertFalse(f.workTree.exists("sub"))
@@ -670,7 +678,7 @@ class IndexOperationsTest {
         val repository = Repository.open(f.gitDir, faultyWorkTree)
 
         assertFailsWith<IllegalStateException> {
-            IndexOperations(repository).remove(listOf("a.txt", "b.txt"))
+            runUnderTest { IndexOperations(repository).remove(listOf("a.txt", "b.txt")) }
         }
 
         assertEquals(before, f.index)
@@ -688,11 +696,11 @@ class IndexOperationsTest {
         f.workTree.setExecutable("f.txt", true)
 
         assertFailsWith<RemoveRefusedException> {
-            IndexOperations(f.repository).remove(listOf("f.txt"))
+            runUnderTest { IndexOperations(f.repository).remove(listOf("f.txt")) }
         }
 
         f.repository.config.setString("core", null, "filemode", "false")
-        assertEquals(1, IndexOperations(f.repository).remove(listOf("f.txt")))
+        assertEquals(1, runUnderTest { IndexOperations(f.repository).remove(listOf("f.txt")) })
         assertFalse(f.workTree.exists("f.txt"))
         assertNull(f.index.getEntry("f.txt"))
     }
@@ -706,7 +714,7 @@ class IndexOperationsTest {
 
         f.workTree.move("File.txt", "file.txt")
         f.workTree.write("file.txt", "two\n".encodeToByteArray())
-        assertEquals(1, f.operations.add(emptyList(), all = true))
+        assertEquals(1, runUnderTest { f.operations.add(emptyList(), all = true) })
 
         val index = f.index
         assertEquals(listOf("File.txt"), index.entries.map { it.path })
@@ -717,7 +725,7 @@ class IndexOperationsTest {
         // The renamed worktree spelling is untouched and no untracked file is
         // left behind because the index path still covers it case-insensitively.
         assertTrue(f.workTree.exists("file.txt"))
-        assertEquals(emptyList(), StatusService(f.repository).compute().untracked)
+        assertEquals(emptyList(), runUnderTest { StatusService(f.repository).compute() }.untracked)
     }
 
     @Test
@@ -729,7 +737,7 @@ class IndexOperationsTest {
 
         f.workTree.move("File.txt", "file.txt")
         f.workTree.write("file.txt", "two\n".encodeToByteArray())
-        assertEquals(1, f.operations.add(listOf("File.txt")))
+        assertEquals(1, runUnderTest { f.operations.add(listOf("File.txt")) })
 
         assertEquals(listOf("File.txt"), f.index.entries.map { it.path })
         assertContentEquals(
@@ -748,7 +756,7 @@ class IndexOperationsTest {
 
         f.workTree.move("File.txt", "file.txt")
         f.workTree.write("file.txt", "two\n".encodeToByteArray())
-        assertEquals(0, f.operations.add(listOf("file.txt")))
+        assertEquals(0, runUnderTest { f.operations.add(listOf("file.txt")) })
 
         assertEquals(listOf("File.txt"), f.index.entries.map { it.path })
         assertEquals(first, f.index.getEntry("File.txt")!!.objectId)
@@ -764,9 +772,9 @@ class IndexOperationsTest {
         f.workTree.move("File.txt", "file.txt")
         f.workTree.write("file.txt", "two\n".encodeToByteArray())
         assertFailsWith<IllegalArgumentException> {
-            f.operations.add(listOf("file.txt"), updateOnly = true)
+            runUnderTest { f.operations.add(listOf("file.txt"), updateOnly = true) }
         }
-        assertEquals(1, f.operations.add(listOf("File.txt"), updateOnly = true))
+        assertEquals(1, runUnderTest { f.operations.add(listOf("File.txt"), updateOnly = true) })
         assertContentEquals(
             "two\n".encodeToByteArray(),
             f.repository.objectDatabase.readRaw(f.index.getEntry("File.txt")!!.objectId).data
@@ -785,11 +793,11 @@ class IndexOperationsTest {
         f.workTree.write("dir/old", "changed\n".encodeToByteArray())
         f.workTree.write("dir/new", "new\n".encodeToByteArray())
 
-        assertEquals(1, f.operations.add(listOf("dir/")))
+        assertEquals(1, runUnderTest { f.operations.add(listOf("dir/")) })
         assertEquals(listOf("Dir/new", "Dir/old"), f.index.entries.map { it.path }.sorted())
         assertEquals(oldBlob, f.index.getEntry("Dir/old")!!.objectId)
 
-        assertEquals(1, f.operations.add(listOf("Dir/")))
+        assertEquals(1, runUnderTest { f.operations.add(listOf("Dir/")) })
         assertContentEquals(
             "changed\n".encodeToByteArray(),
             f.repository.objectDatabase.readRaw(f.index.getEntry("Dir/old")!!.objectId).data
@@ -807,7 +815,7 @@ class IndexOperationsTest {
 
         f.workTree.move("File.txt", "file.txt")
         f.workTree.write("file.txt", "two\n".encodeToByteArray())
-        f.operations.add(emptyList(), all = true)
+        runUnderTest { f.operations.add(emptyList(), all = true) }
 
         assertEquals(listOf("file.txt"), f.index.entries.map { it.path })
     }

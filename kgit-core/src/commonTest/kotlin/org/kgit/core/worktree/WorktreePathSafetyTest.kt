@@ -1,18 +1,21 @@
 package org.kgit.core.worktree
 
-import org.kgit.core.ObjectType
-import org.kgit.core.fs.FileStore
-import org.kgit.core.repo.ResetMode
-import org.kgit.core.repo.ResetService
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
+import org.kgit.core.ObjectType
+import org.kgit.core.fs.FileStore
+import org.kgit.core.repo.ResetMode
+import org.kgit.core.repo.ResetService
+import org.kgit.core.testing.MutationTest
+import org.kgit.core.testing.runUnderTest
 
 /**
  * Checkout, reset and path restore must never write or delete below `.git`,
  * even when a tree object or the index contains such a path.
  */
+@MutationTest
 class WorktreePathSafetyTest {
     @Test
     fun rejectsEveryGitDirectorySpellingButAllowsGitignore() {
@@ -35,18 +38,22 @@ class WorktreePathSafetyTest {
 
         for (path in invalid) {
             assertFailsWith<UnrepresentablePathException>(path) {
-                WorktreePathValidator.validate(listOf(path.encodeToByteArray()), "test checkout")
+                runUnderTest {
+                    WorktreePathValidator.validate(listOf(path.encodeToByteArray()), "test checkout")
+                }
             }
         }
 
-        WorktreePathValidator.validate(
-            listOf(
-                ".gitignore".encodeToByteArray(),
-                "dir/.gitignore".encodeToByteArray(),
-                ".gitattributes".encodeToByteArray()
-            ),
-            "test checkout"
-        )
+        runUnderTest {
+            WorktreePathValidator.validate(
+                listOf(
+                    ".gitignore".encodeToByteArray(),
+                    "dir/.gitignore".encodeToByteArray(),
+                    ".gitattributes".encodeToByteArray()
+                ),
+                "test checkout"
+            )
+        }
     }
 
     @Test
@@ -65,7 +72,7 @@ class WorktreePathSafetyTest {
             )
         )
         val failure = assertFailsWith<UnrepresentablePathException> {
-            WorktreeUpdater(fixture.repository).updateToTree(malicious)
+            runUnderTest { WorktreeUpdater(fixture.repository).updateToTree(malicious) }
         }
 
         assertTrue(failure.message!!.contains(".git"), failure.message)
@@ -94,12 +101,14 @@ class WorktreePathSafetyTest {
         val before = snapshot(fixture.gitStore)
 
         assertFailsWith<UnrepresentablePathException> {
-            ResetService(fixture.repository).reset(
-                ResetMode.HARD,
-                maliciousCommit,
-                "evil",
-                fixture.ident
-            )
+            runUnderTest {
+                ResetService(fixture.repository).reset(
+                    ResetMode.HARD,
+                    maliciousCommit,
+                    "evil",
+                    fixture.ident
+                )
+            }
         }
 
         assertEquals(before, snapshot(fixture.gitStore))
@@ -131,7 +140,7 @@ class WorktreePathSafetyTest {
         // The target and index are safe; only the HEAD baseline contains
         // `.git/config`, which a naive checkout would delete as a removal.
         assertFailsWith<UnrepresentablePathException> {
-            WorktreeUpdater(fixture.repository).updateToTree(target)
+            runUnderTest { WorktreeUpdater(fixture.repository).updateToTree(target) }
         }
 
         assertEquals(before, snapshot(fixture.gitStore))
@@ -156,7 +165,7 @@ class WorktreePathSafetyTest {
         val before = snapshot(fixture.gitStore)
 
         assertFailsWith<UnrepresentablePathException> {
-            WorktreeUpdater(fixture.repository).updateToTree(target, force = true)
+            runUnderTest { WorktreeUpdater(fixture.repository).updateToTree(target, force = true) }
         }
 
         assertEquals(before, snapshot(fixture.gitStore))
@@ -178,7 +187,7 @@ class WorktreePathSafetyTest {
         val before = snapshot(fixture.gitStore)
 
         assertFailsWith<UnrepresentablePathException> {
-            WorktreeUpdater(fixture.repository).restorePaths(listOf("."), malicious)
+            runUnderTest { WorktreeUpdater(fixture.repository).restorePaths(listOf("."), malicious) }
         }
 
         assertEquals(before, snapshot(fixture.gitStore))
@@ -198,7 +207,7 @@ class WorktreePathSafetyTest {
             )
         )
 
-        WorktreeUpdater(fixture.repository).updateToTree(target)
+        runUnderTest { WorktreeUpdater(fixture.repository).updateToTree(target) }
 
         assertEquals("*.tmp\n", fixture.read(".gitignore"))
         assertEquals(

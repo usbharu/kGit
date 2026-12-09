@@ -4,7 +4,9 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+import org.kgit.cli.testing.MutationTest
 
+@MutationTest
 class CliHelpTest {
     private val commands = listOf(
         "init",

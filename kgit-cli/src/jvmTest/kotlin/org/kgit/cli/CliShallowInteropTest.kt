@@ -5,6 +5,7 @@ import java.nio.file.Path
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
+import org.kgit.cli.testing.MutationTest
 
 /**
  * Interoperability for repositories produced by `git clone --depth=1`.
@@ -13,6 +14,7 @@ import kotlin.test.assertTrue
  * it. kGit must not treat those absent parents as corruption in log, gc or a
  * subsequent clone, and the result must remain valid for Git as well.
  */
+@MutationTest
 class CliShallowInteropTest {
     @Test
     fun kgitReadsGcAndClonesADepthOneRepository() {

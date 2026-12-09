@@ -1,6 +1,6 @@
 # kGit ロードマップ
 
-各ステージは「受け入れ条件」を満たし、Codex CLI レビューとテスト通過の後にコミットする。
+各ステージは「受け入れ条件」を満たし、サブエージェントレビューとテスト通過の後にコミットする。
 実装とテストはサブエージェントに委託し、オーケストレーターが設計・統合・検証を担う。
 
 ## Stage 0: プロジェクト基盤
@@ -230,4 +230,41 @@ gitattributes の filter / merge driver、octopus の conflict state は未対�
 - `./gradlew clean :kgit-core:jvmTest :kgit-cli:jvmTest` が成功
 - JS / WasmJs / macOS Arm64 のテストと Linux x64 / MinGW x64 のコンパイルが成功
 - `scripts/interop-smoke.sh` が成功
-- Codex レビューの修正必須指摘が解消されている
+- レビューの修正必須指摘が解消されている
+
+## Stage 7: Mutation testing (mutflow)
+
+状態: 完了 (2026-12-09、kgit-cli Native のみ mutflow 上流待ち)。Stage 7a で
+Kotlin 2.5.0 / Gradle 9.8.1 / JUnit 6.1.3 へ更新し、Stage 7b で mutflow 1.9.0 を
+opt-in (`-Pmutflow.enabled=true`) で `kgit-core` に配線した。`commonTest` を
+維持するため、`runUnderTest` と `@MutationTest` の expect/actual ラッパーを使う。
+JVM では util / objects / index / diff / revwalk / fs / storage / pack / worktree /
+repo と root の ObjectId を mutation 対象にした。実行時間を抑えるため、CI は
+`profile=pure` と `profile=services` に分けている。Linux / MinGW x64 Native は
+`profile=native` で index / revwalk のみ動作を確認済み。mutflow 1.9.0 の
+Kotlin/Native バックエンドは util / objects / diff の Char・mixed numeric 演算の
+変異で内部エラーになるため、これらは Native の対象外としている。2026-12-09 の
+GitHub Actions では全 mutation ジョブと閾値ゲートが成功した。
+
+- [x] Stage 7a: ツールチェーン更新 (Kotlin 2.5.0 / Gradle 9.8.1 / JUnit 6.1.3)
+- [x] Stage 7b: mutflow 1.9.0 の opt-in KMP 配線 (JVM / linuxX64 / mingwX64)
+- [x] `commonTest` 用の `runUnderTest` / `@MutationTest` ラッパー
+- [x] Crc32Test / Sha1Test のパイロット
+- [x] core util 全体への拡大
+- [x] core objects 全体への拡大
+- [x] index / diff / revwalk への拡大
+- [x] worktree / pack / repo / fs / storage への拡大 (survivor triage は継続)
+- [x] kgit-cli JVM への配線とベースライン (survivor triage は継続)
+- [ ] kgit-cli Native への拡大 (blocked: mutflow 1.9.0 Kotlin/Native backend の Char/Int エラー)
+- [x] Linux x64 Native weekly CI (2026-12-09 初回 GitHub Actions 実行成功)
+- [x] MinGW x64 Native の実験的 CI 検証 (2026-12-09 `windows-latest` で成功、`continue-on-error` は継続)
+- [x] mutation score のベースライン記録とパッケージ閾値
+- [x] survivor の初期 triage ([MUTATION_TRIAGE.md](MUTATION_TRIAGE.md))
+
+受け入れ条件:
+- `-Pmutflow.enabled` なしの通常ビルドと全ターゲットのテストが成功する
+- `./gradlew :kgit-core:mutflowJvmTest -Pmutflow.enabled=true` が mutation を discover する
+- Linux x64 の mutation task が CI で実行できる
+- MinGW x64 は experimental CI で検証を継続する
+- survivor の分類と等価変異の抑制理由が [MUTATION_TESTING.md](MUTATION_TESTING.md) に記録されている
+- レビューの修正必須指摘が解消されている

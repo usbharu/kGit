@@ -1,14 +1,17 @@
 package org.kgit.core.objects
 
-import org.kgit.core.ObjectId
-import org.kgit.core.ObjectType
-import org.kgit.core.util.ByteArrayBuilder
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
+import org.kgit.core.ObjectId
+import org.kgit.core.ObjectType
+import org.kgit.core.testing.MutationTest
+import org.kgit.core.testing.runUnderTest
+import org.kgit.core.util.ByteArrayBuilder
 
+@MutationTest
 class TagTest {
     private val target = ObjectId.fromString("1111111111111111111111111111111111111111")
     private val tagger = PersonIdent("Alice Ünïcode", "alice@example.com", 1_700_000_200, 0)
@@ -26,29 +29,32 @@ class TagTest {
 
     @Test
     fun parsesAndReserializesAnnotatedTag() {
-        val tag = Tag.parse(payload())
+        val payload = payload()
+        val tag = runUnderTest { Tag.parse(payload) }
         assertEquals(target, tag.objectId)
         assertEquals(ObjectType.COMMIT, tag.objectType)
         assertEquals("v1.0.0", tag.tagName)
         assertEquals(tagger, tag.tagger)
         assertEquals(message, tag.message)
         assertEquals(listOf("custom-header" to "value with spaces"), tag.extraHeaders)
-        assertContentEquals(payload(), tag.encode())
+        assertContentEquals(payload, runUnderTest { tag.encode() })
         assertEquals(ObjectType.TAG, tag.type)
     }
 
     @Test
     fun constructorRoundTrip() {
-        val tag = Tag(
-            objectId = target,
-            objectType = ObjectType.COMMIT,
-            tagName = "v1.0.0",
-            tagger = tagger,
-            message = message,
-            extraHeaders = listOf("custom-header" to "value with spaces")
-        )
-        assertContentEquals(payload(), tag.encode())
-        assertContentEquals(payload(), Tag.parse(tag.encode()).encode())
+        val tag = runUnderTest {
+            Tag(
+                objectId = target,
+                objectType = ObjectType.COMMIT,
+                tagName = "v1.0.0",
+                tagger = tagger,
+                message = message,
+                extraHeaders = listOf("custom-header" to "value with spaces")
+            )
+        }
+        assertContentEquals(payload(), runUnderTest { tag.encode() })
+        assertContentEquals(payload(), runUnderTest { Tag.parse(tag.encode()).encode() })
     }
 
     @Test
@@ -64,9 +70,9 @@ class TagTest {
             append("\n")
             append("message\n")
         }.encodeToByteArray()
-        val tag = Tag.parse(payload)
+        val tag = runUnderTest { Tag.parse(payload) }
         assertEquals(listOf("multiline" to "first line\n second line\n third line"), tag.extraHeaders)
-        assertContentEquals(payload, tag.encode())
+        assertContentEquals(payload, runUnderTest { tag.encode() })
     }
 
     @Test
@@ -78,18 +84,18 @@ class TagTest {
             append("\n")
             append("message")
         }.encodeToByteArray()
-        val tag = Tag.parse(payload)
+        val tag = runUnderTest { Tag.parse(payload) }
         assertEquals(null, tag.tagger)
         assertEquals(ObjectType.BLOB, tag.objectType)
-        assertContentEquals(payload, tag.encode())
+        assertContentEquals(payload, runUnderTest { tag.encode() })
     }
 
     @Test
     fun emptyMessageRoundTrips() {
         val tag = Tag(target, ObjectType.COMMIT, "v2", null, "")
-        val encoded = tag.encode()
-        assertEquals("", Tag.parse(encoded).message)
-        assertContentEquals(encoded, Tag.parse(encoded).encode())
+        val encoded = runUnderTest { tag.encode() }
+        assertEquals("", runUnderTest { Tag.parse(encoded).message })
+        assertContentEquals(encoded, runUnderTest { Tag.parse(encoded).encode() })
     }
 
     @Test
@@ -97,47 +103,47 @@ class TagTest {
         val valid = payload().decodeToString()
 
         assertFailsWith<IllegalArgumentException> {
-            Tag.parse(valid.replace("object ${target.name()}\n", "").encodeToByteArray())
+            runUnderTest { Tag.parse(valid.replace("object ${target.name()}\n", "").encodeToByteArray()) }
         }
         assertFailsWith<IllegalArgumentException> {
-            Tag.parse(valid.replace("type commit\n", "").encodeToByteArray())
+            runUnderTest { Tag.parse(valid.replace("type commit\n", "").encodeToByteArray()) }
         }
         assertFailsWith<IllegalArgumentException> {
-            Tag.parse(valid.replace("tag v1.0.0\n", "").encodeToByteArray())
+            runUnderTest { Tag.parse(valid.replace("tag v1.0.0\n", "").encodeToByteArray()) }
         }
         assertFailsWith<IllegalArgumentException> {
-            Tag.parse(("object ${target.name()}\n" + valid).encodeToByteArray())
+            runUnderTest { Tag.parse(("object ${target.name()}\n" + valid).encodeToByteArray()) }
         }
         assertFailsWith<IllegalArgumentException> {
-            Tag.parse(valid.replace("type commit", "type bogus").encodeToByteArray())
+            runUnderTest { Tag.parse(valid.replace("type commit", "type bogus").encodeToByteArray()) }
+        }
+        val taggerLine = tagger.toGitString()
+        assertFailsWith<IllegalArgumentException> {
+            runUnderTest { Tag.parse(valid.replace("tagger $taggerLine", "tagger invalid").encodeToByteArray()) }
+        }
+        val duplicateTagger = buildString {
+            append("object ${target.name()}\n")
+            append("type commit\n")
+            append("tag v1\n")
+            append("tagger ${tagger.toGitString()}\n")
+            append("tagger ${tagger.toGitString()}\n")
+            append("\n")
+        }.encodeToByteArray()
+        assertFailsWith<IllegalArgumentException> {
+            runUnderTest { Tag.parse(duplicateTagger) }
         }
         assertFailsWith<IllegalArgumentException> {
-            Tag.parse(valid.replace("tagger ${tagger.toGitString()}", "tagger invalid").encodeToByteArray())
-        }
-        assertFailsWith<IllegalArgumentException> {
-            Tag.parse(
-                buildString {
-                    append("object ${target.name()}\n")
-                    append("type commit\n")
-                    append("tag v1\n")
-                    append("tagger ${tagger.toGitString()}\n")
-                    append("tagger ${tagger.toGitString()}\n")
-                    append("\n")
-                }.encodeToByteArray()
-            )
-        }
-        assertFailsWith<IllegalArgumentException> {
-            Tag.parse("object ${target.name()}\ntype commit\ntag v1".encodeToByteArray())
+            runUnderTest { Tag.parse("object ${target.name()}\ntype commit\ntag v1".encodeToByteArray()) }
         }
     }
 
     @Test
     fun acceptsHeaderOnlyPayloadWithEmptyMessage() {
         val payload = "object ${target.name()}\ntype commit\ntag v1\n".encodeToByteArray()
-        val tag = Tag.parse(payload)
+        val tag = runUnderTest { Tag.parse(payload) }
         assertEquals("", tag.message)
         assertContentEquals(ByteArray(0), tag.messageBytes)
-        assertContentEquals(payload, tag.encode())
+        assertContentEquals(payload, runUnderTest { tag.encode() })
     }
 
     @Test
@@ -155,8 +161,8 @@ class TagTest {
             write(rawMessage)
         }.toByteArray()
 
-        val tag = Tag.parse(payload)
-        assertContentEquals(payload, tag.encode())
+        val tag = runUnderTest { Tag.parse(payload) }
+        assertContentEquals(payload, runUnderTest { tag.encode() })
         assertContentEquals(rawMessage, tag.messageBytes)
         assertTrue('\uFFFD' in tag.message)
         assertTrue('\uFFFD' in tag.tagName)
@@ -173,19 +179,19 @@ class TagTest {
         val taggerLine = "tagger ${tagger.toGitString()}\n"
 
         assertFailsWith<IllegalArgumentException> {
-            Tag.parse(payload(typeLine, objectLine, tagLine))
+            runUnderTest { Tag.parse(payload(typeLine, objectLine, tagLine)) }
         }
         assertFailsWith<IllegalArgumentException> {
-            Tag.parse(payload(objectLine, tagLine, typeLine))
+            runUnderTest { Tag.parse(payload(objectLine, tagLine, typeLine)) }
         }
         assertFailsWith<IllegalArgumentException> {
-            Tag.parse(payload(objectLine, typeLine, taggerLine, tagLine))
+            runUnderTest { Tag.parse(payload(objectLine, typeLine, taggerLine, tagLine)) }
         }
         assertFailsWith<IllegalArgumentException> {
-            Tag.parse(payload(objectLine, typeLine, tagLine, "custom x\n", taggerLine))
+            runUnderTest { Tag.parse(payload(objectLine, typeLine, tagLine, "custom x\n", taggerLine)) }
         }
         assertFailsWith<IllegalArgumentException> {
-            Tag.parse(payload(objectLine, typeLine, tagLine, "custom x\n", "object ${target.name()}\n"))
+            runUnderTest { Tag.parse(payload(objectLine, typeLine, tagLine, "custom x\n", "object ${target.name()}\n")) }
         }
     }
 
@@ -196,7 +202,7 @@ class TagTest {
         val encodedBefore = tag.encode()
         val messageBefore = tag.message
 
-        tag.messageBytes[0] = 'X'.code.toByte()
+        runUnderTest { tag.messageBytes[0] = 'X'.code.toByte() }
 
         assertEquals(messageBefore, tag.message)
         assertContentEquals(encodedBefore, tag.encode())
@@ -206,11 +212,11 @@ class TagTest {
     @Test
     fun mutatingInputAndReturnedMessageBytesCannotChangeAConstructedTag() {
         val input = "hello\n".encodeToByteArray()
-        val tag = Tag(target, ObjectType.COMMIT, "v1", tagger, input)
+        val tag = runUnderTest { Tag(target, ObjectType.COMMIT, "v1", tagger, input) }
         val encodedBefore = tag.encode()
         input[0] = 'X'.code.toByte()
 
-        tag.messageBytes[0] = 'X'.code.toByte()
+        runUnderTest { tag.messageBytes[0] = 'X'.code.toByte() }
 
         assertEquals("hello\n", tag.message)
         assertContentEquals(encodedBefore, tag.encode())
@@ -218,10 +224,16 @@ class TagTest {
 
     @Test
     fun constructorValidatesTagNameAndExtraHeaders() {
-        assertFailsWith<IllegalArgumentException> { Tag(target, ObjectType.COMMIT, "", null, "") }
-        assertFailsWith<IllegalArgumentException> { Tag(target, ObjectType.COMMIT, "bad\nname", null, "") }
         assertFailsWith<IllegalArgumentException> {
-            Tag(target, ObjectType.COMMIT, "v1", null, "", extraHeaders = listOf("object" to target.name()))
+            runUnderTest { Tag(target, ObjectType.COMMIT, "", null, "") }
+        }
+        assertFailsWith<IllegalArgumentException> {
+            runUnderTest { Tag(target, ObjectType.COMMIT, "bad\nname", null, "") }
+        }
+        assertFailsWith<IllegalArgumentException> {
+            runUnderTest {
+                Tag(target, ObjectType.COMMIT, "v1", null, "", extraHeaders = listOf("object" to target.name()))
+            }
         }
     }
 }

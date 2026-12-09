@@ -1,6 +1,7 @@
 package org.kgit.cli
 
 import org.junit.jupiter.api.Assumptions.assumeTrue
+import org.kgit.cli.testing.runUnderTest
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.UncheckedIOException
@@ -39,14 +40,16 @@ internal fun runKg(
         "XDG_CONFIG_HOME" to isolatedHome.resolve(".config").toString(),
         "GIT_CONFIG_NOSYSTEM" to "1"
     ) + env
-    val exitCode = Cli.execute(
-        args = args.toList(),
-        cwd = cwd,
-        stdout = stdout,
-        stderr = stderr,
-        stdin = ByteArrayInputStream(stdin),
-        env = environment
-    )
+    val exitCode = runUnderTest {
+        Cli.execute(
+            args = args.toList(),
+            cwd = cwd,
+            stdout = stdout,
+            stderr = stderr,
+            stdin = ByteArrayInputStream(stdin),
+            env = environment
+        )
+    }
     return CliResult(exitCode, stdout.toByteArray(), stderr.toString(Charsets.UTF_8))
 }
 

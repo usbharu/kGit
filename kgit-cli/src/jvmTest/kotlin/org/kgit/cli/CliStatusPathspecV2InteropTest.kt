@@ -6,11 +6,13 @@ import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
+import org.kgit.cli.testing.MutationTest
 
 /**
  * Interoperability coverage for `status` pathspecs, porcelain v2, staged
  * case-only renames and the `ls-files` selector grouping rules.
  */
+@MutationTest
 class CliStatusPathspecV2InteropTest {
     private fun assertSameOutput(repo: Path, cwd: Path = repo, vararg args: String) {
         val expected = runGit(cwd, *args)

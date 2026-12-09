@@ -1,5 +1,8 @@
 package org.kgit.core.worktree
 
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertTrue
 import org.kgit.core.ObjectId
 import org.kgit.core.ObjectType
 import org.kgit.core.fs.MemoryFileStore
@@ -11,10 +14,10 @@ import org.kgit.core.objects.GitObjectCodec
 import org.kgit.core.objects.PersonIdent
 import org.kgit.core.repo.CommitService
 import org.kgit.core.repo.Repository
-import kotlin.test.Test
-import kotlin.test.assertEquals
-import kotlin.test.assertTrue
+import org.kgit.core.testing.MutationTest
+import org.kgit.core.testing.runUnderTest
 
+@MutationTest
 class StatusServiceTest {
     private class Fixture(ignoreCase: Boolean = false) {
         val gitStore = MemoryFileStore()
@@ -45,7 +48,7 @@ class StatusServiceTest {
         fun status(
             mode: UntrackedFilesMode = UntrackedFilesMode.NORMAL,
             pathspecs: List<Pathspec> = emptyList()
-        ): Status = StatusService(repository).compute(mode, pathspecs)
+        ): Status = runUnderTest { StatusService(repository).compute(mode, pathspecs) }
     }
 
     @Test

@@ -10,8 +10,8 @@ package org.kgit.core.util
 object Crc32 {
     private val TABLE: IntArray = IntArray(256) { value ->
         var crc = value
-        repeat(8) {
-            crc = if (crc and 1 != 0) (crc ushr 1) xor 0xEDB88320.toInt() else crc ushr 1
+        repeat(8) { // mutflow:falsePositive table initialization runs before any mutation session
+            crc = if (crc and 1 != 0) (crc ushr 1) xor 0xEDB88320.toInt() else crc ushr 1 // mutflow:falsePositive same initializer
         }
         crc
     }

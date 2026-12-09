@@ -6,6 +6,8 @@ import org.kgit.core.ObjectType
 import org.kgit.core.errors.CorruptPackException
 import org.kgit.core.fs.NioFileStore
 import org.kgit.core.storage.ObjectDatabase
+import org.kgit.core.testing.MutationTest
+import org.kgit.core.testing.runUnderTest
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.Comparator
@@ -20,6 +22,7 @@ import kotlin.test.assertTrue
  * delta chains, then verify that kGit reads every object and detects damaged
  * pack or index files without crashing.
  */
+@MutationTest
 class PackInteropTest {
     @Test
     fun readsEveryObjectFromAnAggressivelyGcPack() {
@@ -52,10 +55,10 @@ class PackInteropTest {
             assertTrue(objects.size > 20, "expected a non-trivial object set, was ${objects.size}")
             for (line in objects) {
                 val fields = line.split(" ")
-                val id = ObjectId.fromString(fields[0])
+                val id = runUnderTest { ObjectId.fromString(fields[0]) }
                 val type = fields[1]
                 val size = fields[2].toInt()
-                val raw = database.readRaw(id)
+                val raw = runUnderTest { database.readRaw(id) }
                 assertEquals(type, raw.type.label, "type of ${id.name()}")
                 assertEquals(size, raw.data.size, "size of ${id.name()}")
                 assertContentEquals(
@@ -63,13 +66,13 @@ class PackInteropTest {
                     raw.data,
                     "payload of ${id.name()}"
                 )
-                assertTrue(database.has(id))
+                assertTrue(runUnderTest { database.has(id) })
             }
 
             // Full and abbreviated revision resolution both cover packed ids.
             assertEquals(
                 head,
-                database.resolveAbbrev(head.substring(0, 7)).single().name()
+                runUnderTest { database.resolveAbbrev(head.substring(0, 7)).single().name() }
             )
         }
     }
@@ -96,22 +99,22 @@ class PackInteropTest {
             assertTrue(firstPacks >= 1)
 
             val database = ObjectDatabase(NioFileStore(repo.resolve(".git")))
-            assertTrue(database.packRegistry.packCount() >= 2)
+            assertTrue(runUnderTest { database.packRegistry.packCount() } >= 2)
             val table = git(
                 repo,
                 "cat-file", "--batch-all-objects", "--batch-check=%(objectname) %(objecttype) %(objectsize)"
             )
             for (line in table.lineSequence().filter { it.isNotBlank() }) {
                 val fields = line.split(" ")
-                val id = ObjectId.fromString(fields[0])
-                val raw = database.readRaw(id)
+                val id = runUnderTest { ObjectId.fromString(fields[0]) }
+                val raw = runUnderTest { database.readRaw(id) }
                 assertEquals(fields[1], raw.type.label)
                 assertEquals(fields[2].toInt(), raw.data.size)
             }
+            val head = git(repo, "rev-parse", "HEAD").trim()
             assertEquals(
-                git(repo, "rev-parse", "HEAD").trim(),
-                database.resolveAbbrev(git(repo, "rev-parse", "HEAD").trim().substring(0, 8))
-                    .single().name()
+                head,
+                runUnderTest { database.resolveAbbrev(head.substring(0, 8)).single().name() }
             )
         }
     }
@@ -135,13 +138,16 @@ class PackInteropTest {
             assertTrue(git(repo, "cat-file", "-p", head).isNotEmpty())
 
             val database = ObjectDatabase(NioFileStore(repo.resolve(".git")))
-            val id = ObjectId.fromString(head)
-            assertTrue(database.has(id))
-            assertEquals(head, database.readRaw(id).id.name())
-            assertEquals(listOf("objects/pack/custom.pack"), database.packRegistry.packPaths())
+            val id = runUnderTest { ObjectId.fromString(head) }
+            assertTrue(runUnderTest { database.has(id) })
+            assertEquals(head, runUnderTest { database.readRaw(id).id.name() })
+            assertEquals(
+                listOf("objects/pack/custom.pack"),
+                runUnderTest { database.packRegistry.packPaths() }
+            )
             assertEquals(
                 head,
-                database.resolveAbbrev(head.substring(0, 8)).single().name()
+                runUnderTest { database.resolveAbbrev(head.substring(0, 8)).single().name() }
             )
         }
     }
@@ -168,12 +174,15 @@ class PackInteropTest {
 
             val store = NioFileStore(repo.resolve(".git"))
             val database = ObjectDatabase(store)
-            assertTrue(database.has(head))
-            assertEquals(head.name(), database.readRaw(head).id.name())
-            assertTrue(database.packRegistry.diagnostics().single().message.contains("checksum"))
+            assertTrue(runUnderTest { database.has(head) })
+            assertEquals(head.name(), runUnderTest { database.readRaw(head).id.name() })
+            assertTrue(
+                runUnderTest { database.packRegistry.diagnostics() }
+                    .single().message.contains("checksum")
+            )
 
             val failure = assertFailsWith<CorruptPackException> {
-                database.readRaw(damagedId)
+                runUnderTest { database.readRaw(damagedId) }
             }
             assertTrue("damaged pack" in (failure.message ?: ""), failure.message)
 
@@ -199,7 +208,9 @@ class PackInteropTest {
 
             val database = ObjectDatabase(NioFileStore(repo.resolve(".git")))
             val head = ObjectId.fromString(git(repo, "rev-parse", "HEAD").trim())
-            val failure = assertFailsWith<CorruptPackException> { database.has(head) }
+            val failure = assertFailsWith<CorruptPackException> {
+                runUnderTest { database.has(head) }
+            }
             assertTrue("checksum" in (failure.message ?: ""), failure.message)
         }
     }
@@ -217,13 +228,17 @@ class PackInteropTest {
 
             val database = ObjectDatabase(NioFileStore(repo.resolve(".git")))
             val head = ObjectId.fromString(git(repo, "rev-parse", "HEAD").trim())
-            assertFailsWith<CorruptPackException> { database.has(head) }
+            assertFailsWith<CorruptPackException> {
+                runUnderTest { database.has(head) }
+            }
 
             val changed = original.copyOf()
             changed[changed.size - 1] = (changed[changed.size - 1].toInt() xor 1).toByte()
             Files.write(index, changed)
             val fresh = ObjectDatabase(NioFileStore(repo.resolve(".git")))
-            val failure = assertFailsWith<CorruptPackException> { fresh.has(head) }
+            val failure = assertFailsWith<CorruptPackException> {
+                runUnderTest { fresh.has(head) }
+            }
             assertTrue("checksum" in (failure.message ?: ""), failure.message)
         }
     }
@@ -237,9 +252,9 @@ class PackInteropTest {
             // Add a loose object after gc; the packed history stays packed.
             val content = "loose base added after gc\n".encodeToByteArray()
             val loose = gitBytes(repo, "hash-object", "-w", "--stdin", input = content)
-            val id = ObjectId.fromString(loose.decodeToString().trim())
+            val id = runUnderTest { ObjectId.fromString(loose.decodeToString().trim()) }
             val database = ObjectDatabase(NioFileStore(repo.resolve(".git")))
-            assertContentEquals(content, database.readRaw(id).data)
+            assertContentEquals(content, runUnderTest { database.readRaw(id).data })
         }
     }
 
@@ -250,7 +265,8 @@ class PackInteropTest {
             val repo = createRepositoryWithHistory(root)
             git(repo, "gc", "--aggressive", "--prune=now")
             val index = singleIndex(repo)
-            val parsed = PackIndex.parse(Files.readAllBytes(index))
+            val indexBytes = Files.readAllBytes(index)
+            val parsed = runUnderTest { PackIndex.parse(indexBytes) }
             val expected = git(repo, "show-index", inputPath = index)
                 .lineSequence()
                 .filter { it.isNotBlank() }
@@ -258,14 +274,14 @@ class PackInteropTest {
                     val fields = line.trim().split(" ")
                     fields[1] to fields[0].toLong()
                 }
-            assertEquals(expected.size, parsed.objectCount)
-            for (entry in parsed.entries) {
+            assertEquals(expected.size, runUnderTest { parsed.objectCount })
+            for (entry in runUnderTest { parsed.entries }) {
                 assertEquals(
                     expected[entry.id.name()],
                     entry.offset,
                     "offset of ${entry.id.name()}"
                 )
-                assertEquals(entry.offset, parsed.offsetOf(entry.id))
+                assertEquals(entry.offset, runUnderTest { parsed.offsetOf(entry.id) })
             }
         }
     }

@@ -9,11 +9,13 @@ import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+import org.kgit.cli.testing.MutationTest
 
 /**
  * Interoperability for clone destination handling, reflogs, and the small
  * `update-ref`/`show-ref`/`rev-parse`/`gc` details that scripts depend on.
  */
+@MutationTest
 class CliCloneRefEdgeInteropTest {
     private fun kgOk(directory: Path, vararg args: String): CliResult {
         val result = runKg(directory, *args)

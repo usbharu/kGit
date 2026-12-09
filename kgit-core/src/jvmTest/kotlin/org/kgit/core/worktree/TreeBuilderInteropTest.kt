@@ -4,6 +4,8 @@ import org.junit.jupiter.api.Assumptions.assumeTrue
 import org.kgit.core.fs.NioFileStore
 import org.kgit.core.objects.TreeFlattener
 import org.kgit.core.repo.JvmRepository
+import org.kgit.core.testing.MutationTest
+import org.kgit.core.testing.runUnderTest
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.Comparator
@@ -12,6 +14,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
 
+@MutationTest
 class TreeBuilderInteropTest {
     @Test
     fun treeIdsAndFlattenedEntriesMatchGitWriteTree() {
@@ -34,8 +37,10 @@ class TreeBuilderInteropTest {
             val expectedTree = git(root, "write-tree").trim()
 
             val repository = JvmRepository.open(root)
-            val actualTree = TreeBuilder(repository.objectDatabase)
-                .writeTree(repository.indexFile.read())
+            val actualTree = runUnderTest {
+                TreeBuilder(repository.objectDatabase)
+                    .writeTree(repository.indexFile.read())
+            }
             assertEquals(expectedTree, actualTree.name())
 
             val expectedEntries = git(
@@ -48,8 +53,9 @@ class TreeBuilderInteropTest {
                     val parts = meta.split(' ')
                     path to (parts[0] to parts[2])
                 }
-            val actualEntries = TreeFlattener(repository.objectDatabase)
-                .flatten(actualTree)
+            val actualEntries = runUnderTest {
+                TreeFlattener(repository.objectDatabase).flatten(actualTree)
+            }
                 .associate { item ->
                     item.path to (
                         item.mode.toString().padStart(6, '0') to item.id.name()
@@ -78,7 +84,9 @@ class TreeBuilderInteropTest {
 
             val repository = JvmRepository.open(root)
             val failure = assertFailsWith<UnmergedIndexException> {
-                TreeBuilder(repository.objectDatabase).writeTree(repository.indexFile.read())
+                runUnderTest {
+                    TreeBuilder(repository.objectDatabase).writeTree(repository.indexFile.read())
+                }
             }
             assertEquals(listOf("conflict.txt"), failure.paths)
         }

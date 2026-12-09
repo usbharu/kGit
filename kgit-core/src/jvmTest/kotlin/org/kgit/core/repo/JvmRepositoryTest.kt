@@ -1,23 +1,26 @@
 package org.kgit.core.repo
 
-import org.kgit.core.errors.RepositoryNotFoundException
-import org.kgit.core.fs.NioFileStore
-import java.nio.file.Files
-import java.nio.file.Path
-import java.util.Comparator
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import org.kgit.core.errors.RepositoryNotFoundException
+import org.kgit.core.fs.NioFileStore
+import org.kgit.core.testing.MutationTest
+import org.kgit.core.testing.runUnderTest
+import java.nio.file.Files
+import java.nio.file.Path
+import java.util.Comparator
 
+@MutationTest
 class JvmRepositoryTest {
     @Test
     fun initAndOpenResolveGitDirectoryAndWorkTree() {
         withTempDirectory { root ->
             val workTree = root.resolve("project")
-            val repository = JvmRepository.init(workTree)
+            val repository = runUnderTest { JvmRepository.init(workTree) }
 
             val gitDir = (repository.gitDir as NioFileStore).root
             val resolvedWorkTree = (repository.workTree as NioFileStore).root
@@ -25,11 +28,11 @@ class JvmRepositoryTest {
             assertEquals(workTree.toAbsolutePath().normalize(), resolvedWorkTree)
             assertFalse(repository.isBare)
 
-            val reopened = JvmRepository.open(workTree)
+            val reopened = runUnderTest { JvmRepository.open(workTree) }
             assertEquals(gitDir, (reopened.gitDir as NioFileStore).root)
             assertEquals(repository.refDatabase.head(), reopened.refDatabase.head())
 
-            val openedByGitDir = JvmRepository.openGitDir(workTree.resolve(".git"))
+            val openedByGitDir = runUnderTest { JvmRepository.openGitDir(workTree.resolve(".git")) }
             assertEquals(gitDir, (openedByGitDir.gitDir as NioFileStore).root)
             assertFalse(openedByGitDir.isBare)
         }
@@ -39,11 +42,11 @@ class JvmRepositoryTest {
     fun discoverWalksUpFromNestedDirectories() {
         withTempDirectory { root ->
             val workTree = root.resolve("project")
-            JvmRepository.init(workTree)
+            runUnderTest { JvmRepository.init(workTree) }
             val nested = workTree.resolve("a/b/c")
             Files.createDirectories(nested)
 
-            val discovered = JvmRepository.discover(nested)
+            val discovered = runUnderTest { JvmRepository.discover(nested) }
             assertEquals(
                 workTree.resolve(".git").toAbsolutePath().normalize(),
                 (discovered.gitDir as NioFileStore).root
@@ -59,11 +62,11 @@ class JvmRepositoryTest {
     fun discoverFindsBareRepositories() {
         withTempDirectory { root ->
             val bare = root.resolve("bare.git")
-            val repository = JvmRepository.init(bare, bare = true)
+            val repository = runUnderTest { JvmRepository.init(bare, bare = true) }
             assertTrue(repository.isBare)
             assertNull(repository.workTree)
 
-            val discovered = JvmRepository.discover(bare)
+            val discovered = runUnderTest { JvmRepository.discover(bare) }
             assertTrue(discovered.isBare)
             assertEquals(
                 bare.toAbsolutePath().normalize(),
@@ -76,17 +79,17 @@ class JvmRepositoryTest {
     fun coreBareTrueIsReflectedWhenOpeningOrDiscoveringAWorkTree() {
         withTempDirectory { root ->
             val workTree = root.resolve("project")
-            JvmRepository.init(workTree)
+            runUnderTest { JvmRepository.init(workTree) }
             val gitDir = workTree.resolve(".git")
             val config = GitConfig.load(NioFileStore(gitDir), "config")
             config.setString("core", null, "bare", "true")
             config.save(NioFileStore(gitDir), "config")
 
-            val opened = JvmRepository.open(workTree)
+            val opened = runUnderTest { JvmRepository.open(workTree) }
             assertTrue(opened.isBare)
             assertNull(opened.workTree)
 
-            val discovered = JvmRepository.discover(workTree)
+            val discovered = runUnderTest { JvmRepository.discover(workTree) }
             assertTrue(discovered.isBare)
             assertNull(discovered.workTree)
         }
@@ -96,10 +99,10 @@ class JvmRepositoryTest {
     fun openGitDirWithoutCoreBareKeepsTreatingTheDirectoryAsBare() {
         withTempDirectory { root ->
             val gitDir = root.resolve("repository.git")
-            JvmRepository.init(gitDir, bare = true)
+            runUnderTest { JvmRepository.init(gitDir, bare = true) }
             Files.delete(gitDir.resolve("config"))
 
-            val opened = JvmRepository.openGitDir(gitDir)
+            val opened = runUnderTest { JvmRepository.openGitDir(gitDir) }
 
             assertTrue(opened.isBare)
             assertNull(opened.workTree)
@@ -110,7 +113,7 @@ class JvmRepositoryTest {
     fun gitDirFileIndirectionIsFollowed() {
         withTempDirectory { root ->
             val original = root.resolve("original")
-            JvmRepository.init(original)
+            runUnderTest { JvmRepository.init(original) }
             val linkedWorkTree = root.resolve("linked")
             Files.createDirectories(linkedWorkTree)
             val realGitDir = original.resolve(".git").toAbsolutePath().normalize()
@@ -119,14 +122,14 @@ class JvmRepositoryTest {
                 "gitdir: ${realGitDir}\n"
             )
 
-            val discovered = JvmRepository.discover(linkedWorkTree)
+            val discovered = runUnderTest { JvmRepository.discover(linkedWorkTree) }
             assertEquals(realGitDir, (discovered.gitDir as NioFileStore).root)
             assertEquals(
                 linkedWorkTree.toAbsolutePath().normalize(),
                 (discovered.workTree as NioFileStore).root
             )
 
-            val opened = JvmRepository.open(linkedWorkTree)
+            val opened = runUnderTest { JvmRepository.open(linkedWorkTree) }
             assertEquals(realGitDir, (opened.gitDir as NioFileStore).root)
         }
     }
@@ -135,14 +138,14 @@ class JvmRepositoryTest {
     fun discoverRejectsABrokenGitFileInsteadOfUsingTheParentRepository() {
         withTempDirectory { root ->
             val workTree = root.resolve("project")
-            JvmRepository.init(workTree)
+            runUnderTest { JvmRepository.init(workTree) }
             val nested = workTree.resolve("sub")
             Files.createDirectories(nested)
             val gitFile = nested.resolve(".git")
             Files.writeString(gitFile, "gitdir: ${root.resolve("missing.git")}\n")
 
             val failure = assertFailsWith<RepositoryNotFoundException> {
-                JvmRepository.discover(nested)
+                runUnderTest { JvmRepository.discover(nested) }
             }
 
             assertEquals(
@@ -157,11 +160,11 @@ class JvmRepositoryTest {
     fun discoverIgnoresANonRepositoryGitDirectoryAndFindsTheParent() {
         withTempDirectory { root ->
             val workTree = root.resolve("project")
-            JvmRepository.init(workTree)
+            runUnderTest { JvmRepository.init(workTree) }
             val nested = workTree.resolve("sub")
             Files.createDirectories(nested.resolve(".git"))
 
-            val discovered = JvmRepository.discover(nested)
+            val discovered = runUnderTest { JvmRepository.discover(nested) }
 
             assertEquals(
                 workTree.resolve(".git").toAbsolutePath().normalize(),
@@ -176,7 +179,7 @@ class JvmRepositoryTest {
             val empty = root.resolve("empty/sub")
             Files.createDirectories(empty)
             assertFailsWith<RepositoryNotFoundException> {
-                JvmRepository.discover(empty)
+                runUnderTest { JvmRepository.discover(empty) }
             }
         }
     }

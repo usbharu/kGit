@@ -1,12 +1,15 @@
 package org.kgit.core.worktree
 
-import org.kgit.core.fs.MemoryFileStore
-import org.kgit.core.repo.GitConfig
 import kotlin.test.Test
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+import org.kgit.core.fs.MemoryFileStore
+import org.kgit.core.repo.GitConfig
+import org.kgit.core.testing.MutationTest
+import org.kgit.core.testing.runUnderTest
 
+@MutationTest
 class IgnoreRulesTest {
     private class Fixture(
         val config: GitConfig = GitConfig(),
@@ -37,6 +40,9 @@ class IgnoreRulesTest {
         fun exclude(text: String) {
             gitDir.write("info/exclude", text.encodeToByteArray())
         }
+
+        fun ignored(path: String, directory: Boolean): Boolean =
+            runUnderTest { rules.isIgnored(path, directory) }
     }
 
     private fun fixture(
@@ -54,11 +60,11 @@ class IgnoreRulesTest {
                 """.trimIndent()
             )
         }
-        assertTrue(f.rules.isIgnored("a.log", false))
-        assertTrue(f.rules.isIgnored("dir/a.log", false))
-        assertFalse(f.rules.isIgnored("keep.log", false))
-        assertFalse(f.rules.isIgnored("dir/keep.log", false))
-        assertFalse(f.rules.isIgnored("log.txt", false))
+        assertTrue(f.ignored("a.log", false))
+        assertTrue(f.ignored("dir/a.log", false))
+        assertFalse(f.ignored("keep.log", false))
+        assertFalse(f.ignored("dir/keep.log", false))
+        assertFalse(f.ignored("log.txt", false))
     }
 
     @Test
@@ -71,38 +77,38 @@ class IgnoreRulesTest {
                 """.trimIndent()
             )
         }
-        assertTrue(f.rules.isIgnored("keep.log", false))
+        assertTrue(f.ignored("keep.log", false))
     }
 
     @Test
     fun directoryOnlyPatternsDoNotMatchFiles() {
         val f = fixture { gitignore("build/\n") }
-        assertTrue(f.rules.isIgnored("build", true))
-        assertTrue(f.rules.isIgnored("sub/build", true))
-        assertFalse(f.rules.isIgnored("build", false))
-        assertTrue(f.rules.isIgnored("build/output.bin", false))
+        assertTrue(f.ignored("build", true))
+        assertTrue(f.ignored("sub/build", true))
+        assertFalse(f.ignored("build", false))
+        assertTrue(f.ignored("build/output.bin", false))
     }
 
     @Test
     fun leadingSlashAnchorsToTheGitignoreDirectory() {
         val root = fixture { gitignore("/root-only.txt\n") }
-        assertTrue(root.rules.isIgnored("root-only.txt", false))
-        assertFalse(root.rules.isIgnored("sub/root-only.txt", false))
+        assertTrue(root.ignored("root-only.txt", false))
+        assertFalse(root.ignored("sub/root-only.txt", false))
 
         val nested = fixture {
             gitignore("/only.txt\n", directory = "sub")
         }
-        assertTrue(nested.rules.isIgnored("sub/only.txt", false))
-        assertFalse(nested.rules.isIgnored("sub/deep/only.txt", false))
-        assertFalse(nested.rules.isIgnored("only.txt", false))
+        assertTrue(nested.ignored("sub/only.txt", false))
+        assertFalse(nested.ignored("sub/deep/only.txt", false))
+        assertFalse(nested.ignored("only.txt", false))
     }
 
     @Test
     fun patternsContainingSlashAreRelativeToTheGitignoreDirectory() {
         val f = fixture { gitignore("doc/*.txt\n") }
-        assertTrue(f.rules.isIgnored("doc/a.txt", false))
-        assertFalse(f.rules.isIgnored("doc/sub/a.txt", false))
-        assertFalse(f.rules.isIgnored("other/doc/a.txt", false))
+        assertTrue(f.ignored("doc/a.txt", false))
+        assertFalse(f.ignored("doc/sub/a.txt", false))
+        assertFalse(f.ignored("other/doc/a.txt", false))
     }
 
     @Test
@@ -116,18 +122,18 @@ class IgnoreRulesTest {
                 """.trimIndent()
             )
         }
-        assertTrue(f.rules.isIgnored("a/b", false))
-        assertTrue(f.rules.isIgnored("a/x/b", false))
-        assertTrue(f.rules.isIgnored("a/x/y/b", false))
-        assertFalse(f.rules.isIgnored("a/x/c", false))
+        assertTrue(f.ignored("a/b", false))
+        assertTrue(f.ignored("a/x/b", false))
+        assertTrue(f.ignored("a/x/y/b", false))
+        assertFalse(f.ignored("a/x/c", false))
 
-        assertTrue(f.rules.isIgnored("anywhere", false))
-        assertTrue(f.rules.isIgnored("x/anywhere", false))
-        assertFalse(f.rules.isIgnored("x/anywhere.txt", false))
+        assertTrue(f.ignored("anywhere", false))
+        assertTrue(f.ignored("x/anywhere", false))
+        assertFalse(f.ignored("x/anywhere.txt", false))
 
-        assertTrue(f.rules.isIgnored("c/one", false))
-        assertTrue(f.rules.isIgnored("c/one/two", false))
-        assertFalse(f.rules.isIgnored("c", true))
+        assertTrue(f.ignored("c/one", false))
+        assertTrue(f.ignored("c/one/two", false))
+        assertFalse(f.ignored("c", true))
     }
 
     @Test
@@ -145,21 +151,21 @@ class IgnoreRulesTest {
                 """.trimIndent()
             )
         }
-        assertTrue(f.rules.isIgnored("file1.txt", false))
-        assertTrue(f.rules.isIgnored("deep/file2.txt", false))
-        assertFalse(f.rules.isIgnored("file12.txt", false))
+        assertTrue(f.ignored("file1.txt", false))
+        assertTrue(f.ignored("deep/file2.txt", false))
+        assertFalse(f.ignored("file12.txt", false))
 
-        assertTrue(f.rules.isIgnored("a.md", false))
-        assertTrue(f.rules.isIgnored("b.md", false))
-        assertFalse(f.rules.isIgnored("c.md", false))
+        assertTrue(f.ignored("a.md", false))
+        assertTrue(f.ignored("b.md", false))
+        assertFalse(f.ignored("c.md", false))
 
-        assertTrue(f.rules.isIgnored("a.markdown", false))
-        assertFalse(f.rules.isIgnored("c.markdown", false))
+        assertTrue(f.ignored("a.markdown", false))
+        assertFalse(f.ignored("c.markdown", false))
 
-        assertTrue(f.rules.isIgnored("#hash.txt", false))
-        assertTrue(f.rules.isIgnored("!bang.txt", false))
-        assertTrue(f.rules.isIgnored("trailing ", false))
-        assertTrue(f.rules.isIgnored("space.txt", false))
+        assertTrue(f.ignored("#hash.txt", false))
+        assertTrue(f.ignored("!bang.txt", false))
+        assertTrue(f.ignored("trailing ", false))
+        assertTrue(f.ignored("space.txt", false))
     }
 
     @Test
@@ -168,10 +174,10 @@ class IgnoreRulesTest {
             gitignore("*.log\n")
             gitignore("!keep.log\n", directory = "sub")
         }
-        assertTrue(f.rules.isIgnored("root.log", false))
-        assertTrue(f.rules.isIgnored("sub/other.log", false))
-        assertFalse(f.rules.isIgnored("sub/keep.log", false))
-        assertTrue(f.rules.isIgnored("keep.log", false), "the nested rule only covers sub")
+        assertTrue(f.ignored("root.log", false))
+        assertTrue(f.ignored("sub/other.log", false))
+        assertFalse(f.ignored("sub/keep.log", false))
+        assertTrue(f.ignored("keep.log", false), "the nested rule only covers sub")
     }
 
     @Test
@@ -180,8 +186,8 @@ class IgnoreRulesTest {
             gitignore("!temp.txt\n")
             gitignore("temp.txt\n", directory = "sub")
         }
-        assertFalse(f.rules.isIgnored("temp.txt", false))
-        assertTrue(f.rules.isIgnored("sub/temp.txt", false))
+        assertFalse(f.ignored("temp.txt", false))
+        assertTrue(f.ignored("sub/temp.txt", false))
     }
 
     @Test
@@ -194,8 +200,8 @@ class IgnoreRulesTest {
                 """.trimIndent()
             )
         }
-        assertTrue(f.rules.isIgnored("ignored", true))
-        assertTrue(f.rules.isIgnored("ignored/keep.txt", false))
+        assertTrue(f.ignored("ignored", true))
+        assertTrue(f.ignored("ignored/keep.txt", false))
     }
 
     @Test
@@ -209,11 +215,11 @@ class IgnoreRulesTest {
             )
             gitignore("!keep.tmp\n")
         }
-        assertTrue(f.rules.isIgnored("a.tmp", false))
-        assertTrue(f.rules.isIgnored("sub/b.tmp", false))
-        assertFalse(f.rules.isIgnored("keep.tmp", false))
-        assertTrue(f.rules.isIgnored("root-only.txt", false))
-        assertFalse(f.rules.isIgnored("sub/root-only.txt", false))
+        assertTrue(f.ignored("a.tmp", false))
+        assertTrue(f.ignored("sub/b.tmp", false))
+        assertFalse(f.ignored("keep.tmp", false))
+        assertTrue(f.ignored("root-only.txt", false))
+        assertFalse(f.ignored("sub/root-only.txt", false))
     }
 
     @Test
@@ -225,9 +231,9 @@ class IgnoreRulesTest {
         f.exclude("!middle.dat\n")
         f.gitignore("!top.dat\n")
 
-        assertTrue(f.rules.isIgnored("other.dat", false))
-        assertFalse(f.rules.isIgnored("middle.dat", false), "info/exclude overrides global")
-        assertFalse(f.rules.isIgnored("top.dat", false), ".gitignore overrides info/exclude")
+        assertTrue(f.ignored("other.dat", false))
+        assertFalse(f.ignored("middle.dat", false), "info/exclude overrides global")
+        assertFalse(f.ignored("top.dat", false), ".gitignore overrides info/exclude")
     }
 
     @Test
@@ -241,9 +247,9 @@ class IgnoreRulesTest {
                 null
             }
         }
-        assertTrue(f.rules.isIgnored("notes.bak", false))
-        assertTrue(f.rules.isIgnored("sub/notes.bak", false))
-        assertFalse(f.rules.isIgnored("notes.txt", false))
+        assertTrue(f.ignored("notes.bak", false))
+        assertTrue(f.ignored("sub/notes.bak", false))
+        assertFalse(f.ignored("notes.txt", false))
     }
 
     @Test
@@ -251,7 +257,7 @@ class IgnoreRulesTest {
         val config = GitConfig()
         config.setString("core", null, "excludesFile", "~/.config/git/ignore")
         val f = Fixture(config) { error("the host reader must not be called without a home") }
-        assertFalse(f.rules.isIgnored("notes.bak", false))
+        assertFalse(f.ignored("notes.bak", false))
     }
 
     @Test
@@ -269,9 +275,9 @@ class IgnoreRulesTest {
             },
             homeDirectory = "/home/alice"
         )
-        assertTrue(f.rules.isIgnored("notes.bak", false))
-        assertTrue(f.rules.isIgnored("sub/notes.bak", false))
-        assertFalse(f.rules.isIgnored("notes.txt", false))
+        assertTrue(f.ignored("notes.bak", false))
+        assertTrue(f.ignored("sub/notes.bak", false))
+        assertFalse(f.ignored("notes.txt", false))
     }
 
     @Test
@@ -286,7 +292,7 @@ class IgnoreRulesTest {
             homeDirectory = "/home/alice"
         )
         f.workTree.write("~alice/.gitignore", "*.tmp\n".encodeToByteArray())
-        assertFalse(f.rules.isIgnored("file.tmp", false))
+        assertFalse(f.ignored("file.tmp", false))
     }
 
     @Test
@@ -300,18 +306,18 @@ class IgnoreRulesTest {
             },
             homeDirectory = "/home/alice"
         )
-        assertTrue(f.rules.isIgnored("object.o", false))
-        assertFalse(f.rules.isIgnored("object.obj", false))
+        assertTrue(f.ignored("object.o", false))
+        assertFalse(f.ignored("object.obj", false))
     }
 
     @Test
     fun reloadPicksUpChangedFiles() {
         val f = fixture { gitignore("") }
-        assertFalse(f.rules.isIgnored("a.log", false))
+        assertFalse(f.ignored("a.log", false))
         f.gitignore("*.log\n")
-        assertFalse(f.rules.isIgnored("a.log", false), "patterns are cached")
-        f.rules.reload()
-        assertTrue(f.rules.isIgnored("a.log", false))
+        assertFalse(f.ignored("a.log", false), "patterns are cached")
+        runUnderTest { f.rules.reload() }
+        assertTrue(f.ignored("a.log", false))
     }
 
     @Test
@@ -320,7 +326,7 @@ class IgnoreRulesTest {
             workTree.write("real-ignore", "*.log\n".encodeToByteArray())
             workTree.writeSymbolicLink(".gitignore", "real-ignore")
         }
-        assertFalse(f.rules.isIgnored("a.log", false))
+        assertFalse(f.ignored("a.log", false))
     }
 
     @Test
@@ -333,7 +339,7 @@ class IgnoreRulesTest {
             "**" to "deep/file"
         )) {
             val f = fixture { gitignore("$pattern\n") }
-            assertTrue(f.rules.isIgnored(path, false), "pattern=$pattern path=$path")
+            assertTrue(f.ignored(path, false), "pattern=$pattern path=$path")
         }
     }
 
@@ -343,8 +349,8 @@ class IgnoreRulesTest {
             gitignore("\uFEFF*.log\n")
             exclude("\uFEFF*.tmp\n")
         }
-        assertTrue(f.rules.isIgnored("a.log", false))
-        assertTrue(f.rules.isIgnored("a.tmp", false))
+        assertTrue(f.ignored("a.log", false))
+        assertTrue(f.ignored("a.tmp", false))
     }
 
     @Test
@@ -358,7 +364,7 @@ class IgnoreRulesTest {
                 null
             }
         }
-        assertTrue(f.rules.isIgnored("notes.bak", false))
+        assertTrue(f.ignored("notes.bak", false))
     }
 
     @Test
@@ -373,10 +379,10 @@ class IgnoreRulesTest {
                 }
             }
         )
-        assertTrue(f.rules.isIgnored("notes.log", false))
-        assertTrue(f.rules.isIgnored("sub/notes.log", false))
-        assertFalse(f.rules.isIgnored("keep.log", false))
-        assertFalse(f.rules.isIgnored("notes.txt", false))
+        assertTrue(f.ignored("notes.log", false))
+        assertTrue(f.ignored("sub/notes.log", false))
+        assertFalse(f.ignored("keep.log", false))
+        assertFalse(f.ignored("notes.txt", false))
     }
 
     @Test
@@ -393,8 +399,8 @@ class IgnoreRulesTest {
                 }
             }
         )
-        assertTrue(f.rules.isIgnored("build.cache", false))
-        assertFalse(f.rules.isIgnored("build.log", false))
+        assertTrue(f.ignored("build.cache", false))
+        assertFalse(f.ignored("build.log", false))
     }
 
     @Test
@@ -412,18 +418,18 @@ class IgnoreRulesTest {
                 }
             }
         )
-        assertTrue(f.rules.isIgnored("notes.tmp", false))
-        assertFalse(f.rules.isIgnored("notes.log", false))
+        assertTrue(f.ignored("notes.tmp", false))
+        assertFalse(f.ignored("notes.log", false))
     }
 
     @Test
     fun invalidPathsAreRejectedRatherThanNormalizedOutsideTheTree() {
         val f = fixture()
         assertFailsWith<IllegalArgumentException> {
-            f.rules.isIgnored("../outside", false)
+            runUnderTest { f.rules.isIgnored("../outside", false) }
         }
         assertFailsWith<IllegalArgumentException> {
-            f.rules.isIgnored("/absolute", false)
+            runUnderTest { f.rules.isIgnored("/absolute", false) }
         }
     }
 
@@ -438,11 +444,11 @@ class IgnoreRulesTest {
                 """.trimIndent()
             )
         }
-        assertTrue(f.rules.isIgnored("FOO", false))
-        assertTrue(f.rules.isIgnored("dir/Foo", false))
-        assertTrue(f.rules.isIgnored("BUILD/out.bin", false))
-        assertFalse(f.rules.isIgnored("keep.txt", false))
-        assertFalse(f.rules.isIgnored("other.txt", false))
+        assertTrue(f.ignored("FOO", false))
+        assertTrue(f.ignored("dir/Foo", false))
+        assertTrue(f.ignored("BUILD/out.bin", false))
+        assertFalse(f.ignored("keep.txt", false))
+        assertFalse(f.ignored("other.txt", false))
     }
 
     @Test
@@ -451,16 +457,16 @@ class IgnoreRulesTest {
             workTree.mkdirs("SubDir")
             gitignore("*.TMP\n", directory = "SubDir")
         }
-        assertTrue(f.rules.isIgnored("subdir/notes.tmp", false))
-        assertTrue(f.rules.isIgnored("SUBDIR/deep/NOTES.TMP", false))
-        assertFalse(f.rules.isIgnored("subdir/notes.txt", false))
+        assertTrue(f.ignored("subdir/notes.tmp", false))
+        assertTrue(f.ignored("SUBDIR/deep/NOTES.TMP", false))
+        assertFalse(f.ignored("subdir/notes.txt", false))
     }
 
     @Test
     fun withoutIgnoreCasePatternsRemainCaseSensitive() {
         val f = fixture { gitignore("foo\n") }
-        assertTrue(f.rules.isIgnored("foo", false))
-        assertFalse(f.rules.isIgnored("FOO", false))
+        assertTrue(f.ignored("foo", false))
+        assertFalse(f.ignored("FOO", false))
     }
 
     @Test
@@ -475,28 +481,28 @@ class IgnoreRulesTest {
                 """.trimIndent()
             )
         }
-        assertTrue(f.rules.isIgnored("1.tmp", false))
-        assertTrue(f.rules.isIgnored("42.tmp", false))
-        assertFalse(f.rules.isIgnored("a1.tmp", false))
+        assertTrue(f.ignored("1.tmp", false))
+        assertTrue(f.ignored("42.tmp", false))
+        assertFalse(f.ignored("a1.tmp", false))
 
-        assertTrue(f.rules.isIgnored("ax.txt", false))
-        assertFalse(f.rules.isIgnored("1x.txt", false))
+        assertTrue(f.ignored("ax.txt", false))
+        assertFalse(f.ignored("1x.txt", false))
 
-        assertTrue(f.rules.isIgnored("file name", false))
-        assertFalse(f.rules.isIgnored("fileXname", false))
+        assertTrue(f.ignored("file name", false))
+        assertFalse(f.ignored("fileXname", false))
 
-        assertTrue(f.rules.isIgnored("_.bin", false))
-        assertTrue(f.rules.isIgnored("7.bin", false))
-        assertFalse(f.rules.isIgnored("-.bin", false))
+        assertTrue(f.ignored("_.bin", false))
+        assertTrue(f.ignored("7.bin", false))
+        assertFalse(f.ignored("-.bin", false))
     }
 
     @Test
     fun doubleAmpersandIsNotARegularExpressionIntersection() {
         val f = fixture { gitignore("[a&&b].log\n") }
-        assertTrue(f.rules.isIgnored("a.log", false))
-        assertTrue(f.rules.isIgnored("b.log", false))
-        assertTrue(f.rules.isIgnored("&.log", false))
-        assertFalse(f.rules.isIgnored("c.log", false))
+        assertTrue(f.ignored("a.log", false))
+        assertTrue(f.ignored("b.log", false))
+        assertTrue(f.ignored("&.log", false))
+        assertFalse(f.ignored("c.log", false))
     }
 
     @Test
@@ -509,12 +515,12 @@ class IgnoreRulesTest {
                 """.trimIndent()
             )
         }
-        assertTrue(f.rules.isIgnored("logs/7.log", false))
-        assertTrue(f.rules.isIgnored("logs/x/8.log", false))
-        assertTrue(f.rules.isIgnored("logs/x/y/9.log", false))
-        assertFalse(f.rules.isIgnored("logs/x.log", false))
+        assertTrue(f.ignored("logs/7.log", false))
+        assertTrue(f.ignored("logs/x/8.log", false))
+        assertTrue(f.ignored("logs/x/y/9.log", false))
+        assertFalse(f.ignored("logs/x.log", false))
 
-        assertTrue(f.rules.isIgnored("a/xxb.txt", false))
-        assertFalse(f.rules.isIgnored("a/x/b.txt", false))
+        assertTrue(f.ignored("a/xxb.txt", false))
+        assertFalse(f.ignored("a/x/b.txt", false))
     }
 }

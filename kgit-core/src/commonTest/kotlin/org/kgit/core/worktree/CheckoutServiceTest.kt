@@ -1,11 +1,5 @@
 package org.kgit.core.worktree
 
-import org.kgit.core.ObjectType
-import org.kgit.core.index.DirCache
-import org.kgit.core.index.DirCacheEntry
-import org.kgit.core.objects.FileMode
-import org.kgit.core.repo.DirectRef
-import org.kgit.core.repo.SymbolicRef
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -13,7 +7,16 @@ import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import org.kgit.core.ObjectType
+import org.kgit.core.index.DirCache
+import org.kgit.core.index.DirCacheEntry
+import org.kgit.core.objects.FileMode
+import org.kgit.core.repo.DirectRef
+import org.kgit.core.repo.SymbolicRef
+import org.kgit.core.testing.MutationTest
+import org.kgit.core.testing.runUnderTest
 
+@MutationTest
 class CheckoutServiceTest {
     private class Fixture {
         val base = WorktreeFixture()
@@ -57,7 +60,7 @@ class CheckoutServiceTest {
         val service = fixture.service()
         writeMergeState(fixture, fixture.commitC)
 
-        service.checkoutBranch("side", ident = fixture.base.ident)
+        runUnderTest { service.checkoutBranch("side", ident = fixture.base.ident) }
 
         assertFalse(fixture.base.gitStore.isFile("MERGE_HEAD"))
         assertFalse(fixture.base.gitStore.isFile("MERGE_MSG"))
@@ -66,7 +69,9 @@ class CheckoutServiceTest {
         assertTrue(fixture.base.gitStore.isFile("ORIG_HEAD"))
 
         writeMergeState(fixture, fixture.commitC)
-        service.checkoutDetached(fixture.commitB, displayArg = "main", ident = fixture.base.ident)
+        runUnderTest {
+            service.checkoutDetached(fixture.commitB, displayArg = "main", ident = fixture.base.ident)
+        }
 
         assertFalse(fixture.base.gitStore.isFile("MERGE_HEAD"))
         assertFalse(fixture.base.gitStore.isFile("MERGE_MSG"))
@@ -130,8 +135,8 @@ class CheckoutServiceTest {
         // Even the same-branch no-op (`checkout HEAD`/`switch main`) must be
         // rejected before the merge state is cleared.
         for (block in listOf<() -> Unit>(
-            { service.checkoutBranch("main", ident = fixture.base.ident) },
-            { service.checkoutDetached(fixture.commitB, ident = fixture.base.ident) }
+            { runUnderTest { service.checkoutBranch("main", ident = fixture.base.ident) } },
+            { runUnderTest { service.checkoutDetached(fixture.commitB, ident = fixture.base.ident) } }
         )) {
             val failure = assertFailsWith<CheckoutUnmergedIndexException> { block() }
             assertEquals(listOf("a.txt"), failure.paths)
@@ -142,7 +147,7 @@ class CheckoutServiceTest {
         }
 
         // `--force` discards the conflict like `git checkout -f`.
-        service.checkoutBranch("side", force = true, ident = fixture.base.ident)
+        runUnderTest { service.checkoutBranch("side", force = true, ident = fixture.base.ident) }
         assertFalse(fixture.base.gitStore.isFile("MERGE_HEAD"))
         assertEquals(fixture.commitC, fixture.base.headId())
         assertEquals("C\n", fixture.base.read("a.txt"))
@@ -154,7 +159,7 @@ class CheckoutServiceTest {
         val fixture = Fixture()
         val service = fixture.service()
 
-        val toSide = service.checkoutBranch("side", ident = fixture.base.ident)
+        val toSide = runUnderTest { service.checkoutBranch("side", ident = fixture.base.ident) }
         assertEquals("Switched to branch 'side'", toSide.message)
         assertEquals(fixture.commitC, fixture.base.headId())
         assertEquals("refs/heads/side", (fixture.base.repository.refDatabase.head() as SymbolicRef).target)
@@ -171,7 +176,7 @@ class CheckoutServiceTest {
                 .contains("checkout: moving from main to side")
         )
 
-        val back = service.checkoutBranch("main", ident = fixture.base.ident)
+        val back = runUnderTest { service.checkoutBranch("main", ident = fixture.base.ident) }
         assertEquals("Switched to branch 'main'", back.message)
         assertEquals(fixture.commitB, fixture.base.headId())
         assertEquals("B\n", fixture.base.read("a.txt"))
@@ -187,12 +192,14 @@ class CheckoutServiceTest {
         val fixture = Fixture()
         val service = fixture.service()
 
-        val created = service.checkoutBranch(
-            "feature",
-            create = true,
-            startPoint = "main",
-            ident = fixture.base.ident
-        )
+        val created = runUnderTest {
+            service.checkoutBranch(
+                "feature",
+                create = true,
+                startPoint = "main",
+                ident = fixture.base.ident
+            )
+        }
         assertEquals("Switched to a new branch 'feature'", created.message)
         assertEquals(fixture.commitB, fixture.base.repository.refDatabase.resolve("refs/heads/feature"))
         assertTrue(
@@ -200,13 +207,15 @@ class CheckoutServiceTest {
                 .contains("branch: Created from main")
         )
 
-        val reset = service.checkoutBranch(
-            "feature",
-            create = true,
-            startPoint = "side",
-            resetExisting = true,
-            ident = fixture.base.ident
-        )
+        val reset = runUnderTest {
+            service.checkoutBranch(
+                "feature",
+                create = true,
+                startPoint = "side",
+                resetExisting = true,
+                ident = fixture.base.ident
+            )
+        }
         assertEquals("Switched to and reset branch 'feature'", reset.message)
         assertEquals(fixture.commitC, fixture.base.repository.refDatabase.resolve("refs/heads/feature"))
         assertEquals("C\n", fixture.base.read("a.txt"))
@@ -215,7 +224,9 @@ class CheckoutServiceTest {
                 .contains("branch: Reset to side")
         )
 
-        val detached = service.checkoutDetached(fixture.commitA, ident = fixture.base.ident)
+        val detached = runUnderTest {
+            service.checkoutDetached(fixture.commitA, ident = fixture.base.ident)
+        }
         assertTrue(detached.detached)
         assertTrue(detached.message!!.startsWith("HEAD is now at "), detached.message)
         assertEquals(fixture.commitA, fixture.base.headId())
@@ -224,9 +235,9 @@ class CheckoutServiceTest {
         )
         assertEquals("A\n", fixture.base.read("a.txt"))
 
-        val already = service.checkoutBranch("feature", ident = fixture.base.ident)
+        val already = runUnderTest { service.checkoutBranch("feature", ident = fixture.base.ident) }
         assertEquals("Switched to branch 'feature'", already.message)
-        val onFeature = service.checkoutBranch("feature", ident = fixture.base.ident)
+        val onFeature = runUnderTest { service.checkoutBranch("feature", ident = fixture.base.ident) }
         assertTrue(onFeature.alreadyOnBranch)
         assertEquals("Already on 'feature'", onFeature.message)
         assertEquals(fixture.commitC, fixture.base.repository.refDatabase.resolve("refs/heads/feature"))
@@ -239,24 +250,24 @@ class CheckoutServiceTest {
 
         fixture.base.workTree.write("a.txt", "local\n".encodeToByteArray())
         val local = assertFailsWith<WorktreeConflictException> {
-            service.checkoutBranch("side", ident = fixture.base.ident)
+            runUnderTest { service.checkoutBranch("side", ident = fixture.base.ident) }
         }
         assertTrue(local.message!!.contains("local changes"))
         assertEquals("local\n", fixture.base.read("a.txt"))
         assertEquals("refs/heads/main", (fixture.base.repository.refDatabase.head() as SymbolicRef).target)
 
-        service.checkoutBranch("side", force = true, ident = fixture.base.ident)
+        runUnderTest { service.checkoutBranch("side", force = true, ident = fixture.base.ident) }
         assertEquals("C\n", fixture.base.read("a.txt"))
-        service.checkoutBranch("main", force = true, ident = fixture.base.ident)
+        runUnderTest { service.checkoutBranch("main", force = true, ident = fixture.base.ident) }
 
         fixture.base.workTree.write("c.txt", "untracked\n".encodeToByteArray())
         val untracked = assertFailsWith<WorktreeConflictException> {
-            service.checkoutBranch("side", ident = fixture.base.ident)
+            runUnderTest { service.checkoutBranch("side", ident = fixture.base.ident) }
         }
         assertTrue(untracked.message!!.contains("untracked"))
         assertEquals("untracked\n", fixture.base.read("c.txt"))
 
-        service.checkoutBranch("side", force = true, ident = fixture.base.ident)
+        runUnderTest { service.checkoutBranch("side", force = true, ident = fixture.base.ident) }
         assertEquals("c\n", fixture.base.read("c.txt"))
     }
 
@@ -267,7 +278,7 @@ class CheckoutServiceTest {
         fixture.base.workTree.write("shared.txt", "local\n".encodeToByteArray())
         fixture.base.workTree.write("untracked.txt", "keep\n".encodeToByteArray())
 
-        val count = service.checkoutPaths(listOf("shared.txt"), fixture.commitA)
+        val count = runUnderTest { service.checkoutPaths(listOf("shared.txt"), fixture.commitA) }
         assertEquals(1, count)
         assertEquals("shared\n", fixture.base.read("shared.txt"))
         assertEquals("keep\n", fixture.base.read("untracked.txt"))
@@ -288,7 +299,9 @@ class CheckoutServiceTest {
         assertNull(fixture.headId())
         assertNotNull(fixture.indexEntry("extra.txt"))
 
-        CheckoutService(fixture.repository).checkoutBranch("other", ident = fixture.ident)
+        runUnderTest {
+            CheckoutService(fixture.repository).checkoutBranch("other", ident = fixture.ident)
+        }
 
         assertEquals(otherCommit, fixture.headId())
         assertEquals("a\n", fixture.read("a.txt"))
@@ -306,7 +319,9 @@ class CheckoutServiceTest {
         IndexOperations(fixture.repository).add(listOf("a.txt"))
 
         val refused = assertFailsWith<WorktreeConflictException> {
-            CheckoutService(fixture.repository).checkoutBranch("other", ident = fixture.ident)
+            runUnderTest {
+                CheckoutService(fixture.repository).checkoutBranch("other", ident = fixture.ident)
+            }
         }
         assertTrue(refused.message!!.contains("a.txt"))
         assertNull(fixture.headId())
@@ -323,7 +338,7 @@ class CheckoutServiceTest {
         fixture.base.workTree.write("shared.txt", "local\n".encodeToByteArray())
         val service = fixture.service()
 
-        service.checkoutBranch("main", force = true, ident = fixture.base.ident)
+        runUnderTest { service.checkoutBranch("main", force = true, ident = fixture.base.ident) }
 
         assertEquals("shared\n", fixture.base.read("shared.txt"))
         assertTrue(

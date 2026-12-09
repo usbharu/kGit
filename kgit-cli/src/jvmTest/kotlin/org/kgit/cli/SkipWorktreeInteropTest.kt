@@ -5,12 +5,14 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+import org.kgit.cli.testing.MutationTest
 
 /**
  * Checkout and reset must treat skip-worktree paths as outside the working
  * tree. The repository is prepared with the real Git CLI so the index flags and
  * index version come from Git, then kGit mutates it and Git verifies the result.
  */
+@MutationTest
 class SkipWorktreeInteropTest {
     @Test
     fun resetHardLeavesSkipWorktreePathsAbsentAndKeepsTheirFlags() {

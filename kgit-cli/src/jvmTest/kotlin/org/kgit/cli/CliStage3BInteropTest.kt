@@ -9,11 +9,13 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNotEquals
 import kotlin.test.assertTrue
+import org.kgit.cli.testing.MutationTest
 
 /**
  * Stage 3B interoperability: kGit's checkout/switch/branch/reset/tag commands
  * must leave a repository that the real Git CLI considers clean and identical.
  */
+@MutationTest
 class CliStage3BInteropTest {
     private val fixedEnv = mapOf(
         "GIT_AUTHOR_NAME" to "Alice",

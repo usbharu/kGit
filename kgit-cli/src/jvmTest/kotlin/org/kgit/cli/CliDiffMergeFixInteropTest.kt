@@ -6,8 +6,10 @@ import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
+import org.kgit.cli.testing.MutationTest
 
 /** CLI-level coverage for conflict diffs and merge-state edge cases. */
+@MutationTest
 class CliDiffMergeFixInteropTest {
     @Test
     fun diffHeadDuringConflictsMatchesGit() {

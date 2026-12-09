@@ -1,5 +1,10 @@
 package org.kgit.core.worktree
 
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
 import org.kgit.core.ObjectType
 import org.kgit.core.fs.FileStore
 import org.kgit.core.fs.MemoryFileStore
@@ -7,17 +12,15 @@ import org.kgit.core.objects.FileMode
 import org.kgit.core.objects.Tree
 import org.kgit.core.objects.TreeEntry
 import org.kgit.core.repo.Repository
-import kotlin.test.Test
-import kotlin.test.assertEquals
-import kotlin.test.assertFailsWith
-import kotlin.test.assertFalse
-import kotlin.test.assertTrue
+import org.kgit.core.testing.MutationTest
+import org.kgit.core.testing.runUnderTest
 
 /**
  * Failure injection for the checkout/reset worktree transaction. The decorator
  * fails one specific operation after planning has succeeded, which is the point
  * where a partial checkout used to escape.
  */
+@MutationTest
 class WorktreeUpdaterFailureTest {
     private class FaultyStore(
         private val delegate: FileStore,
@@ -134,7 +137,7 @@ class WorktreeUpdaterFailureTest {
         val repository = Repository.open(git, scenario.fixture.workTree)
 
         assertFailsWith<IllegalStateException> {
-            WorktreeUpdater(repository).updateToTree(scenario.targetTree)
+            runUnderTest { WorktreeUpdater(repository).updateToTree(scenario.targetTree) }
         }
 
         scenario.assertOldState(repository)
@@ -159,7 +162,7 @@ class WorktreeUpdaterFailureTest {
         val repository = Repository.open(scenario.fixture.gitStore, workTree)
 
         val failure = assertFailsWith<WorktreeUpdateException> {
-            WorktreeUpdater(repository).updateToTree(scenario.targetTree)
+            runUnderTest { WorktreeUpdater(repository).updateToTree(scenario.targetTree) }
         }
         assertTrue(failure.message!!.contains("injected write failure"), failure.message)
         scenario.assertOldState(repository)
@@ -176,7 +179,7 @@ class WorktreeUpdaterFailureTest {
         val repository = Repository.open(git, scenario.fixture.workTree)
 
         val failure = assertFailsWith<WorktreeUpdateException> {
-            WorktreeUpdater(repository).updateToTree(scenario.targetTree)
+            runUnderTest { WorktreeUpdater(repository).updateToTree(scenario.targetTree) }
         }
         assertTrue(failure.message!!.contains("injected move failure"), failure.message)
         scenario.assertOldState(repository)
@@ -210,7 +213,7 @@ class WorktreeUpdaterFailureTest {
         val treeId = fixture.objects.insert(tree)
 
         assertFailsWith<UnrepresentablePathException> {
-            WorktreeUpdater(fixture.repository).updateToTree(treeId)
+            runUnderTest { WorktreeUpdater(fixture.repository).updateToTree(treeId) }
         }
 
         assertEquals("keep\n", fixture.read("keep.txt"))
@@ -252,7 +255,7 @@ class WorktreeUpdaterFailureTest {
         val repository = Repository.open(fixture.gitStore, workTree)
 
         assertFailsWith<WorktreeUpdateException> {
-            WorktreeUpdater(repository).updateToTree(target)
+            runUnderTest { WorktreeUpdater(repository).updateToTree(target) }
         }
 
         assertEquals("keep\n", repository.workTree!!.read("dir/keep.txt").decodeToString())
@@ -281,7 +284,7 @@ class WorktreeUpdaterFailureTest {
         fixture.read("keep.txt")
 
         assertFailsWith<UnrepresentablePathException> {
-            WorktreeUpdater(fixture.repository).restorePaths(listOf("keep.txt"), treeId)
+            runUnderTest { WorktreeUpdater(fixture.repository).restorePaths(listOf("keep.txt"), treeId) }
         }
         assertEquals("keep\n", fixture.read("keep.txt"))
         assertEquals(
@@ -311,7 +314,7 @@ class WorktreeUpdaterFailureTest {
         val before = repository.indexFile.read()
 
         assertFailsWith<WorktreeUpdateException> {
-            WorktreeUpdater(repository).restorePaths(listOf("f"), baseCommit)
+            runUnderTest { WorktreeUpdater(repository).restorePaths(listOf("f"), baseCommit) }
         }
 
         assertEquals(before, repository.indexFile.read())
@@ -353,10 +356,12 @@ class WorktreeUpdaterFailureTest {
         val repository = Repository.open(fixture.gitStore, workTree)
 
         val failure = assertFailsWith<WorktreeUpdateException> {
-            WorktreeUpdater(repository).updateToTree(
-                target,
-                WorktreeUpdatePolicy(force = true)
-            )
+            runUnderTest {
+                WorktreeUpdater(repository).updateToTree(
+                    target,
+                    WorktreeUpdatePolicy(force = true)
+                )
+            }
         }
 
         assertTrue(failure.message!!.contains("injected write failure"), failure.message)

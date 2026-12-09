@@ -1,17 +1,20 @@
 package org.kgit.core.repo
 
-import org.kgit.core.fs.NioFileStore
-import org.kgit.core.worktree.IgnoreRules
-import org.junit.jupiter.api.Assumptions.assumeTrue
-import java.nio.file.Files
-import java.nio.file.Path
-import java.util.Comparator
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+import org.kgit.core.fs.NioFileStore
+import org.kgit.core.testing.MutationTest
+import org.kgit.core.testing.runUnderTest
+import org.kgit.core.worktree.IgnoreRules
+import org.junit.jupiter.api.Assumptions.assumeTrue
+import java.nio.file.Files
+import java.nio.file.Path
+import java.util.Comparator
 
+@MutationTest
 class JvmGitConfigIntegrationTest {
     private data class TestHost(val home: Path) {
         val environment: Map<String, String> = mapOf(
@@ -103,12 +106,13 @@ class JvmGitConfigIntegrationTest {
             )
 
             val repository = JvmRepository.open(repo, host = host.jvm)
-            val identities = IdentityResolver(
+            val resolver = IdentityResolver(
                 repository.config,
                 host.environment,
                 nowEpochSeconds = 1_700_000_000,
                 localOffsetMinutes = 0
-            ).resolveIdentities()
+            )
+            val identities = runUnderTest { resolver.resolveIdentities() }
             assertEquals("Case Name", identities.author.name)
             assertEquals("case@example.com", identities.author.email)
             assertEquals("Case Name", identities.committer.name)
@@ -117,12 +121,13 @@ class JvmGitConfigIntegrationTest {
             // A repository the condition does not match must not see the
             // conditional identity.
             val otherRepository = JvmRepository.open(other, host = host.jvm)
-            val otherIdentity = IdentityResolver(
+            val otherResolver = IdentityResolver(
                 otherRepository.config,
                 host.environment,
                 nowEpochSeconds = 1_700_000_000,
                 localOffsetMinutes = 0
-            ).resolveCommitter()
+            )
+            val otherIdentity = runUnderTest { otherResolver.resolveCommitter() }
             assertEquals("Included Name", otherIdentity.name)
             assertEquals("included@example.com", otherIdentity.email)
         }
@@ -158,12 +163,13 @@ class JvmGitConfigIntegrationTest {
             assertTrue(expected.startsWith("XDG Name <home@example.com>"), expected)
 
             val repository = JvmRepository.open(repo, host = host.jvm)
-            val identity = IdentityResolver(
+            val resolver = IdentityResolver(
                 repository.config,
                 host.environment,
                 nowEpochSeconds = 1_700_000_000,
                 localOffsetMinutes = 0
-            ).resolveCommitter()
+            )
+            val identity = runUnderTest { resolver.resolveCommitter() }
             assertEquals("XDG Name", identity.name)
             assertEquals("home@example.com", identity.email)
         }
@@ -194,12 +200,13 @@ class JvmGitConfigIntegrationTest {
             )
 
             val repository = JvmRepository.open(repo, host = host.jvm)
-            val identity = IdentityResolver(
+            val resolver = IdentityResolver(
                 repository.config,
                 host.environment,
                 nowEpochSeconds = 1_700_000_000,
                 localOffsetMinutes = 0
-            ).resolveCommitter()
+            )
+            val identity = runUnderTest { resolver.resolveCommitter() }
             assertEquals("Cycle Safe", identity.name)
             assertEquals("cycle@example.com", identity.email)
         }
@@ -232,10 +239,10 @@ class JvmGitConfigIntegrationTest {
                 reopened.externalFileReader,
                 reopened.homeDirectory
             )
-            assertTrue(rules.isIgnored("notes.log", isDirectory = false))
-            assertTrue(rules.isIgnored("sub/notes.log", isDirectory = false))
-            assertFalse(rules.isIgnored("keep.log", isDirectory = false))
-            assertFalse(rules.isIgnored("notes.txt", isDirectory = false))
+            assertTrue(runUnderTest { rules.isIgnored("notes.log", isDirectory = false) })
+            assertTrue(runUnderTest { rules.isIgnored("sub/notes.log", isDirectory = false) })
+            assertFalse(runUnderTest { rules.isIgnored("keep.log", isDirectory = false) })
+            assertFalse(runUnderTest { rules.isIgnored("notes.txt", isDirectory = false) })
 
             val gitCheck = runGit(
                 repo,
@@ -262,8 +269,10 @@ class JvmGitConfigIntegrationTest {
 
             val store = NioFileStore(root)
             val config = GitConfig.load(store, "config")
-            config.setString("x", null, "other", "value")
-            config.save(store, "config")
+            runUnderTest {
+                config.setString("x", null, "other", "value")
+                config.save(store, "config")
+            }
 
             val rawValue = runGitBytes(
                 root,
@@ -306,7 +315,7 @@ class JvmGitConfigIntegrationTest {
         )
         withTempDirectory { root ->
             val host = TestHost(Files.createDirectories(root.resolve("home")))
-            val repository = JvmRepository.init(root.resolve("repo"), host = host.jvm)
+            val repository = runUnderTest { JvmRepository.init(root.resolve("repo"), host = host.jvm) }
             val config = GitConfig.load(repository.gitDir, "config")
 
             assertEquals(true, config.getBoolean("core", null, "ignorecase"))
@@ -329,7 +338,7 @@ class JvmGitConfigIntegrationTest {
         withTempDirectory { root ->
             val gitDir = root.resolve(".git")
             val workTree = root
-            Repository.init(NioFileStore(gitDir), NioFileStore(workTree))
+            runUnderTest { Repository.init(NioFileStore(gitDir), NioFileStore(workTree)) }
             val config = GitConfig.load(NioFileStore(gitDir), "config")
             assertEquals(true, config.getBoolean("core", null, "ignorecase"))
             if (JvmHostEnvironment().isMac) {

@@ -7,7 +7,9 @@ import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+import org.kgit.cli.testing.MutationTest
 
+@MutationTest
 class CliUnitTest {
     @Test
     fun versionAndHelp() {

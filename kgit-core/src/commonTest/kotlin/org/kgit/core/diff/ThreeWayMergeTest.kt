@@ -5,14 +5,19 @@ import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+import org.kgit.core.testing.MutationTest
+import org.kgit.core.testing.runUnderTest
 
+@MutationTest
 class ThreeWayMergeTest {
     private val merge = ThreeWayMerge()
 
     private fun text(value: String): ByteArray = value.encodeToByteArray()
 
     private fun assertMerged(expected: String, base: String, ours: String, theirs: String) {
-        val result = merge.merge(text(base), text(ours), text(theirs), theirsLabel = "side")
+        val result = runUnderTest {
+            merge.merge(text(base), text(ours), text(theirs), theirsLabel = "side")
+        }
         assertFalse(result.conflicts, result.merged.decodeToString())
         assertEquals(0, result.conflictCount)
         assertContentEquals(text(expected), result.merged, result.merged.decodeToString())
@@ -23,8 +28,13 @@ class ThreeWayMergeTest {
         val base = text("a\nb\nc\n")
         val ours = text("a\nX\nc\n")
         val theirs = text("a\nY\nc\n")
-        val direct = ThreeWayMerge.merge(base, ours, theirs, theirsLabel = "side")
-        val callStyle = ThreeWayMerge().merge(base, ours, theirs, theirsLabel = "side")
+        val direct = runUnderTest {
+            ThreeWayMerge.merge(base, ours, theirs, theirsLabel = "side")
+        }
+        val callMerge = ThreeWayMerge()
+        val callStyle = runUnderTest {
+            callMerge.merge(base, ours, theirs, theirsLabel = "side")
+        }
         assertEquals(direct, callStyle)
         assertTrue(direct.conflicts)
     }
@@ -61,13 +71,15 @@ class ThreeWayMergeTest {
 
     @Test
     fun conflictingEditsUseGitMergeStyleMarkers() {
-        val result = merge.merge(
-            text("a\nb\nc\n"),
-            text("a\nB1\nc\n"),
-            text("a\nB2\nc\n"),
-            oursLabel = "HEAD",
-            theirsLabel = "side"
-        )
+        val result = runUnderTest {
+            merge.merge(
+                text("a\nb\nc\n"),
+                text("a\nB1\nc\n"),
+                text("a\nB2\nc\n"),
+                oursLabel = "HEAD",
+                theirsLabel = "side"
+            )
+        }
         assertTrue(result.conflicts)
         assertEquals(1, result.conflictCount)
         assertContentEquals(
@@ -78,12 +90,14 @@ class ThreeWayMergeTest {
 
     @Test
     fun differentInsertionsAtTheSamePositionConflict() {
-        val result = merge.merge(
-            text("a\nb\n"),
-            text("a\nX\nb\n"),
-            text("a\nY\nb\n"),
-            theirsLabel = "side"
-        )
+        val result = runUnderTest {
+            merge.merge(
+                text("a\nb\n"),
+                text("a\nX\nb\n"),
+                text("a\nY\nb\n"),
+                theirsLabel = "side"
+            )
+        }
         assertTrue(result.conflicts)
         assertContentEquals(
             text("a\n<<<<<<< HEAD\nX\n=======\nY\n>>>>>>> side\nb\n"),
@@ -93,12 +107,14 @@ class ThreeWayMergeTest {
 
     @Test
     fun deleteVersusModifyConflictsWithAnEmptyOursSide() {
-        val result = merge.merge(
-            text("a\nb\nc\n"),
-            text("a\nc\n"),
-            text("a\nB\nc\n"),
-            theirsLabel = "side"
-        )
+        val result = runUnderTest {
+            merge.merge(
+                text("a\nb\nc\n"),
+                text("a\nc\n"),
+                text("a\nB\nc\n"),
+                theirsLabel = "side"
+            )
+        }
         assertTrue(result.conflicts)
         assertContentEquals(
             text("a\n<<<<<<< HEAD\n=======\nB\n>>>>>>> side\nc\n"),
@@ -113,12 +129,14 @@ class ThreeWayMergeTest {
 
     @Test
     fun addAddUsesAnEmptyBaseAndStillProducesMarkers() {
-        val result = merge.merge(
-            ByteArray(0),
-            text("ours\n"),
-            text("theirs\n"),
-            theirsLabel = "side"
-        )
+        val result = runUnderTest {
+            merge.merge(
+                ByteArray(0),
+                text("ours\n"),
+                text("theirs\n"),
+                theirsLabel = "side"
+            )
+        }
         assertTrue(result.conflicts)
         assertContentEquals(
             text("<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> side\n"),
@@ -133,12 +151,14 @@ class ThreeWayMergeTest {
 
     @Test
     fun conflictMarkersAlwaysEndTheirLinesEvenWithoutAFinalNewline() {
-        val result = merge.merge(
-            text("a\nb"),
-            text("a\nX"),
-            text("a\nY"),
-            theirsLabel = "side"
-        )
+        val result = runUnderTest {
+            merge.merge(
+                text("a\nb"),
+                text("a\nX"),
+                text("a\nY"),
+                theirsLabel = "side"
+            )
+        }
         assertTrue(result.conflicts)
         assertContentEquals(
             text("a\n<<<<<<< HEAD\nX\n=======\nY\n>>>>>>> side\n"),
@@ -148,12 +168,14 @@ class ThreeWayMergeTest {
 
     @Test
     fun crlfInputsGetCrlfConflictMarkers() {
-        val result = merge.merge(
-            text("a\r\nb\r\nc\r\n"),
-            text("a\r\nX\r\nc\r\n"),
-            text("a\r\nY\r\nc\r\n"),
-            theirsLabel = "side"
-        )
+        val result = runUnderTest {
+            merge.merge(
+                text("a\r\nb\r\nc\r\n"),
+                text("a\r\nX\r\nc\r\n"),
+                text("a\r\nY\r\nc\r\n"),
+                theirsLabel = "side"
+            )
+        }
         assertTrue(result.conflicts)
         assertContentEquals(
             text("a\r\n<<<<<<< HEAD\r\nX\r\n=======\r\nY\r\n>>>>>>> side\r\nc\r\n"),
@@ -163,12 +185,14 @@ class ThreeWayMergeTest {
 
     @Test
     fun refinesCoarseConflictsByKeepingSharedPostimageLinesOutsideMarkers() {
-        val result = merge.merge(
-            text("a\nb\nc\n"),
-            text("a\nX\nc\n"),
-            text("a\nX\nZ\nc\n"),
-            theirsLabel = "side"
-        )
+        val result = runUnderTest {
+            merge.merge(
+                text("a\nb\nc\n"),
+                text("a\nX\nc\n"),
+                text("a\nX\nZ\nc\n"),
+                theirsLabel = "side"
+            )
+        }
         assertTrue(result.conflicts)
         assertContentEquals(
             text("a\nX\n<<<<<<< HEAD\n=======\nZ\n>>>>>>> side\nc\n"),
@@ -178,15 +202,17 @@ class ThreeWayMergeTest {
 
     @Test
     fun diff3ShowsTheBaseSectionWithItsLabel() {
-        val result = merge.merge(
-            text("a\nb\nc\n"),
-            text("a\nMAIN\nc\n"),
-            text("a\nSIDE\nc\n"),
-            oursLabel = "HEAD",
-            theirsLabel = "side",
-            conflictStyle = ConflictStyle.DIFF3,
-            baseLabel = "abc1234"
-        )
+        val result = runUnderTest {
+            merge.merge(
+                text("a\nb\nc\n"),
+                text("a\nMAIN\nc\n"),
+                text("a\nSIDE\nc\n"),
+                oursLabel = "HEAD",
+                theirsLabel = "side",
+                conflictStyle = ConflictStyle.DIFF3,
+                baseLabel = "abc1234"
+            )
+        }
         assertTrue(result.conflicts)
         assertEquals(1, result.conflictCount)
         assertContentEquals(
@@ -202,14 +228,16 @@ class ThreeWayMergeTest {
     fun diff3KeepsSharedPostimageLinesInsideTheConflict() {
         // 2-way refinement would split this into two conflicts around S2/S3;
         // diff3 deliberately shows the original merged region against the base.
-        val result = merge.merge(
-            text("a\nb\nc\nd\ne\n"),
-            text("a\nM1\nS2\nS3\nM4\ne\n"),
-            text("a\nS1\nS2\nS3\nS4\ne\n"),
-            theirsLabel = "side",
-            conflictStyle = ConflictStyle.DIFF3,
-            baseLabel = "base"
-        )
+        val result = runUnderTest {
+            merge.merge(
+                text("a\nb\nc\nd\ne\n"),
+                text("a\nM1\nS2\nS3\nM4\ne\n"),
+                text("a\nS1\nS2\nS3\nS4\ne\n"),
+                theirsLabel = "side",
+                conflictStyle = ConflictStyle.DIFF3,
+                baseLabel = "base"
+            )
+        }
         assertEquals(1, result.conflictCount)
         assertContentEquals(
             text(
@@ -222,15 +250,17 @@ class ThreeWayMergeTest {
 
     @Test
     fun zdiff3MovesCommonPrefixAndSuffixLinesOutsideTheConflict() {
-        val result = merge.merge(
-            text("a\nb\nc\nd\n"),
-            text("a\nPREFIX\nMAIN\nSUFFIX\nc\nd\n"),
-            text("a\nPREFIX\nSIDE\nSUFFIX\nc\nd\n"),
-            oursLabel = "HEAD",
-            theirsLabel = "side",
-            conflictStyle = ConflictStyle.ZDIFF3,
-            baseLabel = "base"
-        )
+        val result = runUnderTest {
+            merge.merge(
+                text("a\nb\nc\nd\n"),
+                text("a\nPREFIX\nMAIN\nSUFFIX\nc\nd\n"),
+                text("a\nPREFIX\nSIDE\nSUFFIX\nc\nd\n"),
+                oursLabel = "HEAD",
+                theirsLabel = "side",
+                conflictStyle = ConflictStyle.ZDIFF3,
+                baseLabel = "base"
+            )
+        }
         assertTrue(result.conflicts)
         assertEquals(1, result.conflictCount)
         assertContentEquals(
@@ -244,14 +274,16 @@ class ThreeWayMergeTest {
 
     @Test
     fun zdiff3KeepsCommonLinesBetweenDifferencesInsideTheConflict() {
-        val result = merge.merge(
-            text("a\nb\nc\nd\n"),
-            text("a\nMAIN1\nCOMMON\nMAIN2\nc\nd\n"),
-            text("a\nSIDE1\nCOMMON\nSIDE2\nc\nd\n"),
-            theirsLabel = "side",
-            conflictStyle = ConflictStyle.ZDIFF3,
-            baseLabel = "base"
-        )
+        val result = runUnderTest {
+            merge.merge(
+                text("a\nb\nc\nd\n"),
+                text("a\nMAIN1\nCOMMON\nMAIN2\nc\nd\n"),
+                text("a\nSIDE1\nCOMMON\nSIDE2\nc\nd\n"),
+                theirsLabel = "side",
+                conflictStyle = ConflictStyle.ZDIFF3,
+                baseLabel = "base"
+            )
+        }
         assertEquals(1, result.conflictCount)
         assertContentEquals(
             text(
@@ -264,14 +296,16 @@ class ThreeWayMergeTest {
 
     @Test
     fun mergeStyleIgnoresTheBaseLabelAndKeepsTwoSidedMarkers() {
-        val result = merge.merge(
-            text("a\nb\nc\n"),
-            text("a\nMAIN\nc\n"),
-            text("a\nSIDE\nc\n"),
-            theirsLabel = "side",
-            conflictStyle = ConflictStyle.MERGE,
-            baseLabel = "unused"
-        )
+        val result = runUnderTest {
+            merge.merge(
+                text("a\nb\nc\n"),
+                text("a\nMAIN\nc\n"),
+                text("a\nSIDE\nc\n"),
+                theirsLabel = "side",
+                conflictStyle = ConflictStyle.MERGE,
+                baseLabel = "unused"
+            )
+        }
         assertContentEquals(
             text("a\n<<<<<<< HEAD\nMAIN\n=======\nSIDE\n>>>>>>> side\nc\n"),
             result.merged
@@ -281,11 +315,13 @@ class ThreeWayMergeTest {
     @Test
     fun binaryInputIsNotMergedWithMarkers() {
         val ours = byteArrayOf('a'.code.toByte(), 0, 'b'.code.toByte())
-        val result = merge.merge(
-            byteArrayOf('a'.code.toByte(), 0, 'c'.code.toByte()),
-            ours,
-            byteArrayOf('a'.code.toByte(), 0, 'd'.code.toByte())
-        )
+        val result = runUnderTest {
+            merge.merge(
+                byteArrayOf('a'.code.toByte(), 0, 'c'.code.toByte()),
+                ours,
+                byteArrayOf('a'.code.toByte(), 0, 'd'.code.toByte())
+            )
+        }
         assertTrue(result.conflicts)
         assertTrue(result.binary)
         assertContentEquals(ours, result.merged)
@@ -296,7 +332,7 @@ class ThreeWayMergeTest {
         val base = (0 until 20_000).joinToString("") { "line $it\n" }
         val ours = base.replace("line 100\n", "ours 100\n")
         val theirs = base.replace("line 19900\n", "theirs 19900\n")
-        val result = merge.merge(text(base), text(ours), text(theirs))
+        val result = runUnderTest { merge.merge(text(base), text(ours), text(theirs)) }
         assertFalse(result.conflicts)
         val expected = base
             .replace("line 100\n", "ours 100\n")

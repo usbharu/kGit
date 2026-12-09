@@ -10,7 +10,10 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+import org.kgit.core.testing.MutationTest
+import org.kgit.core.testing.runUnderTest
 
+@MutationTest
 class PackIndexTest {
     private fun id(hex: String): ObjectId = ObjectId.fromString(hex.padEnd(40, '0'))
 
@@ -29,30 +32,37 @@ class PackIndexTest {
     fun parsesV2AndExposesIdsOffsetsCrcsAndChecksums() {
         val entries = basicEntries()
         val data = PackTestData.buildIndexV2(entries, packChecksum())
-        val index = PackIndex.parse(data)
+        val absentId = id("80")
+        val index = runUnderTest { PackIndex.parse(data) }
 
-        assertEquals(2, index.version)
-        assertEquals(3, index.objectCount)
-        assertEquals(entries.map { it.id }, index.entries.map { it.id })
-        assertEquals(entries.map { it.offset }, index.entries.map { it.offset })
-        assertEquals(entries.map { it.crc32 }, index.entries.map { it.crc32 })
-        assertEquals(entries[0].id, index.objectIdAt(0))
-        assertEquals(entries[1].offset, index.offsetAt(1))
-        assertEquals(entries[2].crc32, index.crcAt(2))
-        assertContentEquals(packChecksum(), index.packChecksum.toByteArray())
-        assertEquals(ObjectId(data.copyOfRange(data.size - 20, data.size)), index.indexChecksum)
+        assertEquals(2, runUnderTest { index.version })
+        assertEquals(3, runUnderTest { index.objectCount })
+        assertEquals(entries.map { it.id }, runUnderTest { index.entries.map { it.id } })
+        assertEquals(entries.map { it.offset }, runUnderTest { index.entries.map { it.offset } })
+        assertEquals(entries.map { it.crc32 }, runUnderTest { index.entries.map { it.crc32 } })
+        assertEquals(entries[0].id, runUnderTest { index.objectIdAt(0) })
+        assertEquals(entries[1].offset, runUnderTest { index.offsetAt(1) })
+        assertEquals(entries[2].crc32, runUnderTest { index.crcAt(2) })
+        assertContentEquals(packChecksum(), runUnderTest { index.packChecksum.toByteArray() })
+        assertEquals(
+            ObjectId(data.copyOfRange(data.size - 20, data.size)),
+            runUnderTest { index.indexChecksum }
+        )
 
-        assertEquals(1, index.find(entries[1].id))
-        assertEquals(entries[1].offset, index.offsetOf(entries[1].id))
-        assertEquals(-1, index.find(id("80")))
-        assertTrue(index.contains(entries[2].id))
-        assertFalse(index.contains(id("80")))
+        assertEquals(1, runUnderTest { index.find(entries[1].id) })
+        assertEquals(entries[1].offset, runUnderTest { index.offsetOf(entries[1].id) })
+        assertEquals(-1, runUnderTest { index.find(absentId) })
+        assertTrue(runUnderTest { index.contains(entries[2].id) })
+        assertFalse(runUnderTest { index.contains(absentId) })
 
-        assertEquals(listOf(entries[0].id), index.findPrefix(byteArrayOf(0x00)))
-        assertEquals(listOf(entries[1].id), index.findPrefix("4"))
-        assertEquals(listOf(entries[2].id), index.findPrefix("FF"))
-        assertEquals(listOf(entries[0].id), index.findPrefix(entries[0].id.name()))
-        assertTrue(index.findPrefix("8").isEmpty())
+        assertEquals(listOf(entries[0].id), runUnderTest { index.findPrefix(byteArrayOf(0x00)) })
+        assertEquals(listOf(entries[1].id), runUnderTest { index.findPrefix("4") })
+        assertEquals(listOf(entries[2].id), runUnderTest { index.findPrefix("FF") })
+        assertEquals(
+            listOf(entries[0].id),
+            runUnderTest { index.findPrefix(entries[0].id.name()) }
+        )
+        assertTrue(runUnderTest { index.findPrefix("8").isEmpty() })
     }
 
     @Test
@@ -63,13 +73,14 @@ class PackIndexTest {
             entry("ff", 9_000, 0x7fffffff)
         )
         val checksum = packChecksum()
-        val index = PackIndex.parse(PackTestData.buildIndexV1(entries, checksum))
+        val data = PackTestData.buildIndexV1(entries, checksum)
+        val index = runUnderTest { PackIndex.parse(data) }
 
-        assertEquals(1, index.version)
-        assertEquals(entries.map { it.id }, index.entries.map { it.id })
-        assertEquals(entries.map { it.offset }, index.entries.map { it.offset })
-        assertContentEquals(checksum, index.packChecksum.toByteArray())
-        assertEquals(listOf(entries[1].id), index.findPrefix("4"))
+        assertEquals(1, runUnderTest { index.version })
+        assertEquals(entries.map { it.id }, runUnderTest { index.entries.map { it.id } })
+        assertEquals(entries.map { it.offset }, runUnderTest { index.entries.map { it.offset } })
+        assertContentEquals(checksum, runUnderTest { index.packChecksum.toByteArray() })
+        assertEquals(listOf(entries[1].id), runUnderTest { index.findPrefix("4") })
     }
 
     @Test
@@ -78,7 +89,9 @@ class PackIndexTest {
         val corrupt = data.copyOf()
         corrupt[corrupt.size - 1] = (corrupt[corrupt.size - 1].toInt() xor 1).toByte()
 
-        val failure = assertFailsWith<CorruptPackException> { PackIndex.parse(corrupt) }
+        val failure = assertFailsWith<CorruptPackException> {
+            runUnderTest { PackIndex.parse(corrupt) }
+        }
         assertTrue("checksum" in (failure.message ?: ""), failure.message)
     }
 
@@ -86,8 +99,9 @@ class PackIndexTest {
     fun rejectsUnsupportedVersions() {
         val data = PackTestData.buildIndexV2(basicEntries(), packChecksum())
         val versionThree = setU32(data, 4, 3L)
+        val resealed = PackTestData.resealIndex(versionThree)
         val failure = assertFailsWith<UnsupportedPackException> {
-            PackIndex.parse(PackTestData.resealIndex(versionThree))
+            runUnderTest { PackIndex.parse(resealed) }
         }
         assertTrue("version: 3" in (failure.message ?: ""), failure.message)
     }
@@ -101,14 +115,16 @@ class PackIndexTest {
         val second = unsorted.copyOfRange(idsStart + 20, idsStart + 40)
         first.copyInto(unsorted, idsStart + 20)
         second.copyInto(unsorted, idsStart)
+        val resealedUnsorted = PackTestData.resealIndex(unsorted)
         assertFailsWith<CorruptPackException> {
-            PackIndex.parse(PackTestData.resealIndex(unsorted))
+            runUnderTest { PackIndex.parse(resealedUnsorted) }
         }
 
         val duplicate = data.copyOf()
         duplicate.copyInto(duplicate, idsStart + 20, idsStart, idsStart + 20)
+        val resealedDuplicate = PackTestData.resealIndex(duplicate)
         assertFailsWith<CorruptPackException> {
-            PackIndex.parse(PackTestData.resealIndex(duplicate))
+            runUnderTest { PackIndex.parse(resealedDuplicate) }
         }
     }
 
@@ -116,8 +132,9 @@ class PackIndexTest {
     fun rejectsInconsistentFanout() {
         val data = PackTestData.buildIndexV2(basicEntries(), packChecksum())
         val bad = setU32(data, 8, 0L)
+        val resealed = PackTestData.resealIndex(bad)
         val failure = assertFailsWith<CorruptPackException> {
-            PackIndex.parse(PackTestData.resealIndex(bad))
+            runUnderTest { PackIndex.parse(resealed) }
         }
         assertTrue("fanout" in (failure.message ?: ""), failure.message)
     }
@@ -132,8 +149,9 @@ class PackIndexTest {
         val data = PackTestData.buildIndexV2(entries, packChecksum())
         val offsetStart = 8 + 256 * 4 + 3 * 20 + 3 * 4
         val bad = setU32(data, offsetStart, 0x80000000L)
+        val resealed = PackTestData.resealIndex(bad)
         val failure = assertFailsWith<CorruptPackException> {
-            PackIndex.parse(PackTestData.resealIndex(bad))
+            runUnderTest { PackIndex.parse(resealed) }
         }
         assertTrue("large offset" in (failure.message ?: ""), failure.message)
     }
@@ -141,24 +159,30 @@ class PackIndexTest {
     @Test
     fun rejectsTruncatedDataAndTrailingGarbage() {
         val data = PackTestData.buildIndexV2(basicEntries(), packChecksum())
+        val truncated = data.copyOfRange(0, data.size - 10)
         assertFailsWith<CorruptPackException> {
-            PackIndex.parse(data.copyOfRange(0, data.size - 10))
+            runUnderTest { PackIndex.parse(truncated) }
         }
         val trailing = PackTestData.resealIndex(data + byteArrayOf(0))
-        assertFailsWith<CorruptPackException> { PackIndex.parse(trailing) }
-        assertFailsWith<CorruptPackException> { PackIndex.parse(ByteArray(10)) }
+        assertFailsWith<CorruptPackException> { runUnderTest { PackIndex.parse(trailing) } }
+        assertFailsWith<CorruptPackException> { runUnderTest { PackIndex.parse(ByteArray(10)) } }
     }
 
     @Test
     fun rejectsPrefixesOutsideTheAllowedRange() {
-        val index = PackIndex.parse(
-            PackTestData.buildIndexV2(basicEntries(), packChecksum())
-        )
-        assertFailsWith<IllegalArgumentException> { index.findPrefix("") }
-        assertFailsWith<IllegalArgumentException> { index.findPrefix("gg") }
-        assertFailsWith<IllegalArgumentException> { index.findPrefix("0".repeat(41)) }
-        assertFailsWith<IllegalArgumentException> { index.findPrefix(ByteArray(0)) }
-        assertFailsWith<IllegalArgumentException> { index.findPrefix(ByteArray(21)) }
+        val data = PackTestData.buildIndexV2(basicEntries(), packChecksum())
+        val index = runUnderTest { PackIndex.parse(data) }
+        assertFailsWith<IllegalArgumentException> { runUnderTest { index.findPrefix("") } }
+        assertFailsWith<IllegalArgumentException> { runUnderTest { index.findPrefix("gg") } }
+        assertFailsWith<IllegalArgumentException> {
+            runUnderTest { index.findPrefix("0".repeat(41)) }
+        }
+        assertFailsWith<IllegalArgumentException> {
+            runUnderTest { index.findPrefix(ByteArray(0)) }
+        }
+        assertFailsWith<IllegalArgumentException> {
+            runUnderTest { index.findPrefix(ByteArray(21)) }
+        }
     }
 
     private fun setU32(data: ByteArray, offset: Int, value: Long): ByteArray {

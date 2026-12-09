@@ -7,6 +7,7 @@ import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
+import org.kgit.cli.testing.MutationTest
 
 /**
  * Byte-for-byte interoperability coverage for `kgit ls-tree`.
@@ -16,6 +17,7 @@ import kotlin.test.assertTrue
  * exit code with the installed Git. Path filtering, traversal order, quoting,
  * long output and subdirectory-relative displays are all checked this way.
  */
+@MutationTest
 class CliLsTreeInteropTest {
     private fun prepareRepository(repo: Path) {
         initGitRepository(repo)

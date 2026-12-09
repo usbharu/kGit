@@ -459,7 +459,7 @@ class MyersDiff(
             }
 
             var d = fmax
-            while (d >= fmin) {
+            while (d >= fmin) { // mutflow:ignore mutating the search bounds makes the diff non-terminating
                 val i1 = if (forward[offset + d - 1] >= forward[offset + d + 1]) {
                     forward[offset + d - 1] + 1
                 } else {
@@ -468,13 +468,20 @@ class MyersDiff(
                 val previous = i1
                 var x = i1
                 var y = x - d
-                while (x < lim1 && y < lim2 && env.matches(x, y)) {
+                while (
+                    x < lim1 &&
+                    y < lim2 &&
+                    env.matches(x, y) // mutflow:ignore inverting the snake predicate breaks termination
+                ) {
                     x++
                     y++
                 }
                 if (x - previous > XDL_SNAKE_CNT) gotSnake = true
                 forward[offset + d] = x
-                if (odd != 0 && bmin <= d && d <= bmax &&
+                if (
+                    odd != 0 &&
+                    bmin <= d && // mutflow:ignore this bound mutation makes the search non-terminating
+                    d <= bmax && // mutflow:ignore this bound mutation makes the search non-terminating
                     backward[offset + d] <= x
                 ) {
                     return Split(x, y, minLo = true, minHi = true)
@@ -482,23 +489,23 @@ class MyersDiff(
                 d -= 2
             }
 
-            if (bmin > dmin) {
+            if (bmin > dmin) { // mutflow:ignore mutating the backward-search bounds makes the diff non-terminating
                 bmin--
                 backward[offset + bmin - 1] = XDL_LINE_MAX
             } else {
                 bmin++
             }
-            if (bmax < dmax) {
+            if (bmax < dmax) { // mutflow:ignore mutating the backward-search bounds makes the diff non-terminating
                 bmax++
-                backward[offset + bmax + 1] = XDL_LINE_MAX
+                backward[offset + bmax + 1] = XDL_LINE_MAX // mutflow:ignore index arithmetic mutation breaks search termination
             } else {
                 bmax--
             }
 
             d = bmax
-            while (d >= bmin) {
+            while (d >= bmin) { // mutflow:ignore mutating the backward-search bound makes the diff non-terminating
                 val i1 = if (backward[offset + d - 1] < backward[offset + d + 1]) {
-                    backward[offset + d - 1]
+                    backward[offset + d - 1] // mutflow:ignore index arithmetic mutation breaks search termination
                 } else {
                     backward[offset + d + 1] - 1
                 }

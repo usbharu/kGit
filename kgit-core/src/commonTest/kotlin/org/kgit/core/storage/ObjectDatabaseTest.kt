@@ -1,5 +1,11 @@
 package org.kgit.core.storage
 
+import kotlin.test.Test
+import kotlin.test.assertContentEquals
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
 import org.kgit.core.ObjectId
 import org.kgit.core.ObjectType
 import org.kgit.core.errors.CorruptObjectException
@@ -16,15 +22,12 @@ import org.kgit.core.objects.Tree
 import org.kgit.core.objects.TreeEntry
 import org.kgit.core.pack.PackBuilder
 import org.kgit.core.pack.PackTestData
+import org.kgit.core.testing.MutationTest
+import org.kgit.core.testing.runUnderTest
 import org.kgit.core.util.Sha1
 import org.kgit.core.util.Zlib
-import kotlin.test.Test
-import kotlin.test.assertContentEquals
-import kotlin.test.assertEquals
-import kotlin.test.assertFailsWith
-import kotlin.test.assertFalse
-import kotlin.test.assertTrue
 
+@MutationTest
 class ObjectDatabaseTest {
     private val helloId = ObjectId.fromString("ce013625030ba8dba906f756967f9e9ca394464a")
 
@@ -37,7 +40,7 @@ class ObjectDatabaseTest {
         val id = ObjectId(Sha1.digest(header, oversized))
 
         val failure = assertFailsWith<ObjectTooLargeException> {
-            database.insert(ObjectType.BLOB, oversized)
+            runUnderTest { database.insert(ObjectType.BLOB, oversized) }
         }
         assertTrue("9 bytes" in (failure.message ?: ""))
         assertFalse(
@@ -46,23 +49,23 @@ class ObjectDatabaseTest {
         )
 
         val atLimit = "12345678".encodeToByteArray()
-        val atLimitId = database.insert(ObjectType.BLOB, atLimit)
-        assertContentEquals(atLimit, database.readRaw(atLimitId).data)
+        val atLimitId = runUnderTest { database.insert(ObjectType.BLOB, atLimit) }
+        assertContentEquals(atLimit, runUnderTest { database.readRaw(atLimitId).data })
     }
 
     @Test
     fun insertsAndReadsEveryObjectType() {
         val database = ObjectDatabase(MemoryFileStore())
 
-        val blobId = database.insert(ObjectType.BLOB, "hello\n".encodeToByteArray())
+        val blobId = runUnderTest { database.insert(ObjectType.BLOB, "hello\n".encodeToByteArray()) }
         assertEquals(helloId, blobId)
-        val blob = database.read(blobId) as Blob
+        val blob = runUnderTest { database.read(blobId) } as Blob
         assertContentEquals("hello\n".encodeToByteArray(), blob.data)
-        assertEquals(ObjectType.BLOB, database.readRaw(blobId).type)
+        assertEquals(ObjectType.BLOB, runUnderTest { database.readRaw(blobId).type })
 
         val tree = Tree(listOf(TreeEntry(FileMode.REGULAR_FILE, "hello.txt", blobId)))
-        val treeId = database.insert(tree)
-        val readTree = database.read(treeId) as Tree
+        val treeId = runUnderTest { database.insert(tree) }
+        val readTree = runUnderTest { database.read(treeId) } as Tree
         assertEquals(tree.entries, readTree.entries)
 
         val commit = Commit(
@@ -72,8 +75,8 @@ class ObjectDatabaseTest {
             committer = PersonIdent("Alice", "alice@example.com", 1_700_000_000, 540),
             message = "initial\n"
         )
-        val commitId = database.insert(commit)
-        val readCommit = database.read(commitId) as Commit
+        val commitId = runUnderTest { database.insert(commit) }
+        val readCommit = runUnderTest { database.read(commitId) } as Commit
         assertEquals(treeId, readCommit.tree)
         assertEquals(commit.message, readCommit.message)
 
@@ -84,8 +87,8 @@ class ObjectDatabaseTest {
             tagger = PersonIdent("Alice", "alice@example.com", 1_700_000_100, 540),
             message = "release\n"
         )
-        val tagId = database.insert(tag)
-        val readTag = database.read(tagId) as Tag
+        val tagId = runUnderTest { database.insert(tag) }
+        val readTag = runUnderTest { database.read(tagId) } as Tag
         assertEquals(commitId, readTag.objectId)
         assertEquals("v1.0.0", readTag.tagName)
     }
@@ -95,12 +98,12 @@ class ObjectDatabaseTest {
         val store = MemoryFileStore()
         var now = 100L
         val database = ObjectDatabase(store)
-        database.insert(ObjectType.BLOB, "hello\n".encodeToByteArray())
+        runUnderTest { database.insert(ObjectType.BLOB, "hello\n".encodeToByteArray()) }
         val path = "objects/ce/013625030ba8dba906f756967f9e9ca394464a"
         val modified = store.lastModified(path)
 
         now = 200L
-        val second = database.insert(ObjectType.BLOB, "hello\n".encodeToByteArray())
+        val second = runUnderTest { database.insert(ObjectType.BLOB, "hello\n".encodeToByteArray()) }
         assertEquals(helloId, second)
         assertEquals(modified, store.lastModified(path))
     }
@@ -109,9 +112,9 @@ class ObjectDatabaseTest {
     fun missingObjectsThrowNoSuchObjectException() {
         val database = ObjectDatabase(MemoryFileStore())
         val missing = ObjectId.fromString("1111111111111111111111111111111111111111")
-        assertFailsWith<NoSuchObjectException> { database.readRaw(missing) }
-        assertFailsWith<NoSuchObjectException> { database.read(missing) }
-        assertEquals(false, database.has(missing))
+        assertFailsWith<NoSuchObjectException> { runUnderTest { database.readRaw(missing) } }
+        assertFailsWith<NoSuchObjectException> { runUnderTest { database.read(missing) } }
+        assertEquals(false, runUnderTest { database.has(missing) })
     }
 
     @Test
@@ -120,7 +123,7 @@ class ObjectDatabaseTest {
         val database = ObjectDatabase(store)
         val id = ObjectId.fromString("2222222222222222222222222222222222222222")
         store.write("objects/22/${id.name().substring(2)}", byteArrayOf(1, 2, 3, 4))
-        val failure = assertFailsWith<CorruptObjectException> { database.readRaw(id) }
+        val failure = assertFailsWith<CorruptObjectException> { runUnderTest { database.readRaw(id) } }
         assertTrue("zlib" in (failure.message ?: ""), failure.message)
     }
 
@@ -129,13 +132,13 @@ class ObjectDatabaseTest {
         val store = MemoryFileStore()
         val database = ObjectDatabase(store)
         val payload = "repair this object\n".encodeToByteArray()
-        val id = database.insert(ObjectType.BLOB, payload)
+        val id = runUnderTest { database.insert(ObjectType.BLOB, payload) }
         val path = "objects/${id.name().substring(0, 2)}/${id.name().substring(2)}"
         store.write(path, byteArrayOf(1, 2, 3, 4))
-        assertFailsWith<CorruptObjectException> { database.readRaw(id) }
+        assertFailsWith<CorruptObjectException> { runUnderTest { database.readRaw(id) } }
 
-        assertEquals(id, database.insert(ObjectType.BLOB, payload))
-        assertContentEquals(payload, database.readRaw(id).data)
+        assertEquals(id, runUnderTest { database.insert(ObjectType.BLOB, payload) })
+        assertContentEquals(payload, runUnderTest { database.readRaw(id).data })
     }
 
     @Test
@@ -146,11 +149,11 @@ class ObjectDatabaseTest {
         PackBuilder().apply { addBase(ObjectType.BLOB, payload) }.build().writeTo(store)
         store.write("objects/${id.name().substring(0, 2)}/${id.name().substring(2)}", byteArrayOf(1, 2, 3))
         val database = ObjectDatabase(store)
-        assertFailsWith<CorruptObjectException> { database.readRawStrict(id) }
+        assertFailsWith<CorruptObjectException> { runUnderTest { database.readRawStrict(id) } }
 
-        assertEquals(id, database.insert(ObjectType.BLOB, payload))
+        assertEquals(id, runUnderTest { database.insert(ObjectType.BLOB, payload) })
 
-        assertContentEquals(payload, database.readRawStrict(id).data)
+        assertContentEquals(payload, runUnderTest { database.readRawStrict(id).data })
     }
 
     @Test
@@ -162,7 +165,7 @@ class ObjectDatabaseTest {
         val id = ObjectId(Sha1.digest(header, payload))
         store.write("objects/${id.name().substring(0, 2)}/${id.name().substring(2)}", Zlib.deflate(header + payload))
 
-        assertFailsWith<CorruptObjectException> { database.readRaw(id) }
+        assertFailsWith<CorruptObjectException> { runUnderTest { database.readRaw(id) } }
     }
 
     @Test
@@ -176,7 +179,7 @@ class ObjectDatabaseTest {
             "objects/33/${wrongId.name().substring(2)}",
             Zlib.deflate(header + payload)
         )
-        assertFailsWith<CorruptObjectException> { database.readRaw(wrongId) }
+        assertFailsWith<CorruptObjectException> { runUnderTest { database.readRaw(wrongId) } }
     }
 
     @Test
@@ -195,16 +198,16 @@ class ObjectDatabaseTest {
         }
 
         assertFailsWith<CorruptObjectException> {
-            database.readRaw(writeMalformed("widget 3\u0000", "abc".encodeToByteArray()))
+            runUnderTest { database.readRaw(writeMalformed("widget 3\u0000", "abc".encodeToByteArray())) }
         }
         assertFailsWith<CorruptObjectException> {
-            database.readRaw(writeMalformed("blob 03\u0000", "abc".encodeToByteArray()))
+            runUnderTest { database.readRaw(writeMalformed("blob 03\u0000", "abc".encodeToByteArray())) }
         }
         assertFailsWith<CorruptObjectException> {
-            database.readRaw(writeMalformed("blob three\u0000", "abc".encodeToByteArray()))
+            runUnderTest { database.readRaw(writeMalformed("blob three\u0000", "abc".encodeToByteArray())) }
         }
         assertFailsWith<CorruptObjectException> {
-            database.readRaw(writeMalformed("blobx3\u0000", "abc".encodeToByteArray()))
+            runUnderTest { database.readRaw(writeMalformed("blobx3\u0000", "abc".encodeToByteArray())) }
         }
     }
 
@@ -220,10 +223,16 @@ class ObjectDatabaseTest {
         store.write("objects/${id.name().substring(0, 2)}/${id.name().substring(2)}", compressed)
         assertTrue(compressed.size < payload.size / 10, "fixture should be highly compressible")
 
-        assertFailsWith<CorruptObjectException> { database.readRaw(id) }
+        val failure = assertFailsWith<CorruptObjectException> {
+            runUnderTest { database.readRaw(id) }
+        }
+        assertTrue(
+            "invalid or oversized zlib stream" in (failure.message ?: ""),
+            "the bounded inflate must reject the stream before the declared-size check: ${failure.message}"
+        )
         // A database with enough room still reads the same bytes.
         val larger = ObjectDatabase(store, maxObjectSizeBytes = payload.size)
-        assertContentEquals(payload, larger.readRaw(id).data)
+        assertContentEquals(payload, runUnderTest { larger.readRaw(id).data })
     }
 
     @Test
@@ -237,7 +246,7 @@ class ObjectDatabaseTest {
         val oversized = ByteArray(200_000) { ((it * 31 + 7) and 0xFF).toByte() }
         store.write("objects/44/${id.name().substring(2)}", oversized)
 
-        val failure = assertFailsWith<CorruptObjectException> { database.readRaw(id) }
+        val failure = assertFailsWith<CorruptObjectException> { runUnderTest { database.readRaw(id) } }
         assertTrue("too large" in (failure.message ?: ""))
     }
 
@@ -253,7 +262,7 @@ class ObjectDatabaseTest {
             Zlib.deflate(header + payload)
         )
 
-        assertFailsWith<CorruptObjectException> { database.readRaw(id) }
+        assertFailsWith<CorruptObjectException> { runUnderTest { database.readRaw(id) } }
     }
 
     @Test
@@ -270,18 +279,18 @@ class ObjectDatabaseTest {
 
         // Git's object reader stops at the end of the zlib stream and ignores
         // bytes that follow it; fsck reports them as garbage.
-        assertContentEquals(payload, database.readRaw(id).data)
-        val failure = assertFailsWith<CorruptObjectException> { database.readRawStrict(id) }
+        assertContentEquals(payload, runUnderTest { database.readRaw(id).data })
+        val failure = assertFailsWith<CorruptObjectException> { runUnderTest { database.readRawStrict(id) } }
         assertTrue("trailing byte" in (failure.message ?: ""), failure.message)
     }
 
     @Test
     fun maxObjectSizeMustBePositive() {
         assertFailsWith<IllegalArgumentException> {
-            ObjectDatabase(MemoryFileStore(), maxObjectSizeBytes = 0)
+            runUnderTest { ObjectDatabase(MemoryFileStore(), maxObjectSizeBytes = 0) }
         }
         assertFailsWith<IllegalArgumentException> {
-            ObjectDatabase(MemoryFileStore(), maxObjectSizeBytes = -1)
+            runUnderTest { ObjectDatabase(MemoryFileStore(), maxObjectSizeBytes = -1) }
         }
     }
 
@@ -289,12 +298,12 @@ class ObjectDatabaseTest {
     fun resolveAbbrevFindsUniqueAndAmbiguousMatches() {
         val store = MemoryFileStore()
         val database = ObjectDatabase(store)
-        database.insert(ObjectType.BLOB, "hello\n".encodeToByteArray())
+        runUnderTest { database.insert(ObjectType.BLOB, "hello\n".encodeToByteArray()) }
 
-        assertEquals(listOf(helloId), database.resolveAbbrev("ce0136"))
-        assertEquals(listOf(helloId), database.resolveAbbrev("CE0136"))
-        assertEquals(listOf(helloId), database.resolveAbbrev(helloId.name()))
-        assertTrue(database.resolveAbbrev("ffff").isEmpty())
+        assertEquals(listOf(helloId), runUnderTest { database.resolveAbbrev("ce0136") })
+        assertEquals(listOf(helloId), runUnderTest { database.resolveAbbrev("CE0136") })
+        assertEquals(listOf(helloId), runUnderTest { database.resolveAbbrev(helloId.name()) })
+        assertTrue(runUnderTest { database.resolveAbbrev("ffff") }.isEmpty())
 
         // Create two loose object files that share a six-character prefix. The
         // abbreviation resolver scans names, so payload validity is irrelevant.
@@ -304,16 +313,16 @@ class ObjectDatabaseTest {
         store.write("objects/ab/${second.substring(2)}", byteArrayOf(2))
         assertEquals(
             listOf(first, second).sorted(),
-            database.resolveAbbrev("abcdef").map { it.name() }
+            runUnderTest { database.resolveAbbrev("abcdef") }.map { it.name() }
         )
     }
 
     @Test
     fun resolveAbbrevRejectsInvalidPrefixes() {
         val database = ObjectDatabase(MemoryFileStore())
-        assertFailsWith<IllegalArgumentException> { database.resolveAbbrev("abc") }
-        assertFailsWith<IllegalArgumentException> { database.resolveAbbrev("gggg") }
-        assertFailsWith<IllegalArgumentException> { database.resolveAbbrev("1".repeat(41)) }
+        assertFailsWith<IllegalArgumentException> { runUnderTest { database.resolveAbbrev("abc") } }
+        assertFailsWith<IllegalArgumentException> { runUnderTest { database.resolveAbbrev("gggg") } }
+        assertFailsWith<IllegalArgumentException> { runUnderTest { database.resolveAbbrev("1".repeat(41)) } }
     }
 
     @Test
@@ -330,17 +339,26 @@ class ObjectDatabaseTest {
         builder.build().writeTo(store)
 
         val database = ObjectDatabase(store)
-        assertTrue(database.has(baseId))
-        assertTrue(database.has(PackTestData.objectId(ObjectType.BLOB, ofsPayload)))
-        assertTrue(database.has(PackTestData.objectId(ObjectType.BLOB, refPayload)))
+        assertTrue(runUnderTest { database.has(baseId) })
+        assertTrue(runUnderTest { database.has(PackTestData.objectId(ObjectType.BLOB, ofsPayload)) })
+        assertTrue(runUnderTest { database.has(PackTestData.objectId(ObjectType.BLOB, refPayload)) })
 
-        assertContentEquals(basePayload, database.readRaw(baseId).data)
-        assertContentEquals(ofsPayload, database.readRaw(PackTestData.objectId(ObjectType.BLOB, ofsPayload)).data)
-        assertContentEquals(refPayload, database.readRaw(PackTestData.objectId(ObjectType.BLOB, refPayload)).data)
-        assertContentEquals(basePayload, (database.read(baseId) as Blob).data)
+        assertContentEquals(basePayload, runUnderTest { database.readRaw(baseId).data })
+        assertContentEquals(
+            ofsPayload,
+            runUnderTest { database.readRaw(PackTestData.objectId(ObjectType.BLOB, ofsPayload)).data }
+        )
+        assertContentEquals(
+            refPayload,
+            runUnderTest { database.readRaw(PackTestData.objectId(ObjectType.BLOB, refPayload)).data }
+        )
+        assertContentEquals(basePayload, (runUnderTest { database.read(baseId) } as Blob).data)
 
-        assertEquals(listOf(baseId), database.resolveAbbrev(baseId.name().substring(0, 7)))
-        assertEquals(listOf(baseId), database.resolveAbbrev(baseId.name()))
+        assertEquals(
+            listOf(baseId),
+            runUnderTest { database.resolveAbbrev(baseId.name().substring(0, 7)) }
+        )
+        assertEquals(listOf(baseId), runUnderTest { database.resolveAbbrev(baseId.name()) })
     }
 
     @Test
@@ -354,8 +372,8 @@ class ObjectDatabaseTest {
         store.write("objects/${id.name().substring(0, 2)}/${id.name().substring(2)}", byteArrayOf(1, 2, 3))
 
         val database = ObjectDatabase(store)
-        assertContentEquals(payload, database.readRaw(id).data)
-        assertFailsWith<CorruptObjectException> { database.readRawStrict(id) }
+        assertContentEquals(payload, runUnderTest { database.readRaw(id).data })
+        assertFailsWith<CorruptObjectException> { runUnderTest { database.readRawStrict(id) } }
     }
 
     @Test
@@ -371,8 +389,8 @@ class ObjectDatabaseTest {
 
         val database = ObjectDatabase(store)
         // Write the base as a loose object through the normal insert path.
-        assertEquals(looseId, database.insert(ObjectType.BLOB, loosePayload))
-        assertContentEquals(resultPayload, database.readRaw(resultId).data)
+        assertEquals(looseId, runUnderTest { database.insert(ObjectType.BLOB, loosePayload) })
+        assertContentEquals(resultPayload, runUnderTest { database.readRaw(resultId).data })
     }
 
     @Test
@@ -385,12 +403,12 @@ class ObjectDatabaseTest {
         PackBuilder().apply { addBase(ObjectType.BLOB, firstPayload) }.build().writeTo(store, "pack-a")
 
         val database = ObjectDatabase(store)
-        assertContentEquals(firstPayload, database.readRaw(firstId).data)
-        assertFailsWith<NoSuchObjectException> { database.readRaw(secondId) }
+        assertContentEquals(firstPayload, runUnderTest { database.readRaw(firstId).data })
+        assertFailsWith<NoSuchObjectException> { runUnderTest { database.readRaw(secondId) } }
 
         PackBuilder().apply { addBase(ObjectType.BLOB, secondPayload) }.build().writeTo(store, "pack-b")
-        assertContentEquals(secondPayload, database.readRaw(secondId).data)
-        assertEquals(2, database.packRegistry.packCount())
+        assertContentEquals(secondPayload, runUnderTest { database.readRaw(secondId).data })
+        assertEquals(2, runUnderTest { database.packRegistry.packCount() })
     }
 
     @Test
@@ -407,14 +425,14 @@ class ObjectDatabaseTest {
 
         val database = ObjectDatabase(store)
         val payload = "written despite the damaged pack\n".encodeToByteArray()
-        val id = database.insert(ObjectType.BLOB, payload)
+        val id = runUnderTest { database.insert(ObjectType.BLOB, payload) }
 
         val name = id.name()
         assertTrue(
             store.isFile("objects/${name.substring(0, 2)}/${name.substring(2)}"),
             "insert did not write a loose copy"
         )
-        assertContentEquals(payload, database.readRaw(id).data)
+        assertContentEquals(payload, runUnderTest { database.readRaw(id).data })
     }
 
     @Test
@@ -425,8 +443,8 @@ class ObjectDatabaseTest {
         PackBuilder().apply { addBase(ObjectType.BLOB, payload) }.build().writeTo(store)
 
         val database = ObjectDatabase(store, maxObjectSizeBytes = 32)
-        assertFailsWith<org.kgit.core.errors.CorruptPackException> { database.readRaw(id) }
+        assertFailsWith<org.kgit.core.errors.CorruptPackException> { runUnderTest { database.readRaw(id) } }
         val larger = ObjectDatabase(store, maxObjectSizeBytes = payload.size)
-        assertContentEquals(payload, larger.readRaw(id).data)
+        assertContentEquals(payload, runUnderTest { larger.readRaw(id).data })
     }
 }

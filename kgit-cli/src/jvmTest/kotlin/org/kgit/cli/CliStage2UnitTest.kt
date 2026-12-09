@@ -5,7 +5,9 @@ import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
+import org.kgit.cli.testing.MutationTest
 
+@MutationTest
 class CliStage2UnitTest {
     @Test
     fun addRmAndLsFilesUsageAndBasicOutput() {

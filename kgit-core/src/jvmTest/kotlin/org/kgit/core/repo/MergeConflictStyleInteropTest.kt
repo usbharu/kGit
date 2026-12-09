@@ -1,20 +1,23 @@
 package org.kgit.core.repo
 
-import org.junit.jupiter.api.Assumptions.assumeTrue
-import org.kgit.core.ObjectId
-import org.kgit.core.objects.PersonIdent
-import java.nio.file.Files
-import java.nio.file.Path
-import java.util.Comparator
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
+import org.junit.jupiter.api.Assumptions.assumeTrue
+import org.kgit.core.ObjectId
+import org.kgit.core.objects.PersonIdent
+import org.kgit.core.testing.MutationTest
+import org.kgit.core.testing.runUnderTest
+import java.nio.file.Files
+import java.nio.file.Path
+import java.util.Comparator
 
 /**
  * Runs the same divergent history through `git merge` and [MergeService] and
  * compares the conflicted working tree byte-for-byte, including diff3/zdiff3
  * markers and the `AUTO_MERGE` tree Git records for them.
  */
+@MutationTest
 class MergeConflictStyleInteropTest {
     private data class GitResult(val exitCode: Int, val stdout: ByteArray, val stderr: String)
 
@@ -97,14 +100,16 @@ class MergeConflictStyleInteropTest {
             val target = ObjectId.fromString(
                 runGit(source, "rev-parse", "side").stdoutText().trim()
             )
-            val result = MergeService(repository).merge(
-                target = target,
-                author = IDENT,
-                committer = IDENT,
-                message = "Merge branch 'side'\n",
-                targetArg = "side",
-                targetLabel = "side"
-            )
+            val result = runUnderTest {
+                MergeService(repository).merge(
+                    target = target,
+                    author = IDENT,
+                    committer = IDENT,
+                    message = "Merge branch 'side'\n",
+                    targetArg = "side",
+                    targetLabel = "side"
+                )
+            }
 
             assertEquals(MergeStatus.CONFLICT, result.status)
             assertContentEquals(

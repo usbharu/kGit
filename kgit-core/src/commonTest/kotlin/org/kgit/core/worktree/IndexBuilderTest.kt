@@ -1,11 +1,14 @@
 package org.kgit.core.worktree
 
-import org.kgit.core.ObjectType
-import org.kgit.core.objects.FileMode
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
+import org.kgit.core.ObjectType
+import org.kgit.core.objects.FileMode
+import org.kgit.core.testing.MutationTest
+import org.kgit.core.testing.runUnderTest
 
+@MutationTest
 class IndexBuilderTest {
     @Test
     fun buildsAStageZeroIndexWithTreeModesAndIds() {
@@ -20,7 +23,7 @@ class IndexBuilderTest {
             )
         )
 
-        val index = IndexBuilder.fromTree(fixture.objects, tree)
+        val index = runUnderTest { IndexBuilder.fromTree(fixture.objects, tree) }
 
         assertEquals(
             listOf("a.txt", "bin/run", "link"),
@@ -45,7 +48,9 @@ class IndexBuilderTest {
     @Test
     fun anEmptyTreeProducesAnEmptyIndex() {
         val fixture = WorktreeFixture()
-        val index = IndexBuilder.fromTree(fixture.objects, TreeBuilder.EMPTY_TREE_ID)
+        val index = runUnderTest {
+            IndexBuilder.fromTree(fixture.objects, TreeBuilder.EMPTY_TREE_ID)
+        }
         assertEquals(0, index.size)
         assertEquals(2, index.version)
     }

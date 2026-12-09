@@ -1,18 +1,21 @@
 package org.kgit.core.repo
 
-import org.kgit.core.ObjectType
-import org.kgit.core.errors.RefUpdateException
-import org.kgit.core.fs.FileStore
-import org.kgit.core.worktree.TestFile
-import org.kgit.core.worktree.WorktreeFixture
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+import org.kgit.core.ObjectType
+import org.kgit.core.errors.RefUpdateException
+import org.kgit.core.fs.FileStore
+import org.kgit.core.testing.MutationTest
+import org.kgit.core.testing.runUnderTest
+import org.kgit.core.worktree.TestFile
+import org.kgit.core.worktree.WorktreeFixture
 
 /** Reset must lock HEAD/branch before mixed/hard mutation and roll back on failure. */
+@MutationTest
 class ResetPublicationOrderingTest {
     private class Fixture {
         val base = WorktreeFixture()
@@ -82,7 +85,7 @@ class ResetPublicationOrderingTest {
         assertTrue(fixture.base.gitStore.createNew("refs/heads/main.lock", ByteArray(0)))
 
         assertFailsWith<RefUpdateException> {
-            fixture.service().reset(ResetMode.HARD, fixture.commitA, "HEAD~1", fixture.base.ident)
+            runUnderTest { fixture.service().reset(ResetMode.HARD, fixture.commitA, "HEAD~1", fixture.base.ident) }
         }
 
         fixture.assertBState()
@@ -97,7 +100,7 @@ class ResetPublicationOrderingTest {
         assertTrue(fixture.base.gitStore.createNew("HEAD.lock", ByteArray(0)))
 
         assertFailsWith<RefUpdateException> {
-            fixture.service().reset(ResetMode.MIXED, fixture.commitA, "HEAD~1", fixture.base.ident)
+            runUnderTest { fixture.service().reset(ResetMode.MIXED, fixture.commitA, "HEAD~1", fixture.base.ident) }
         }
 
         assertEquals(before, fixture.base.repository.indexFile.read())
@@ -112,7 +115,7 @@ class ResetPublicationOrderingTest {
         assertTrue(fixture.base.gitStore.createNew("logs/refs/heads/main.lock", ByteArray(0)))
 
         assertFailsWith<RefUpdateException> {
-            fixture.service().reset(ResetMode.HARD, fixture.commitA, "HEAD~1", fixture.base.ident)
+            runUnderTest { fixture.service().reset(ResetMode.HARD, fixture.commitA, "HEAD~1", fixture.base.ident) }
         }
 
         fixture.assertBState()
@@ -132,12 +135,12 @@ class ResetPublicationOrderingTest {
         val repository = Repository.open(git, fixture.base.workTree)
 
         val failure = assertFailsWith<RefUpdateException> {
-            fixture.service(repository).reset(
+            runUnderTest { fixture.service(repository).reset(
                 ResetMode.HARD,
                 fixture.commitA,
                 "HEAD~1",
                 fixture.base.ident
-            )
+            ) }
         }
         assertTrue(failure.message!!.contains("injected move failure"), failure.message)
 
@@ -161,12 +164,12 @@ class ResetPublicationOrderingTest {
         val repository = Repository.open(git, fixture.base.workTree)
 
         assertFailsWith<RefUpdateException> {
-            fixture.service(repository).reset(
+            runUnderTest { fixture.service(repository).reset(
                 ResetMode.MIXED,
                 fixture.commitA,
                 "HEAD~1",
                 fixture.base.ident
-            )
+            ) }
         }
 
         assertEquals(before, fixture.base.repository.indexFile.read())
@@ -195,12 +198,12 @@ class ResetPublicationOrderingTest {
         val repository = Repository.open(git, fixture.base.workTree)
 
         assertFailsWith<ConcurrentHeadChangeException> {
-            fixture.service(repository).reset(
+            runUnderTest { fixture.service(repository).reset(
                 ResetMode.HARD,
                 fixture.commitA,
                 "HEAD~1",
                 fixture.base.ident
-            )
+            ) }
         }
 
         assertEquals("B\n", fixture.base.read("a.txt"))

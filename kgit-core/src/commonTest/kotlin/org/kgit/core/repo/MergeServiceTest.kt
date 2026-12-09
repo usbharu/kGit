@@ -1,5 +1,13 @@
 package org.kgit.core.repo
 
+import kotlin.test.Test
+import kotlin.test.assertContentEquals
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
 import org.kgit.core.ObjectId
 import org.kgit.core.diff.ConflictStyle
 import org.kgit.core.diff.ThreeWayMerge
@@ -9,21 +17,16 @@ import org.kgit.core.objects.Blob
 import org.kgit.core.objects.Commit
 import org.kgit.core.objects.TreeFlattener
 import org.kgit.core.revwalk.MergeBase
+import org.kgit.core.testing.MutationTest
+import org.kgit.core.testing.runUnderTest
 import org.kgit.core.worktree.IndexOperations
 import org.kgit.core.worktree.RemoveRefusedException
 import org.kgit.core.worktree.StatusService
 import org.kgit.core.worktree.TestFile
 import org.kgit.core.worktree.UntrackedFilesMode
 import org.kgit.core.worktree.WorktreeFixture
-import kotlin.test.Test
-import kotlin.test.assertContentEquals
-import kotlin.test.assertEquals
-import kotlin.test.assertFailsWith
-import kotlin.test.assertFalse
-import kotlin.test.assertNotNull
-import kotlin.test.assertNull
-import kotlin.test.assertTrue
 
+@MutationTest
 class MergeServiceTest {
     private fun fixture(): WorktreeFixture = WorktreeFixture()
 
@@ -116,7 +119,7 @@ class MergeServiceTest {
         val sideCommit = fixture.commit(sideTree, listOf(baseCommit), "side")
         fixture.setBranch("side", sideCommit)
 
-        val result = merge(fixture, sideCommit)
+        val result = runUnderTest { merge(fixture, sideCommit) }
 
         assertEquals(MergeStatus.FAST_FORWARD, result.status)
         assertEquals(sideCommit, fixture.headId())
@@ -142,7 +145,7 @@ class MergeServiceTest {
         val sideCommit = fixture.commit(sideTree, listOf(baseCommit), "side")
         fixture.initialise(sideCommit, sideTree)
 
-        val result = merge(fixture, baseCommit)
+        val result = runUnderTest { merge(fixture, baseCommit) }
 
         assertEquals(MergeStatus.UP_TO_DATE, result.status)
         assertEquals(sideCommit, fixture.headId())
@@ -165,7 +168,7 @@ class MergeServiceTest {
         val sideCommit = fixture.commit(sideTree, listOf(baseCommit), "side")
         fixture.setBranch("side", sideCommit)
 
-        val result = merge(fixture, sideCommit, noFf = true)
+        val result = runUnderTest { merge(fixture, sideCommit, noFf = true) }
 
         assertEquals(MergeStatus.MERGED, result.status)
         val mergeCommit = result.mergeCommit
@@ -192,7 +195,7 @@ class MergeServiceTest {
             listOf(TestFile.text("f.txt", "a\nb\nC\n"))
         )
 
-        val result = merge(fixture, sideCommit)
+        val result = runUnderTest { merge(fixture, sideCommit) }
 
         assertEquals(MergeStatus.MERGED, result.status)
         assertEquals(listOf("f.txt"), result.autoMerging)
@@ -226,7 +229,7 @@ class MergeServiceTest {
             listOf(TestFile.text("f.txt", theirs))
         )
 
-        val result = merge(fixture, sideCommit)
+        val result = runUnderTest { merge(fixture, sideCommit) }
 
         assertEquals(MergeStatus.CONFLICT, result.status)
         assertEquals(1, result.conflicts.size)
@@ -257,7 +260,7 @@ class MergeServiceTest {
         )
         fixture.repository.config.setString("merge", null, "conflictStyle", "diff3")
 
-        val result = merge(fixture, sideCommit)
+        val result = runUnderTest { merge(fixture, sideCommit) }
 
         assertEquals(MergeStatus.CONFLICT, result.status)
         val expected = ThreeWayMerge.merge(
@@ -288,7 +291,7 @@ class MergeServiceTest {
         fixture.repository.config.setString("merge", null, "conflictStyle", "zdiff3")
         fixture.repository.config.setString("core", null, "abbrev", "12")
 
-        val result = merge(fixture, sideCommit)
+        val result = runUnderTest { merge(fixture, sideCommit) }
 
         assertEquals(MergeStatus.CONFLICT, result.status)
         val expected = ThreeWayMerge.merge(
@@ -314,7 +317,7 @@ class MergeServiceTest {
             listOf(TestFile.text("f.txt", "a\nSIDE\nc\n"))
         )
 
-        val result = merge(fixture, sideCommit)
+        val result = runUnderTest { merge(fixture, sideCommit) }
 
         assertEquals(MergeStatus.CONFLICT, result.status)
         val autoMerge = fixture.repository.refDatabase.resolve("AUTO_MERGE")
@@ -326,7 +329,7 @@ class MergeServiceTest {
             (fixture.objects.read(item.id) as Blob).data
         )
 
-        service(fixture).abort(fixture.ident)
+        runUnderTest { service(fixture).abort(fixture.ident) }
 
         assertNull(fixture.repository.refDatabase.resolve("AUTO_MERGE"))
     }
@@ -341,7 +344,7 @@ class MergeServiceTest {
             listOf(TestFile.text("f.txt", "a\nb\nC\n"))
         )
 
-        val result = merge(fixture, sideCommit, noFf = true, commit = false)
+        val result = runUnderTest { merge(fixture, sideCommit, noFf = true, commit = false) }
 
         assertEquals(MergeStatus.MERGED, result.status)
         assertEquals(ourCommit, fixture.headId())
@@ -362,7 +365,7 @@ class MergeServiceTest {
             listOf(TestFile.text("f.txt", "a\nTHEIRS\nc\n"))
         )
 
-        val result = merge(fixture, sideCommit, noFf = true)
+        val result = runUnderTest { merge(fixture, sideCommit, noFf = true) }
 
         assertEquals(MergeStatus.CONFLICT, result.status)
         assertEquals("no-ff", fixture.gitStore.read("MERGE_MODE").decodeToString())
@@ -370,7 +373,7 @@ class MergeServiceTest {
             "Merge branch 'side'\n\n# Conflicts:\n#\tf.txt\n",
             fixture.gitStore.read("MERGE_MSG").decodeToString()
         )
-        service(fixture).abort(fixture.ident)
+        runUnderTest { service(fixture).abort(fixture.ident) }
     }
 
     @Test
@@ -384,7 +387,7 @@ class MergeServiceTest {
         )
 
         val failure = assertFailsWith<RemoveRefusedException> {
-            merge(fixture, sideCommit, message = "")
+            runUnderTest { merge(fixture, sideCommit, message = "") }
         }
         assertTrue(
             failure.message!!.contains("error: Empty commit message."),
@@ -397,7 +400,7 @@ class MergeServiceTest {
             sideCommit.name() + "\n",
             fixture.gitStore.read("MERGE_HEAD").decodeToString()
         )
-        service(fixture).abort(fixture.ident)
+        runUnderTest { service(fixture).abort(fixture.ident) }
     }
 
     @Test
@@ -410,7 +413,7 @@ class MergeServiceTest {
             listOf(TestFile.text("f.txt", "a\nTHEIRS\nc\n"))
         )
 
-        val result = merge(fixture, sideCommit)
+        val result = runUnderTest { merge(fixture, sideCommit) }
 
         assertEquals(MergeStatus.CONFLICT, result.status)
         assertTrue(result.hasConflicts)
@@ -435,7 +438,7 @@ class MergeServiceTest {
             fixture.gitStore.read("ORIG_HEAD").decodeToString()
         )
 
-        val abort = service(fixture).abort(fixture.ident)
+        val abort = runUnderTest { service(fixture).abort(fixture.ident) }
 
         assertEquals(ourCommit, abort.restoredHead)
         assertEquals(ourCommit, fixture.headId())
@@ -459,7 +462,7 @@ class MergeServiceTest {
             emptyList()
         )
 
-        val result = merge(fixture, sideCommit)
+        val result = runUnderTest { merge(fixture, sideCommit) }
 
         assertEquals(MergeStatus.CONFLICT, result.status)
         assertEquals(MergeConflictType.MODIFY_DELETE, result.conflicts.single().type)
@@ -467,7 +470,7 @@ class MergeServiceTest {
         val entries = stages(fixture, "f.txt")
         assertEquals(listOf(1, 2), entries.map { it.stage })
         assertEquals(ourCommit, fixture.headId())
-        service(fixture).abort(fixture.ident)
+        runUnderTest { service(fixture).abort(fixture.ident) }
     }
 
     @Test
@@ -480,7 +483,7 @@ class MergeServiceTest {
             listOf(TestFile.text("f.txt", "theirs\n"))
         )
 
-        val result = merge(fixture, sideCommit)
+        val result = runUnderTest { merge(fixture, sideCommit) }
 
         assertEquals(MergeStatus.CONFLICT, result.status)
         assertEquals(MergeConflictType.DELETE_MODIFY, result.conflicts.single().type)
@@ -489,7 +492,7 @@ class MergeServiceTest {
         assertEquals(listOf(1, 3), entries.map { it.stage })
         val status = StatusService(fixture.repository).compute(UntrackedFilesMode.NO)
         assertEquals("DU", status.unmerged.single().code)
-        service(fixture).abort(fixture.ident)
+        runUnderTest { service(fixture).abort(fixture.ident) }
     }
 
     @Test
@@ -502,7 +505,7 @@ class MergeServiceTest {
             listOf(TestFile.text("new.txt", "theirs\n"))
         )
 
-        val result = merge(fixture, sideCommit)
+        val result = runUnderTest { merge(fixture, sideCommit) }
 
         assertEquals(MergeStatus.CONFLICT, result.status)
         assertEquals(MergeConflictType.ADD_ADD, result.conflicts.single().type)
@@ -510,7 +513,7 @@ class MergeServiceTest {
         assertEquals(listOf(2, 3), stages(fixture, "new.txt").map { it.stage })
         val status = StatusService(fixture.repository).compute(UntrackedFilesMode.NO)
         assertEquals("AA", status.unmerged.single().code)
-        service(fixture).abort(fixture.ident)
+        runUnderTest { service(fixture).abort(fixture.ident) }
     }
 
     @Test
@@ -526,7 +529,7 @@ class MergeServiceTest {
             listOf(TestFile("b.bin", theirs, org.kgit.core.objects.FileMode.REGULAR_FILE))
         )
 
-        val result = merge(fixture, sideCommit)
+        val result = runUnderTest { merge(fixture, sideCommit) }
 
         assertEquals(MergeStatus.CONFLICT, result.status)
         val conflict = result.conflicts.single()
@@ -538,7 +541,7 @@ class MergeServiceTest {
         )
         assertContentEquals(ours, fixture.workTree.read("b.bin"))
         assertEquals(listOf(1, 2, 3), stages(fixture, "b.bin").map { it.stage })
-        service(fixture).abort(fixture.ident)
+        runUnderTest { service(fixture).abort(fixture.ident) }
     }
 
     @Test
@@ -551,7 +554,7 @@ class MergeServiceTest {
             listOf(TestFile.text("a/b", "side\n"))
         )
 
-        val result = merge(fixture, sideCommit)
+        val result = runUnderTest { merge(fixture, sideCommit) }
 
         assertEquals(MergeStatus.MERGED, result.status)
         assertTrue(fixture.workTree.isDirectory("a"))
@@ -580,7 +583,7 @@ class MergeServiceTest {
             )
         )
 
-        val result = merge(fixture, sideCommit)
+        val result = runUnderTest { merge(fixture, sideCommit) }
 
         assertEquals(MergeStatus.CONFLICT, result.status)
         assertTrue(fixture.workTree.isFile("dir"))
@@ -592,7 +595,7 @@ class MergeServiceTest {
         assertEquals(listOf(1, 2, 3), stages(fixture, "conf.txt").map { it.stage })
         assertNotNull(fixture.indexEntry("dir"))
         assertNull(fixture.indexEntry("dir/file.txt"))
-        service(fixture).abort(fixture.ident)
+        runUnderTest { service(fixture).abort(fixture.ident) }
     }
 
     @Test
@@ -607,7 +610,7 @@ class MergeServiceTest {
         fixture.workTree.write("f.txt", "dirty\n".encodeToByteArray())
 
         val failure = assertFailsWith<MergeRefusedException> {
-            merge(fixture, sideCommit)
+            runUnderTest { merge(fixture, sideCommit) }
         }
         assertTrue(failure.message!!.contains("local changes"), failure.message)
         assertEquals(ourCommit, fixture.headId())
@@ -617,7 +620,7 @@ class MergeServiceTest {
         fixture.workTree.write("f.txt", "staged\n".encodeToByteArray())
         IndexOperations(fixture.repository).add(listOf("f.txt"))
         val staged = assertFailsWith<MergeRefusedException> {
-            merge(fixture, sideCommit)
+            runUnderTest { merge(fixture, sideCommit) }
         }
         assertTrue(staged.message!!.contains("local changes"), staged.message)
         assertEquals(ourCommit, fixture.headId())
@@ -637,7 +640,7 @@ class MergeServiceTest {
             fixture.workTree.write("f.txt", "local\n".encodeToByteArray())
 
             val failure = assertFailsWith<MergeLocalChangesException> {
-                merge(fixture, sideCommit)
+                runUnderTest { merge(fixture, sideCommit) }
             }
 
             assertEquals(2, failure.exitCode)
@@ -673,7 +676,7 @@ class MergeServiceTest {
         setFlag(fixture, "u.txt", skipWorktree = true)
         fixture.workTree.write("u.txt", "local\n".encodeToByteArray())
 
-        val result = merge(fixture, sideCommit)
+        val result = runUnderTest { merge(fixture, sideCommit) }
 
         assertEquals(MergeStatus.MERGED, result.status)
         assertEquals("theirs\n", fixture.read("f.txt"))
@@ -693,7 +696,7 @@ class MergeServiceTest {
         fixture.repository.config.setString("merge", null, "ff", "only")
 
         assertFailsWith<MergeNotFastForwardException> {
-            merge(fixture, sideCommit)
+            runUnderTest { merge(fixture, sideCommit) }
         }
 
         assertEquals(ourCommit, fixture.headId())
@@ -717,7 +720,7 @@ class MergeServiceTest {
         fixture.setBranch("side", sideCommit)
         fixture.repository.config.setString("merge", null, "ff", "false")
 
-        val result = merge(fixture, sideCommit)
+        val result = runUnderTest { merge(fixture, sideCommit) }
 
         assertEquals(MergeStatus.MERGED, result.status)
         assertNotNull(result.mergeCommit)
@@ -739,7 +742,7 @@ class MergeServiceTest {
         fastForward.setBranch("side", ffSide)
         fastForward.repository.config.setString("merge", null, "ff", "false")
 
-        val forced = merge(fastForward, ffSide, ff = true)
+        val forced = runUnderTest { merge(fastForward, ffSide, ff = true) }
         assertEquals(MergeStatus.FAST_FORWARD, forced.status)
         assertEquals(ffSide, fastForward.headId())
 
@@ -753,7 +756,7 @@ class MergeServiceTest {
         val mcSide = mergeCommit.commit(mcSideTree, listOf(mcBase), "side")
         mergeCommit.setBranch("side", mcSide)
 
-        val noFf = merge(mergeCommit, mcSide, noFf = true)
+        val noFf = runUnderTest { merge(mergeCommit, mcSide, noFf = true) }
         assertEquals(MergeStatus.MERGED, noFf.status)
         assertEquals(listOf(mcBase, mcSide), noFf.parents)
     }
@@ -774,12 +777,14 @@ class MergeServiceTest {
             fixture.setBranch("topic", ourCommit)
             fixture.repository.refDatabase.setHeadSymbolic("refs/heads/topic")
             configure(fixture)
-            val result = merge(
-                fixture,
-                sideCommit,
-                message = "Merge branch 'side'\n",
-                intoName = intoName
-            )
+            val result = runUnderTest {
+                merge(
+                    fixture,
+                    sideCommit,
+                    message = "Merge branch 'side'\n",
+                    intoName = intoName
+                )
+            }
             return Commit.parse(
                 fixture.objects.readRaw(result.mergeCommit!!).data
             ).message
@@ -815,7 +820,7 @@ class MergeServiceTest {
         fastForward.setBranch("side", ffSide)
         fastForward.workTree.write("u.txt", "dirty\n".encodeToByteArray())
 
-        val ff = merge(fastForward, ffSide)
+        val ff = runUnderTest { merge(fastForward, ffSide) }
         assertEquals(MergeStatus.FAST_FORWARD, ff.status)
         assertEquals("dirty\n", fastForward.read("u.txt"))
         assertEquals("side\n", fastForward.read("side.txt"))
@@ -833,7 +838,7 @@ class MergeServiceTest {
         )
         threeWay.workTree.write("u.txt", "dirty\n".encodeToByteArray())
 
-        val merged = merge(threeWay, sideCommit)
+        val merged = runUnderTest { merge(threeWay, sideCommit) }
         assertEquals(MergeStatus.MERGED, merged.status)
         assertEquals(ourCommit, merged.previousHead)
         assertEquals("ours\n", threeWay.read("f.txt"))
@@ -858,7 +863,7 @@ class MergeServiceTest {
         stagedFixture.workTree.write("u.txt", "staged\n".encodeToByteArray())
         IndexOperations(stagedFixture.repository).add(listOf("u.txt"))
         val staged = assertFailsWith<MergeRefusedException> {
-            merge(stagedFixture, stagedSide)
+            runUnderTest { merge(stagedFixture, stagedSide) }
         }
         assertTrue(staged.message!!.contains("u.txt"), staged.message)
         assertEquals(stagedHead, stagedFixture.headId())
@@ -872,7 +877,7 @@ class MergeServiceTest {
         )
         dirtyFixture.workTree.write("f.txt", "dirty\n".encodeToByteArray())
         val dirtyTouched = assertFailsWith<MergeRefusedException> {
-            merge(dirtyFixture, dirtySide)
+            runUnderTest { merge(dirtyFixture, dirtySide) }
         }
         assertTrue(dirtyTouched.message!!.contains("f.txt"), dirtyTouched.message)
         assertEquals("dirty\n", dirtyFixture.read("f.txt"))
@@ -891,7 +896,7 @@ class MergeServiceTest {
         fixture.workTree.write("gone.txt", "dirty\n".encodeToByteArray())
 
         val failure = assertFailsWith<MergeRefusedException> {
-            merge(fixture, sideCommit)
+            runUnderTest { merge(fixture, sideCommit) }
         }
         assertTrue(failure.message!!.contains("gone.txt"), failure.message)
         assertEquals("dirty\n", fixture.read("gone.txt"))
@@ -911,13 +916,13 @@ class MergeServiceTest {
 
         fixture.workTree.write("new.txt", "untracked\n".encodeToByteArray())
         val failure = assertFailsWith<MergeRefusedException> {
-            merge(fixture, sideCommit)
+            runUnderTest { merge(fixture, sideCommit) }
         }
         assertTrue(failure.message!!.contains("untracked"), failure.message)
         assertEquals("untracked\n", fixture.read("new.txt"))
 
         fixture.workTree.delete("new.txt")
-        val result = merge(fixture, sideCommit)
+        val result = runUnderTest { merge(fixture, sideCommit) }
         assertEquals(MergeStatus.MERGED, result.status)
         assertEquals("keep\n", fixture.read("keep.txt"))
         assertEquals("theirs\n", fixture.read("f.txt"))
@@ -934,7 +939,7 @@ class MergeServiceTest {
         )
 
         val failure = assertFailsWith<MergeNotFastForwardException> {
-            merge(fixture, sideCommit, ffOnly = true)
+            runUnderTest { merge(fixture, sideCommit, ffOnly = true) }
         }
         assertTrue(failure.message!!.contains("fast-forward"))
         assertEquals(ourCommit, fixture.headId())
@@ -942,7 +947,7 @@ class MergeServiceTest {
         val otherTree = fixture.tree(listOf(TestFile.text("x.txt", "x\n")))
         val unrelated = fixture.commit(otherTree, message = "unrelated root")
         assertFailsWith<UnrelatedHistoriesException> {
-            merge(fixture, unrelated)
+            runUnderTest { merge(fixture, unrelated) }
         }
     }
 
@@ -955,16 +960,18 @@ class MergeServiceTest {
             listOf(TestFile.text("f.txt", "a\nOURS\nc\n")),
             listOf(TestFile.text("f.txt", "a\nTHEIRS\nc\n"))
         )
-        merge(fixture, sideCommit)
+        runUnderTest { merge(fixture, sideCommit) }
 
         fixture.workTree.write("f.txt", "a\nRESOLVED\nc\n".encodeToByteArray())
         IndexOperations(fixture.repository).add(listOf("f.txt"))
-        val commit = CommitService(fixture.repository).commit(
-            author = fixture.ident,
-            committer = fixture.ident,
-            messageBytes = "Merge branch 'side'\n".encodeToByteArray(),
-            reflogMessage = "commit (merge): Merge branch 'side'"
-        )
+        val commit = runUnderTest {
+            CommitService(fixture.repository).commit(
+                author = fixture.ident,
+                committer = fixture.ident,
+                messageBytes = "Merge branch 'side'\n".encodeToByteArray(),
+                reflogMessage = "commit (merge): Merge branch 'side'"
+            )
+        }
 
         val parsed = fixture.objects.read(commit.id) as Commit
         assertEquals(listOf(ourCommit, sideCommit), parsed.parents)
@@ -996,7 +1003,7 @@ class MergeServiceTest {
         }
 
         val failure = assertFailsWith<MergeRefusedException> {
-            merge(fixture, commit)
+            runUnderTest { merge(fixture, commit) }
         }
         assertTrue(failure.message!!.contains("unmerged files"), failure.message)
         assertEquals(commit, fixture.headId())
@@ -1010,7 +1017,7 @@ class MergeServiceTest {
         fixture.initialise(commit, tree)
 
         val failure = assertFailsWith<IllegalStateException> {
-            service(fixture).abort(fixture.ident)
+            runUnderTest { service(fixture).abort(fixture.ident) }
         }
         assertTrue(failure.message!!.contains("MERGE_HEAD"))
     }
@@ -1025,7 +1032,7 @@ class MergeServiceTest {
             listOf(TestFile.text("f.txt", "a\nb\nC\n"))
         )
 
-        val result = merge(fixture, sideCommit, commit = false)
+        val result = runUnderTest { merge(fixture, sideCommit, commit = false) }
 
         assertEquals(MergeStatus.MERGED, result.status)
         assertFalse(result.committed)
@@ -1035,11 +1042,13 @@ class MergeServiceTest {
         assertEquals(0, fixture.gitStore.read("MERGE_MODE").size)
         assertEquals("A\nb\nC\n", fixture.read("f.txt"))
 
-        val commit = CommitService(fixture.repository).commit(
-            author = fixture.ident,
-            committer = fixture.ident,
-            messageBytes = fixture.repository.gitDir.read("MERGE_MSG")
-        )
+        val commit = runUnderTest {
+            CommitService(fixture.repository).commit(
+                author = fixture.ident,
+                committer = fixture.ident,
+                messageBytes = fixture.repository.gitDir.read("MERGE_MSG")
+            )
+        }
         assertEquals(listOf(ourCommit, sideCommit), commit.parents)
         assertFalse(fixture.repository.gitDir.isFile("MERGE_HEAD"))
     }
@@ -1053,11 +1062,11 @@ class MergeServiceTest {
             listOf(TestFile.text("f.txt", "a\nOURS\nc\n"), TestFile.text("keep.txt", "keep\n")),
             listOf(TestFile.text("f.txt", "a\nTHEIRS\nc\n"), TestFile.text("keep.txt", "keep\n"))
         )
-        merge(fixture, sideCommit)
+        runUnderTest { merge(fixture, sideCommit) }
         fixture.workTree.write("keep.txt", "edited after merge\n".encodeToByteArray())
         fixture.workTree.write("f.txt", "edited conflict\n".encodeToByteArray())
 
-        service(fixture).abort(fixture.ident)
+        runUnderTest { service(fixture).abort(fixture.ident) }
 
         // Git's merge --abort keeps unstaged edits on unrelated paths and
         // discards edits to paths involved in the merge.
@@ -1083,11 +1092,11 @@ class MergeServiceTest {
             listOf(TestFile.text("f.txt", "a\nOURS\nc\n"), TestFile.text("keep.txt", "keep\n")),
             listOf(TestFile.text("f.txt", "a\nTHEIRS\nc\n"), TestFile.text("keep.txt", "keep\n"))
         )
-        merge(fixture, sideCommit)
+        runUnderTest { merge(fixture, sideCommit) }
         fixture.workTree.write("keep.txt", "staged edit\n".encodeToByteArray())
         IndexOperations(fixture.repository).add(listOf("keep.txt"))
 
-        service(fixture).abort(fixture.ident)
+        runUnderTest { service(fixture).abort(fixture.ident) }
 
         // reset --merge compares the target with the index, so a staged change
         // is restored rather than preserved.
@@ -1113,13 +1122,13 @@ class MergeServiceTest {
             listOf(TestFile.text("f.txt", "a\nOURS\nc\n")),
             listOf(TestFile.text("f.txt", "a\nTHEIRS\nc\n"))
         )
-        merge(fixture, sideCommit)
+        runUnderTest { merge(fixture, sideCommit) }
         fixture.workTree.delete("f.txt")
         fixture.workTree.mkdirs("f.txt")
         fixture.workTree.write("f.txt/untracked.txt", "keep\n".encodeToByteArray())
 
         val failure = assertFailsWith<IllegalStateException> {
-            service(fixture).abort(fixture.ident)
+            runUnderTest { service(fixture).abort(fixture.ident) }
         }
         assertTrue(failure.message!!.contains("untracked files"), failure.message)
         assertEquals("keep\n", fixture.read("f.txt/untracked.txt"))
@@ -1157,7 +1166,7 @@ class MergeServiceTest {
         )
 
         val failure = assertFailsWith<MergeRefusedException> {
-            merge(fixture, firstMerge)
+            runUnderTest { merge(fixture, firstMerge) }
         }
 
         assertTrue(
@@ -1188,7 +1197,7 @@ class MergeServiceTest {
 
         try {
             assertFailsWith<org.kgit.core.index.IndexLockException> {
-                merge(fixture, sideCommit)
+                runUnderTest { merge(fixture, sideCommit) }
             }
             assertEquals("a\nOURS\nc\n", fixture.read("f.txt"))
             assertEquals(ourCommit, fixture.headId())
@@ -1245,7 +1254,7 @@ class MergeServiceTest {
         fixture.setBranch("side", theirCommit)
 
         assertFailsWith<org.kgit.core.worktree.UnrepresentablePathException> {
-            merge(fixture, theirCommit)
+            runUnderTest { merge(fixture, theirCommit) }
         }
         assertEquals(ourCommit, fixture.headId())
         assertEquals("ours\n", fixture.read("f.txt"))

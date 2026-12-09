@@ -5,8 +5,10 @@ import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
+import org.kgit.cli.testing.MutationTest
 
 /** `diff --exit-code` / `--quiet` must follow Git's output and exit status. */
+@MutationTest
 class CliDiffExitCodeInteropTest {
     @Test
     fun diffExitCodeAndQuietMatchGitForEveryDiffForm() {

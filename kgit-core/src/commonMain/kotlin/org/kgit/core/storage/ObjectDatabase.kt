@@ -491,7 +491,7 @@ class ObjectDatabase(
             )
         }
 
-        val maxInflatedSize = if (maxObjectSizeBytes > Int.MAX_VALUE - MAX_HEADER_BYTES) {
+        val maxInflatedSize = if (maxObjectSizeBytes > Int.MAX_VALUE - MAX_HEADER_BYTES) { // mutflow:ignore removing the overflow guard can make inflation unbounded
             Int.MAX_VALUE
         } else {
             maxObjectSizeBytes + MAX_HEADER_BYTES

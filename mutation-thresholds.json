@@ -1,0 +1,20 @@
+{
+  "pure": {
+    "org.kgit.core.util": 0.65,
+    "org.kgit.core.objects": 0.7,
+    "org.kgit.core.index": 0.5,
+    "org.kgit.core.diff": 0.4,
+    "org.kgit.core.revwalk": 0.5
+  },
+  "services": {
+    "org.kgit.core.ObjectId": 0.9,
+    "org.kgit.core.fs": 0.55,
+    "org.kgit.core.pack": 0.6,
+    "org.kgit.core.repo": 0.55,
+    "org.kgit.core.storage": 0.4,
+    "org.kgit.core.worktree": 0.65
+  },
+  "cli": {
+    "org.kgit.cli": 0.6
+  }
+}

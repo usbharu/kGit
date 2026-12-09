@@ -7,6 +7,8 @@ import org.kgit.core.pack.PackBuilder
 import org.kgit.core.pack.PackTestData
 import org.kgit.core.repo.GcService
 import org.kgit.core.repo.JvmRepository
+import org.kgit.core.testing.MutationTest
+import org.kgit.core.testing.runUnderTest
 import org.kgit.core.util.Sha1
 import org.kgit.core.util.Zlib
 import java.nio.file.Files
@@ -25,6 +27,7 @@ import kotlin.test.assertTrue
  * created that way must be fully readable, gc-able and clone-able through kGit
  * without copying or modifying the source repository's objects.
  */
+@MutationTest
 class AlternatesInteropTest {
     @Test
     fun readsLooseObjectsFromAGitSharedClone() {
@@ -41,29 +44,29 @@ class AlternatesInteropTest {
                 Files.isRegularFile(shared.resolve(".git/objects/info/alternates")),
                 "git clone --shared did not create an alternates file"
             )
-            val repository = JvmRepository.open(shared)
-            assertEquals(1, repository.alternateObjectDirectories.size)
-            assertTrue(repository.alternateObjectDiagnostics.isEmpty())
+            val repository = runUnderTest { JvmRepository.open(shared) }
+            assertEquals(1, runUnderTest { repository.alternateObjectDirectories.size })
+            assertTrue(runUnderTest { repository.alternateObjectDiagnostics.isEmpty() })
 
-            val head = requireNotNull(repository.headCommitId())
-            val commit = repository.objectDatabase.readRaw(head)
+            val head = requireNotNull(runUnderTest { repository.headCommitId() })
+            val commit = runUnderTest { repository.objectDatabase.readRaw(head) }
             assertEquals(ObjectType.COMMIT, commit.type)
             assertContentEquals(gitBytes(shared, "cat-file", "commit", head.name()), commit.data)
 
             val treeId = ObjectId.fromString(
                 git(shared, "rev-parse", "HEAD^{tree}").trim()
             )
-            assertEquals(ObjectType.TREE, repository.objectDatabase.readRaw(treeId).type)
-            assertTrue(repository.objectDatabase.has(treeId))
+            assertEquals(ObjectType.TREE, runUnderTest { repository.objectDatabase.readRaw(treeId).type })
+            assertTrue(runUnderTest { repository.objectDatabase.has(treeId) })
             assertEquals(
                 listOf(head),
-                repository.objectDatabase.resolveAbbrev(head.name().substring(0, 10))
+                runUnderTest { repository.objectDatabase.resolveAbbrev(head.name().substring(0, 10)) }
             )
 
-            val status = repository.indexFile.read()
+            val status = runUnderTest { repository.indexFile.read() }
             assertTrue(status.entries.isNotEmpty(), "clone should have an index")
             assertTrue(
-                status.entries.all { repository.objectDatabase.has(it.objectId) },
+                status.entries.all { runUnderTest { repository.objectDatabase.has(it.objectId) } },
                 "every indexed object must resolve through the alternate"
             )
         }
@@ -83,25 +86,27 @@ class AlternatesInteropTest {
 
             val shared = root.resolve("shared")
             git(root, "clone", "-q", "--shared", source.toString(), shared.toString())
-            val repository = JvmRepository.open(shared)
-            assertEquals(1, repository.alternateObjectDirectories.size)
-            assertTrue(repository.alternateObjectDiagnostics.isEmpty())
+            val repository = runUnderTest { JvmRepository.open(shared) }
+            assertEquals(1, runUnderTest { repository.alternateObjectDirectories.size })
+            assertTrue(runUnderTest { repository.alternateObjectDiagnostics.isEmpty() })
 
-            val head = requireNotNull(repository.headCommitId())
-            assertEquals(ObjectType.COMMIT, repository.objectDatabase.readRaw(head).type)
+            val head = requireNotNull(runUnderTest { repository.headCommitId() })
+            assertEquals(ObjectType.COMMIT, runUnderTest { repository.objectDatabase.readRaw(head).type })
             val treeId = ObjectId.fromString(
                 git(shared, "rev-parse", "HEAD^{tree}").trim()
             )
-            assertTrue(repository.objectDatabase.has(treeId))
+            assertTrue(runUnderTest { repository.objectDatabase.has(treeId) })
+            val packPaths = runUnderTest { repository.objectDatabase.packRegistry.packPaths() }
             assertTrue(
-                repository.objectDatabase.packRegistry.packPaths().any {
+                packPaths.any {
                     it.contains("/objects/pack/pack-") && it.endsWith(".pack")
                 },
-                repository.objectDatabase.packRegistry.packPaths().joinToString("\n")
+                packPaths.joinToString("\n")
             )
             assertTrue(
-                repository.objectDatabase.resolveAbbrev(head.name().substring(0, 8))
-                    .contains(head)
+                runUnderTest {
+                    repository.objectDatabase.resolveAbbrev(head.name().substring(0, 8))
+                }.contains(head)
             )
         }
     }
@@ -137,22 +142,23 @@ class AlternatesInteropTest {
             assertEquals(baseId, initial.objectDatabase.insert(ObjectType.BLOB, base))
             writeAlternates(workTree, sourceObjects)
 
-            val repository = JvmRepository.open(workTree)
-            assertEquals(1, repository.alternateObjectDirectories.size)
-            assertTrue(repository.alternateObjectDiagnostics.isEmpty())
-            assertContentEquals(base, repository.objectDatabase.readRaw(baseId).data)
-            assertContentEquals(result, repository.objectDatabase.readRaw(resultId).data)
-            assertEquals(1, repository.objectDatabase.packRegistry.packCount())
+            val repository = runUnderTest { JvmRepository.open(workTree) }
+            assertEquals(1, runUnderTest { repository.alternateObjectDirectories.size })
+            assertTrue(runUnderTest { repository.alternateObjectDiagnostics.isEmpty() })
+            assertContentEquals(base, runUnderTest { repository.objectDatabase.readRaw(baseId).data })
+            assertContentEquals(result, runUnderTest { repository.objectDatabase.readRaw(resultId).data })
+            assertEquals(1, runUnderTest { repository.objectDatabase.packRegistry.packCount() })
             assertEquals(
                 listOf(
                     "${sourceObjects.toRealPath()}/pack/alternate-custom.pack"
                         .replace('\\', '/')
                 ),
-                repository.objectDatabase.packRegistry.packPaths().map { it.replace('\\', '/') }
+                runUnderTest { repository.objectDatabase.packRegistry.packPaths() }
+                    .map { it.replace('\\', '/') }
             )
             assertEquals(
                 listOf(resultId),
-                repository.objectDatabase.resolveAbbrev(resultId.name().substring(0, 10))
+                runUnderTest { repository.objectDatabase.resolveAbbrev(resultId.name().substring(0, 10)) }
             )
         }
     }
@@ -176,9 +182,9 @@ class AlternatesInteropTest {
                 "# a relative path is resolved against objects/, like Git\n$relative\n"
             )
 
-            val repository = JvmRepository.open(workTree)
-            assertTrue(repository.alternateObjectDiagnostics.isEmpty())
-            assertContentEquals(payload, repository.objectDatabase.readRaw(id).data)
+            val repository = runUnderTest { JvmRepository.open(workTree) }
+            assertTrue(runUnderTest { repository.alternateObjectDiagnostics.isEmpty() })
+            assertContentEquals(payload, runUnderTest { repository.objectDatabase.readRaw(id).data })
         }
     }
 
@@ -205,9 +211,9 @@ class AlternatesInteropTest {
             val alternate = alias.resolve("..").resolve("objects")
             writeAlternates(workTree, alternate)
 
-            val repository = JvmRepository.open(workTree)
-            assertTrue(repository.alternateObjectDiagnostics.isEmpty())
-            assertContentEquals(payload, repository.objectDatabase.readRaw(id).data)
+            val repository = runUnderTest { JvmRepository.open(workTree) }
+            assertTrue(runUnderTest { repository.alternateObjectDiagnostics.isEmpty() })
+            assertContentEquals(payload, runUnderTest { repository.objectDatabase.readRaw(id).data })
         }
     }
 
@@ -251,16 +257,17 @@ class AlternatesInteropTest {
                     byteArrayOf('x'.code.toByte(), 0, '\n'.code.toByte())
             )
 
-            val repository = JvmRepository.open(workTree)
-            assertContentEquals(payload, repository.objectDatabase.readRaw(id).data)
-            assertEquals(2, repository.alternateObjectDirectories.size)
+            val repository = runUnderTest { JvmRepository.open(workTree) }
+            assertContentEquals(payload, runUnderTest { repository.objectDatabase.readRaw(id).data })
+            assertEquals(2, runUnderTest { repository.alternateObjectDirectories.size })
+            val diagnostics = runUnderTest { repository.alternateObjectDiagnostics }
             assertTrue(
-                repository.alternateObjectDiagnostics.any { "missing or unreadable" in it },
-                repository.alternateObjectDiagnostics.joinToString("\n")
+                diagnostics.any { "missing or unreadable" in it },
+                diagnostics.joinToString("\n")
             )
             assertTrue(
-                repository.alternateObjectDiagnostics.any { "invalid alternate path" in it },
-                repository.alternateObjectDiagnostics.joinToString("\n")
+                diagnostics.any { "invalid alternate path" in it },
+                diagnostics.joinToString("\n")
             )
         }
     }
@@ -295,15 +302,16 @@ class AlternatesInteropTest {
             JvmRepository.init(workTree)
             writeAlternates(workTree, root.resolve("level-1"))
 
-            val repository = JvmRepository.open(workTree)
+            val repository = runUnderTest { JvmRepository.open(workTree) }
             assertContentEquals(
                 levelPayload,
-                repository.objectDatabase.readRaw(levelObjectId).data
+                runUnderTest { repository.objectDatabase.readRaw(levelObjectId).data }
             )
-            assertFalse(repository.objectDatabase.has(tooDeepId))
+            assertFalse(runUnderTest { repository.objectDatabase.has(tooDeepId) })
+            val diagnostics = runUnderTest { repository.alternateObjectDiagnostics }
             assertTrue(
-                repository.alternateObjectDiagnostics.any { "maximum depth" in it },
-                repository.alternateObjectDiagnostics.joinToString("\n")
+                diagnostics.any { "maximum depth" in it },
+                diagnostics.joinToString("\n")
             )
         }
     }
@@ -321,8 +329,8 @@ class AlternatesInteropTest {
             val sourceObjects = source.resolve(".git/objects")
             val looseBefore = looseObjectNames(sourceObjects)
 
-            val repository = JvmRepository.open(shared)
-            val result = GcService(repository).gc()
+            val repository = runUnderTest { JvmRepository.open(shared) }
+            val result = runUnderTest { GcService(repository).gc() }
             assertTrue(result.reachableObjects > 0, "gc should see the shared history")
             assertTrue(
                 result.warnings.any { "alternate object directories are read-only" in it },
@@ -338,10 +346,10 @@ class AlternatesInteropTest {
             // self-contained even without its alternates file.
             val alternates = shared.resolve(".git/objects/info/alternates")
             Files.move(alternates, alternates.resolveSibling("alternates.off"))
-            val reopened = JvmRepository.open(shared)
-            assertTrue(reopened.alternateObjectDirectories.isEmpty())
-            val head = requireNotNull(reopened.headCommitId())
-            assertEquals(ObjectType.COMMIT, reopened.objectDatabase.readRaw(head).type)
+            val reopened = runUnderTest { JvmRepository.open(shared) }
+            assertTrue(runUnderTest { reopened.alternateObjectDirectories.isEmpty() })
+            val head = requireNotNull(runUnderTest { reopened.headCommitId() })
+            assertEquals(ObjectType.COMMIT, runUnderTest { reopened.objectDatabase.readRaw(head).type })
             assertEquals(0, runGit(shared, "fsck", "--strict", "--no-progress").exitCode)
             assertEquals(looseBefore, looseObjectNames(sourceObjects))
         }

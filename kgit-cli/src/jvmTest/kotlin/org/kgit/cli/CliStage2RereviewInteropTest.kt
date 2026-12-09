@@ -16,12 +16,14 @@ import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+import org.kgit.cli.testing.MutationTest
 
 /**
  * Regression tests for the Stage 2 re-review findings: literal invocation
  * prefixes, raw index path bytes, home-relative `core.excludesFile`, and
  * escaped literal `rm` pathspecs.
  */
+@MutationTest
 class CliStage2RereviewInteropTest {
     private val metacharDirectories = listOf("[ab]", "a*b", "q?")
     private val siblingDirectories = listOf("a", "b", "ab", "qq")

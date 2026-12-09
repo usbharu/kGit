@@ -10,11 +10,14 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNotEquals
 import kotlin.test.assertTrue
+import org.kgit.cli.testing.MutationTest
+import org.kgit.cli.testing.runUnderTest
 
 /**
  * Stage 4B CLI interoperability: gc/count-objects/verify-pack outputs are
  * accepted by Git, and a kGit clone is a fully functional Git repository.
  */
+@MutationTest
 class CliStage4BInteropTest {
     private val fixedEnv = mapOf(
         "GIT_AUTHOR_NAME" to "Alice",
@@ -617,14 +620,16 @@ class CliStage4BInteropTest {
                 }
             }
 
-            val exitCode = Cli.execute(
-                args = listOf("clone", "source", "destination"),
-                cwd = root,
-                stdout = java.io.ByteArrayOutputStream(),
-                stderr = stderr,
-                stdin = java.io.ByteArrayInputStream(ByteArray(0)),
-                env = fixedEnv
-            )
+            val exitCode = runUnderTest {
+                Cli.execute(
+                    args = listOf("clone", "source", "destination"),
+                    cwd = root,
+                    stdout = java.io.ByteArrayOutputStream(),
+                    stderr = stderr,
+                    stdin = java.io.ByteArrayInputStream(ByteArray(0)),
+                    env = fixedEnv
+                )
+            }
 
             assertEquals(128, exitCode)
             assertTrue(injected)

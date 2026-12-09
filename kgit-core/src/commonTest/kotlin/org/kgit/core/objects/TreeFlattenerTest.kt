@@ -1,15 +1,18 @@
 package org.kgit.core.objects
 
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertTrue
 import org.kgit.core.ObjectId
 import org.kgit.core.ObjectType
 import org.kgit.core.errors.CorruptObjectException
 import org.kgit.core.storage.ObjectReader
 import org.kgit.core.storage.RawObject
-import kotlin.test.Test
-import kotlin.test.assertEquals
-import kotlin.test.assertFailsWith
-import kotlin.test.assertTrue
+import org.kgit.core.testing.MutationTest
+import org.kgit.core.testing.runUnderTest
 
+@MutationTest
 class TreeFlattenerTest {
     private fun id(value: Int): ObjectId = ObjectId(ByteArray(20) { value.toByte() })
 
@@ -39,7 +42,7 @@ class TreeFlattenerTest {
             )
         )
         val failure = assertFailsWith<CorruptObjectException> {
-            TreeFlattener(reader).flatten(a)
+            runUnderTest { TreeFlattener(reader).flatten(a) }
         }
         assertEquals(true, failure.message!!.contains("cycle"))
     }
@@ -71,7 +74,7 @@ class TreeFlattenerTest {
             )
         )
         assertFailsWith<CorruptObjectException> {
-            TreeFlattener(reader, maxDepth = 1).flatten(first)
+            runUnderTest { TreeFlattener(reader, maxDepth = 1).flatten(first) }
         }
     }
 
@@ -98,7 +101,8 @@ class TreeFlattenerTest {
             child = treeId
         }
 
-        val items = TreeFlattener(FakeReader(objects)).flatten(id(1))
+        val reader = FakeReader(objects)
+        val items = runUnderTest { TreeFlattener(reader).flatten(id(1)) }
 
         assertEquals(1, items.size)
         assertEquals(299, items.single().pathBytes.size)
@@ -127,12 +131,12 @@ class TreeFlattenerTest {
         )
 
         val pathFailure = assertFailsWith<CorruptObjectException> {
-            TreeFlattener(reader, maxPathBytes = 2).flatten(root)
+            runUnderTest { TreeFlattener(reader, maxPathBytes = 2).flatten(root) }
         }
         assertTrue(pathFailure.message!!.contains("maximum length"), pathFailure.message)
 
         val entryFailure = assertFailsWith<CorruptObjectException> {
-            TreeFlattener(reader, maxEntries = 0).flatten(root)
+            runUnderTest { TreeFlattener(reader, maxEntries = 0).flatten(root) }
         }
         assertTrue(entryFailure.message!!.contains("maximum of 0 entries"), entryFailure.message)
     }
@@ -149,7 +153,7 @@ class TreeFlattenerTest {
         val reader = FakeReader(
             mapOf(root.name() to RawObject(root, ObjectType.TREE, tree.encode()))
         )
-        val item = TreeFlattener(reader).flatten(root).single()
+        val item = runUnderTest { TreeFlattener(reader).flatten(root) }.single()
         assertTrue(item.pathBytes.contentEquals(rawName))
     }
 
@@ -172,11 +176,11 @@ class TreeFlattenerTest {
             )
         )
         val typeFailure = assertFailsWith<CorruptObjectException> {
-            TreeFlattener(reader).flatten(wrongType)
+            runUnderTest { TreeFlattener(reader).flatten(wrongType) }
         }
         assertEquals(true, typeFailure.message!!.contains("not a tree"))
         assertFailsWith<CorruptObjectException> {
-            TreeFlattener(reader).flatten(malformed)
+            runUnderTest { TreeFlattener(reader).flatten(malformed) }
         }
     }
 }

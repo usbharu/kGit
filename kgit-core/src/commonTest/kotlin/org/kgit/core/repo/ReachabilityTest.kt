@@ -1,5 +1,10 @@
 package org.kgit.core.repo
 
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
 import org.kgit.core.ObjectId
 import org.kgit.core.ObjectType
 import org.kgit.core.errors.NoSuchObjectException
@@ -7,14 +12,12 @@ import org.kgit.core.objects.FileMode
 import org.kgit.core.objects.Tag
 import org.kgit.core.objects.Tree
 import org.kgit.core.objects.TreeEntry
+import org.kgit.core.testing.MutationTest
+import org.kgit.core.testing.runUnderTest
 import org.kgit.core.worktree.TestFile
 import org.kgit.core.worktree.WorktreeFixture
-import kotlin.test.Test
-import kotlin.test.assertEquals
-import kotlin.test.assertFailsWith
-import kotlin.test.assertFalse
-import kotlin.test.assertTrue
 
+@MutationTest
 class ReachabilityTest {
     @Test
     fun followsCommitsTreesTagsAndTheIndexButSkipsGitlinks() {
@@ -69,7 +72,7 @@ class ReachabilityTest {
             "unreachable\n".encodeToByteArray()
         )
 
-        val reachable = Reachability(fixture.repository).collectAll()
+        val reachable = runUnderTest { Reachability(fixture.repository).collectAll() }
 
         assertTrue(first in reachable)
         assertTrue(rootId in reachable)
@@ -83,7 +86,7 @@ class ReachabilityTest {
         assertFalse(unreachable in reachable)
 
         // Explicit roots do not accidentally pull in the index or reflogs.
-        val fromCommit = Reachability.collect(fixture.repository, listOf(first))
+        val fromCommit = runUnderTest { Reachability.collect(fixture.repository, listOf(first)) }
         assertTrue(first in fromCommit)
         assertFalse(stagedBlob in fromCommit)
         assertFalse(reflogOnly in fromCommit)
@@ -105,7 +108,7 @@ class ReachabilityTest {
             "reset: moving to new"
         )
 
-        val reachable = Reachability(fixture.repository).collectAll()
+        val reachable = runUnderTest { Reachability(fixture.repository).collectAll() }
         assertTrue(oldCommit in reachable)
         assertTrue(newCommit in reachable)
         assertEquals(oldCommit, fixture.objects.readRaw(oldCommit).id)
@@ -124,10 +127,12 @@ class ReachabilityTest {
             Tag(tagOnFirst, ObjectType.TAG, "older", fixture.ident, "older\n")
         )
 
-        val reachable = Reachability.collect(
-            fixture.repository,
-            listOf(second, tagOnTag)
-        )
+        val reachable = runUnderTest {
+            Reachability.collect(
+                fixture.repository,
+                listOf(second, tagOnTag)
+            )
+        }
         assertTrue(first in reachable)
         assertTrue(second in reachable)
         assertTrue(tagOnFirst in reachable)
@@ -146,7 +151,7 @@ class ReachabilityTest {
         fixture.repository.refDatabase.update("refs/heads/broken", commit, ObjectId.ZERO)
 
         assertFailsWith<NoSuchObjectException> {
-            Reachability(fixture.repository).collectAll()
+            runUnderTest { Reachability(fixture.repository).collectAll() }
         }
     }
 
@@ -156,8 +161,8 @@ class ReachabilityTest {
         val tree = fixture.tree(listOf(TestFile.text("a.txt", "a\n")))
         val commit = fixture.commit(tree)
         assertEquals(
-            Reachability(fixture.repository).collect(listOf(commit)),
-            Reachability.collect(fixture.repository, listOf(commit))
+            runUnderTest { Reachability(fixture.repository).collect(listOf(commit)) },
+            runUnderTest { Reachability.collect(fixture.repository, listOf(commit)) }
         )
     }
 
@@ -168,7 +173,7 @@ class ReachabilityTest {
         val commit = fixture.commit(tree)
         fixture.setMain(commit)
         assertFailsWith<IllegalStateException> {
-            Reachability(fixture.repository, maxObjects = 1).collectAll()
+            runUnderTest { Reachability(fixture.repository, maxObjects = 1).collectAll() }
         }
     }
 }

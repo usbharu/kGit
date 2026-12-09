@@ -1,0 +1,246 @@
+name: mutation
+
+on:
+  schedule:
+    # Weekly, Monday 18:00 UTC (Tuesday 03:00 JST).
+    - cron: '0 18 * * 1'
+  # Manual validation on a pull request: add the `mutation-testing` label.
+  # This keeps mutation runs off the normal push/PR path.
+  pull_request:
+    types: [labeled, synchronize]
+  workflow_dispatch:
+    inputs:
+      max_runs:
+        description: Maximum mutation runs per test class (core pure)
+        required: false
+        default: '50'
+        type: choice
+        options:
+          - '5'
+          - '20'
+          - '50'
+          - '100'
+      service_max_runs:
+        description: Maximum mutation runs per test class (core services)
+        required: false
+        default: '5'
+        type: choice
+        options:
+          - '5'
+          - '20'
+      native_max_runs:
+        description: Maximum mutation runs per target (Native)
+        required: false
+        default: '5'
+        type: choice
+        options:
+          - '5'
+          - '20'
+          - '50'
+      cli_max_runs:
+        description: Maximum mutation runs per CLI test class (JVM)
+        required: false
+        default: '5'
+        type: choice
+        options:
+          - '5'
+          - '20'
+permissions:
+  contents: read
+
+concurrency:
+  group: mutation-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  MAX_RUNS: ${{ github.event.inputs.max_runs || '50' }}
+  SERVICE_MAX_RUNS: ${{ github.event.inputs.service_max_runs || '5' }}
+  NATIVE_MAX_RUNS: ${{ github.event.inputs.native_max_runs || '5' }}
+  CLI_MAX_RUNS: ${{ github.event.inputs.cli_max_runs || '5' }}
+
+jobs:
+  threshold-unit:
+    name: Threshold script unit tests
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'mutation-testing')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Run threshold script tests
+        run: python3 -m unittest discover -s scripts -p 'test_*.py' -v
+
+  core-pure:
+    name: Core pure JVM
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'mutation-testing')
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v6
+      - name: Run core pure mutation testing
+        run: >-
+          ./gradlew :kgit-core:mutflowJvmAccumulateReport
+          -Pmutflow.enabled=true
+          -Pmutflow.profile=pure
+          -Pmutflow.maxMutationRuns=${{ env.MAX_RUNS }}
+          -Pmutflow.verificationMode=ACCUMULATE
+          --console=plain
+      - name: Verify core pure thresholds
+        run: >-
+          python3 scripts/mutation-thresholds.py
+          --profile pure
+          --results kgit-core/build/mutflow/jvm/results
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mutation-core-pure
+          path: |
+            kgit-core/build/test-results/mutflowJvmTest/
+            kgit-core/build/reports/mutflow/
+            build/reports/problems/
+          if-no-files-found: ignore
+
+  core-services:
+    name: Core services JVM
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'mutation-testing')
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v6
+      - name: Run core services mutation testing
+        run: >-
+          ./gradlew :kgit-core:mutflowJvmAccumulateReport
+          -Pmutflow.enabled=true
+          -Pmutflow.profile=services
+          -Pmutflow.maxMutationRuns=${{ env.SERVICE_MAX_RUNS }}
+          -Pmutflow.verificationMode=ACCUMULATE
+          --console=plain
+      - name: Verify core services thresholds
+        run: >-
+          python3 scripts/mutation-thresholds.py
+          --profile services
+          --results kgit-core/build/mutflow/jvm/results
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mutation-core-services
+          path: |
+            kgit-core/build/test-results/mutflowJvmTest/
+            kgit-core/build/reports/mutflow/
+            build/reports/problems/
+          if-no-files-found: ignore
+
+  cli-jvm:
+    name: CLI JVM
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'mutation-testing')
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v6
+      - name: Run CLI JVM mutation testing
+        run: >-
+          ./gradlew :kgit-cli:mutflowJvmAccumulateReport
+          -Pmutflow.enabled=true
+          -Pmutflow.maxMutationRuns=${{ env.CLI_MAX_RUNS }}
+          -Pmutflow.verificationMode=ACCUMULATE
+          --console=plain
+      - name: Verify CLI thresholds
+        run: >-
+          python3 scripts/mutation-thresholds.py
+          --profile cli
+          --results kgit-cli/build/mutflow/jvm/results
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mutation-cli-jvm
+          path: |
+            kgit-cli/build/test-results/mutflowJvmTest/
+            kgit-cli/build/reports/mutflow/
+            build/reports/problems/
+          if-no-files-found: ignore
+
+  linux-native:
+    name: Linux x64 native
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'mutation-testing')
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v6
+      - name: Run Linux x64 mutation testing
+        run: >-
+          ./gradlew :kgit-core:mutflowLinuxX64Test
+          -Pmutflow.enabled=true
+          -Pmutflow.profile=native
+          -Pmutflow.maxMutationRuns=${{ env.NATIVE_MAX_RUNS }}
+          -Pmutflow.verificationMode=LENIENT
+          --console=plain
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mutation-linux-x64
+          path: |
+            kgit-core/build/mutflow/linuxX64/
+            build/reports/problems/
+          if-no-files-found: ignore
+
+  mingw-native:
+    name: MinGW x64 native (experimental)
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'mutation-testing')
+    runs-on: windows-latest
+    continue-on-error: true
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v6
+      - name: Run MinGW x64 mutation testing
+        shell: cmd
+        run: >-
+          gradlew.bat :kgit-core:mutflowMingwX64Test
+          -Pmutflow.enabled=true
+          -Pmutflow.profile=native
+          -Pmutflow.maxMutationRuns=${{ env.NATIVE_MAX_RUNS }}
+          -Pmutflow.verificationMode=LENIENT
+          --console=plain
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mutation-mingw-x64
+          path: |
+            kgit-core/build/mutflow/mingwX64/
+            build/reports/problems/
+          if-no-files-found: ignore

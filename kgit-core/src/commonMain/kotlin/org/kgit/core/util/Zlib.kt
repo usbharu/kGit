@@ -426,10 +426,10 @@ object Zlib {
                     while (candidate >= minimumCandidate && candidate >= 0 && chain < maxChain) {
                         if (input[candidate + bestLength] == input[position + bestLength]) {
                             var match = 0
-                            while (match < maxLength && input[candidate + match] == input[position + match]) {
+                            while (match < maxLength && input[candidate + match] == input[position + match]) { // mutflow:ignore index-arithmetic mutations can stall deflate
                                 match++
                             }
-                            if (match > bestLength) {
+                            if (match > bestLength) { // mutflow:ignore inverting this comparison leaves bestLength at 0 and the outer loop never advances
                                 bestLength = match
                                 bestDistance = position - candidate
                                 if (bestLength == maxLength) break
@@ -440,7 +440,7 @@ object Zlib {
                     }
                 }
 
-                if (bestLength >= MIN_MATCH) {
+                if (bestLength >= MIN_MATCH) { // mutflow:ignore taking the match branch with length 0 never advances position
                     val lengthIndex = lengthCodeIndex(bestLength)
                     writeSymbol(writer, 257 + lengthIndex, FIXED_LITERAL_CODES, FIXED_LITERAL_LENGTHS)
                     if (LENGTH_EXTRA[lengthIndex] > 0) {
@@ -577,7 +577,7 @@ object Zlib {
             require(count in 0..24) { "invalid bit count: $count" }
             bits = bits or ((value and ((1 shl count) - 1)) shl bitCount)
             bitCount += count
-            while (bitCount >= 8) {
+            while (bitCount >= 8) { // mutflow:ignore flipping the bit-count bound makes deflate loop forever
                 output.writeByte(bits and 0xFF)
                 bits = bits ushr 8
                 bitCount -= 8
@@ -667,7 +667,7 @@ object Zlib {
             fun fromLengths(lengths: IntArray, maxAllowed: Int, allowEmpty: Boolean = false): Huffman {
                 var maxBits = 0
                 for (length in lengths) {
-                    if (length < 0 || length > maxAllowed) {
+                    if (length < 0 || length > maxAllowed) { // mutflow:ignore skipping this guard lets invalid trees reach the decoder and stall
                         throw IllegalArgumentException("invalid Huffman code length: $length")
                     }
                     if (length > maxBits) maxBits = length
@@ -677,7 +677,7 @@ object Zlib {
                     return Huffman(IntArray(0), 0)
                 }
 
-                val counts = IntArray(maxBits + 1)
+                val counts = IntArray(maxBits + 1) // mutflow:ignore shrinking this table makes malformed trees stall in the decoder
                 for (length in lengths) {
                     if (length > 0) counts[length]++
                 }

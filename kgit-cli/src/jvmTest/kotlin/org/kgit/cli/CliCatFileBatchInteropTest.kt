@@ -6,6 +6,7 @@ import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
+import org.kgit.cli.testing.MutationTest
 
 /**
  * Interoperability coverage for `kgit cat-file` batch modes.
@@ -14,6 +15,7 @@ import kotlin.test.assertTrue
  * binary payloads, record terminators, missing-object echoes and on-disk sizes
  * are verified rather than inferred from text.
  */
+@MutationTest
 class CliCatFileBatchInteropTest {
     private data class Fixture(
         val commit: String,

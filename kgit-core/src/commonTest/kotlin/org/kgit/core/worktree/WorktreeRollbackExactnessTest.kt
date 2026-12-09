@@ -1,5 +1,11 @@
 package org.kgit.core.worktree
 
+import kotlin.test.Test
+import kotlin.test.assertContentEquals
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
 import org.kgit.core.ObjectId
 import org.kgit.core.ObjectType
 import org.kgit.core.errors.RefUpdateException
@@ -10,18 +16,15 @@ import org.kgit.core.objects.FileMode
 import org.kgit.core.repo.Repository
 import org.kgit.core.repo.ResetMode
 import org.kgit.core.repo.ResetService
-import kotlin.test.Test
-import kotlin.test.assertContentEquals
-import kotlin.test.assertEquals
-import kotlin.test.assertFailsWith
-import kotlin.test.assertFalse
-import kotlin.test.assertTrue
+import org.kgit.core.testing.MutationTest
+import org.kgit.core.testing.runUnderTest
 
 /**
  * Ref publication failure must restore the exact pre-operation index bytes and
  * working-tree contents, not merely the old HEAD tree. These tests deliberately
  * make committed, staged and unstaged content distinct.
  */
+@MutationTest
 class WorktreeRollbackExactnessTest {
     private class Fixture {
         val base = WorktreeFixture()
@@ -157,11 +160,13 @@ class WorktreeRollbackExactnessTest {
         val repository = Repository.open(git, fixture.base.workTree)
 
         val failure = assertFailsWith<RefUpdateException> {
-            CheckoutService(repository).checkoutBranch(
-                "target",
-                force = true,
-                ident = fixture.base.ident
-            )
+            runUnderTest {
+                CheckoutService(repository).checkoutBranch(
+                    "target",
+                    force = true,
+                    ident = fixture.base.ident
+                )
+            }
         }
 
         assertTrue(failure.message!!.contains("injected move failure"), failure.message)
@@ -180,12 +185,14 @@ class WorktreeRollbackExactnessTest {
         val repository = Repository.open(git, fixture.base.workTree)
 
         val failure = assertFailsWith<RefUpdateException> {
-            ResetService(repository).reset(
-                ResetMode.HARD,
-                fixture.target,
-                "target",
-                fixture.base.ident
-            )
+            runUnderTest {
+                ResetService(repository).reset(
+                    ResetMode.HARD,
+                    fixture.target,
+                    "target",
+                    fixture.base.ident
+                )
+            }
         }
 
         assertTrue(failure.message!!.contains("injected move failure"), failure.message)
@@ -198,33 +205,37 @@ class WorktreeRollbackExactnessTest {
     fun committingAWorktreeUpdateRetainsTheAppliedState() {
         val fixture = Fixture()
         val before = fixture.base.repository.indexFile.readRaw()
-        val transaction = WorktreeUpdater(fixture.base.repository).updateToTreeWithRollback(
-            fixture.targetTree,
-            WorktreeUpdatePolicy(force = true)
-        )
+        val transaction = runUnderTest {
+            WorktreeUpdater(fixture.base.repository).updateToTreeWithRollback(
+                fixture.targetTree,
+                WorktreeUpdatePolicy(force = true)
+            )
+        }
 
-        transaction.commit()
+        runUnderTest { transaction.commit() }
 
         assertEquals("target\n", fixture.base.read("a.txt"))
         assertEquals("target-exec\n", fixture.base.read("exec.sh"))
         assertTrue(fixture.base.workTree.isExecutable("exec.sh"))
         assertFalse(before!!.contentEquals(fixture.base.repository.indexFile.readRaw()!!))
-        assertFailsWith<IllegalStateException> { transaction.rollback() }
+        assertFailsWith<IllegalStateException> { runUnderTest { transaction.rollback() } }
     }
 
     @Test
     fun rollingBackAStandaloneWorktreeUpdateRestoresExactIndexAndWorktree() {
         val fixture = Fixture()
         val state = fixture.stageDistinctState()
-        val transaction = WorktreeUpdater(fixture.base.repository).updateToTreeWithRollback(
-            fixture.targetTree,
-            WorktreeUpdatePolicy(force = true)
-        )
+        val transaction = runUnderTest {
+            WorktreeUpdater(fixture.base.repository).updateToTreeWithRollback(
+                fixture.targetTree,
+                WorktreeUpdatePolicy(force = true)
+            )
+        }
 
-        val errors = transaction.rollback()
+        val errors = runUnderTest { transaction.rollback() }
 
         assertEquals(emptyList(), errors)
         fixture.assertRestored(state, fixture.base.repository)
-        assertFailsWith<IllegalStateException> { transaction.commit() }
+        assertFailsWith<IllegalStateException> { runUnderTest { transaction.commit() } }
     }
 }

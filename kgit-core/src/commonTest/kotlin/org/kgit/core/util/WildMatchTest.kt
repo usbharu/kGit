@@ -4,14 +4,17 @@ import kotlin.test.Test
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 import kotlin.time.measureTime
+import org.kgit.core.testing.MutationTest
+import org.kgit.core.testing.runUnderTest
 
+@MutationTest
 class WildMatchTest {
     private fun matches(
         pattern: String,
         value: String,
         pathname: Boolean = false,
         ignoreCase: Boolean = false
-    ): Boolean = WildMatch.matches(pattern, value, pathname, ignoreCase)
+    ): Boolean = runUnderTest { WildMatch.matches(pattern, value, pathname, ignoreCase) }
 
     @Test
     fun questionMarkConsumesOneUtf8Byte() {
@@ -179,10 +182,10 @@ class WildMatchTest {
         val failing = "a".repeat(40)
 
         val matchingTime = measureTime {
-            assertTrue(WildMatch.matches(pattern, matching))
+            assertTrue(runUnderTest { WildMatch.matches(pattern, matching) })
         }
         val failingTime = measureTime {
-            assertFalse(WildMatch.matches(pattern, failing))
+            assertFalse(runUnderTest { WildMatch.matches(pattern, failing) })
         }
 
         assertTrue(matchingTime.inWholeMilliseconds < 1000, "matching took $matchingTime")

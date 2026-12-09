@@ -1,14 +1,17 @@
 package org.kgit.core.objects
 
-import org.kgit.core.ObjectId
-import org.kgit.core.ObjectType
-import org.kgit.core.util.ByteArrayBuilder
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
+import org.kgit.core.ObjectId
+import org.kgit.core.ObjectType
+import org.kgit.core.testing.MutationTest
+import org.kgit.core.testing.runUnderTest
+import org.kgit.core.util.ByteArrayBuilder
 
+@MutationTest
 class CommitTest {
     private val treeId = ObjectId.fromString("ce013625030ba8dba906f756967f9e9ca394464a")
     private val parent1 = ObjectId.fromString("1111111111111111111111111111111111111111")
@@ -39,7 +42,7 @@ class CommitTest {
     @Test
     fun parsesGitStyleCommitWithUnicodeAndMultilineHeader() {
         val payload = realWorldPayload()
-        val commit = Commit.parse(payload)
+        val commit = runUnderTest { Commit.parse(payload) }
 
         assertEquals(treeId, commit.tree)
         assertEquals(listOf(parent1, parent2), commit.parents)
@@ -49,33 +52,38 @@ class CommitTest {
         assertEquals(message, commit.message)
         assertEquals(listOf("gpgsig" to gpgsigValue), commit.extraHeaders)
 
-        assertContentEquals(payload, commit.encode())
+        assertContentEquals(payload, runUnderTest { commit.encode() })
         assertEquals(ObjectType.COMMIT, commit.type)
     }
 
     @Test
     fun constructorProducesTheSamePayloadAsParsing() {
-        val commit = Commit(
-            tree = treeId,
-            parents = listOf(parent1, parent2),
-            author = author,
-            committer = committer,
-            message = message,
-            encoding = "UTF-8",
-            extraHeaders = listOf("gpgsig" to gpgsigValue)
+        val commit = runUnderTest {
+            Commit(
+                tree = treeId,
+                parents = listOf(parent1, parent2),
+                author = author,
+                committer = committer,
+                message = message,
+                encoding = "UTF-8",
+                extraHeaders = listOf("gpgsig" to gpgsigValue)
+            )
+        }
+        assertContentEquals(realWorldPayload(), runUnderTest { commit.encode() })
+        assertContentEquals(
+            realWorldPayload(),
+            runUnderTest { Commit.parse(commit.encode()).encode() }
         )
-        assertContentEquals(realWorldPayload(), commit.encode())
-        assertContentEquals(realWorldPayload(), Commit.parse(commit.encode()).encode())
     }
 
     @Test
     fun emptyMessageEndsWithBlankLineAndRoundTrips() {
         val commit = Commit(treeId, emptyList(), author, committer, "")
-        val encoded = commit.encode()
+        val encoded = runUnderTest { commit.encode() }
         val text = encoded.decodeToString()
         assertEquals(true, text.endsWith("\n\n"), "commit with empty message must end with a blank line")
-        assertEquals("", Commit.parse(encoded).message)
-        assertContentEquals(encoded, Commit.parse(encoded).encode())
+        assertEquals("", runUnderTest { Commit.parse(encoded).message })
+        assertContentEquals(encoded, runUnderTest { Commit.parse(encoded).encode() })
     }
 
     @Test
@@ -93,10 +101,10 @@ class CommitTest {
             append("merge message")
         }.encodeToByteArray()
 
-        val commit = Commit.parse(payload)
+        val commit = runUnderTest { Commit.parse(payload) }
         assertEquals(listOf(parent2, parent1), commit.parents)
         assertEquals(listOf("mergetag" to "object ${parent1.name()}\n type commit\n tag v1"), commit.extraHeaders)
-        assertContentEquals(payload, commit.encode())
+        assertContentEquals(payload, runUnderTest { commit.encode() })
     }
 
     @Test
@@ -108,10 +116,10 @@ class CommitTest {
             append("\n")
             append("plain")
         }.encodeToByteArray()
-        val commit = Commit.parse(payload)
+        val commit = runUnderTest { Commit.parse(payload) }
         assertEquals(null, commit.encoding)
         assertEquals(emptyList(), commit.extraHeaders)
-        assertContentEquals(payload, commit.encode())
+        assertContentEquals(payload, runUnderTest { commit.encode() })
     }
 
     @Test
@@ -122,10 +130,10 @@ class CommitTest {
             append("committer ${committer.toGitString()}\n")
         }.encodeToByteArray()
 
-        val commit = Commit.parse(payload)
+        val commit = runUnderTest { Commit.parse(payload) }
         assertEquals("", commit.message)
         assertContentEquals(ByteArray(0), commit.messageBytes)
-        assertContentEquals(payload, commit.encode())
+        assertContentEquals(payload, runUnderTest { commit.encode() })
     }
 
     @Test
@@ -135,7 +143,7 @@ class CommitTest {
             append("author ${author.toGitString()}\n")
             append("committer ${committer.toGitString()}")
         }.encodeToByteArray()
-        assertFailsWith<IllegalArgumentException> { Commit.parse(payload) }
+        assertFailsWith<IllegalArgumentException> { runUnderTest { Commit.parse(payload) } }
     }
 
     @Test
@@ -144,73 +152,81 @@ class CommitTest {
         val text = valid.decodeToString()
 
         val withoutTree = text.replace("tree ${treeId.name()}\n", "")
-        assertFailsWith<IllegalArgumentException> { Commit.parse(withoutTree.encodeToByteArray()) }
+        assertFailsWith<IllegalArgumentException> {
+            runUnderTest { Commit.parse(withoutTree.encodeToByteArray()) }
+        }
 
         val withoutAuthor = text.replace("author ${author.toGitString()}\n", "")
-        assertFailsWith<IllegalArgumentException> { Commit.parse(withoutAuthor.encodeToByteArray()) }
+        assertFailsWith<IllegalArgumentException> {
+            runUnderTest { Commit.parse(withoutAuthor.encodeToByteArray()) }
+        }
 
         val withoutCommitter = text.replace("committer ${committer.toGitString()}\n", "")
-        assertFailsWith<IllegalArgumentException> { Commit.parse(withoutCommitter.encodeToByteArray()) }
+        assertFailsWith<IllegalArgumentException> {
+            runUnderTest { Commit.parse(withoutCommitter.encodeToByteArray()) }
+        }
 
         val duplicateTree = "tree ${treeId.name()}\n" + text
-        assertFailsWith<IllegalArgumentException> { Commit.parse(duplicateTree.encodeToByteArray()) }
+        assertFailsWith<IllegalArgumentException> {
+            runUnderTest { Commit.parse(duplicateTree.encodeToByteArray()) }
+        }
 
         val duplicateAuthor = "author ${author.toGitString()}\n" + text
-        assertFailsWith<IllegalArgumentException> { Commit.parse(duplicateAuthor.encodeToByteArray()) }
+        assertFailsWith<IllegalArgumentException> {
+            runUnderTest { Commit.parse(duplicateAuthor.encodeToByteArray()) }
+        }
     }
 
     @Test
     fun rejectsMalformedHeadersAndIdentities() {
         assertFailsWith<IllegalArgumentException> {
-            Commit.parse("tree ${treeId.name()}\n".encodeToByteArray()) // no blank line
+            runUnderTest { Commit.parse("tree ${treeId.name()}\n".encodeToByteArray()) } // no blank line
+        }
+        val bogusHeader = buildString {
+            append("tree ${treeId.name()}\n")
+            append("author ${author.toGitString()}\n")
+            append("committer ${committer.toGitString()}\n")
+            append("bogus\n")
+            append("\n")
+        }.encodeToByteArray()
+        assertFailsWith<IllegalArgumentException> {
+            runUnderTest { Commit.parse(bogusHeader) }
         }
         assertFailsWith<IllegalArgumentException> {
-            Commit.parse(
-                buildString {
-                    append("tree ${treeId.name()}\n")
-                    append("author ${author.toGitString()}\n")
-                    append("committer ${committer.toGitString()}\n")
-                    append("bogus\n")
-                    append("\n")
-                }.encodeToByteArray()
-            )
+            runUnderTest {
+                Commit.parse(
+                    " continuation at start\ntree ${treeId.name()}\n\nmessage".encodeToByteArray()
+                )
+            }
         }
+        val invalidTimezone = buildString {
+            append("tree ${treeId.name()}\n")
+            append("author ${author.toGitString()}\n")
+            append("committer Bob <bob@example.com> 0 +9999\n")
+            append("\n")
+        }.encodeToByteArray()
         assertFailsWith<IllegalArgumentException> {
-            Commit.parse(
-                " continuation at start\ntree ${treeId.name()}\n\nmessage".encodeToByteArray()
-            )
+            runUnderTest { Commit.parse(invalidTimezone) }
         }
+        val invalidParent = buildString {
+            append("tree ${treeId.name()}\n")
+            append("parent not-an-object-id\n")
+            append("author ${author.toGitString()}\n")
+            append("committer ${committer.toGitString()}\n")
+            append("\n")
+        }.encodeToByteArray()
         assertFailsWith<IllegalArgumentException> {
-            Commit.parse(
-                buildString {
-                    append("tree ${treeId.name()}\n")
-                    append("author ${author.toGitString()}\n")
-                    append("committer Bob <bob@example.com> 0 +9999\n")
-                    append("\n")
-                }.encodeToByteArray()
-            )
+            runUnderTest { Commit.parse(invalidParent) }
         }
+        val invalidEncoding = buildString {
+            append("tree ${treeId.name()}\n")
+            append("author ${author.toGitString()}\n")
+            append("committer ${committer.toGitString()}\n")
+            append("encoding:\n")
+            append("\n")
+        }.encodeToByteArray()
         assertFailsWith<IllegalArgumentException> {
-            Commit.parse(
-                buildString {
-                    append("tree ${treeId.name()}\n")
-                    append("parent not-an-object-id\n")
-                    append("author ${author.toGitString()}\n")
-                    append("committer ${committer.toGitString()}\n")
-                    append("\n")
-                }.encodeToByteArray()
-            )
-        }
-        assertFailsWith<IllegalArgumentException> {
-            Commit.parse(
-                buildString {
-                    append("tree ${treeId.name()}\n")
-                    append("author ${author.toGitString()}\n")
-                    append("committer ${committer.toGitString()}\n")
-                    append("encoding:\n")
-                    append("\n")
-                }.encodeToByteArray()
-            )
+            runUnderTest { Commit.parse(invalidEncoding) }
         }
     }
 
@@ -236,13 +252,13 @@ class CommitTest {
             write(rawMessage)
         }.toByteArray()
 
-        val commit = Commit.parse(payload)
-        assertContentEquals(payload, commit.encode())
+        val commit = runUnderTest { Commit.parse(payload) }
+        assertContentEquals(payload, runUnderTest { commit.encode() })
         assertContentEquals(rawMessage, commit.messageBytes)
         assertTrue('\uFFFD' in commit.message)
         assertEquals("commit", commit.type.label)
         assertEquals(commit.tree, treeId)
-        assertContentEquals(payload, Commit.parse(commit.encode()).encode())
+        assertContentEquals(payload, runUnderTest { Commit.parse(commit.encode()).encode() })
     }
 
     @Test
@@ -256,23 +272,23 @@ class CommitTest {
 
         // Unknown header before the committer.
         assertFailsWith<IllegalArgumentException> {
-            Commit.parse(payload(treeLine, authorLine, "gpgsig x\n", committerLine))
+            runUnderTest { Commit.parse(payload(treeLine, authorLine, "gpgsig x\n", committerLine)) }
         }
         // committer before author.
         assertFailsWith<IllegalArgumentException> {
-            Commit.parse(payload(treeLine, committerLine, authorLine))
+            runUnderTest { Commit.parse(payload(treeLine, committerLine, authorLine)) }
         }
         // parent after author.
         assertFailsWith<IllegalArgumentException> {
-            Commit.parse(payload(treeLine, authorLine, "parent ${parent1.name()}\n", committerLine))
+            runUnderTest { Commit.parse(payload(treeLine, authorLine, "parent ${parent1.name()}\n", committerLine)) }
         }
         // encoding before committer.
         assertFailsWith<IllegalArgumentException> {
-            Commit.parse(payload(treeLine, authorLine, "encoding UTF-8\n", committerLine))
+            runUnderTest { Commit.parse(payload(treeLine, authorLine, "encoding UTF-8\n", committerLine)) }
         }
         // duplicate tree after the first header.
         assertFailsWith<IllegalArgumentException> {
-            Commit.parse(payload(treeLine, treeLine, authorLine, committerLine))
+            runUnderTest { Commit.parse(payload(treeLine, treeLine, authorLine, committerLine)) }
         }
     }
 
@@ -283,7 +299,7 @@ class CommitTest {
         val encodedBefore = commit.encode()
         val messageBefore = commit.message
 
-        commit.messageBytes[0] = 'X'.code.toByte()
+        runUnderTest { commit.messageBytes[0] = 'X'.code.toByte() }
 
         assertEquals(messageBefore, commit.message)
         assertContentEquals(encodedBefore, commit.encode())
@@ -293,11 +309,11 @@ class CommitTest {
     @Test
     fun mutatingInputAndReturnedMessageBytesCannotChangeAConstructedCommit() {
         val input = "hello\n".encodeToByteArray()
-        val commit = Commit(treeId, emptyList(), author, committer, input)
+        val commit = runUnderTest { Commit(treeId, emptyList(), author, committer, input) }
         val encodedBefore = commit.encode()
         input[0] = 'X'.code.toByte()
 
-        commit.messageBytes[0] = 'X'.code.toByte()
+        runUnderTest { commit.messageBytes[0] = 'X'.code.toByte() }
 
         assertEquals("hello\n", commit.message)
         assertContentEquals(encodedBefore, commit.encode())
@@ -306,13 +322,19 @@ class CommitTest {
     @Test
     fun constructorRejectsInvalidExtraHeaders() {
         assertFailsWith<IllegalArgumentException> {
-            Commit(treeId, emptyList(), author, committer, "", extraHeaders = listOf("tree" to treeId.name()))
+            runUnderTest {
+                Commit(treeId, emptyList(), author, committer, "", extraHeaders = listOf("tree" to treeId.name()))
+            }
         }
         assertFailsWith<IllegalArgumentException> {
-            Commit(treeId, emptyList(), author, committer, "", extraHeaders = listOf("x" to "a\nb"))
+            runUnderTest {
+                Commit(treeId, emptyList(), author, committer, "", extraHeaders = listOf("x" to "a\nb"))
+            }
         }
         assertFailsWith<IllegalArgumentException> {
-            Commit(treeId, emptyList(), author, committer, "", extraHeaders = listOf("bad name" to "v"))
+            runUnderTest {
+                Commit(treeId, emptyList(), author, committer, "", extraHeaders = listOf("bad name" to "v"))
+            }
         }
     }
 }

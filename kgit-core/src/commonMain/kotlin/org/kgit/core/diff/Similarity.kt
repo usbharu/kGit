@@ -8,7 +8,7 @@ package org.kgit.core.diff
  * matched against source chunks is divided by the larger file size.
  */
 object Similarity {
-    private const val HASH_BASE = 107927
+    private const val HASH_BASE = 107927L
 
     /** True when Git treats [data] as binary for diff purposes. */
     fun isBinary(data: ByteArray): Boolean {
@@ -32,7 +32,7 @@ object Similarity {
         val baseSize = minOf(source.size, destination.size)
         if (maxSize == 0) return 0
         val deltaSize = maxSize - baseSize
-        if (maxSize.toLong() * (100 - minimumScore) < deltaSize.toLong() * 100) {
+        if (maxSize.toLong() * (100 - minimumScore).toLong() < deltaSize.toLong() * 100L) {
             return 0
         }
         val isText = !isBinary(source) && !isBinary(destination)
@@ -63,7 +63,7 @@ object Similarity {
             copied += minOf(sourceCount, destinationCount)
             sourceIndex++
         }
-        return (copied * 100 / maxSize).toInt()
+        return (copied * 100L / maxSize.toLong()).toInt()
     }
 
     private fun hashChunks(data: ByteArray, isText: Boolean): Map<Int, Int> {
@@ -102,7 +102,7 @@ object Similarity {
 
     private fun chunkHash(accum1: Int, accum2: Int): Int {
         val mixed = (
-            (accum2.toLong() and 0xFFFFFFFFL) * 0x61 +
+            (accum2.toLong() and 0xFFFFFFFFL) * 0x61L +
                 (accum1.toLong() and 0xFFFFFFFFL)
             ) and 0xFFFFFFFFL
         return (mixed % HASH_BASE).toInt()
