@@ -338,6 +338,8 @@ MinGW x64 は同じ設定で CI ジョブを用意していますが、Windows �
 ## CI
 
 `.github/workflows/mutation.yml` が週次 (月曜 18:00 UTC) と手動実行で動きます。
+PR 上で全ジョブを確認するときは `mutation-testing` ラベルを付けます
+（`workflow_dispatch` は workflow がデフォルトブランチに無いと使えないため）。
 
 - JVM core pure: `:kgit-core:mutflowJvmAccumulateReport` (`profile=pure`, default 50/class)
 - JVM core services: `:kgit-core:mutflowJvmAccumulateReport` (`profile=services`, default 5/class)
