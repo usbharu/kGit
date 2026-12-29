@@ -118,6 +118,59 @@ class CliReflogRevParseInteropTest {
     }
 
     @Test
+    fun tagReflogShortDateUsesUtcIndependentOfCommitOffsetAndProcessTimezone() {
+        requireGit()
+        // Boundary instants where the committer's local date and UTC date differ:
+        // 2020-01-01 00:30 +0900 is 2019-12-31 UTC, and
+        // 2020-01-01 23:30 -0500 is 2020-01-02 UTC.
+        val cases = listOf(
+            Triple(1577806200L, "+0900", "2019-12-31"),
+            Triple(1577939400L, "-0500", "2020-01-02")
+        )
+        for ((epoch, offset, expectedDate) in cases) {
+            for (processTimezone in listOf("Asia/Tokyo", "UTC")) {
+                withTempDir { root ->
+                    val repo = root.resolve("repo")
+                    initGitRepository(repo)
+                    gitOk(repo, "config", "core.logAllRefUpdates", "always")
+                    Files.writeString(repo.resolve("boundary.txt"), "content\n")
+                    gitOk(repo, "add", "boundary.txt")
+                    val date = "@$epoch $offset"
+                    val committed = runGit(
+                        repo,
+                        "-c", "commit.gpgsign=false",
+                        "commit", "-q", "-m", "boundary",
+                        environment = mapOf(
+                            "GIT_AUTHOR_DATE" to date,
+                            "GIT_COMMITTER_DATE" to date
+                        )
+                    )
+                    assertEquals(0, committed.exitCode, committed.stderr)
+
+                    val env = mapOf("TZ" to processTimezone)
+                    val gitTag = runGit(repo, "tag", "git-tag", environment = env)
+                    assertEquals(0, gitTag.exitCode, gitTag.stderr)
+                    val kgitTag = runKg(repo, "tag", "kgit-tag", env = env)
+                    assertEquals(0, kgitTag.exitCode, kgitTag.stderr)
+
+                    val gitMessage = Files.readString(
+                        repo.resolve(".git/logs/refs/tags/git-tag")
+                    ).substringAfter('\t')
+                    val kgitMessage = Files.readString(
+                        repo.resolve(".git/logs/refs/tags/kgit-tag")
+                    ).substringAfter('\t')
+                    val label = "offset=$offset TZ=$processTimezone"
+                    assertTrue(
+                        gitMessage.contains("(boundary, $expectedDate)"),
+                        "$label: $gitMessage"
+                    )
+                    assertEquals(gitMessage, kgitMessage, label)
+                }
+            }
+        }
+    }
+
+    @Test
     fun reflogRevisionSyntaxMatchesGitForKgitWrittenReflogs() {
         requireGit()
         withTempDir { root ->

@@ -152,6 +152,11 @@ class TagService(private val repository: Repository) {
     /**
      * Builds Git's `tag: tagging ...` reflog message. A commit target adds its
      * abbreviated id, subject and short date, matching `git tag`.
+     *
+     * Git renders the short date in UTC (the committer epoch formatted with
+     * offset zero), independent of the commit's timezone offset and the
+     * process `TZ`, so a JST commit just after midnight uses the previous UTC
+     * date.
      */
     private fun tagReflogMessage(targetId: ObjectId): String {
         val short = abbreviate(targetId)
@@ -163,10 +168,7 @@ class TagService(private val repository: Repository) {
         if (raw.type != ObjectType.COMMIT) return "tag: tagging $short"
         val commit = Commit.parse(raw.data)
         val subject = CommitMessage.subject(commit.messageBytes)
-        val date = GitDate.formatIso(
-            commit.committer.whenSeconds,
-            commit.committer.tzOffsetMinutes
-        ).take(10)
+        val date = GitDate.formatIso(commit.committer.whenSeconds, 0).take(10)
         return "tag: tagging $short ($subject, $date)"
     }
 
