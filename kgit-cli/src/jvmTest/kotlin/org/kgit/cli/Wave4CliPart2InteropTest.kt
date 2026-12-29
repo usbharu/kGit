@@ -148,4 +148,30 @@ class Wave4CliPart2InteropTest {
         }
     }
 
+    @Test
+    fun logAndRevListRejectAmbiguousRevisionAndPath() {
+        requireGit()
+        withTempDir { root ->
+            val repo = initRepo(root)
+            Files.writeString(repo.resolve("same"), "same\n")
+            git(repo, "add", "same")
+            git(repo, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "add same")
+            git(repo, "branch", "same")
+
+            for (command in listOf("log", "rev-list")) {
+                val gitResult = runGit(repo, command, "same")
+                val kgitResult = runKg(repo, command, "same")
+                assertEquals(128, gitResult.exitCode, command)
+                assertEquals(128, kgitResult.exitCode, command)
+                assertEquals(gitResult.stderr, kgitResult.stderr, command)
+
+                // With an explicit `--` separator the argument is a path.
+                val gitPath = runGit(repo, command, "HEAD", "--", "same")
+                val kgitPath = runKg(repo, command, "HEAD", "--", "same")
+                assertEquals(gitPath.exitCode, kgitPath.exitCode, command)
+                assertEquals(gitPath.stdoutText(), kgitPath.stdoutText(), command)
+            }
+        }
+    }
+
 }

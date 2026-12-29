@@ -4910,19 +4910,23 @@ object Cli {
             if (isExistingPath(repository, prefix, spec)) {
                 val range = isRevisionRange(parser, spec)
                 if (!range) {
-                    try {
+                    val resolved = try {
                         parser.resolve(spec)
-                        revisionSpecs.add(spec)
+                        true
                     } catch (_: IllegalArgumentException) {
-                        rawPathspecs.add(spec)
+                        false
                     }
+                    if (resolved) throw ambiguousArgument(spec)
+                    rawPathspecs.add(spec)
                 } else {
-                    try {
+                    val resolved = try {
                         parser.resolveRange(spec)
-                        revisionSpecs.add(spec)
+                        true
                     } catch (_: IllegalArgumentException) {
-                        rawPathspecs.add(spec)
+                        false
                     }
+                    if (resolved) throw ambiguousArgument(spec)
+                    rawPathspecs.add(spec)
                 }
             } else {
                 revisionSpecs.add(spec)
@@ -5294,12 +5298,14 @@ object Cli {
         for ((spec, negated) in revisions) {
             if (isExistingPath(repository, prefix, spec)) {
                 val isRange = isRevisionRange(parser, spec)
-                try {
+                val resolved = try {
                     if (isRange) parser.resolveRange(spec) else parser.resolve(spec)
-                    revisionSpecs.add(spec to negated)
+                    true
                 } catch (_: IllegalArgumentException) {
-                    rawPathspecs.add(spec)
+                    false
                 }
+                if (resolved) throw ambiguousArgument(spec)
+                rawPathspecs.add(spec)
             } else {
                 revisionSpecs.add(spec to negated)
             }
@@ -6262,6 +6268,16 @@ object Cli {
             false
         }
     }
+
+    /**
+     * Rejects an argument that names both a revision and a path, matching Git's
+     * requirement to separate paths from revisions with `--`.
+     */
+    private fun ambiguousArgument(spec: String): CliFailure = CliFailure(
+        "ambiguous argument '$spec': both revision and filename\n" +
+            "Use '--' to separate paths from revisions, like this:\n" +
+            "'git <command> [<revision>...] -- [<file>...]'"
+    )
 
     private fun commitMatchesPathspecs(
         repository: Repository,
