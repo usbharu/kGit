@@ -5324,9 +5324,26 @@ object Cli {
                     }
                 }
                 if (graphRenderer != null) {
-                    val text = diffOutput.decodeToString().removeSuffix("\n")
-                    for (line in text.split('\n')) {
-                        out.line(graphRenderer.paddingLine() + line)
+                    val padding = graphRenderer.paddingLine().encodeToByteArray()
+                    val newline = byteArrayOf('\n'.code.toByte())
+                    val end = if (diffOutput.isNotEmpty() &&
+                        diffOutput[diffOutput.size - 1] == '\n'.code.toByte()
+                    ) {
+                        diffOutput.size - 1
+                    } else {
+                        diffOutput.size
+                    }
+                    var start = 0
+                    while (true) {
+                        var cursor = start
+                        while (cursor < end && diffOutput[cursor] != '\n'.code.toByte()) {
+                            cursor++
+                        }
+                        out.bytes(padding)
+                        out.bytes(diffOutput.copyOfRange(start, cursor))
+                        out.bytes(newline)
+                        if (cursor >= end) break
+                        start = cursor + 1
                     }
                 } else {
                     out.bytes(diffOutput)
@@ -6645,6 +6662,27 @@ object Cli {
             ignoredFiles = ignoredMode
         )
         val quotePaths = repository.config.getBoolean("core", null, "quotepath") ?: true
+        // StatusEntry keeps paths as lossy Strings; recover the original bytes
+        // from the index and HEAD tree where possible so porcelain output does
+        // not corrupt non-UTF-8 names.
+        val rawPathBytes = HashMap<String, ByteArray>()
+        fun rememberPath(path: String, bytes: ByteArray) {
+            if (!rawPathBytes.containsKey(path)) rawPathBytes[path] = bytes.copyOf()
+        }
+        for (entry in repository.indexFile.read().entries) {
+            rememberPath(entry.path, entry.pathBytes)
+        }
+        repository.headCommitId()?.let { head ->
+            val raw = repository.objectDatabase.readRaw(head)
+            if (raw.type == ObjectType.COMMIT) {
+                val tree = Commit.parse(raw.data).tree
+                for (item in TreeFlattener(repository.objectDatabase).flatten(tree)) {
+                    rememberPath(item.path, item.pathBytes)
+                }
+            }
+        }
+        fun rawPath(path: String): ByteArray =
+            rawPathBytes[path] ?: path.encodeToByteArray()
 
         if (format == StatusFormat.PORCELAIN_V2) {
             printPorcelainV2(
@@ -6653,7 +6691,8 @@ object Cli {
                 showBranch,
                 zeroTerminated,
                 quotePaths,
-                prefixBytes
+                prefixBytes,
+                ::rawPath
             )
             return 0
         }
@@ -6670,10 +6709,11 @@ object Cli {
                 )
             }
             for (entry in status.entries) {
+                val newPathRaw = rawPath(entry.path)
                 val path = if (format == StatusFormat.PORCELAIN) {
-                    entry.pathBytes
+                    newPathRaw
                 } else {
-                    displayStatusPathBytes(entry.pathBytes, prefixBytes)
+                    displayStatusPathBytes(newPathRaw, prefixBytes)
                 }
                 val code = "${entry.indexStatus}${entry.workTreeStatus} ".encodeToByteArray()
                 val oldPath = entry.oldPath
@@ -6688,10 +6728,11 @@ object Cli {
                     )
                     continue
                 }
+                val oldPathRaw = rawPath(oldPath)
                 val oldBytes = if (format == StatusFormat.PORCELAIN) {
-                    oldPath.encodeToByteArray()
+                    oldPathRaw
                 } else {
-                    displayStatusPathBytes(oldPath.encodeToByteArray(), prefixBytes)
+                    displayStatusPathBytes(oldPathRaw, prefixBytes)
                 }
                 if (zeroTerminated) {
                     // Git writes the new path first, then the original path.
@@ -6730,7 +6771,8 @@ object Cli {
         showBranch: Boolean,
         zeroTerminated: Boolean,
         quotePaths: Boolean,
-        prefixBytes: ByteArray
+        prefixBytes: ByteArray,
+        rawPathOf: (String) -> ByteArray
     ) {
         if (showBranch) {
             val branch = status.branch
@@ -6776,12 +6818,14 @@ object Cli {
             }
         }
 
-        fun pathBytes(path: String): ByteArray =
-            if (zeroTerminated) {
-                path.encodeToByteArray()
+        fun pathBytes(path: String): ByteArray {
+            val raw = rawPathOf(path)
+            return if (zeroTerminated) {
+                raw
             } else {
-                displayStatusPathBytes(path.encodeToByteArray(), prefixBytes)
+                displayStatusPathBytes(raw, prefixBytes)
             }
+        }
 
         for (entry in status.entries) {
             if (entry.indexStatus == '!' && entry.workTreeStatus == '!') {

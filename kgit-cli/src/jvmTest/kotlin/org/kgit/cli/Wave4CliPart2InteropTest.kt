@@ -8,6 +8,11 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 import org.kgit.cli.testing.MutationTest
+import org.kgit.core.ObjectType
+import org.kgit.core.index.DirCacheBuilder
+import org.kgit.core.index.DirCacheEntry
+import org.kgit.core.objects.FileMode
+import org.kgit.core.repo.JvmRepository
 
 /**
  * Behavioural interoperability coverage for Wave 4 CLI compatibility fixes
@@ -866,6 +871,85 @@ class Wave4CliPart2InteropTest {
             git(repo, "add", "base.txt")
             val commit = runKg(repo, "commit")
             assertEquals(1, commit.exitCode, commit.stderr)
+        }
+    }
+
+    @Test
+    fun nonUtf8PathsStayByteExactInPorcelainV2V1RenameAndGraphDiff() {
+        requireGit()
+        withTempDir { root ->
+            val repo = Files.createDirectories(root.resolve("repo"))
+            initGitRepository(repo)
+            val core = JvmRepository.open(repo)
+            val oldPath = "old".encodeToByteArray() + byteArrayOf(0xFF.toByte()) + ".txt".toByteArray()
+            val newPath = "new".encodeToByteArray() + byteArrayOf(0xFE.toByte()) + ".txt".toByteArray()
+            val firstBlob = core.objectDatabase.insert(ObjectType.BLOB, "one\n".encodeToByteArray())
+            val secondBlob = core.objectDatabase.insert(ObjectType.BLOB, "two\n".encodeToByteArray())
+
+            fun setIndex(entries: List<Pair<ByteArray, org.kgit.core.ObjectId>>) {
+                core.indexFile.update { current ->
+                    val builder = DirCacheBuilder(maxOf(current.version, 3), current.extensions)
+                    builder.clear()
+                    for ((path, blob) in entries) {
+                        builder.add(DirCacheEntry(path, blob, FileMode.REGULAR_FILE))
+                    }
+                    builder.build()
+                }
+            }
+            fun commitFromIndex(message: String, parent: String?): String {
+                val tree = git(repo, "write-tree").trim()
+                val commitArgs = mutableListOf("commit-tree", tree, "-m", message)
+                if (parent != null) commitArgs.addAll(listOf("-p", parent))
+                val id = git(repo, *commitArgs.toTypedArray()).trim()
+                git(repo, "update-ref", "refs/heads/main", id)
+                return id
+            }
+
+            // Commit the raw old path, materialize it, then stage a raw rename.
+            setIndex(listOf(oldPath to firstBlob))
+            val first = commitFromIndex("raw path one", null)
+            setIndex(listOf(newPath to firstBlob))
+            git(repo, "config", "core.quotePath", "false")
+
+            val v2Args = arrayOf("status", "--porcelain=v2", "--untracked-files=no")
+            val gitV2 = runGit(repo, *v2Args)
+            val kgitV2 = runKg(repo, *v2Args)
+            assertEquals(0, gitV2.exitCode, gitV2.stderr)
+            assertEquals(0, kgitV2.exitCode, kgitV2.stderr)
+            assertContentEquals(gitV2.stdout, kgitV2.stdout, "porcelain v2 raw path")
+            assertTrue(kgitV2.stdout.contains(0xFE.toByte()))
+            assertTrue(kgitV2.stdout.contains(0xFF.toByte()))
+
+            val v1Args = arrayOf("status", "--porcelain", "--untracked-files=no")
+            val gitV1 = runGit(repo, *v1Args)
+            val kgitV1 = runKg(repo, *v1Args)
+            assertEquals(0, gitV1.exitCode, gitV1.stderr)
+            assertEquals(0, kgitV1.exitCode, kgitV1.stderr)
+            assertContentEquals(gitV1.stdout, kgitV1.stdout, "porcelain v1 rename")
+            assertTrue(kgitV1.stdout.contains(0xFF.toByte()))
+            assertTrue(kgitV1.stdout.contains(0xFE.toByte()))
+
+            // Second commit changes the raw path blob; log --graph -p must keep
+            // the raw path bytes in the indented diff output.
+            setIndex(listOf(newPath to secondBlob))
+            commitFromIndex("raw path two", git(repo, "rev-parse", "HEAD").trim())
+            val logArgs = arrayOf("log", "--graph", "-p", "--format=%s")
+            val kgitLog = runKg(repo, *logArgs)
+            assertEquals(0, kgitLog.exitCode, kgitLog.stderr)
+            // The indented diff must keep the original path bytes instead of
+            // decoding them to U+FFFD replacement characters.
+            assertTrue(kgitLog.stdout.contains(0xFE.toByte()), "new path byte missing")
+            assertTrue(kgitLog.stdout.contains(0xFF.toByte()), "old path byte missing")
+            fun containsBytes(haystack: ByteArray, needle: ByteArray): Boolean =
+                haystack.size >= needle.size && (0..haystack.size - needle.size).any { start ->
+                    needle.indices.all { haystack[start + it] == needle[it] }
+                }
+            val replacement = "\uFFFD".encodeToByteArray()
+            assertFalse(
+                containsBytes(kgitLog.stdout, replacement),
+                "graph diff decoded non-UTF-8 paths into replacement characters"
+            )
+            assertTrue(containsBytes(kgitLog.stdout, "raw path two".encodeToByteArray()))
         }
     }
 
