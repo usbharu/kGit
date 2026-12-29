@@ -36,6 +36,8 @@ trap cleanup 0 1 2 15
 
 EMPTY_CONFIG="$TMP_DIR/empty-gitconfig"
 : >"$EMPTY_CONFIG"
+FAKE_HOME="$TMP_DIR/home"
+mkdir -p "$FAKE_HOME/.config"
 
 # Ignore user/system configuration so diff prefixes and external diff helpers
 # cannot change the comparison results.
@@ -53,7 +55,14 @@ gitc() {
 kg_in() {
     kg_dir=$1
     shift
-    (cd "$kg_dir" && "$KGIT" "$@")
+    (
+        cd "$kg_dir" && \
+        HOME="$FAKE_HOME" \
+        XDG_CONFIG_HOME="$FAKE_HOME/.config" \
+        GIT_CONFIG_GLOBAL="$EMPTY_CONFIG" \
+        GIT_CONFIG_NOSYSTEM=1 \
+            "$KGIT" "$@"
+    )
 }
 
 git_in() {

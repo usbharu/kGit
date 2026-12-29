@@ -7,6 +7,9 @@
 #             :kgit-cli:jsDevelopmentExecutableCompileSync \
 #             :kgit-cli:wasmJsDevelopmentExecutableCompileSync
 #
+# On Linux x86_64 use :kgit-cli:linkDebugExecutableLinuxX64 instead of the
+# macOS Arm64 native link task. Native smoke coverage is available on Darwin
+# arm64 and Linux x86_64.
 # Requires git and, for JS/Wasm, Node.js 24+.
 set -eu
 
@@ -20,9 +23,29 @@ command -v git >/dev/null 2>&1 || {
 }
 
 JVM="$ROOT_DIR/kgit-cli-launcher/build/install/kgit-cli/bin/kgit-cli"
-NATIVE="$ROOT_DIR/kgit-cli/build/bin/macosArm64/debugExecutable/kgit-cli.kexe"
 JS_MAIN="$ROOT_DIR/kgit-cli/build/compileSync/js/main/developmentExecutable/kotlin/kgit-kgit-cli.js"
 WASM_MAIN="$ROOT_DIR/kgit-cli/build/compileSync/wasmJs/main/developmentExecutable/kotlin/kgit-kgit-cli.mjs"
+
+HOST_OS=$(uname -s)
+HOST_ARCH=$(uname -m)
+case "$HOST_OS:$HOST_ARCH" in
+    Darwin:arm64)
+        NATIVE_TARGET_DIR="macosArm64"
+        NATIVE_GRADLE_TASK="linkDebugExecutableMacosArm64"
+        NATIVE_LABEL="macOS Arm64"
+        ;;
+    Linux:x86_64)
+        NATIVE_TARGET_DIR="linuxX64"
+        NATIVE_GRADLE_TASK="linkDebugExecutableLinuxX64"
+        NATIVE_LABEL="Linux x64"
+        ;;
+    *)
+        echo "unsupported native host: $HOST_OS $HOST_ARCH" >&2
+        echo "supported hosts are Darwin arm64 and Linux x86_64" >&2
+        exit 2
+        ;;
+esac
+NATIVE="$ROOT_DIR/kgit-cli/build/bin/$NATIVE_TARGET_DIR/debugExecutable/kgit-cli.kexe"
 
 fail() {
     echo "FAIL: $*" >&2
@@ -42,7 +65,7 @@ make_node_launcher() {
 }
 
 [ -x "$JVM" ] || fail "JVM CLI missing; run ./gradlew :kgit-cli-launcher:installDist"
-[ -x "$NATIVE" ] || fail "native CLI missing; run ./gradlew :kgit-cli:linkDebugExecutableMacosArm64"
+[ -x "$NATIVE" ] || fail "native CLI missing; run ./gradlew :kgit-cli:$NATIVE_GRADLE_TASK"
 [ -f "$JS_MAIN" ] || fail "JS CLI missing; run ./gradlew :kgit-cli:jsDevelopmentExecutableCompileSync"
 [ -f "$WASM_MAIN" ] || fail "Wasm CLI missing; run ./gradlew :kgit-cli:wasmJsDevelopmentExecutableCompileSync"
 command -v node >/dev/null 2>&1 || fail "Node.js is required for JS/Wasm backends"
@@ -90,4 +113,4 @@ verify native "$NATIVE"
 verify js "$JS_LAUNCHER"
 verify wasm "$WASM_LAUNCHER"
 
-echo "All kGit CLI backends passed (JVM, macOS Arm64, JS/Node, Wasm/Node)."
+echo "All kGit CLI backends passed (JVM, $NATIVE_LABEL, JS/Node, Wasm/Node)."

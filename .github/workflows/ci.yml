@@ -83,6 +83,16 @@ jobs:
         shell: bash
         run: ./gradlew --continue ${{ matrix.tasks }}
 
+      - name: Build CLI distribution
+        if: matrix.platform == 'JVM'
+        shell: bash
+        run: ./gradlew :kgit-cli-launcher:installDist
+
+      - name: Run kGit interoperability smoke test
+        if: matrix.platform == 'JVM'
+        shell: bash
+        run: ./scripts/interop-smoke.sh
+
   status:
     name: CI Status
     runs-on: ubuntu-latest
