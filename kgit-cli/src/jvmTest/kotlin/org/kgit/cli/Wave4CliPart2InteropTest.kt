@@ -297,4 +297,37 @@ class Wave4CliPart2InteropTest {
         }
     }
 
+    @Test
+    fun gcWritesProgressToStderrAndReportsPruneValue() {
+        requireGit()
+        withTempDir { root ->
+            val repo = initRepo(root)
+
+            val result = runKg(repo, "gc")
+            assertEquals(0, result.exitCode, result.stderr)
+            assertEquals("", result.stdoutText())
+            assertTrue(result.stderr.contains("Packed "), result.stderr)
+            assertTrue(result.stderr.contains("Removed "), result.stderr)
+
+            val quiet = runKg(repo, "gc", "-q")
+            assertEquals(0, quiet.exitCode, quiet.stderr)
+            assertEquals("", quiet.stdoutText())
+            assertEquals("", quiet.stderr)
+
+            val prune = runKg(repo, "gc", "--prune=2.weeks.ago")
+            assertEquals(128, prune.exitCode)
+            assertEquals("", prune.stdoutText())
+            assertTrue(
+                prune.stderr.startsWith("fatal: gc --prune=2.weeks.ago is not supported"),
+                prune.stderr
+            )
+            val now = runKg(repo, "gc", "--prune=now")
+            assertEquals(128, now.exitCode)
+            assertTrue(
+                now.stderr.startsWith("fatal: gc --prune=now is not supported"),
+                now.stderr
+            )
+        }
+    }
+
 }

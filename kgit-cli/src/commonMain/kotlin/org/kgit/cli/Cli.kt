@@ -330,7 +330,7 @@ object Cli {
                 "reset" -> commandReset(rest, workDir, gitDirOption, out, err, effectiveHost)
                 "merge" -> commandMerge(rest, workDir, gitDirOption, out, err, effectiveHost)
                 "tag" -> commandTag(rest, workDir, gitDirOption, out, err, effectiveHost)
-                "gc" -> commandGc(rest, workDir, gitDirOption, out, effectiveHost)
+                "gc" -> commandGc(rest, workDir, gitDirOption, err, effectiveHost)
                 "count-objects" -> commandCountObjects(rest, workDir, gitDirOption, out, effectiveHost)
                 "reflog" -> commandReflog(rest, workDir, gitDirOption, out, err, effectiveHost)
                 "remote" -> commandRemote(rest, workDir, gitDirOption, out, err, effectiveHost)
@@ -11462,25 +11462,27 @@ object Cli {
         args: List<String>,
         workDir: String,
         gitDirOption: String?,
-        out: Output,
+        err: Output,
         host: CliHost
     ): Int {
         var aggressive = false
         var quiet = false
         var afterTerminator = false
+        fun pruneMessage(mode: String): String =
+            "gc --prune=$mode is not supported: safe concurrent pruning cannot be " +
+                "guaranteed, so the repository was not modified. Run gc without --prune; " +
+                "unreachable loose objects are retained."
+        fun pruneNotSupported(mode: String): Nothing = throw CliFailure(pruneMessage(mode))
         for (argument in args) {
             if (afterTerminator) throw CliFailure("too many arguments")
             when {
                 argument == "--" -> afterTerminator = true
                 argument == "--aggressive" -> aggressive = true
-                argument == "--prune=now" -> throw CliFailure(PRUNE_NOT_SUPPORTED)
                 argument == "--prune" -> throw CliFailure(
-                    "option --prune is not supported; " + PRUNE_NOT_SUPPORTED
+                    "option --prune is not supported; " + pruneMessage("now")
                 )
-                argument.startsWith("--prune=") -> throw CliFailure(
-                    "unsupported prune mode '${argument.substringAfter('=')}'; " +
-                        PRUNE_NOT_SUPPORTED
-                )
+                argument.startsWith("--prune=") ->
+                    pruneNotSupported(argument.substringAfter('='))
                 argument == "-q" || argument == "--quiet" -> quiet = true
                 argument == "-h" || argument == "--help" ->
                     throw HelpRequested("gc")
@@ -11493,19 +11495,19 @@ object Cli {
         val result = GcService(repository).gc(aggressive, nowEpochSeconds = host.currentEpochSeconds())
         if (!quiet) {
             if (result.packedObjects == 0) {
-                out.line("Nothing new to pack.")
+                err.line("Nothing new to pack.")
             } else {
                 val displayPath = result.packPath?.let {
                     displayPackPath(host, workDir, repository, it)
                 } ?: ""
-                out.line(
+                err.line(
                     "Packed ${result.packedObjects} objects into $displayPath " +
                         "(${result.packSize} bytes)."
                 )
-                out.line("Removed ${result.removedLoose} loose objects.")
+                err.line("Removed ${result.removedLoose} loose objects.")
             }
             for (warning in result.warnings) {
-                out.line("warning: $warning")
+                err.line("warning: $warning")
             }
         }
         return 0
@@ -13666,11 +13668,6 @@ object Cli {
     private const val NO_DIRECTORY_NAME_GUESSED =
         "No directory name could be guessed.\n" +
             "Please specify a directory on the command line"
-
-    private const val PRUNE_NOT_SUPPORTED =
-        "gc --prune=now is not supported: safe concurrent pruning cannot be " +
-            "guaranteed, so the repository was not modified. Run gc without --prune; " +
-            "unreachable loose objects are retained."
 
     // Commands are ordered by help group. Keeping usage text here prevents the
     // parser, help output and error messages from drifting apart.
