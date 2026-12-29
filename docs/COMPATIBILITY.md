@@ -62,7 +62,7 @@ JS / Native / Wasm の CLI コマンドロジックは JVM と同じ commonMain 
 | `switch` | 部分対応 | はい | `-c` / `-C` / `--detach`。checkout と同じ公開順序 |
 | `branch` | 対応 | はい | 一覧、作成、削除、`-d` / `-D`、`-a` / `-v`、`-m` / `-M`、`--show-current`。detached HEAD は `(HEAD detached at/from ...)`、reflog に checkout entry が無い場合は `(no branch)` を表示する。現在ブランチを rename 先に指定した `-M` は拒否。upstream ref 消失時は HEAD への merge 判定にフォールバック |
 | `reset` | 部分対応 | はい | `--soft` / `--mixed` / `--hard`、pathspec reset（ファイル/ディレクトリ置換を含む）。skip-worktree を materialize しない。dirty な assume-unchanged / skip-worktree は拒否。ref 公開失敗時は index bytes / 作業ツリーを操作前の状態へ復元 |
-| `merge` | 部分対応 | はい (単一 merge base) | ff / 3-way / conflict / `--abort` / `--quit` / `--continue` / `--squash` / `--no-commit`。非冗長な 3 個以上の head の clean octopus merge（`--no-ff` / `--no-commit` / `--squash` / 既定メッセージ / 親の縮約）に対応。2 head の conflict は MERGE_HEAD / MERGE_MSG / 3-stage index / worktree marker を公開し、`commit` / `merge --continue` / `merge --abort` に対応。3 head 以上で conflict した場合は git 同様に state を残さず exit 2。`merge.ff` の true/false/only、` into <branch>` 既定メッセージ、skip-worktree / assume-unchanged のローカル変更保護、`merge.conflictStyle`、`AUTO_MERGE`、`MERGE_MSG` の conflict 一覧、rename の基本検出に対応。ORIG_HEAD は target 解決後、unmerged index 以外の失敗でも git 同様に残す。fast-forward は未変更 path の staged/unstaged 変更を保持し、touched path のみ検査する。ローカル変更の exit code は 3-way 2 / ff 1。`--squash` は HEAD を動かさず `SQUASH_MSG` と `AUTO_MERGE` を書き、`commit` が `SQUASH_MSG`（conflict 時は `MERGE_MSG` も連結）を再利用する。`--quit` は `SQUASH_MSG` を残す |
+| `merge` | 部分対応 | はい (単一 merge base) | ff / 3-way / conflict / `--abort` / `--quit` / `--continue` / `--squash` / `--no-commit`。非冗長な 3 個以上の head の clean octopus merge（`--no-ff` / `--no-commit` / `--squash` / 既定メッセージ / 親の縮約）に対応。2 head の conflict は MERGE_HEAD / MERGE_MSG / 3-stage index / worktree marker を公開し、`commit` / `merge --continue` / `merge --abort` に対応。3 head 以上で conflict した場合は git 同様に state を残さず exit 2。`merge.ff` の true/false/only、` into <branch>` 既定メッセージ、skip-worktree / assume-unchanged のローカル変更保護、`merge.conflictStyle`、`AUTO_MERGE`、`MERGE_MSG` の conflict 一覧、rename の基本検出に対応。ORIG_HEAD は target 解決後、unmerged index 以外の失敗でも git 同様に残す。fast-forward は未変更 path の staged/unstaged 変更を保持し、touched path のみ検査する。ローカル変更の exit code は 3-way 2 / ff 1。`--squash` は HEAD を動かさず、fast-forward では `SQUASH_MSG` のみ、非 fast-forward の clean な結果では `SQUASH_MSG` と `AUTO_MERGE`、conflict では `SQUASH_MSG`・`MERGE_MSG`・`AUTO_MERGE` を書く。`commit` は `SQUASH_MSG`（conflict 時は `MERGE_MSG` も連結）を再利用し、`MERGE_MSG` は `# Conflicts:` 行も含めてそのまま使う。`merge --continue` は `MERGE_MSG` から先頭 `#` の行を strip して使う（いずれも git 2.56.1 と比較）。`--quit` は `SQUASH_MSG` を残す |
 | `tag` | 対応 | はい | lightweight / annotated、一覧、削除、`-f`。`show` は tag header を表示 |
 | `reflog` | 部分対応 | はい | `show`（既定）/ `--oneline` / `-n` / `--format` / `--all`、`expire --expire=<time> --expire-unreachable=<time> --all`、`delete <ref>@{n}`（`-n` dry-run、`--updateref`）。`--rewrite` と絶対日付/approxidate は未対応 |
 | `remote` | 部分対応 | はい | 引数なし / `-v` の一覧、`add`、`remove` / `rm`、`rename`（fetch refspec・`refs/remotes/<name>/*`・`branch.<b>.remote` を追従）、`get-url [--push]`、`set-url [--push]`、`prune [-n]`（negative refspec・symbolic ref・source-only refspec・object id 固定の宛先・invalid refspec・全 symref の dangling 警告・一括削除）、`set-head (-a|-d|<branch>)`（unborn / detached HEAD・reflog `remote set-head`）、`set-branches [--add]`（mirror・source-only refspec）。`show` / `update` と複数 URL は未対応 |
@@ -104,7 +104,7 @@ JS / Native / Wasm の CLI コマンドロジックは JVM と同じ commonMain 
 | intent-to-add | 対応 | いいえ (単体テスト) | index flag、status、diff、tree からの除外を検証 |
 | gitlink (submodule) エントリ | 部分対応 | はい (index / diff / add / checkout) | gitlink の保持、add -u / add -A / commit -a、diff の `Subproject commit`、checkout / reset / clone の空ディレクトリ作成に対応。submodule の初期化・更新自体は未対応 |
 | `core.ignorecase` | 対応 | はい | status / add / checkout / `.gitignore` のパス照合を case-insensitive にする。明示 pathspec の綴りを index に記録し、既存 index のディレクトリ綴りを再利用する。case 衝突する不正な index は add 時に fail-closed。`core.precomposeunicode` は未対応 |
-| `core.autocrlf` / `.gitattributes` | 部分対応 | はい | `core.autocrlf` の true / input / false、`core.eol`、`text` / `-text` / `eol=lf` / `eol=crlf` / `binary` に対応。`core.safecrlf`、`filter`、`working-tree-encoding`、ユーザー定義マクロ、`$GIT_DIR/info/attributes` は未対応。config の非 UTF-8 値は別キーを編集して save しても raw bytes を保持する |
+| `core.autocrlf` / `.gitattributes` | 部分対応 | はい | `core.autocrlf` の true / input / false、`core.eol`、`text` / `-text` / `text=auto` / `eol=lf` / `eol=crlf` / `binary`、`diff` / `-diff`、`merge` / `-merge` / `merge=binary` に対応。`text=auto` は明示 `eol` があっても NUL を含むバイナリを変換対象外にする。パターンは WildMatch と C-quoted 形式に対応し、`$GIT_DIR/info/attributes` を `.gitattributes` より優先して読む。`filter` / `working-tree-encoding` / `ident` とユーザー定義 `[attr]` マクロは未実装のため、選択されたパスの clean / smudge を fail-closed に拒否し、対象ファイルを扱う add / status / hash-object / checkout を失敗させる。`core.safecrlf` は未対応。config の非 UTF-8 値は別キーを編集して save しても raw bytes を保持する |
 | 非 UTF-8 パス | 部分対応 | 一部 | index / tree は raw bytes を保持。作業ツリー操作は UTF-8 往復を要求。symlink target は JVM / Wasm では raw bytes を保持 |
 | shallow repository | 対応 | はい | `.git/shallow` の境界で RevWalk / merge-base / 到達可能性を止める。shallow source の clone は境界をコピー。`--depth` 作成は未対応 |
 | `objects/info/alternates` | 対応 | はい | loose / pack / cross-pack delta を alternates から読む。gc は alternates 先を変更せず、必要な object を primary pack にコピー |
@@ -331,7 +331,9 @@ KGIT_FUZZ_SEED=17 KGIT_FUZZ_STEPS=50 \
   pack の変更検出は `objects/pack` のファイル名・サイズ・mtime のスナップショットに
   基づき、同じサイズと mtime のまま差し替えた pack は開き直すまで古い index / pack を
   使い続けることがあります。registry の refresh はロックで直列化します。
-- **hash-object の loose mode**: kGit は 0644 で書き、git の 0444 とは異なります。
+- **loose object の mode**: kGit は `hash-object` に限らず、commit / clone / merge など
+  リポジトリが loose object を書き込むすべての経路で 0644 相当の loose file を作ります
+  （実際の mode はバックエンドと umask の影響を受けます）。git の 0444 とは異なり、
   共有 clone / hardlink 保護の観点では git の方が厳密です。
 - **マージ**: 単一 merge base のみです。criss-cross の recursive merge base、
   file/directory conflict、gitattributes merge driver は未対応です。非衝突の
@@ -348,11 +350,14 @@ KGIT_FUZZ_SEED=17 KGIT_FUZZ_STEPS=50 \
   ではなく `reset --merge` 相当で、merge に関与した path だけを ORIG_HEAD から復元し、
   非関与 path の unstaged 編集は保持します。関与 path が untracked file を含む
   directory に置き換わっている場合は Git と同様に abort を拒否します。
-- **改行・属性**: `core.autocrlf` と `.gitattributes` の `text` / `-text` / `eol` /
-  `binary` に対応します。`filter` / `working-tree-encoding` は未対応のため、`.git/info/attributes`
-  を含む属性解決で対象ファイルの add / status / hash-object を **fail-closed** に
-  します（生データを黙って保存しません）。`core.safecrlf`、`ident`、ユーザー定義 `[attr]` マクロ、
-  `$GIT_DIR/info/attributes` は未対応です。
+- **改行・属性**: `core.autocrlf`（true / input / false）と `.gitattributes` の
+  `text` / `-text` / `text=auto` / `eol` / `binary` / `diff` / `-diff` / `merge` /
+  `-merge` に対応します。`text=auto` は明示 `eol` があっても NUL を含むバイナリを
+  変換対象外にします。`$GIT_DIR/info/attributes` は `.gitattributes` より優先して
+  読み込み、パターンは WildMatch と C-quoted 形式に対応します。`filter` /
+  `working-tree-encoding` / `ident` とユーザー定義 `[attr]` マクロは未実装のため、
+  選択されたパスの clean / smudge を **fail-closed** に拒否し、生データを黙って
+  保存しません。`core.safecrlf` は未対応です。
 - **大文字小文字**: `core.ignorecase` に対応します。`core.precomposeunicode` の
   NFC/NFD 正規化は未対応です。
 - **pathspec**: 末尾 `/` はリテラルなディレクトリ prefix として扱い、wildcard を展開しません。バックスラッシュは wildcard のエスケープとして処理し、通常文字の前ではリテラルなファイル名文字として扱います。`:(top)` / `:(glob)` / `:!` などの magic は未対応です。
@@ -367,13 +372,14 @@ KGIT_FUZZ_SEED=17 KGIT_FUZZ_STEPS=50 \
   保持できません。
 - **shallow**: `.git/shallow` の読み込みと shallow source の clone に対応します。
   `clone --depth` / `--single-branch` で新しい shallow clone を作る機能はありません。
-- **linked worktree**: `add` / `list` / `remove` / `move` / `repair` / `prune` /
-  `lock` / `unlock` に対応します。`extensions.worktreeConfig` と
+- **linked worktree**: `add` / `list`（`-v` / `--verbose` を含む）/ `remove` / `move` /
+  `repair` / `prune` / `lock` / `unlock` に対応します。`extensions.worktreeConfig` と
   `config --worktree` による per-worktree config にも対応します。
-  `worktree list -v` は未対応です。
 - **CLI**: コミットメッセージの対話的エディタは起動しません。`-m` / `-F` /
-  `--no-edit` が必要です。`merge --continue` は `MERGE_MSG` をそのまま使い、
-  エディタを起動しません。binary patch は未対応です。
+  `--no-edit` が必要です。`merge --continue` は `MERGE_MSG` から先頭 `#` の行を
+  strip して使い、エディタを起動しません。明示的な `commit` は `MERGE_MSG` の
+  `# Conflicts:` 行もそのままコミットメッセージに使います（git 2.56.1 と一致）。
+  binary patch は未対応です。
 - **count-objects**: loose の `size` は論理ファイルサイズの合計で、git の割り当て
   ブロック数とは一致しないことがあります。
 - **verify-pack**: delta entry の `size` 列は、git が delta データのサイズを出すのに対し、
@@ -385,8 +391,10 @@ KGIT_FUZZ_SEED=17 KGIT_FUZZ_STEPS=50 \
   `never` / `now` / `<n> <unit>` 形式に対応し、絶対日付や approxidate の全構文は
   未対応です。fuzz では到達不能 object の prune だけを止めるため
   `gc.pruneExpire=never` を隔離 global config に設定します。
-- **AUTO_MERGE**: 競合/`--no-commit` の有効な merge state に加え、3-way merge が
-  ローカル変更で拒否されたときも git と同じツリーを残します。
+- **AUTO_MERGE**: 競合した 2 head merge / `--no-commit` の有効な merge state に加え、
+  非 fast-forward の clean な `--squash` と、3-way merge がローカル変更で拒否された
+  ときに git と同じツリーを残します。fast-forward の `--squash` は `SQUASH_MSG` のみを
+  書き、`AUTO_MERGE` を書きません（git 2.56.1 と一致）。
 - **empty tree**: git が空 tree object を保存せずに commit から参照する場合でも、
   kGit は既知の空 tree (`4b825dc...`) を合成して読みます。
 - **checkout / reset / merge の原子性**: ref と reflog のロック、期待値検証、失敗時の
@@ -402,6 +410,14 @@ KGIT_FUZZ_SEED=17 KGIT_FUZZ_STEPS=50 \
   そのディレクトリだけを削除します。コア `CloneService` は既定で宛先を所有せず、
   失敗時に部分的な内容を残して報告します。SIGKILL 時は一時ディレクトリが残る可能性が
   あります。
+- **固定の内部上限**: `MergeBase` は 1 回の ancestry walk の深さと generation 計算の
+  node 数を 100,000 に制限し、超えると `IllegalStateException` にします。`Reachability`
+  は既定 10,000,000 object を上限とし（反復 walk で別の深さ上限は持ちません）、
+  `TreeFlattener` は深さ 4096・path 4096 bytes・entry 1,000,000 が上限です。tag を
+  commit まで peel する深さは 64、symbolic ref 解決は最大 5 ref（4 hop + 直接 ref）で、
+  超えた symbolic ref は Git と同様に dangling として解決しません。
+  `objects/info/alternates` は深さ 5・ファイル 1 MiB が上限です。これらは固定値で
+  `kgit.*` から変更できません。
 - **固定上限と設定可能上限**: `kgit.*` の既定上限はオブジェクト 256 MiB
   (`kgit.maxObjectSizeBytes`)、idx 1 GiB (`kgit.maxIndexSizeBytes`)、delta 深さ 4095
   (`kgit.maxDeltaDepth`)、1 オブジェクト解決あたりの累積展開量 1 GiB
@@ -428,8 +444,8 @@ KGIT_FUZZ_SEED=17 KGIT_FUZZ_STEPS=50 \
   共通 API に持ち込んでいないため）。
 - **Wasm**: wasmJs/Node の CLI は動作しますが Node.js 専用です。ブラウザ / WASI
   では動作せず、Node の `fs` / `os` / `process` が必要です。
-- **ライセンス**: `LICENSE` ファイルは未作成 (TBD) です。第三者向けリリース前の
-  リリース判断事項であり、本レビューでは決定していません。
+- **ライセンス**: 本プロジェクトは Apache License 2.0（`LICENSE`）の下で公開されて
+  います。README の記載と一致しています。
 
 ## テスト数 (参考)
 
