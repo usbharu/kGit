@@ -180,6 +180,44 @@ class WasmNodeFileStoreTest {
     }
 
     @Test
+    fun failedMoveKeepsTheExistingDestination() {
+        val scratch = wasmTestTempRoot("kgit-wasm-move-failure-")
+        try {
+            val root = HostPath.resolve(scratch, "store", windows)
+            val store = WasmNodeFileStore(root)
+            store.write("existing.txt", "keep".encodeToByteArray())
+            val existing = HostPath.resolve(root, "existing.txt", windows)
+            val missing = HostPath.resolve(root, "missing.txt", windows)
+
+            // A missing source must not delete an existing file destination.
+            val missingFileResult = nodeMove(missing, existing, replaceExisting = true)
+            assertTrue(missingFileResult.startsWith("E|"), missingFileResult)
+            assertEquals("keep", store.read("existing.txt").decodeToString())
+
+            // Nor may it delete an existing empty directory destination.
+            store.mkdirs("empty-dest")
+            val emptyDest = HostPath.resolve(root, "empty-dest", windows)
+            val missingDirResult = nodeMove(missing, emptyDest, replaceExisting = true)
+            assertTrue(missingDirResult.startsWith("E|"), missingDirResult)
+            assertTrue(store.isDirectory("empty-dest"))
+
+            // A non-empty destination directory must be preserved as well.
+            store.write("source.txt", "source".encodeToByteArray())
+            store.mkdirs("nonempty-dest")
+            store.write("nonempty-dest/child.txt", "child".encodeToByteArray())
+            val source = HostPath.resolve(root, "source.txt", windows)
+            val nonEmptyDest = HostPath.resolve(root, "nonempty-dest", windows)
+            val nonEmptyResult = nodeMove(source, nonEmptyDest, replaceExisting = true)
+            assertTrue(nonEmptyResult.startsWith("E|"), nonEmptyResult)
+            assertTrue(store.isDirectory("nonempty-dest"))
+            assertEquals("child", store.read("nonempty-dest/child.txt").decodeToString())
+            assertEquals("source", store.read("source.txt").decodeToString())
+        } finally {
+            wasmTestCleanup(scratch)
+        }
+    }
+
+    @Test
     fun readLimitedAcceptsTheExactLimitAndRejectsOneExtraByte() {
         val scratch = wasmTestTempRoot("kgit-wasm-limited-")
         try {

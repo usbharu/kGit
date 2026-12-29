@@ -546,11 +546,24 @@ internal external fun nodeDeleteRecursively(path: String): String
                 fs.renameSync(source, target);
             } catch (renameError) {
                 if (!replaceExisting) throw renameError;
+                // Only retry when the source still exists and the failure is a
+                // destination collision with a replaceable target. Missing
+                // sources and non-empty directories must leave the existing
+                // destination untouched.
+                const retryableCodes = new Set([
+                    'EEXIST', 'ENOTEMPTY', 'EPERM', 'EACCES', 'EISDIR'
+                ]);
+                if (!renameError || !retryableCodes.has(renameError.code)) {
+                    throw renameError;
+                }
+                const sourceMetadata = lstatOrNull(source);
+                if (!sourceMetadata) throw renameError;
                 const existing = lstatOrNull(target);
                 if (!existing) throw renameError;
                 if (existing.isDirectory()) {
                     // Windows cannot rename over an existing directory; an
                     // empty destination is part of the CliHost move contract.
+                    if (fs.readdirSync(target).length > 0) throw renameError;
                     fs.rmdirSync(target);
                 } else {
                     fs.unlinkSync(target);
