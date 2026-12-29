@@ -657,6 +657,14 @@ class DiffService(
         }
         if (store.isDirectory(path)) return null
         val symbolicLink = store.isSymbolicLink(path)
+        if (!symbolicLink && !store.isRegularFile(path)) {
+            // Git reports tracked FIFOs, sockets and device nodes as hashing
+            // failures instead of blocking on them or treating them as text.
+            throw IllegalStateException(
+                "error: $path: unsupported file type\n" +
+                    "fatal: cannot hash $path"
+            )
+        }
         val raw = try {
             if (symbolicLink) {
                 store.readSymbolicLink(path).encodeToByteArray()

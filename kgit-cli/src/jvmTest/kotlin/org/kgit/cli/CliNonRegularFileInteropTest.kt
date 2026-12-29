@@ -252,6 +252,36 @@ class CliNonRegularFileInteropTest {
     }
 
     @Test
+    fun diffOnTrackedFifoFailsWithoutBlocking() {
+        requirePosixHost()
+        withTempDir { repo ->
+            initGitRepository(repo)
+            commitFile(repo, fileName = "tracked.txt", contents = "base\n")
+            Files.delete(repo.resolve("tracked.txt"))
+            createFifo(repo.resolve("tracked.txt"))
+
+            for (args in listOf(listOf("diff"), listOf("diff", "HEAD"))) {
+                val expected = runGit(repo, *args.toTypedArray())
+                assertEquals(128, expected.exitCode, expected.stderr)
+                assertTrue(
+                    "unsupported file type" in expected.stderr,
+                    expected.stderr
+                )
+                val actual = assertTimeoutPreemptively<CliResult>(Duration.ofSeconds(20)) {
+                    runKg(repo, *args.toTypedArray())
+                }
+                assertEquals(expected.exitCode, actual.exitCode, actual.stderr)
+                assertTrue(
+                    "error: tracked.txt: unsupported file type" in actual.stderr,
+                    actual.stderr
+                )
+                assertNoIndexLock(repo)
+                assertFalse(Files.isRegularFile(repo.resolve("tracked.txt")))
+            }
+        }
+    }
+
+    @Test
     fun rawSymlinkTargetSurvivesStatusAndAdd() {
         requirePosixHost()
         withTempDir { repo ->
