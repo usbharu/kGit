@@ -625,6 +625,32 @@ class Wave3CliPart1InteropTest {
     }
 
     @Test
+    fun statusAcceptsLongOptionLikeGit() {
+        requireGit()
+        withTempDir { root ->
+            val home = Files.createDirectories(root.resolve("home"))
+            val xdg = Files.createDirectories(root.resolve("xdg"))
+            val env = isolatedEnv(home, xdg)
+            val repo = initRepo(root)
+            Files.writeString(repo.resolve("dirty.txt"), "dirty\n")
+
+            val cases = listOf(
+                arrayOf("status", "--long"),
+                arrayOf("status", "--short", "--long"),
+                arrayOf("status", "--porcelain", "--long"),
+                arrayOf("status", "--long", "--short"),
+                arrayOf("status", "--long", "--porcelain")
+            )
+            for (args in cases) {
+                val expected = runGit(repo, *args, environment = env)
+                val actual = runKg(repo, *args, env = env)
+                assertEquals(expected.exitCode, actual.exitCode, args.joinToString(" "))
+                assertEquals(expected.stdoutText(), actual.stdoutText(), args.joinToString(" "))
+            }
+        }
+    }
+
+    @Test
     fun versionAndBareGlobalOptionsMatchGit() {
         requireGit()
         withTempDir { root ->
