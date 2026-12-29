@@ -951,11 +951,11 @@ object Cli {
 
         fun systemLayer(includeWhenDisabled: Boolean): ConfigLayer? {
             val noSystem = configFlagEnabled(host.env["GIT_CONFIG_NOSYSTEM"])
-            val configured = host.env["GIT_CONFIG_SYSTEM"]?.takeIf { it.isNotEmpty() }
-            // An explicit GIT_CONFIG_SYSTEM always wins. GIT_CONFIG_NOSYSTEM
-            // only suppresses the platform default, so tests and embedders can
-            // isolate the normal read path without losing an explicit file.
-            if (configured == null && noSystem && !includeWhenDisabled) return null
+            // GIT_CONFIG_NOSYSTEM disables the system layer even when
+            // GIT_CONFIG_SYSTEM names a file, matching Git and
+            // JvmRepository. Only an explicit --system read (includeWhenDisabled)
+            // still addresses the configured file.
+            if (noSystem && !includeWhenDisabled) return null
             val path = host.systemConfigPath(workDir) ?: return null
             return makeLayer("system", path, path)
         }

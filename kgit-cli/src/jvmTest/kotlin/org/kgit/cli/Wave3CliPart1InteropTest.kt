@@ -5,8 +5,11 @@ import java.nio.file.Path
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import org.kgit.cli.testing.MutationTest
+import org.kgit.core.repo.JvmHostEnvironment
+import org.kgit.core.repo.JvmRepository
 
 /**
  * Behavioural interoperability coverage for Wave 3 CLI compatibility fixes.
@@ -844,6 +847,52 @@ class Wave3CliPart1InteropTest {
                     args.joinToString(" ")
                 )
             }
+        }
+    }
+
+    @Test
+    fun noSystemSuppressesExplicitSystemConfigLikeGitAndJvmRepository() {
+        requireGit()
+        withTempDir { root ->
+            val home = Files.createDirectories(root.resolve("home"))
+            val xdg = Files.createDirectories(root.resolve("xdg"))
+            val system = root.resolve("system.gitconfig")
+            Files.writeString(system, "[layer]\n\tkey = system\n\tsystemOnly = yes\n")
+            val env = isolatedEnv(home, xdg) + mapOf(
+                "GIT_CONFIG_NOSYSTEM" to "1",
+                "GIT_CONFIG_SYSTEM" to system.toString()
+            )
+            val repo = initRepo(root)
+
+            val cases = listOf(
+                arrayOf("config", "--get", "layer.key"),
+                arrayOf("config", "--get", "layer.systemOnly"),
+                arrayOf("config", "--list"),
+                arrayOf("config", "--list", "--show-origin", "--show-scope"),
+                arrayOf("config", "--system", "--get", "layer.systemOnly"),
+                arrayOf("config", "--system", "--list")
+            )
+            for (args in cases) {
+                val gitResult = runGit(repo, *args, environment = env)
+                val kgitResult = runKg(repo, *args, env = env)
+                assertEquals(
+                    gitResult.exitCode,
+                    kgitResult.exitCode,
+                    args.joinToString(" ") + ": " + kgitResult.stderr
+                )
+                assertEquals(
+                    gitResult.stdoutText(),
+                    kgitResult.stdoutText(),
+                    args.joinToString(" ")
+                )
+            }
+
+            // JvmRepository uses the same precedence as the CLI and Git.
+            val jvmEnvironment = JvmHostEnvironment(
+                environment = env + ("HOME" to home.toString())
+            )
+            val jvmRepo = JvmRepository.open(repo, host = jvmEnvironment)
+            assertNull(jvmRepo.config.getString("layer", null, "key"))
         }
     }
 
