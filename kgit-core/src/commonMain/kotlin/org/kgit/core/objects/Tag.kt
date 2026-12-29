@@ -138,11 +138,14 @@ class Tag(
                         state = 3
                     }
                     "tagger" -> {
-                        if (state != 3) {
+                        if (state < 3) {
                             throw IllegalArgumentException(
-                                "tagger header must appear once, after tag and before other headers"
+                                "tagger header must appear after tag"
                             )
                         }
+                        // Git accepts duplicate tagger lines and unknown
+                        // headers before the tagger line; preserve the raw
+                        // payload and expose the last tagger identity.
                         tagger = PersonIdent.parse(value)
                         state = 4
                     }

@@ -171,9 +171,9 @@ class Commit(
                         if (state != 3) {
                             throw IllegalArgumentException("encoding header must appear after committer")
                         }
-                        if (encoding != null) {
-                            throw IllegalArgumentException("duplicate encoding header in commit")
-                        }
+                        // Git accepts repeated encoding headers and keeps
+                        // reading; the raw payload preserves every line and
+                        // the last value is exposed to callers.
                         encoding = value
                     }
                     else -> {
