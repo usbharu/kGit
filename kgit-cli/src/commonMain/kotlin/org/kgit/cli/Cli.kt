@@ -9502,9 +9502,13 @@ object Cli {
         var dryRun = false
         var verbose = false
         var expireValue: String? = null
+        var afterTerminator = false
         var index = 0
         while (index < args.size) {
             val argument = args[index]
+            if (afterTerminator) {
+                usageFailure("worktree", exitCode = 129)
+            }
             when {
                 argument == "-h" || argument == "--help" ->
                     throw HelpRequested("worktree")
@@ -9521,9 +9525,9 @@ object Cli {
                 }
                 argument.startsWith("--expire=") ->
                     expireValue = argument.substringAfter('=')
-                argument == "--" -> Unit
+                argument == "--" -> afterTerminator = true
                 argument.startsWith("-") -> unknownOption("worktree prune", argument)
-                else -> Unit
+                else -> usageFailure("worktree", exitCode = 129)
             }
             index++
         }

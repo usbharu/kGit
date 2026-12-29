@@ -94,4 +94,30 @@ class Wave4CliPart2InteropTest {
         }
     }
 
+    @Test
+    fun worktreePruneRejectsExtraPositionalArguments() {
+        requireGit()
+        withTempDir { root ->
+            val repo = initRepo(root)
+            for (args in listOf(
+                arrayOf("worktree", "prune", "extra"),
+                arrayOf("worktree", "prune", "--", "extra"),
+                arrayOf("worktree", "prune", "-n", "extra")
+            )) {
+                val gitResult = runGit(repo, *args)
+                val kgitResult = runKg(repo, *args)
+                assertEquals(129, gitResult.exitCode, args.joinToString(" "))
+                assertEquals(129, kgitResult.exitCode, args.joinToString(" "))
+                assertTrue(
+                    kgitResult.stderr.contains("usage: kgit worktree"),
+                    kgitResult.stderr
+                )
+            }
+            // A bare terminator is still accepted.
+            val bare = runKg(repo, "worktree", "prune", "--")
+            assertEquals(0, bare.exitCode, bare.stderr)
+            assertEquals("", bare.stderr)
+        }
+    }
+
 }
