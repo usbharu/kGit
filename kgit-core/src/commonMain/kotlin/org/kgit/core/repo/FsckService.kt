@@ -62,6 +62,11 @@ class FsckService(private val repository: Repository) {
 
     fun check(options: FsckOptions): FsckResult {
         val objects = repository.objectDatabase
+        // Git reports a damaged pack as a fatal error (exit 128) instead of
+        // silently skipping the objects it cannot read or downgrading it to an
+        // ordinary fsck object error (exit 1). Validate every discovered pack
+        // before walking objects so corruption cannot be missed.
+        objects.packRegistry.strictPacks()
         val allIds = objects.allObjectIds()
         for (id in allIds) {
             try {
@@ -136,7 +141,8 @@ class FsckService(private val repository: Repository) {
             } catch (failure: CorruptObjectException) {
                 corruptObject(id, failure.message ?: "object corrupt")
             } catch (failure: CorruptPackException) {
-                corruptObject(id, failure.message ?: "pack corrupt")
+                // A damaged pack is fatal in Git, not a per-object fsck error.
+                throw failure
             } catch (_: NoSuchObjectException) {
                 // allObjectIds() and readRawStrict() disagree; treat as corrupt.
                 corruptObject(id, "object disappeared while checking")

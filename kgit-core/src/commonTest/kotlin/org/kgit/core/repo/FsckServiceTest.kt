@@ -2,9 +2,13 @@ package org.kgit.core.repo
 
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
 import org.kgit.core.ObjectId
+import org.kgit.core.ObjectType
+import org.kgit.core.errors.CorruptPackException
 import org.kgit.core.fs.MemoryFileStore
+import org.kgit.core.pack.PackBuilder
 import org.kgit.core.testing.MutationTest
 import org.kgit.core.testing.runUnderTest
 
@@ -37,5 +41,24 @@ class FsckServiceTest {
             result.stderr.none { it.startsWith("error: HEAD:") },
             "unborn HEAD must stay allowed: ${result.stderr.joinToString("\n")}"
         )
+    }
+
+    @Test
+    fun rejectsCorruptPacksBeforeWalkingObjects() {
+        val gitDir = MemoryFileStore()
+        val workTree = MemoryFileStore()
+        val repository = runUnderTest { Repository.init(gitDir, workTree) }
+        val fixture = PackBuilder().apply {
+            addBase(ObjectType.BLOB, "packed content\n".encodeToByteArray())
+        }.build()
+        val corruptPack = fixture.pack.copyOf()
+        corruptPack[corruptPack.size / 2] =
+            (corruptPack[corruptPack.size / 2].toInt() xor 0xFF).toByte()
+        gitDir.write("objects/pack/pack-corrupt.pack", corruptPack)
+        gitDir.write("objects/pack/pack-corrupt.idx", fixture.index)
+
+        assertFailsWith<CorruptPackException> {
+            runUnderTest { FsckService(repository).check(FsckOptions()) }
+        }
     }
 }
