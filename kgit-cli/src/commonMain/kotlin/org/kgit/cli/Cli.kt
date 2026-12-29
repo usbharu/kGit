@@ -4019,6 +4019,7 @@ object Cli {
         var all = false
         var update = false
         var force = false
+        var intentToAdd = false
         var afterTerminator = false
         val pathspecs = mutableListOf<String>()
         for (argument in args) {
@@ -4031,6 +4032,7 @@ object Cli {
                 argument == "-A" || argument == "--all" -> all = true
                 argument == "-u" || argument == "--update" -> update = true
                 argument == "-f" || argument == "--force" -> force = true
+                argument == "-N" || argument == "--intent-to-add" -> intentToAdd = true
                 argument == "-h" || argument == "--help" ->
                     throw HelpRequested("add")
                 argument.startsWith("--") -> unknownOption("add", argument)
@@ -4040,6 +4042,7 @@ object Cli {
                             'A' -> all = true
                             'u' -> update = true
                             'f' -> force = true
+                            'N' -> intentToAdd = true
                             else -> unknownOption("add", "-$flag")
                         }
                     }
@@ -4073,12 +4076,17 @@ object Cli {
         } else {
             operations.ignoredExplicitPaths(resolvedPathspecs, force)
         }
-        val result = operations.addWithResult(
-            pathspecs = resolvedPathspecs,
-            updateOnly = update,
-            all = all,
-            force = force
-        )
+        val result = if (intentToAdd) {
+            intentToAddPaths(repository, resolvedPathspecs, all, update, force)
+            org.kgit.core.worktree.AddResult(0)
+        } else {
+            operations.addWithResult(
+                pathspecs = resolvedPathspecs,
+                updateOnly = update,
+                all = all,
+                force = force
+            )
+        }
         for (warning in result.warnings) {
             err.text(if (warning.endsWith("\n")) warning else warning + "\n")
         }
@@ -4096,6 +4104,101 @@ object Cli {
         }
         if (result.refused) return 1
         return 0
+    }
+
+    /**
+     * Implements `git add -N/--intent-to-add`: registers untracked worktree
+     * files in the index with the intent-to-add flag and the empty blob id so
+     * `diff` shows their content while `commit` still refuses to include them.
+     */
+    private fun intentToAddPaths(
+        repository: Repository,
+        resolvedPathspecs: List<String>,
+        all: Boolean,
+        update: Boolean,
+        force: Boolean
+    ) {
+        val workTree = repository.workTree
+            ?: throw IllegalStateException("this operation must be run in a work tree")
+        val ignoreRules = IgnoreRules(
+            repository.gitDir,
+            workTree,
+            repository.config,
+            repository.externalFileReader,
+            repository.homeDirectory,
+            repository.xdgConfigHome,
+            ignoreCase = repository.ignoreCase
+        )
+        val attributes = GitAttributes(
+            workTree,
+            repository.config,
+            repository.isWindows,
+            gitDir = repository.gitDir
+        )
+        val workingTree = WorkingTree(
+            workTree,
+            ignoreRules,
+            ignoreCase = repository.ignoreCase,
+            attributes = attributes,
+            repository = repository
+        )
+        val walkSpecs = if (all || update || resolvedPathspecs.isEmpty()) {
+            listOf(".")
+        } else {
+            resolvedPathspecs
+        }
+        val walked = workingTree.walk(walkSpecs, includeIgnored = force)
+        val existingWorktree = if (force) {
+            walked
+        } else {
+            workingTree.walk(walkSpecs, includeIgnored = true)
+        }
+        val index = repository.indexFile.read()
+        if (resolvedPathspecs.isNotEmpty()) {
+            for (spec in resolvedPathspecs) {
+                val compiled = Pathspec.compile(Pathspec.normalize(spec))
+                val matched = existingWorktree.any {
+                    Pathspec.matchesAny(it.path, listOf(compiled))
+                } || index.entries.any {
+                    Pathspec.matchesAny(it.path, listOf(compiled))
+                }
+                if (!matched) {
+                    throw CliFailure("pathspec '$spec' did not match any files")
+                }
+            }
+        }
+        val tracked = index.entries
+            .filter { it.stage == 0 }
+            .map { it.path }
+            .toHashSet()
+        val additions = walked
+            .filter { file ->
+                !file.nestedRepository && file.path !in tracked &&
+                    file.path.isNotEmpty() && !file.path.endsWith("/")
+            }
+            .distinctBy { it.path }
+        if (additions.isEmpty()) return
+        val emptyBlob = ObjectId.fromString(
+            "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+        )
+        repository.indexFile.update { current ->
+            val builder = DirCacheBuilder(
+                maxOf(current.version, 3),
+                current.extensions
+            )
+            builder.addAll(current.entries)
+            for (file in additions) {
+                builder.add(
+                    DirCacheEntry(
+                        path = file.path,
+                        objectId = emptyBlob,
+                        mode = file.mode,
+                        intentToAdd = true
+                    )
+                )
+            }
+            builder.build()
+        }
     }
 
     private fun commandRemove(

@@ -379,4 +379,62 @@ class Wave4CliPart2InteropTest {
         }
     }
 
+    @Test
+    fun addIntentToAddRegistersPlaceholderEntries() {
+        requireGit()
+        withTempDir { root ->
+            val repo = initRepo(root)
+            Files.writeString(repo.resolve("new.txt"), "n1\nn2\n")
+            Files.createDirectories(repo.resolve("dir"))
+            Files.writeString(repo.resolve("dir/other.txt"), "o\n")
+
+            val add = runKg(repo, "add", "-N", "new.txt", "dir/other.txt")
+            assertEquals(0, add.exitCode, add.stderr)
+            assertEquals("", add.stdoutText())
+            assertEquals("", add.stderr)
+
+            val stage = git(repo, "ls-files", "-s")
+            assertTrue(
+                stage.contains("e69de29bb2d1d6434b8b29ae775ad8c2e48c5391 0\tnew.txt"),
+                stage
+            )
+            assertTrue(
+                stage.contains("e69de29bb2d1d6434b8b29ae775ad8c2e48c5391 0\tdir/other.txt"),
+                stage
+            )
+
+            // Git reads the index as intent-to-add: unstaged new files only.
+            assertEquals(
+                " A dir/other.txt\n A new.txt\n",
+                git(repo, "status", "--porcelain=v1")
+            )
+            assertEquals("", git(repo, "diff", "--cached", "--name-only"))
+            assertTrue(
+                runKg(repo, "diff", "--name-only").stdoutText().contains("new.txt")
+            )
+            // A commit does not silently include intent-to-add entries.
+            val commit = runKg(repo, "commit", "-m", "nothing staged")
+            assertEquals(1, commit.exitCode, commit.stderr)
+
+            // A later normal add clears the flag and stages the content.
+            val normal = runKg(repo, "add", "new.txt")
+            assertEquals(0, normal.exitCode, normal.stderr)
+            assertEquals("A  new.txt\n", git(repo, "status", "--porcelain=v1", "new.txt"))
+            assertTrue(!git(repo, "ls-files", "-s", "new.txt").contains("e69de29"))
+
+            // Pathspec typos and ignored paths are reported like git.
+            val missing = runKg(repo, "add", "-N", "missing.txt")
+            assertEquals(128, missing.exitCode)
+            assertTrue(
+                missing.stderr.contains("pathspec 'missing.txt' did not match any files"),
+                missing.stderr
+            )
+            Files.writeString(repo.resolve(".gitignore"), "ignored.log\n")
+            Files.writeString(repo.resolve("ignored.log"), "x\n")
+            val ignored = runKg(repo, "add", "-N", "ignored.log")
+            assertEquals(1, ignored.exitCode)
+            assertTrue(ignored.stderr.contains("ignored.log"), ignored.stderr)
+        }
+    }
+
 }
