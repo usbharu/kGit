@@ -50,6 +50,50 @@ class LinkedWorktreeTest {
     }
 
     @Test
+    fun listsBranchesCheckedOutAcrossMainAndLinkedWorktrees() {
+        val common = MemoryFileStore()
+        common.write("HEAD", "ref: refs/heads/main\n".encodeToByteArray())
+        common.write("worktrees/one/HEAD", "ref: refs/heads/topic\n".encodeToByteArray())
+        common.write("worktrees/two/HEAD", "${"a".repeat(40)}\n".encodeToByteArray())
+        common.write("worktrees/three/HEAD", "ref: refs/heads/other\n".encodeToByteArray())
+
+        val uses = runUnderTest { LinkedWorktree.branchUses(common) }
+        assertEquals(listOf("main", "topic", "other"), uses.map { it.branch })
+        assertTrue(uses[0].isMain)
+        assertTrue(uses.drop(1).none { it.isMain })
+        assertTrue(uses.none { it.isCurrent })
+    }
+
+    @Test
+    fun retargetsEveryHeadPointingAtTheRenamedBranch() {
+        val common = MemoryFileStore()
+        common.write("HEAD", "ref: refs/heads/main\n".encodeToByteArray())
+        common.write("worktrees/one/HEAD", "ref: refs/heads/main\n".encodeToByteArray())
+        common.write("worktrees/two/HEAD", "ref: refs/heads/other\n".encodeToByteArray())
+        val detached = "${"b".repeat(40)}\n"
+        common.write("worktrees/three/HEAD", detached.encodeToByteArray())
+
+        val updated = runUnderTest {
+            LinkedWorktree.retargetBranchHead(
+                common,
+                "refs/heads/main",
+                "refs/heads/trunk"
+            )
+        }
+        assertEquals(2, updated)
+        assertEquals("ref: refs/heads/trunk\n", common.read("HEAD").decodeToString())
+        assertEquals(
+            "ref: refs/heads/trunk\n",
+            common.read("worktrees/one/HEAD").decodeToString()
+        )
+        assertEquals(
+            "ref: refs/heads/other\n",
+            common.read("worktrees/two/HEAD").decodeToString()
+        )
+        assertEquals(detached, common.read("worktrees/three/HEAD").decodeToString())
+    }
+
+    @Test
     fun linkedGitDirNeedsHeadAndCommondir() {
         val store = MemoryFileStore()
         assertFalse(runUnderTest { Repository.isGitDir(store) })

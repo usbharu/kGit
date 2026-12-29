@@ -249,11 +249,15 @@ class BranchService(private val repository: Repository) {
         if (previous != null && !force) {
             throw BranchAlreadyExistsException("a branch named '$name' already exists")
         }
-        if (previous != null && force && repository.headBranchName() == name) {
-            throw BranchInUseException(
-                name,
-                "cannot force update the branch '$name' used by worktree"
-            )
+        if (previous != null && force) {
+            val inUse = LinkedWorktree.branchInUse(repository, name)
+            if (inUse != null) {
+                throw BranchInUseException(
+                    name,
+                    "cannot force update the branch '$name' used by worktree" +
+                        worktreeLocation(inUse)
+                )
+            }
         }
 
         val warnings = ArrayList<String>()
@@ -289,7 +293,7 @@ class BranchService(private val repository: Repository) {
      * `HEAD` otherwise. The checked-out branch is refused even with force.
      */
     fun delete(name: String, force: Boolean = false): BranchDeleteResult {
-        if (repository.headBranchName() == name) {
+        if (LinkedWorktree.branchInUse(repository, name) != null) {
             throw BranchInUseException(
                 name,
                 "cannot delete branch '$name' used by worktree"
@@ -373,17 +377,20 @@ class BranchService(private val repository: Repository) {
         if (oldRef == newRef) {
             return BranchRenameResult(source, newName, target)
         }
-        // Git refuses to overwrite the branch HEAD is on, even with -M: the
-        // old commit would become unreachable while the worktree stays put.
-        if (repository.headBranchName() == newName) {
-            throw BranchInUseException(
-                newName,
-                "cannot force update the branch '$newName' used by worktree"
-            )
-        }
         val previous = refs.resolve(newRef)
         if (previous != null && !force) {
             throw BranchAlreadyExistsException("a branch named '$newName' already exists")
+        }
+        // Git refuses to overwrite a branch checked out in any worktree, even
+        // with -M: the old commit would become unreachable while the worktree
+        // stays put.
+        val destinationUse = LinkedWorktree.branchInUse(repository, newName)
+        if (destinationUse != null) {
+            throw BranchInUseException(
+                newName,
+                "cannot force update the branch '$newName' used by worktree" +
+                    worktreeLocation(destinationUse)
+            )
         }
         val wasCurrent = repository.headBranchName() == source
         val warnings = ArrayList<String>()
@@ -409,6 +416,7 @@ class BranchService(private val repository: Repository) {
         }
         refs.update(newRef, target, previous ?: ObjectId.ZERO)
         refs.delete(oldRef, target)
+        LinkedWorktree.retargetBranchHead(repository.commonDir, oldRef, newRef)
         if (wasCurrent) refs.setHeadSymbolic(newRef)
         if (oldLogAvailable) {
             try {
@@ -477,6 +485,9 @@ class BranchService(private val repository: Repository) {
 
     private fun peelCommit(id: ObjectId, context: String): ObjectId =
         parser.peelToCommit(id, context)
+
+    private fun worktreeLocation(use: WorktreeBranchUse): String =
+        use.worktreePath?.let { " at '$it'" } ?: ""
 
     private fun matches(pattern: String?, value: String): Boolean =
         pattern == null || WildMatch.matches(pattern, value)
