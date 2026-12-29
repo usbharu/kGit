@@ -11850,7 +11850,7 @@ object Cli {
                 ownsDestination = true,
                 branch = branch,
                 noCheckout = noCheckout,
-                defaultBranch = source.config.getString(
+                defaultBranch = callerConfig(host, workDir).getString(
                     "init",
                     null,
                     "defaultBranch"
@@ -11866,6 +11866,48 @@ object Cli {
             if (!published) host.deleteRecursively(staging)
             throw failure
         }
+    }
+
+    /**
+     * Reads the configuration layers that belong to the caller of `clone`:
+     * system and global config plus `-c`/environment overrides. A detached
+     * clone source's own local config must not influence `init.defaultBranch`.
+     */
+    private fun callerConfig(host: CliHost, workDir: String): GitConfig {
+        fun loadAbsolute(path: String): GitConfig {
+            if (!host.pathExists(path) || host.isDirectory(path)) return GitConfig()
+            val parent = host.parentPath(path) ?: return GitConfig()
+            val name = host.fileName(path) ?: return GitConfig()
+            return GitConfig.load(host.fileStore(parent), name).also {
+                it.xdgConfigHome = host.xdgConfigHome()
+            }
+        }
+        val fallbacks = mutableListOf<GitConfig>()
+        if (!configFlagEnabled(host.env["GIT_CONFIG_NOSYSTEM"])) {
+            host.systemConfigPath(workDir)?.let { fallbacks.add(loadAbsolute(it)) }
+        }
+        val explicit = host.env["GIT_CONFIG_GLOBAL"]?.takeIf { it.isNotEmpty() }
+        if (explicit != null) {
+            fallbacks.add(loadAbsolute(host.resolvePath(workDir, explicit)))
+        } else {
+            host.xdgConfigHome()?.let {
+                fallbacks.add(loadAbsolute(host.resolvePath(it, "git/config")))
+            }
+            host.homeDirectory()?.let {
+                fallbacks.add(loadAbsolute(host.resolvePath(it, ".gitconfig")))
+            }
+        }
+        val combined = GitConfig().withFallbacks(fallbacks)
+        val overrides = (host as? ConfigOverrideCliHost)?.overrides ?: emptyList()
+        if (overrides.isNotEmpty()) {
+            val commandLine = GitConfig()
+            for ((rawKey, value) in overrides) {
+                val key = parseConfigKey(rawKey)
+                commandLine.addString(key.section, key.subsection, key.key, value)
+            }
+            combined.withOverrides(listOf(commandLine))
+        }
+        return combined
     }
 
     /**

@@ -207,4 +207,66 @@ class Wave4CliPart2InteropTest {
         }
     }
 
+    @Test
+    fun cloneDetachedSourceUsesCallerDefaultBranchConfig() {
+        requireGit()
+        withTempDir { root ->
+            val source = initRepo(root, "source")
+            git(source, "branch", "alpha")
+            git(source, "branch", "zeta")
+            git(source, "checkout", "-q", "--detach", "main")
+            // A setting in the source's local config must not be consulted.
+            git(source, "config", "init.defaultBranch", "zeta")
+
+            // Command-line config from the caller wins over source local config.
+            val cliClone = root.resolve("cli-clone")
+            val gitCliClone = root.resolve("git-cli-clone")
+            val gitCliResult = runGit(
+                root, "-c", "init.defaultBranch=zeta",
+                "clone", "-q", source.toString(), gitCliClone.toString()
+            )
+            val kgitCliResult = runKg(
+                root, "-c", "init.defaultBranch=zeta",
+                "clone", "-q", source.toString(), cliClone.toString()
+            )
+            assertEquals(0, gitCliResult.exitCode, gitCliResult.stderr)
+            assertEquals(0, kgitCliResult.exitCode, kgitCliResult.stderr)
+            assertEquals(
+                git(gitCliClone, "branch", "--show-current"),
+                git(cliClone, "branch", "--show-current")
+            )
+            assertEquals("zeta\n", git(cliClone, "branch", "--show-current"))
+
+            // Global config provided by the caller is also honored.
+            val globalConfig = root.resolve("global.conf")
+            Files.writeString(globalConfig, "[init]\n\tdefaultBranch = alpha\n")
+            val env = mapOf("GIT_CONFIG_GLOBAL" to globalConfig.toString())
+            val globalClone = root.resolve("global-clone")
+            val gitGlobalClone = root.resolve("git-global-clone")
+            val gitGlobalResult = runGit(
+                root, "clone", "-q", source.toString(), gitGlobalClone.toString(),
+                environment = env
+            )
+            val kgitGlobalResult = runKg(
+                root, "clone", "-q", source.toString(), globalClone.toString(),
+                env = env
+            )
+            assertEquals(0, gitGlobalResult.exitCode, gitGlobalResult.stderr)
+            assertEquals(0, kgitGlobalResult.exitCode, kgitGlobalResult.stderr)
+            assertEquals("alpha\n", git(globalClone, "branch", "--show-current"))
+
+            // Without a caller setting, source local config is still ignored and
+            // the matching branch is chosen by Git's normal fallback order.
+            val fallbackClone = root.resolve("fallback-clone")
+            val gitFallbackClone = root.resolve("git-fallback-clone")
+            runGit(root, "clone", "-q", source.toString(), gitFallbackClone.toString())
+            runKg(root, "clone", "-q", source.toString(), fallbackClone.toString())
+            assertEquals(
+                git(gitFallbackClone, "branch", "--show-current"),
+                git(fallbackClone, "branch", "--show-current")
+            )
+            assertEquals("alpha\n", git(fallbackClone, "branch", "--show-current"))
+        }
+    }
+
 }
