@@ -386,4 +386,309 @@ class Wave3TransferBranchInteropTest {
             runBoth("wildcard-delete-invalid", "origin", "--delete", "refs/heads/*")
         }
     }
+
+    @Test
+    fun pushDefaultModesMatchGitWhenRefspecIsOmitted() {
+        requireGit()
+        withTempDir { root ->
+            data class PushWorld(val remote: Path, val local: Path)
+
+            fun baseWorld(name: String): PushWorld {
+                val base = root.resolve(name)
+                val remote = base.resolve("remote.git")
+                val local = base.resolve("local")
+                gitOk(root, "init", "-q", "--bare", "-b", "main", remote.toString())
+                gitOk(root, "init", "-q", "-b", "main", local.toString())
+                gitOk(local, "config", "user.name", "Wave User")
+                gitOk(local, "config", "user.email", "wave@example.com")
+                gitOk(local, "remote", "add", "origin", remote.toString())
+                addCommit(local, "f.txt", "one\n", "one")
+                gitOk(local, "push", "-q", "-u", "origin", "main")
+                return PushWorld(remote, local)
+            }
+
+            fun pair(name: String, prepare: (PushWorld) -> Unit): Pair<PushWorld, PushWorld> {
+                val gitWorld = baseWorld("git-$name")
+                val kgitWorld = baseWorld("kgit-$name")
+                prepare(gitWorld)
+                prepare(kgitWorld)
+                return gitWorld to kgitWorld
+            }
+
+            fun comparePush(
+                label: String,
+                gitWorld: PushWorld,
+                kgitWorld: PushWorld
+            ): Pair<GitResult, CliResult> {
+                val expected = gitRun(gitWorld.local, "push", "origin")
+                val actual = kg(kgitWorld.local, "push", "origin")
+                assertEquals(expected.exitCode, actual.exitCode, label)
+                assertEquals(
+                    normalize(expected.stderr, gitWorld.remote),
+                    normalize(actual.stderr, kgitWorld.remote),
+                    label
+                )
+                assertEquals(
+                    normalize(expected.stdoutText(), gitWorld.remote),
+                    normalize(actual.stdoutText(), kgitWorld.remote),
+                    label
+                )
+                assertEquals(
+                    gitOk(gitWorld.local, "for-each-ref", "--format=%(refname) %(objectname)"),
+                    gitOk(kgitWorld.local, "for-each-ref", "--format=%(refname) %(objectname)"),
+                    label
+                )
+                assertEquals(
+                    gitOk(gitWorld.remote, "for-each-ref", "--format=%(refname) %(objectname)"),
+                    gitOk(kgitWorld.remote, "for-each-ref", "--format=%(refname) %(objectname)"),
+                    label
+                )
+                return expected to actual
+            }
+
+            for (mode in listOf("simple", "upstream", "nothing")) {
+                val (gitWorld, kgitWorld) = pair(mode) { world ->
+                    gitOk(world.local, "checkout", "-q", "-b", "topic")
+                    addCommit(world.local, "f.txt", "topic\n", "topic")
+                    gitOk(world.local, "config", "push.default", mode)
+                }
+                comparePush("$mode-no-upstream", gitWorld, kgitWorld)
+            }
+
+            run {
+                val (gitWorld, kgitWorld) = pair("current") { world ->
+                    gitOk(world.local, "checkout", "-q", "-b", "topic")
+                    addCommit(world.local, "f.txt", "topic\n", "topic")
+                    gitOk(world.local, "config", "push.default", "current")
+                }
+                comparePush("current", gitWorld, kgitWorld)
+                assertEquals(
+                    0,
+                    gitRun(kgitWorld.remote, "rev-parse", "--verify", "-q", "refs/heads/topic").exitCode
+                )
+            }
+
+            run {
+                val (gitWorld, kgitWorld) = pair("simple-matching") { world ->
+                    gitOk(world.local, "checkout", "-q", "-b", "topic")
+                    addCommit(world.local, "f.txt", "topic\n", "topic")
+                    gitOk(world.local, "push", "-q", "-u", "origin", "topic")
+                    addCommit(world.local, "f.txt", "topic2\n", "topic2")
+                    gitOk(world.local, "config", "push.default", "simple")
+                }
+                comparePush("simple-matching", gitWorld, kgitWorld)
+            }
+
+            run {
+                val (gitWorld, kgitWorld) = pair("simple-mismatch-and-upstream") { world ->
+                    gitOk(world.local, "checkout", "-q", "-b", "topic")
+                    addCommit(world.local, "f.txt", "topic\n", "topic")
+                    gitOk(world.local, "push", "-q", "-u", "origin", "topic:up")
+                    gitOk(world.local, "config", "push.default", "simple")
+                }
+                val (expected, actual) = comparePush(
+                    "simple-mismatch",
+                    gitWorld,
+                    kgitWorld
+                )
+                assertEquals(128, expected.exitCode)
+                assertTrue(
+                    expected.stderr.contains("upstream branch of your current branch does not match")
+                )
+                assertTrue(
+                    actual.stderr.contains("upstream branch of your current branch does not match"),
+                    actual.stderr
+                )
+
+                for (world in listOf(gitWorld, kgitWorld)) {
+                    gitOk(world.local, "config", "push.default", "upstream")
+                    addCommit(world.local, "f.txt", "topic2\n", "topic2")
+                }
+                comparePush("upstream-configured", gitWorld, kgitWorld)
+                assertEquals(
+                    gitOk(gitWorld.local, "rev-parse", "HEAD").trim(),
+                    gitOk(gitWorld.remote, "rev-parse", "refs/heads/up").trim()
+                )
+                assertEquals(
+                    gitOk(kgitWorld.local, "rev-parse", "HEAD").trim(),
+                    gitOk(kgitWorld.remote, "rev-parse", "refs/heads/up").trim()
+                )
+            }
+        }
+    }
+
+    @Test
+    fun receiveDenyCurrentBranchAndDenyNonFastForwardsMatchGit() {
+        requireGit()
+        withTempDir { root ->
+            data class PolicyWorld(val remote: Path, val local: Path)
+
+            fun policyWorld(name: String, denyCurrentBranch: String?): PolicyWorld {
+                val base = root.resolve(name)
+                val remote = base.resolve("remote")
+                val local = base.resolve("local")
+                gitOk(root, "init", "-q", "-b", "main", remote.toString())
+                gitOk(remote, "config", "user.name", "Wave User")
+                gitOk(remote, "config", "user.email", "wave@example.com")
+                if (denyCurrentBranch != null) {
+                    gitOk(remote, "config", "receive.denyCurrentBranch", denyCurrentBranch)
+                }
+                addCommit(remote, "base.txt", "base\n", "base")
+                gitOk(root, "clone", "-q", remote.toString(), local.toString())
+                gitOk(local, "config", "user.name", "Wave User")
+                gitOk(local, "config", "user.email", "wave@example.com")
+                gitOk(local, "checkout", "-q", "-b", "other")
+                addCommit(local, "other.txt", "other\n", "other")
+                return PolicyWorld(remote, local)
+            }
+
+            fun assertSameRemoteState(label: String, gitWorld: PolicyWorld, kgitWorld: PolicyWorld) {
+                assertEquals(
+                    gitOk(gitWorld.remote, "for-each-ref", "--format=%(refname) %(objectname)"),
+                    gitOk(kgitWorld.remote, "for-each-ref", "--format=%(refname) %(objectname)"),
+                    label
+                )
+                assertEquals(
+                    gitOk(gitWorld.remote, "status", "--porcelain"),
+                    gitOk(kgitWorld.remote, "status", "--porcelain"),
+                    label
+                )
+                assertEquals(
+                    Files.exists(gitWorld.remote.resolve("other.txt")),
+                    Files.exists(kgitWorld.remote.resolve("other.txt")),
+                    label
+                )
+                assertEquals(
+                    Files.readString(gitWorld.remote.resolve("base.txt")),
+                    Files.readString(kgitWorld.remote.resolve("base.txt")),
+                    label
+                )
+            }
+
+            for ((mode, expectedExit, summary) in listOf(
+                Triple("refuse", 1, "(branch is currently checked out)"),
+                Triple("ignore", 0, ""),
+                Triple("false", 0, ""),
+                Triple("warn", 0, "warning: updating the current branch"),
+                Triple("updateInstead", 0, "")
+            )) {
+                val gitWorld = policyWorld("git-$mode", mode)
+                val kgitWorld = policyWorld("kgit-$mode", mode)
+                val expected = gitRun(gitWorld.local, "push", "origin", "other:main")
+                val actual = kg(kgitWorld.local, "push", "origin", "other:main")
+                assertEquals(expectedExit, expected.exitCode, mode)
+                assertEquals(expected.exitCode, actual.exitCode, "$mode: ${actual.stderr}")
+                if (summary.isNotEmpty()) {
+                    assertTrue(expected.stderr.contains(summary), "$mode git: ${expected.stderr}")
+                    assertTrue(actual.stderr.contains(summary), "$mode kGit: ${actual.stderr}")
+                }
+                assertSameRemoteState(mode, gitWorld, kgitWorld)
+            }
+
+            run {
+                val gitWorld = policyWorld("git-updateInstead-unstaged", "updateInstead")
+                val kgitWorld = policyWorld("kgit-updateInstead-unstaged", "updateInstead")
+                for (world in listOf(gitWorld, kgitWorld)) {
+                    Files.writeString(world.remote.resolve("base.txt"), "dirty\n")
+                }
+                val expected = gitRun(gitWorld.local, "push", "origin", "other:main")
+                val actual = kg(kgitWorld.local, "push", "origin", "other:main")
+                assertEquals(1, expected.exitCode)
+                assertEquals(expected.exitCode, actual.exitCode, actual.stderr)
+                assertTrue(
+                    expected.stderr.contains("(Working directory has unstaged changes)"),
+                    expected.stderr
+                )
+                assertTrue(
+                    actual.stderr.contains("(Working directory has unstaged changes)"),
+                    actual.stderr
+                )
+                assertSameRemoteState("updateInstead-unstaged", gitWorld, kgitWorld)
+            }
+
+            run {
+                val gitWorld = policyWorld("git-updateInstead-staged", "updateInstead")
+                val kgitWorld = policyWorld("kgit-updateInstead-staged", "updateInstead")
+                for (world in listOf(gitWorld, kgitWorld)) {
+                    Files.writeString(world.remote.resolve("base.txt"), "staged\n")
+                    gitOk(world.remote, "add", "base.txt")
+                }
+                val expected = gitRun(gitWorld.local, "push", "origin", "other:main")
+                val actual = kg(kgitWorld.local, "push", "origin", "other:main")
+                assertEquals(1, expected.exitCode)
+                assertEquals(expected.exitCode, actual.exitCode, actual.stderr)
+                assertTrue(
+                    expected.stderr.contains("(Working directory has staged changes)"),
+                    expected.stderr
+                )
+                assertTrue(
+                    actual.stderr.contains("(Working directory has staged changes)"),
+                    actual.stderr
+                )
+                assertSameRemoteState("updateInstead-staged", gitWorld, kgitWorld)
+            }
+
+            run {
+                val gitWorld = policyWorld("git-updateInstead-untracked", "updateInstead")
+                val kgitWorld = policyWorld("kgit-updateInstead-untracked", "updateInstead")
+                for (world in listOf(gitWorld, kgitWorld)) {
+                    Files.writeString(world.remote.resolve("other.txt"), "untracked\n")
+                }
+                val expected = gitRun(gitWorld.local, "push", "origin", "other:main")
+                val actual = kg(kgitWorld.local, "push", "origin", "other:main")
+                assertEquals(1, expected.exitCode)
+                assertEquals(expected.exitCode, actual.exitCode, actual.stderr)
+                assertTrue(
+                    expected.stderr.contains("(Could not update working tree to new HEAD)"),
+                    expected.stderr
+                )
+                assertTrue(
+                    actual.stderr.contains("(Could not update working tree to new HEAD)"),
+                    actual.stderr
+                )
+                assertSameRemoteState("updateInstead-untracked", gitWorld, kgitWorld)
+            }
+
+            run {
+                fun nffWorld(name: String): PolicyWorld {
+                    val base = root.resolve(name)
+                    val remote = base.resolve("remote.git")
+                    val local = base.resolve("local")
+                    gitOk(root, "init", "-q", "--bare", "-b", "main", remote.toString())
+                    gitOk(remote, "config", "receive.denyNonFastForwards", "true")
+                    gitOk(root, "init", "-q", "-b", "main", local.toString())
+                    gitOk(local, "config", "user.name", "Wave User")
+                    gitOk(local, "config", "user.email", "wave@example.com")
+                    gitOk(local, "remote", "add", "origin", remote.toString())
+                    addCommit(local, "f.txt", "one\n", "one")
+                    gitOk(local, "push", "-q", "-u", "origin", "main")
+                    gitOk(local, "checkout", "-q", "-b", "other")
+                    addCommit(local, "f.txt", "other\n", "other")
+                    gitOk(local, "checkout", "-q", "main")
+                    addCommit(local, "f.txt", "remote2\n", "remote2")
+                    gitOk(local, "push", "-q", "origin", "main")
+                    return PolicyWorld(remote, local)
+                }
+
+                val gitWorld = nffWorld("git-denyNonFastForwards")
+                val kgitWorld = nffWorld("kgit-denyNonFastForwards")
+                val expected = gitRun(gitWorld.local, "push", "--force", "origin", "other:main")
+                val actual = kg(kgitWorld.local, "push", "--force", "origin", "other:main")
+                assertEquals(1, expected.exitCode)
+                assertEquals(expected.exitCode, actual.exitCode, actual.stderr)
+                assertTrue(
+                    expected.stderr.contains("(non-fast-forward)"),
+                    expected.stderr
+                )
+                assertTrue(
+                    actual.stderr.contains("(non-fast-forward)"),
+                    actual.stderr
+                )
+                assertEquals(
+                    gitOk(gitWorld.remote, "for-each-ref", "--format=%(refname) %(objectname)"),
+                    gitOk(kgitWorld.remote, "for-each-ref", "--format=%(refname) %(objectname)")
+                )
+            }
+        }
+    }
 }

@@ -5,6 +5,11 @@ import org.kgit.core.ObjectType
 import org.kgit.core.objects.Commit
 import org.kgit.core.objects.PersonIdent
 import org.kgit.core.revwalk.MergeBase
+import org.kgit.core.worktree.StatusService
+import org.kgit.core.worktree.WorktreeConflictException
+import org.kgit.core.worktree.WorktreeUpdatePolicy
+import org.kgit.core.worktree.WorktreeUpdateTransaction
+import org.kgit.core.worktree.WorktreeUpdater
 
 /** One requested push refspec. */
 data class PushRefSpec(
@@ -191,20 +196,52 @@ class PushService(
                 stderr.add("fatal: You are not currently on a branch.")
                 return PushResult(128, stdout, stderr)
             }
-            val configuredRemote = local.config.getString("branch", branch, "remote")
-            val merge = local.config.getString("branch", branch, "merge")
-            if (configuredRemote == null || merge == null) {
-                stderr.add("fatal: The current branch $branch has no upstream branch.")
-                stderr.add("To push the current branch and set the remote as upstream, use")
-                stderr.add("")
-                stderr.add("    git push --set-upstream $remoteName $branch")
-                stderr.add("")
-                stderr.add("To have this happen automatically for branches without a tracking")
-                stderr.add("upstream, see 'push.autoSetupRemote' in 'git help config'.")
-                stderr.add("")
+            val pushDefault = (local.config.getString("push", null, "default") ?: "simple")
+                .lowercase()
+            if (pushDefault == "nothing") {
+                stderr.add(
+                    "fatal: You didn't specify any refspecs to push, and " +
+                        "push.default is \"nothing\"."
+                )
                 return PushResult(128, stdout, stderr)
             }
-            addUpdate(branch, merge, options.force)
+            if (pushDefault == "current") {
+                addUpdate(branch, "refs/heads/$branch", options.force)
+            } else {
+                val configuredRemote = local.config.getString("branch", branch, "remote")
+                val merge = local.config.getString("branch", branch, "merge")
+                if (configuredRemote == null || merge == null) {
+                    stderr.add("fatal: The current branch $branch has no upstream branch.")
+                    stderr.add("To push the current branch and set the remote as upstream, use")
+                    stderr.add("")
+                    stderr.add("    git push --set-upstream $remoteName $branch")
+                    stderr.add("")
+                    stderr.add("To have this happen automatically for branches without a tracking")
+                    stderr.add("upstream, see 'push.autoSetupRemote' in 'git help config'.")
+                    stderr.add("")
+                    return PushResult(128, stdout, stderr)
+                }
+                if (pushDefault == "simple" && merge != "refs/heads/$branch") {
+                    val upstreamBranch = merge.removePrefix("refs/heads/")
+                    val pushRemote = remoteName ?: configuredRemote
+                    stderr.add("fatal: The upstream branch of your current branch does not match")
+                    stderr.add("the name of your current branch.  To push to the upstream branch")
+                    stderr.add("on the remote, use")
+                    stderr.add("")
+                    stderr.add("    git push $pushRemote HEAD:$upstreamBranch")
+                    stderr.add("")
+                    stderr.add("To push to the branch of the same name on the remote, use")
+                    stderr.add("")
+                    stderr.add("    git push $pushRemote HEAD")
+                    stderr.add("")
+                    stderr.add("To avoid automatically configuring an upstream branch when its name")
+                    stderr.add("won't match the local branch, see option 'simple' of branch.autoSetupMerge")
+                    stderr.add("in 'git help config'.")
+                    stderr.add("")
+                    return PushResult(128, stdout, stderr)
+                }
+                addUpdate(branch, merge, options.force)
+            }
         }
 
         if (resolutionFailed) {
@@ -224,6 +261,17 @@ class PushService(
         var changed = false
         var attempted = false
         val hints = ArrayList<String>()
+        val remoteWarnings = ArrayList<String>()
+        val denyCurrentBranch = (target.config.getString(
+            "receive",
+            null,
+            "denyCurrentBranch"
+        ) ?: "refuse").lowercase()
+        val denyNonFastForwards = target.config.getBoolean(
+            "receive",
+            null,
+            "denyNonFastForwards"
+        ) ?: false
         for (update in updates) {
             val current = target.refDatabase.resolve(update.destinationRef)
             val sourceId = update.sourceId
@@ -260,14 +308,39 @@ class PushService(
 
             val raw = local.objectDatabase.readRaw(sourceId)
             val isTagRef = update.destinationRef.startsWith("refs/tags/")
-            if (!isTagRef && isCheckedOutTargetBranch(update.destinationRef)) {
-                stderr.add(
-                    " ! [remote rejected] ${update.sourceDisplay} -> " +
-                        "${update.destinationDisplay} (branch is currently checked out)"
-                )
-                attempted = true
-                rejected = true
-                continue
+            var updateInstead = false
+            var warnCheckedOut = false
+            if (!isTagRef) {
+                val checkedOutUse = checkedOutTargetUse(update.destinationRef)
+                if (checkedOutUse != null) {
+                    when (denyCurrentBranch) {
+                        "ignore", "false" -> Unit
+                        "warn" -> warnCheckedOut = true
+                        "updateinstead" -> {
+                            if (checkedOutUse.isCurrent) {
+                                updateInstead = true
+                            } else {
+                                stderr.add(
+                                    " ! [remote rejected] ${update.sourceDisplay} -> " +
+                                        "${update.destinationDisplay} " +
+                                        "(branch is currently checked out)"
+                                )
+                                attempted = true
+                                rejected = true
+                                continue
+                            }
+                        }
+                        else -> {
+                            stderr.add(
+                                " ! [remote rejected] ${update.sourceDisplay} -> " +
+                                    "${update.destinationDisplay} (branch is currently checked out)"
+                            )
+                            attempted = true
+                            rejected = true
+                            continue
+                        }
+                    }
+                }
             }
 
             if (current != null && current == sourceId) {
@@ -285,25 +358,34 @@ class PushService(
                 rejected = true
                 continue
             }
-            if (current != null && !isTagRef && !update.force) {
+            if (current != null && !isTagRef) {
                 val oldCommit = peelToCommit(current)
                 val newCommit = peelToCommit(sourceId)
-                if (oldCommit == null || newCommit == null ||
-                    !MergeBase.isAncestor(local, oldCommit, newCommit)
-                ) {
+                val fastForward = oldCommit != null && newCommit != null &&
+                    MergeBase.isAncestor(local, oldCommit, newCommit)
+                if (!update.force) {
+                    if (!fastForward) {
+                        stderr.add(
+                            " ! [rejected]        ${update.sourceDisplay} -> " +
+                                "${update.destinationDisplay} (non-fast-forward)"
+                        )
+                        hints.add(
+                            "hint: Updates were rejected because the tip of your current branch is behind"
+                        )
+                        hints.add(
+                            "hint: its remote counterpart. If you want to integrate the remote changes,"
+                        )
+                        hints.add("hint: use 'git pull' before pushing again.")
+                        hints.add(
+                            "hint: See the 'Note about fast-forwards' in 'git push --help' for details."
+                        )
+                        rejected = true
+                        continue
+                    }
+                } else if (denyNonFastForwards && !fastForward) {
                     stderr.add(
-                        " ! [rejected]        ${update.sourceDisplay} -> " +
+                        " ! [remote rejected] ${update.sourceDisplay} -> " +
                             "${update.destinationDisplay} (non-fast-forward)"
-                    )
-                    hints.add(
-                        "hint: Updates were rejected because the tip of your current branch is behind"
-                    )
-                    hints.add(
-                        "hint: its remote counterpart. If you want to integrate the remote changes,"
-                    )
-                    hints.add("hint: use 'git pull' before pushing again.")
-                    hints.add(
-                        "hint: See the 'Note about fast-forwards' in 'git push --help' for details."
                     )
                     rejected = true
                     continue
@@ -311,9 +393,67 @@ class PushService(
             }
 
             if (!options.dryRun) {
-                copyObjects(sourceId)
+                var worktreeTransaction: WorktreeUpdateTransaction? = null
+                var objectsReady = false
+                if (updateInstead) {
+                    val targetTree = peelToCommit(sourceId)?.let { commitId ->
+                        val commitRaw = local.objectDatabase.readRaw(commitId)
+                        Commit.parse(commitRaw.data).tree
+                    }
+                    if (targetTree == null) {
+                        stderr.add(
+                            " ! [remote rejected] ${update.sourceDisplay} -> " +
+                                "${update.destinationDisplay} " +
+                                "(Could not update working tree to new HEAD)"
+                        )
+                        rejected = true
+                        continue
+                    }
+                    val status = StatusService(target).compute()
+                    val conflict = when {
+                        status.unstaged.isNotEmpty() ->
+                            "Working directory has unstaged changes"
+                        status.staged.isNotEmpty() ->
+                            "Working directory has staged changes"
+                        else -> null
+                    }
+                    if (conflict != null) {
+                        stderr.add(
+                            " ! [remote rejected] ${update.sourceDisplay} -> " +
+                                "${update.destinationDisplay} ($conflict)"
+                        )
+                        rejected = true
+                        continue
+                    }
+                    copyObjects(sourceId)
+                    objectsReady = true
+                    try {
+                        worktreeTransaction = WorktreeUpdater(target).updateToTreeWithRollback(
+                            targetTree,
+                            WorktreeUpdatePolicy(force = false)
+                        )
+                    } catch (_: WorktreeConflictException) {
+                        stderr.add(
+                            " ! [remote rejected] ${update.sourceDisplay} -> " +
+                                "${update.destinationDisplay} " +
+                                "(Could not update working tree to new HEAD)"
+                        )
+                        rejected = true
+                        continue
+                    }
+                }
+                if (!objectsReady) copyObjects(sourceId)
                 val expected = current ?: ObjectId.ZERO
-                target.refDatabase.update(update.destinationRef, sourceId, expected)
+                try {
+                    target.refDatabase.update(update.destinationRef, sourceId, expected)
+                } catch (failure: Throwable) {
+                    worktreeTransaction?.rollback()
+                    throw failure
+                }
+                worktreeTransaction?.commit()
+                if (warnCheckedOut) {
+                    remoteWarnings.add("remote: warning: updating the current branch")
+                }
                 if (isTagRef) {
                     ReflogWriter(target.gitDir, target.config).append(
                         update.destinationRef,
@@ -371,22 +511,30 @@ class PushService(
         if (rejected) {
             stderr.add("error: failed to push some refs to '$remoteUrl'")
             stderr.addAll(hints)
-            if (attempted && !options.quiet) stderr.add(0, "To $remoteUrl")
+            if (attempted && !options.quiet) {
+                stderr.add(0, "To $remoteUrl")
+                for (warning in remoteWarnings.asReversed()) stderr.add(0, warning)
+            }
             return PushResult(1, stdout, stderr)
         }
         if (!attempted && !options.quiet) {
             stderr.add("Everything up-to-date")
         } else if (!options.quiet && attempted) {
             stderr.add(0, "To $remoteUrl")
+            for (warning in remoteWarnings.asReversed()) stderr.add(0, warning)
         }
         return PushResult(0, stdout, stderr)
     }
 
     /** True when [ref] is a branch checked out in any worktree of the non-bare target. */
-    private fun isCheckedOutTargetBranch(ref: String): Boolean {
-        if (target.isBare || !ref.startsWith("refs/heads/")) return false
+    private fun isCheckedOutTargetBranch(ref: String): Boolean =
+        checkedOutTargetUse(ref) != null
+
+    /** Returns the worktree that has [ref] checked out, if any. */
+    private fun checkedOutTargetUse(ref: String): WorktreeBranchUse? {
+        if (target.isBare || !ref.startsWith("refs/heads/")) return null
         val branch = ref.removePrefix("refs/heads/")
-        return LinkedWorktree.branchInUse(target, branch) != null
+        return LinkedWorktree.branchInUse(target, branch)
     }
 
     /** Maps one ref matched by a wildcard push refspec to its destination. */
