@@ -351,6 +351,12 @@ class UnifiedDiffFormatter(
         builder.writeByte(' '.code)
         builder.write(quotedWithPrefix("b/", entry.pathBytes))
         builder.writeByte('\n'.code)
+        if (entry.oldMode != null && entry.newMode != null &&
+            entry.oldMode != entry.newMode
+        ) {
+            builder.writeAscii("old mode ${modeText(entry.oldMode)}\n")
+            builder.writeAscii("new mode ${modeText(entry.newMode)}\n")
+        }
         builder.writeAscii("similarity index ${entry.similarity ?: 100}%\n")
         builder.writeAscii("rename from ")
         builder.write(GitPathQuote.quote(oldPath, options.quotePaths))
@@ -361,30 +367,36 @@ class UnifiedDiffFormatter(
 
         val oldData = entry.oldData
         val newData = entry.newData
-        if ((entry.similarity ?: 100) >= 100 || oldData == null || newData == null) return
-        val oldBinary = containsNul(oldData)
-        val newBinary = containsNul(newData)
-        if (oldBinary || newBinary) {
-            builder.writeAscii("Binary files ")
-            builder.write(quotedWithPrefix("a/", oldPath))
-            builder.writeAscii(" and ")
-            builder.write(quotedWithPrefix("b/", entry.pathBytes))
-            builder.writeAscii(" differ\n")
+        val idsDiffer = idOrZero(entry.oldId) != idOrZero(entry.newId)
+        val binary = entry.binary ||
+            (oldData != null && containsNul(oldData)) ||
+            (newData != null && containsNul(newData))
+        if (binary) {
+            if (idsDiffer) {
+                writeIndexLine(
+                    builder,
+                    entry.oldId,
+                    entry.newId,
+                    entry.oldMode,
+                    entry.newMode
+                )
+                builder.writeAscii("Binary files ")
+                builder.write(quotedWithPrefix("a/", oldPath))
+                builder.writeAscii(" and ")
+                builder.write(quotedWithPrefix("b/", entry.pathBytes))
+                builder.writeAscii(" differ\n")
+            }
             return
         }
-        val idsDiffer = idOrZero(entry.oldId) != idOrZero(entry.newId)
+        if ((entry.similarity ?: 100) >= 100 || oldData == null || newData == null) return
         if (idsDiffer) {
-            builder.writeAscii("index ")
-            builder.writeAscii(abbreviate(entry.oldId))
-            builder.writeAscii("..")
-            builder.writeAscii(abbreviate(entry.newId))
-            if (entry.oldMode != null && entry.newMode != null &&
-                entry.oldMode == entry.newMode
-            ) {
-                builder.writeByte(' '.code)
-                builder.writeAscii(modeText(entry.oldMode))
-            }
-            builder.writeByte('\n'.code)
+            writeIndexLine(
+                builder,
+                entry.oldId,
+                entry.newId,
+                entry.oldMode,
+                entry.newMode
+            )
         }
         val oldLines = oldData.takeIf { it.isNotEmpty() }?.let { RawLine.split(it) }
             ?: emptyList()
@@ -395,6 +407,24 @@ class UnifiedDiffFormatter(
         writeFileHeader(builder, "--- ", "a/", oldPath, entry.oldMode)
         writeFileHeader(builder, "+++ ", "b/", entry.pathBytes, entry.newMode)
         writeHunks(builder, edits, oldLines, newLines)
+    }
+
+    private fun writeIndexLine(
+        builder: ByteArrayBuilder,
+        oldId: ObjectId?,
+        newId: ObjectId?,
+        oldMode: FileMode?,
+        newMode: FileMode?
+    ) {
+        builder.writeAscii("index ")
+        builder.writeAscii(abbreviate(oldId))
+        builder.writeAscii("..")
+        builder.writeAscii(abbreviate(newId))
+        if (oldMode != null && newMode != null && oldMode == newMode) {
+            builder.writeByte(' '.code)
+            builder.writeAscii(modeText(oldMode))
+        }
+        builder.writeByte('\n'.code)
     }
 
     /**

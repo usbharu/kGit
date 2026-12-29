@@ -188,4 +188,29 @@ class Wave3WorktreeMergeInteropTest {
             }
         }
     }
+
+    @Test
+    fun diffRenameModeChangeAndBinaryAttributeMatchGit() {
+        requireGit()
+        withTempDir { root ->
+            val repo = root.resolve("repo")
+            initRepo(repo)
+            write(repo, ".gitattributes", "*.bin binary\n")
+            write(repo, "a.txt", "line1\nline2\nline3\nline4\n")
+            write(repo, "old.bin", "line1\nline2\nline3\nline4\n")
+            commit(repo, "base")
+            gitOk(repo, "mv", "a.txt", "b.txt")
+            write(repo, "b.txt", "line1\nline2\nline3\nline5\n")
+            gitOk(repo, "update-index", "--chmod=+x", "b.txt")
+            gitOk(repo, "mv", "old.bin", "new.bin")
+            write(repo, "new.bin", "line1\nline2\nline3\nline6\n")
+            commit(repo, "rename")
+
+            val expected = gitOk(repo, "-c", "core.abbrev=7", "diff", "--no-color", "HEAD~1", "HEAD")
+            val actual = runKg(repo, "diff", "HEAD~1", "HEAD")
+
+            assertEquals(0, actual.exitCode, actual.stderr)
+            assertEquals(expected, actual.stdoutText())
+        }
+    }
 }

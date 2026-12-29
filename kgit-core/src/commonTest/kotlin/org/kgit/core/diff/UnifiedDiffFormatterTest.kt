@@ -163,6 +163,73 @@ class UnifiedDiffFormatterTest {
     }
 
     @Test
+    fun renameWithModeChangeEmitsModeLinesBeforeSimilarity() {
+        val entry = DiffEntry(
+            pathBytes = "b.txt".encodeToByteArray(),
+            status = DiffStatus.RENAMED,
+            oldMode = FileMode.REGULAR_FILE,
+            newMode = FileMode.EXECUTABLE_FILE,
+            oldId = idA,
+            newId = idB,
+            oldData = "line1\nline2\nline3\nline4\n".encodeToByteArray(),
+            newData = "line1\nline2\nline3\nline5\n".encodeToByteArray(),
+            similarity = 75,
+            oldPathBytes = "a.txt".encodeToByteArray(),
+            binary = false
+        )
+        assertEquals(
+            """
+            diff --git a/a.txt b/b.txt
+            old mode 100644
+            new mode 100755
+            similarity index 75%
+            rename from a.txt
+            rename to b.txt
+            index aaaaaaa..bbbbbbb
+            --- a/a.txt
+            +++ b/b.txt
+            @@ -1,4 +1,4 @@
+             line1
+             line2
+             line3
+            -line4
+            +line5
+
+            """.trimIndent(),
+            format(entry)
+        )
+    }
+
+    @Test
+    fun renameRespectsDeclaredBinaryAttribute() {
+        val entry = DiffEntry(
+            pathBytes = "b.txt".encodeToByteArray(),
+            status = DiffStatus.RENAMED,
+            oldMode = FileMode.REGULAR_FILE,
+            newMode = FileMode.REGULAR_FILE,
+            oldId = idA,
+            newId = idB,
+            oldData = "line1\nline2\n".encodeToByteArray(),
+            newData = "line1\nline3\n".encodeToByteArray(),
+            similarity = 50,
+            oldPathBytes = "a.txt".encodeToByteArray(),
+            binary = true
+        )
+        assertEquals(
+            """
+            diff --git a/a.txt b/b.txt
+            similarity index 50%
+            rename from a.txt
+            rename to b.txt
+            index aaaaaaa..bbbbbbb 100644
+            Binary files a/a.txt and b/b.txt differ
+
+            """.trimIndent(),
+            format(entry)
+        )
+    }
+
+    @Test
     fun typeChangeIsTwoDeleteAndAddBlocks() {
         val entry = entry(
             path = "f",
