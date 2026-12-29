@@ -149,12 +149,22 @@ internal class CompiledPattern private constructor(
         val folded = normalize(byte)
         var contained = token.singles[folded] ||
             token.ranges.any { folded in it } ||
-            token.posix.any { it.matches(folded) }
+            token.posix.any { posixClassMatches(it, folded) }
         if (!contained && ignoreCase) {
             val upper = asciiUpper(byte)
             contained = token.singles[upper] || token.ranges.any { upper in it }
         }
         return contained != token.negated
+    }
+
+    private fun posixClassMatches(posix: PosixClass, folded: Int): Boolean {
+        // Git's wildmatch folds the text byte before checking POSIX classes.
+        // With WM_CASEFOLD, both [:lower:] and [:upper:] accept either case,
+        // and a negated [![:upper:]] excludes both cases too.
+        if (ignoreCase && (posix == PosixClass.LOWER || posix == PosixClass.UPPER)) {
+            return PosixClass.ALPHA.matches(folded)
+        }
+        return posix.matches(folded)
     }
 
     private fun normalize(byte: Int): Int = if (ignoreCase) asciiLower(byte) else byte

@@ -71,6 +71,69 @@ class CliWildMatchInteropTest {
     }
 
     @Test
+    fun gitignorePosixClassesRespectCoreIgnoreCaseLikeGit() {
+        requireGit()
+        withTempDir { root ->
+            val repo = root.resolve("repo")
+            initGitRepository(repo)
+            git(repo, "config", "core.ignorecase", "true")
+            Files.writeString(
+                repo.resolve(".gitignore"),
+                """
+                up[[:upper:]]
+                notup[![:upper:]]
+                low[[:lower:]]
+                notlow[![:lower:]]
+                """.trimIndent() + "\n"
+            )
+
+            // Keep case-variant names in separate directories so Git's
+            // ignorecase index handling cannot fold them onto one path.
+            val files = listOf(
+                "up1", "notup1", "notup-",
+                "low1", "notlow1", "notlow-",
+                "d1/upA", "d2/upa",
+                "d1/notupA", "d2/notupa",
+                "d1/lowA", "d2/lowa",
+                "d1/notlowA", "d2/notlowa",
+                "keep.txt"
+            )
+            for (name in files) {
+                val file = repo.resolve(name)
+                Files.createDirectories(file.parent)
+                Files.writeString(file, "x\n")
+            }
+
+            git(repo, "add", "-A")
+            val expected = git(repo, "ls-files")
+                .lineSequence()
+                .filter { it.isNotEmpty() }
+                .sorted()
+                .toList()
+            Files.delete(repo.resolve(".git/index"))
+
+            val add = runKg(repo, "add", "-A")
+            assertEquals(0, add.exitCode, add.stderr)
+            val actual = runKg(repo, "ls-files").stdoutText()
+                .lineSequence()
+                .filter { it.isNotEmpty() }
+                .sorted()
+                .toList()
+
+            assertEquals(
+                listOf(
+                    ".gitignore", "keep.txt", "low1", "up1",
+                    "d1/notlowA", "d2/notlowa",
+                    "d1/notupA", "d2/notupa"
+                ).sorted(),
+                expected,
+                "Git must fold POSIX upper/lower under core.ignorecase"
+            )
+            assertEquals(expected, actual)
+        }
+    }
+
+    @Test
     fun gitignorePosixClassesAndDoubleStarMatchGit() {
         requireGit()
         withTempDir { root ->
