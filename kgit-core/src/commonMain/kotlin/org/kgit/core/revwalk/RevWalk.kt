@@ -7,7 +7,11 @@ import org.kgit.core.storage.ObjectReader
 
 /** Sort options understood by [RevWalk]. */
 enum class RevSort {
-    /** Newest committer timestamp first; ties are broken by object id. */
+    /**
+     * Newest committer timestamp first; equal timestamps keep the order in
+     * which commits entered the walk (marked starts first, then parents as
+     * each commit is emitted).
+     */
     COMMIT_TIME_DESC,
 
     /**
@@ -299,7 +303,7 @@ class RevWalk(
         val order: Long = 0L
     )
 
-    /** Binary max-heap ordered by committer or author time and object id. */
+    /** Binary max-heap ordered by committer or author time, then walk insertion order. */
     private class CommitHeap(private val authorDate: Boolean = false) {
         private val items = ArrayList<QueuedCommit>()
 
