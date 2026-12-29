@@ -596,7 +596,22 @@ object Cli {
         err: Output,
         host: CliHost
     ): Int {
-        var action = ConfigAction.AUTO
+        val subcommand = args.firstOrNull()
+        val subcommandAction = when (subcommand) {
+            "get" -> ConfigAction.AUTO
+            "get-all" -> ConfigAction.GET_ALL
+            "get-regexp" -> ConfigAction.GET_REGEXP
+            "set" -> ConfigAction.SET
+            "unset" -> ConfigAction.UNSET
+            "unset-all" -> ConfigAction.UNSET_ALL
+            "list" -> ConfigAction.LIST
+            "rename-section" -> ConfigAction.RENAME_SECTION
+            "remove-section" -> ConfigAction.REMOVE_SECTION
+            else -> null
+        }
+        var action = subcommandAction ?: ConfigAction.AUTO
+        var getSubcommandAll = false
+        var getSubcommandRegexp = false
         var scope = ConfigScope.ANY
         var fileArgument: String? = null
         var type: ConfigType? = null
@@ -606,7 +621,7 @@ object Cli {
         var showScope = false
         var nulTerminated = false
         val positionals = mutableListOf<String>()
-        var index = 0
+        var index = if (subcommandAction != null) 1 else 0
         var endOfOptions = false
 
         fun usageFailure(message: String): Nothing =
@@ -663,6 +678,18 @@ object Cli {
                 }
                 argument == "-h" || argument == "--help" ->
                     throw HelpRequested("config")
+                argument == "--all" && subcommand == "get" -> {
+                    getSubcommandAll = true
+                    index++
+                }
+                argument == "--all" && subcommand == "unset" -> {
+                    action = ConfigAction.UNSET_ALL
+                    index++
+                }
+                argument == "--regexp" && subcommand == "get" -> {
+                    getSubcommandRegexp = true
+                    index++
+                }
                 argument == "--get" -> {
                     selectAction(ConfigAction.GET)
                     index++
@@ -777,6 +804,13 @@ object Cli {
             }
         }
 
+        if (action == ConfigAction.AUTO && subcommand == "get") {
+            action = when {
+                getSubcommandRegexp -> ConfigAction.GET_REGEXP
+                getSubcommandAll -> ConfigAction.GET_ALL
+                else -> ConfigAction.GET
+            }
+        }
         if (action == ConfigAction.AUTO) {
             action = when (positionals.size) {
                 1 -> ConfigAction.GET
@@ -1280,6 +1314,46 @@ object Cli {
 
             ConfigAction.GET_REGEXP -> {
                 val regex = pattern ?: error("missing pattern")
+                if (subcommand == "get") {
+                    data class RegexMatch(
+                        val layer: ConfigLayer,
+                        val keyName: String,
+                        val value: String
+                    )
+                    val matches = ArrayList<RegexMatch>()
+                    for (layer in readLayers) {
+                        if (!layer.exists) continue
+                        for (entry in layer.config.listEntries()) {
+                            val keyName = canonicalKey(entry)
+                            if (!regex.containsMatchIn(keyName)) continue
+                            val value = if (type == null) {
+                                entryValue(entry)
+                            } else {
+                                convertEntryValue(entry, type, keyName)
+                            }
+                            matches.add(RegexMatch(layer, keyName, value))
+                        }
+                    }
+                    if (matches.isEmpty()) {
+                        val fallback = defaultValue ?: return 1
+                        val value = if (type == null) {
+                            fallback
+                        } else {
+                            convertValue(fallback, type, positionals[0])
+                        }
+                        writeRecord("command", "command line:", value)
+                        return 0
+                    }
+                    val selected = if (getSubcommandAll) matches else listOf(matches.last())
+                    for (match in selected) {
+                        writeRecord(
+                            match.layer.scope,
+                            originOf(match.layer),
+                            match.value
+                        )
+                    }
+                    return 0
+                }
                 var matched = false
                 for (layer in readLayers) {
                     if (!layer.exists) continue

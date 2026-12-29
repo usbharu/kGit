@@ -174,6 +174,84 @@ class Wave3CliPart1InteropTest {
     }
 
     @Test
+    fun configSubcommandFormsMatchGit() {
+        requireGit()
+        withTempDir { root ->
+            val home = Files.createDirectories(root.resolve("home"))
+            val xdg = Files.createDirectories(root.resolve("xdg"))
+            val env = isolatedEnv(home, xdg)
+            val kgitRepo = initRepo(root, "kgit-repo")
+            val gitRepo = initRepo(root, "git-repo")
+
+            fun both(vararg args: String) {
+                val gitResult = runGit(gitRepo, *args, environment = env)
+                val kgitResult = runKg(kgitRepo, *args, env = env)
+                assertEquals(
+                    gitResult.exitCode,
+                    kgitResult.exitCode,
+                    args.joinToString(" ") + ": " + kgitResult.stderr
+                )
+                assertContentEquals(
+                    gitResult.stdout,
+                    kgitResult.stdout,
+                    args.joinToString(" ")
+                )
+            }
+
+            both("config", "set", "demo.one", "value")
+            both("config", "set", "demo.sub.nested", "nested")
+            both("config", "set", "--type=int", "demo.num", "0x10")
+            both("config", "set", "--type=bool", "demo.bool", "yes")
+            both("config", "get", "demo.one")
+            both("config", "get", "demo.sub.nested")
+            both("config", "get", "--type=int", "demo.num")
+            both("config", "get", "--bool", "demo.bool")
+            both("config", "get", "--show-origin", "--show-scope", "demo.one")
+            both("config", "get", "--default=fallback", "missing.key")
+            both("config", "list")
+            both("config", "list", "--name-only")
+            both("config", "list", "--show-origin", "--show-scope")
+
+            for (repo in listOf(gitRepo, kgitRepo)) {
+                git(repo, "config", "--add", "demo.multi", "one")
+                git(repo, "config", "--add", "demo.multi", "two")
+            }
+            both("config", "get", "--all", "demo.multi")
+            both("config", "get", "--regexp", "^demo\\.")
+            both("config", "unset", "demo.one")
+            both("config", "get", "demo.one")
+            both("config", "unset", "--all", "demo.multi")
+            both("config", "get", "--all", "demo.multi")
+            both("config", "unset", "--all", "missing.key")
+            both("config", "set", "old.value", "kept")
+            both("config", "rename-section", "old", "renamed")
+            both("config", "get", "renamed.value")
+            both("config", "remove-section", "renamed")
+            both("config", "get", "renamed.value")
+            both("config", "get", "missing.key")
+            both("config", "set", "demo.one")
+            both("config", "list", "--local")
+
+            // The task also requires the hyphenated aliases to be accepted.
+            for (args in listOf(
+                arrayOf("config", "get-all", "demo.sub.nested"),
+                arrayOf("config", "get-regexp", "^demo\\."),
+                arrayOf("config", "unset-all", "demo.none")
+            )) {
+                val result = runKg(kgitRepo, *args, env = env)
+                assertTrue(
+                    result.exitCode == 0 || result.exitCode == 1 || result.exitCode == 5,
+                    "${args.joinToString(" ")} failed: ${result.stderr}"
+                )
+            }
+            assertEquals(
+                "nested\n",
+                runKg(kgitRepo, "config", "get-all", "demo.sub.nested", env = env).stdoutText()
+            )
+        }
+    }
+
+    @Test
     fun versionAndBareGlobalOptionsMatchGit() {
         requireGit()
         withTempDir { root ->
