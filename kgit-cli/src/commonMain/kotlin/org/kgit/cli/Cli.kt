@@ -2048,8 +2048,13 @@ object Cli {
         val selectedMode = mode
         if (selectedMode != null) {
             val spec = positional.singleOrNull() ?: run {
-                if (positional.size > 1) throw CliFailure("too many arguments")
-                usageFailure("cat-file")
+                if (positional.size > 1) {
+                    throw CliFailure(
+                        "too many arguments\n" + commandUsage("cat-file"),
+                        exitCode = 129
+                    )
+                }
+                usageFailure("cat-file", exitCode = 129)
             }
             return runCatFileSingleMode(
                 selectedMode,
@@ -2061,9 +2066,14 @@ object Cli {
             )
         }
 
-        if (positional.isEmpty()) usageFailure("cat-file")
-        if (positional.size == 1) usageFailure("cat-file")
-        if (positional.size > 2) throw CliFailure("too many arguments")
+        if (positional.isEmpty()) usageFailure("cat-file", exitCode = 129)
+        if (positional.size == 1) usageFailure("cat-file", exitCode = 129)
+        if (positional.size > 2) {
+            throw CliFailure(
+                "too many arguments\n" + commandUsage("cat-file"),
+                exitCode = 129
+            )
+        }
         val typeName = positional[0]
         val expectedType = try {
             ObjectType.fromString(typeName)
@@ -3089,12 +3099,6 @@ object Cli {
         }
 
         if (revisions.isEmpty()) {
-            val showedSomething = showGitDir || showTopLevel || isInsideWorkTree ||
-                showPrefix || showCdup || isInsideGitDir || isBareRepository ||
-                isShallowRepository || showCommonDir || showAbsoluteGitDir
-            if (!showedSomething) {
-                return usageFailure("rev-parse")
-            }
             return 0
         }
 
@@ -3810,9 +3814,11 @@ object Cli {
             index++
         }
         if (positional.isEmpty() || positional.size > 2) {
-            return usageFailure("symbolic-ref")
+            return usageFailure("symbolic-ref", exitCode = 129)
         }
-        if (delete && positional.size != 1) throw CliFailure("too many arguments for -d")
+        if (delete && positional.size != 1) {
+            return usageFailure("symbolic-ref", exitCode = 129)
+        }
 
         val repository = openRepository(host, workDir, gitDirOption)
         val database = repository.refDatabase
@@ -4461,9 +4467,6 @@ object Cli {
         args.firstOrNull { it.startsWith("-") && it != "--" }?.let {
             unknownOption("write-tree", it)
         }
-        if (args.any { it != "--" }) {
-            return usageFailure("write-tree")
-        }
         val repository = openRepository(host, workDir, gitDirOption)
         val index = repository.indexFile.read()
         val tree = TreeBuilder(repository.objectDatabase).writeTree(index)
@@ -4748,7 +4751,8 @@ object Cli {
                     } else {
                         throw CliFailure(
                             "no commit message was given (use -m or -F; interactive " +
-                                "editors are not supported)"
+                                "editors are not supported)",
+                            exitCode = 1
                         )
                     }
                 }
@@ -11862,7 +11866,7 @@ object Cli {
             }
         }
         if (indexArguments.isEmpty()) {
-            return usageFailure("verify-pack")
+            return usageFailure("verify-pack", exitCode = 129)
         }
 
         // Git applies the enclosing repository's configuration to verify-pack.
@@ -12032,7 +12036,7 @@ object Cli {
             index++
         }
         if (positional.isEmpty() || positional.size > 2) {
-            return usageFailure("clone")
+            return usageFailure("clone", exitCode = 129)
         }
 
         val sourceArgument = positional[0]

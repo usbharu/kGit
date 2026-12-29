@@ -825,4 +825,48 @@ class Wave4CliPart2InteropTest {
         }
     }
 
+    @Test
+    fun usageAndExitCodesMatchGit() {
+        requireGit()
+        withTempDir { root ->
+            val repo = initRepo(root)
+            val cases = listOf(
+                arrayOf("cat-file"),
+                arrayOf("cat-file", "-p"),
+                arrayOf("symbolic-ref"),
+                arrayOf("symbolic-ref", "HEAD", "one", "two"),
+                arrayOf("verify-pack"),
+                arrayOf("clone")
+            )
+            for (args in cases) {
+                val gitResult = runGit(repo, *args)
+                val kgitResult = runKg(repo, *args)
+                assertEquals(129, gitResult.exitCode, args.joinToString(" "))
+                assertEquals(129, kgitResult.exitCode, args.joinToString(" ") + ": " + kgitResult.stderr)
+            }
+            val cloneTooMany = runKg(repo, "clone", "a", "b", "c")
+            assertEquals(129, cloneTooMany.exitCode, cloneTooMany.stderr)
+            assertEquals(129, runGit(repo, "clone", "a", "b", "c").exitCode)
+
+            // rev-parse with no arguments succeeds silently.
+            val revParse = runKg(repo, "rev-parse")
+            assertEquals(0, revParse.exitCode, revParse.stderr)
+            assertEquals("", revParse.stdoutText())
+            assertEquals("", revParse.stderr)
+
+            // write-tree ignores extra positional arguments like Git.
+            val gitTree = runGit(repo, "write-tree", "extra")
+            val kgitTree = runKg(repo, "write-tree", "extra")
+            assertEquals(0, gitTree.exitCode, gitTree.stderr)
+            assertEquals(0, kgitTree.exitCode, kgitTree.stderr)
+            assertEquals(gitTree.stdoutText(), kgitTree.stdoutText())
+
+            // commit without a message exits 1.
+            Files.writeString(repo.resolve("base.txt"), "staged\n")
+            git(repo, "add", "base.txt")
+            val commit = runKg(repo, "commit")
+            assertEquals(1, commit.exitCode, commit.stderr)
+        }
+    }
+
 }
