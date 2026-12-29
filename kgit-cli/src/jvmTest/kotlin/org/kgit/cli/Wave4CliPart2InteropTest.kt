@@ -72,4 +72,26 @@ class Wave4CliPart2InteropTest {
             )
         }
     }
+    @Test
+    fun addReportsSparseSkipWorktreePathsAndExitsOne() {
+        requireGit()
+        withTempDir { root ->
+            val repo = initRepo(root)
+            Files.writeString(repo.resolve("base.txt"), "modified\n")
+            git(repo, "update-index", "--skip-worktree", "base.txt")
+
+            val gitResult = runGit(repo, "add", "base.txt")
+            val kgitResult = runKg(repo, "add", "base.txt")
+            assertEquals(1, gitResult.exitCode)
+            assertEquals(1, kgitResult.exitCode, kgitResult.stderr)
+            assertEquals(gitResult.stderr, kgitResult.stderr)
+            assertEquals("", kgitResult.stdoutText())
+            assertTrue(kgitResult.stderr.contains("base.txt"))
+
+            // The skipped entry is left untouched in the index.
+            assertEquals("base\n", git(repo, "show", ":base.txt"))
+            assertEquals("S base.txt\n", git(repo, "ls-files", "-v"))
+        }
+    }
+
 }

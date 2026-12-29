@@ -4062,12 +4062,15 @@ object Cli {
         } else {
             operations.ignoredExplicitPaths(resolvedPathspecs, force)
         }
-        operations.add(
+        val result = operations.addWithResult(
             pathspecs = resolvedPathspecs,
             updateOnly = update,
             all = all,
             force = force
         )
+        for (warning in result.warnings) {
+            err.text(if (warning.endsWith("\n")) warning else warning + "\n")
+        }
         if (ignored.isNotEmpty()) {
             // Git still applies the index update for tracked files selected by
             // the same pathspec, then reports the ignored paths and exits 1.
@@ -4080,6 +4083,7 @@ object Cli {
             )
             return 1
         }
+        if (result.refused) return 1
         return 0
     }
 
