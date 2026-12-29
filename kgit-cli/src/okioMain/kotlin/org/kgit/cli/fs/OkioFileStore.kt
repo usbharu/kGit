@@ -75,14 +75,18 @@ class OkioFileStore(
             if (!fileSystem.exists(absoluteRoot)) {
                 fileSystem.createDirectories(absoluteRoot)
             }
-            if (fileSystem.metadataOrNull(absoluteRoot)?.isDirectory != true) {
-                throw IllegalArgumentException("file store root is not a directory: $rootPath")
-            }
-            realRoot = try {
+            // Follow a symlinked store root (for example a `.git` link to the
+            // real Git directory). Canonicalization also rejects dangling
+            // links, and the target must itself be a directory.
+            val followed = try {
                 fileSystem.canonicalize(absoluteRoot)
             } catch (_: IOException) {
-                absoluteRoot
+                throw IllegalArgumentException("file store root is not a directory: $rootPath")
             }
+            if (fileSystem.metadataOrNull(followed)?.isDirectory != true) {
+                throw IllegalArgumentException("file store root is not a directory: $rootPath")
+            }
+            realRoot = followed
         }
     }
 

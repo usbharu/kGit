@@ -187,6 +187,39 @@ internal fun exerciseOkioFileStore(
             store.delete("script\\x")
         }
     }
+
+    if (symlinksSupported) {
+        // A `.git` entry may be a symbolic link to the real Git directory.
+        val realGit = scratch / "real-git-dir"
+        fileSystem.createDirectories(realGit / "objects")
+        fileSystem.write(realGit / "HEAD") { writeUtf8("ref: refs/heads/main\n") }
+        val linkedGit = scratch / "linked-git-dir"
+        fileSystem.createSymlink(linkedGit, "real-git-dir".toPath())
+        val linkedStore = OkioFileStore(fileSystem, linkedGit.toString())
+        assertTrue(linkedStore.isDirectory("objects"))
+        assertEquals("ref: refs/heads/main\n", linkedStore.read("HEAD").decodeToString())
+        linkedStore.write("config", "linked\n".encodeToByteArray())
+        assertEquals(
+            "linked\n",
+            fileSystem.read(realGit / "config") { readUtf8() }
+        )
+
+        // Dangling links and links to regular files are still rejected.
+        val dangling = scratch / "dangling-git-dir"
+        fileSystem.createSymlink(dangling, "missing-git-dir".toPath())
+        assertFailsWith<IllegalArgumentException> {
+            OkioFileStore(fileSystem, dangling.toString())
+        }
+        assertTrue(fileSystem.metadataOrNull(dangling)?.symlinkTarget != null)
+
+        val plain = scratch / "plain-file"
+        fileSystem.write(plain) { writeUtf8("not a directory\n") }
+        val fileLink = scratch / "file-git-dir"
+        fileSystem.createSymlink(fileLink, "plain-file".toPath())
+        assertFailsWith<IllegalArgumentException> {
+            OkioFileStore(fileSystem, fileLink.toString())
+        }
+    }
 }
 
 /**
