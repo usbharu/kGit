@@ -46,7 +46,10 @@ class WasmNodeFileStore(rootPath: String) : RootedFileStore {
         if (!existsAbsolute(this.rootPath)) {
             decodeNodeUnit(this.rootPath, nodeMkdirs(this.rootPath))
         }
-        val metadata = decodeNodeMetadataOrNull(this.rootPath, nodeLstat(this.rootPath))
+        // Follow symbolic links so a `.git` symlink to a real directory opens,
+        // matching the JVM/Okio stores. Dangling links and links to files are
+        // still rejected because the followed target must be a directory.
+        val metadata = decodeNodeMetadataOrNull(this.rootPath, nodeStat(this.rootPath))
             ?: throw IllegalArgumentException("file store root does not exist: $rootPath")
         if (!metadata.isDirectory) {
             throw IllegalArgumentException("file store root is not a directory: $rootPath")

@@ -180,6 +180,38 @@ class WasmNodeFileStoreTest {
     }
 
     @Test
+    fun initFollowsSymlinkedGitDirectoryAndRejectsInvalidLinks() {
+        if (windows) return
+        val scratch = wasmTestTempRoot("kgit-wasm-gitlink-")
+        try {
+            val work = HostPath.resolve(scratch, "work", windows)
+            val realGit = HostPath.resolve(scratch, "real-git", windows)
+            val workStore = WasmNodeFileStore(work)
+            val realStore = WasmNodeFileStore(realGit)
+            realStore.write("HEAD", "ref: refs/heads/main\n".encodeToByteArray())
+            workStore.writeSymbolicLink(".git", "../real-git")
+
+            val linked = WasmNodeFileStore(HostPath.resolve(work, ".git", windows))
+            assertEquals("ref: refs/heads/main\n", linked.read("HEAD").decodeToString())
+            linked.write("extra", "written-through-link".encodeToByteArray())
+            assertEquals("written-through-link", realStore.read("extra").decodeToString())
+
+            workStore.writeSymbolicLink("dangling", "../missing-git")
+            assertFailsWith<IllegalArgumentException> {
+                WasmNodeFileStore(HostPath.resolve(work, "dangling", windows))
+            }
+
+            realStore.write("not-a-dir", "file".encodeToByteArray())
+            workStore.writeSymbolicLink("file-link", "../real-git/not-a-dir")
+            assertFailsWith<IllegalArgumentException> {
+                WasmNodeFileStore(HostPath.resolve(work, "file-link", windows))
+            }
+        } finally {
+            wasmTestCleanup(scratch)
+        }
+    }
+
+    @Test
     fun setExecutableValidatesTheTargetBeforePlatformHandling() {
         val scratch = wasmTestTempRoot("kgit-wasm-exec-contract-")
         try {
