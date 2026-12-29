@@ -328,6 +328,9 @@ KGIT_FUZZ_SEED=17 KGIT_FUZZ_STEPS=50 \
 - **pack の書き出し**: delta を作らず、pack 全体をメモリ上で組み立てます。単一 pack が
   `kgit.maxPackSizeBytes` (既定 1 GiB) を超える場合は自動分割せずエラーになります。
   古い pack は削除しないため、到達不能オブジェクトが残る場合があります。
+  pack の変更検出は `objects/pack` のファイル名・サイズ・mtime のスナップショットに
+  基づき、同じサイズと mtime のまま差し替えた pack は開き直すまで古い index / pack を
+  使い続けることがあります。registry の refresh はロックで直列化します。
 - **hash-object の loose mode**: kGit は 0644 で書き、git の 0444 とは異なります。
   共有 clone / hardlink 保護の観点では git の方が厳密です。
 - **マージ**: 単一 merge base のみです。criss-cross の recursive merge base、
@@ -340,7 +343,11 @@ KGIT_FUZZ_SEED=17 KGIT_FUZZ_STEPS=50 \
   一時ファイル名ではなく `HEAD` / ブランチ名を使います。
   rename は exact blob と類似度 50% 以上の基本検出で、rename/rename・rename/delete・
   rename/add は変更前に拒否します。diff / status は exact rename と similarity
-  rename を検出します。
+  rename を検出します。型が分岐した conflict（regular file / symlink / gitlink の
+  組み合わせ）は ours を作業ツリーと index に残します。`merge --abort` は hard reset
+  ではなく `reset --merge` 相当で、merge に関与した path だけを ORIG_HEAD から復元し、
+  非関与 path の unstaged 編集は保持します。関与 path が untracked file を含む
+  directory に置き換わっている場合は Git と同様に abort を拒否します。
 - **改行・属性**: `core.autocrlf` と `.gitattributes` の `text` / `-text` / `eol` /
   `binary` に対応します。`filter` / `working-tree-encoding` は未対応のため、`.git/info/attributes`
   を含む属性解決で対象ファイルの add / status / hash-object を **fail-closed** に
@@ -350,9 +357,14 @@ KGIT_FUZZ_SEED=17 KGIT_FUZZ_STEPS=50 \
   NFC/NFD 正規化は未対応です。
 - **pathspec**: 末尾 `/` はリテラルなディレクトリ prefix として扱い、wildcard を展開しません。バックスラッシュは wildcard のエスケープとして処理し、通常文字の前ではリテラルなファイル名文字として扱います。`:(top)` / `:(glob)` / `:!` などの magic は未対応です。
 - **パス**: 非 UTF-8 の作業ツリーパスは制限付きです。index / tree 内の raw bytes は
-  保持しますが、checkout / reset / merge は UTF-8 往復できない名前を変更前に拒否します。
+  保持し、`ls-files` は raw bytes のまま出力して `-z`・クォート表示・相対化もバイト単位で
+  行いますが、作業ツリー操作は `FileStore` の String パスを経由するため invalid UTF-8 の
+  ファイル名を `status` / untracked の `ls-files` で忠実に区別できません。
+  checkout / reset / merge は UTF-8 往復できない名前やデコード後の衝突を変更前に拒否します。
   symlink target は JVM / Wasm では raw bytes を保持しますが、Okio (JS / Native) は
-  String 制約があります。
+  String 制約があります。POSIX の Okio は raw の `readlink` / `symlink` を使うため
+  `dir/`・`./a`・`a//b`・`../d` のような表記はそのまま往復しますが、invalid UTF-8 target は
+  保持できません。
 - **shallow**: `.git/shallow` の読み込みと shallow source の clone に対応します。
   `clone --depth` / `--single-branch` で新しい shallow clone を作る機能はありません。
 - **linked worktree**: `add` / `list` / `remove` / `move` / `repair` / `prune` /
@@ -390,6 +402,15 @@ KGIT_FUZZ_SEED=17 KGIT_FUZZ_STEPS=50 \
   そのディレクトリだけを削除します。コア `CloneService` は既定で宛先を所有せず、
   失敗時に部分的な内容を残して報告します。SIGKILL 時は一時ディレクトリが残る可能性が
   あります。
+- **固定上限と設定可能上限**: `kgit.*` の既定上限はオブジェクト 256 MiB
+  (`kgit.maxObjectSizeBytes`)、idx 1 GiB (`kgit.maxIndexSizeBytes`)、delta 深さ 4095
+  (`kgit.maxDeltaDepth`)、1 オブジェクト解決あたりの累積展開量 1 GiB
+  (`kgit.maxCumulativeDeltaBytes`)、書き出す単一 pack 1 GiB (`kgit.maxPackSizeBytes`)、
+  1 pack のオブジェクト数 2^31-1 (`kgit.maxPackObjects`) です。これらは repository
+  config の `[kgit]` セクション、または `RepositoryLimits` を `Repository` /
+  `JvmRepository` の factory に渡して変更できます。上限を超える entry は
+  `CorruptPackException` などの明示的なエラーとして拒否し、無制限の allocation は
+  行いません。
 - **未実装コマンド**: `pull`、`stash`、
   `submodule`、`blame`、
   `grep`、`archive`、`apply`、`format-patch`、`cherry-pick`、`revert`、`rebase`、
@@ -399,9 +420,12 @@ KGIT_FUZZ_SEED=17 KGIT_FUZZ_STEPS=50 \
   未対応です。スクリプトは通常の cwd と `.git/config` を使ってください。
 - **プラットフォーム**: JS / Native / Wasm の CLI は JVM と同じコマンド実装を
   使いますが、ファイルシステムの差分は残ります。Okio が返さないメタデータ (作成時刻
-  など) は 0、実行ビットはプラットフォーム別ヘルパー、MinGW では実行ビットなし・
-  symlink は権限依存です。`OkioFileStore` と `WasmNodeFileStore` の symlink 検査は
-  JVM と同じ TOCTOU の窓を持ちます。
+  など) は 0 として扱い、最終更新時刻とサイズはバックエンドが返す場合だけ実値に
+  なります。実行ビットはプラットフォーム別ヘルパーで処理し、MinGW では実行ビットなし・
+  symlink は権限依存です。`NioFileStore`、`OkioFileStore`、`WasmNodeFileStore` の
+  symlink 検査は「検査してから操作する」方式で、検査とファイル操作の間に親を
+  差し替える TOCTOU の窓が残ります（POSIX の `openat(2)` / `O_NOFOLLOW` 相当を
+  共通 API に持ち込んでいないため）。
 - **Wasm**: wasmJs/Node の CLI は動作しますが Node.js 専用です。ブラウザ / WASI
   では動作せず、Node の `fs` / `os` / `process` が必要です。
 - **ライセンス**: `LICENSE` ファイルは未作成 (TBD) です。第三者向けリリース前の
