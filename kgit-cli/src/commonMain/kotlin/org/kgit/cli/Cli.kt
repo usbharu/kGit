@@ -4051,7 +4051,14 @@ object Cli {
         if (pathspecs.isEmpty() && !all && !update) {
             // Git treats this as a successful no-op. It is not an error even in
             // an empty repository, so scripts can probe without special-casing.
-            out.line("Nothing specified, nothing added.")
+            err.line("Nothing specified, nothing added.")
+            if (repository.config.getBoolean("advice", null, "addEmptyPathspec") ?: true) {
+                err.line("hint: Maybe you wanted to say 'kgit add .'?")
+                err.line(
+                    "hint: Disable this message with " +
+                        "\"kgit config set advice.addEmptyPathspec false\""
+                )
+            }
             return 0
         }
         val prefix = invocationPrefix(host, workDir, repository)

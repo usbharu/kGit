@@ -120,4 +120,32 @@ class Wave4CliPart2InteropTest {
         }
     }
 
+    @Test
+    fun addWithoutPathspecWritesHintToStderr() {
+        requireGit()
+        withTempDir { root ->
+            val repo = initRepo(root)
+            val gitResult = runGit(repo, "add")
+            val kgitResult = runKg(repo, "add")
+            assertEquals(0, gitResult.exitCode)
+            assertEquals(0, kgitResult.exitCode)
+            assertEquals("", kgitResult.stdoutText())
+            assertTrue(
+                kgitResult.stderr.startsWith("Nothing specified, nothing added.\n"),
+                kgitResult.stderr
+            )
+            assertTrue(kgitResult.stderr.contains("'kgit add .'"), kgitResult.stderr)
+            assertTrue(
+                kgitResult.stderr.contains("advice.addEmptyPathspec"),
+                kgitResult.stderr
+            )
+            assertFalse(kgitResult.stderr.contains("'git add .'"), kgitResult.stderr)
+
+            // The advice can be disabled, mirroring Git's config toggle.
+            val disabled = runKg(repo, "-c", "advice.addEmptyPathspec=false", "add")
+            assertEquals(0, disabled.exitCode)
+            assertEquals("Nothing specified, nothing added.\n", disabled.stderr)
+        }
+    }
+
 }
