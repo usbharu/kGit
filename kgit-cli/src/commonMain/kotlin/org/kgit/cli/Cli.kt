@@ -3761,22 +3761,42 @@ object Cli {
     ): Int {
         var short = false
         var delete = false
+        var quiet = false
+        var recurse = true
+        var reason: String? = null
         var afterTerminator = false
         val positional = mutableListOf<String>()
-        for (argument in args) {
+        var index = 0
+        while (index < args.size) {
+            val argument = args[index]
             if (afterTerminator) {
                 positional.add(argument)
+                index++
                 continue
             }
             when {
                 argument == "--" -> afterTerminator = true
                 argument == "--short" -> short = true
                 argument == "-d" || argument == "--delete" -> delete = true
+                argument == "-q" || argument == "--quiet" -> quiet = true
+                argument == "--recurse" -> recurse = true
+                argument == "--no-recurse" -> recurse = false
+                argument == "-m" -> {
+                    reason = args.getOrNull(index + 1) ?: throw CliFailure(
+                        "switch `m' requires a value",
+                        exitCode = 129,
+                        prefix = "error"
+                    )
+                    index++
+                }
+                argument.startsWith("-m") && argument.length > 2 ->
+                    reason = argument.substring(2)
                 argument == "-h" || argument == "--help" ->
                     throw HelpRequested("symbolic-ref")
                 argument.startsWith("-") -> unknownOption("symbolic-ref", argument)
                 else -> positional.add(argument)
             }
+            index++
         }
         if (positional.isEmpty() || positional.size > 2) {
             return usageFailure("symbolic-ref")
@@ -3802,13 +3822,40 @@ object Cli {
 
         if (positional.size == 1) {
             val ref = database.get(name)
-                ?: throw CliFailure("ref $name does not exist")
-            if (ref !is SymbolicRef) throw CliFailure("ref $name is not a symbolic ref")
-            out.line(if (short) shortenRef(ref.target) else ref.target)
+            if (ref !is SymbolicRef) {
+                if (quiet) return 1
+                throw CliFailure("ref $name is not a symbolic ref")
+            }
+            var target = ref.target
+            if (recurse) {
+                var hops = 0
+                while (true) {
+                    val next = database.get(target)
+                    if (next !is SymbolicRef) break
+                    target = next.target
+                    hops++
+                    if (hops > RefDatabase.MAX_SYMBOLIC_DEPTH) {
+                        throw CliFailure("symbolic ref chain is too deep at $target")
+                    }
+                }
+            }
+            out.line(if (short) shortenRef(target) else target)
             return 0
         }
 
-        database.link(name, positional[1])
+        val target = positional[1]
+        val oldId = database.resolve(name)
+        val newId = database.resolve(target)
+        database.link(name, target)
+        if (oldId != null || newId != null) {
+            ReflogWriter(repository.gitDir, repository.config).append(
+                name,
+                oldId ?: ObjectId.ZERO,
+                newId ?: ObjectId.ZERO,
+                reflogIdentity(host, repository),
+                reason.orEmpty()
+            )
+        }
         return 0
     }
 

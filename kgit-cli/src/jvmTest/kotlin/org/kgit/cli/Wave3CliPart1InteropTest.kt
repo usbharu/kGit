@@ -651,6 +651,91 @@ class Wave3CliPart1InteropTest {
     }
 
     @Test
+    fun symbolicRefQuietReasonAndNoRecurseMatchGit() {
+        requireGit()
+        withTempDir { root ->
+            val home = Files.createDirectories(root.resolve("home"))
+            val xdg = Files.createDirectories(root.resolve("xdg"))
+            val env = isolatedEnv(home, xdg)
+            val repo = initRepo(root)
+            git(repo, "branch", "other")
+            git(repo, "tag", "v1")
+
+            fun assertReadMatches(vararg args: String) {
+                val gitResult = runGit(repo, *args, environment = env)
+                val kgitResult = runKg(repo, *args, env = env)
+                assertEquals(gitResult.exitCode, kgitResult.exitCode, args.joinToString(" "))
+                assertEquals(gitResult.stdoutText(), kgitResult.stdoutText(), args.joinToString(" "))
+                assertEquals(gitResult.stderr, kgitResult.stderr, args.joinToString(" "))
+            }
+
+            git(repo, "symbolic-ref", "refs/heads/chain2", "refs/heads/main")
+            git(repo, "symbolic-ref", "refs/heads/chain1", "refs/heads/chain2")
+            assertReadMatches("symbolic-ref", "refs/heads/chain1")
+            assertReadMatches("symbolic-ref", "--no-recurse", "refs/heads/chain1")
+            assertReadMatches("symbolic-ref", "--short", "refs/heads/chain1")
+            assertReadMatches("symbolic-ref", "--short", "--no-recurse", "refs/heads/chain1")
+
+            // -q/--quiet is silent with exit 1 for non-symbolic refs.
+            git(repo, "checkout", "-q", "--detach")
+            assertReadMatches("symbolic-ref", "-q", "HEAD")
+            assertReadMatches("symbolic-ref", "--quiet", "HEAD")
+            assertReadMatches("symbolic-ref", "-q", "refs/heads/does-not-exist")
+            assertReadMatches("symbolic-ref", "HEAD")
+            assertReadMatches("symbolic-ref", "refs/tags/v1")
+
+            // Updating a symbolic ref records the -m reason in its reflog.
+            val mainId = git(repo, "rev-parse", "refs/heads/main").trim()
+            val otherId = git(repo, "rev-parse", "refs/heads/other").trim()
+            val update = runKg(
+                repo,
+                "symbolic-ref", "-m", "kgit alias reason",
+                "refs/heads/kgit-alias", "refs/heads/main",
+                env = env
+            )
+            assertEquals(0, update.exitCode, update.stderr)
+            assertEquals(
+                "$mainId kgit alias reason",
+                git(repo, "reflog", "-1", "--format=%H %gs", "refs/heads/kgit-alias").trim()
+            )
+            val rawFirst = Files.readString(repo.resolve(".git/logs/refs/heads/kgit-alias"))
+            assertTrue(rawFirst.startsWith("${"0".repeat(40)} $mainId "))
+
+            val updateExisting = runKg(
+                repo,
+                "symbolic-ref", "-m", "second alias reason",
+                "refs/heads/kgit-alias", "refs/heads/other",
+                env = env
+            )
+            assertEquals(0, updateExisting.exitCode, updateExisting.stderr)
+            assertEquals(
+                "$otherId second alias reason",
+                git(repo, "reflog", "-1", "--format=%H %gs", "refs/heads/kgit-alias").trim()
+            )
+            val rawSecond = Files.readString(repo.resolve(".git/logs/refs/heads/kgit-alias"))
+                .lineSequence().filter { it.isNotEmpty() }.last()
+            assertTrue(rawSecond.startsWith("$mainId $otherId "))
+
+            val updateHead = runKg(
+                repo,
+                "symbolic-ref", "-m", "head switch reason",
+                "HEAD", "refs/heads/other",
+                env = env
+            )
+            assertEquals(0, updateHead.exitCode, updateHead.stderr)
+            assertEquals(
+                "head switch reason",
+                git(repo, "reflog", "-1", "--format=%gs", "HEAD").trim()
+            )
+            assertReadMatches("symbolic-ref", "HEAD")
+
+            val gitMissing = runGit(repo, "symbolic-ref", "-m", environment = env)
+            val kgitMissing = runKg(repo, "symbolic-ref", "-m", env = env)
+            assertEquals(gitMissing.exitCode, kgitMissing.exitCode)
+        }
+    }
+
+    @Test
     fun versionAndBareGlobalOptionsMatchGit() {
         requireGit()
         withTempDir { root ->
