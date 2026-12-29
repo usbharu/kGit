@@ -330,4 +330,53 @@ class Wave4CliPart2InteropTest {
         }
     }
 
+    @Test
+    fun commitSummaryMatchesGitForCountsAndFileModes() {
+        requireGit()
+        withTempDir { root ->
+            val gitRepo = initRepo(root, "git-repo")
+            val kgitRepo = initRepo(root, "kgit-repo")
+            for (repo in listOf(gitRepo, kgitRepo)) {
+                Files.writeString(repo.resolve("old.txt"), "one\ntwo\nthree\n")
+                Files.writeString(repo.resolve("del.txt"), "gone\n")
+                Files.writeString(repo.resolve("chmod.sh"), "echo hi\n")
+                git(repo, "add", ".")
+                git(repo, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "setup")
+                Files.move(repo.resolve("old.txt"), repo.resolve("new.txt"))
+                Files.writeString(
+                    repo.resolve("new.txt"),
+                    "one\ntwo\nthree\nfour\n"
+                )
+                Files.writeString(repo.resolve("added.txt"), "new\n")
+                Files.delete(repo.resolve("del.txt"))
+                git(repo, "add", "-A")
+                git(repo, "update-index", "--chmod=+x", "chmod.sh")
+            }
+            val gitCommit = runGit(gitRepo, "commit", "-m", "change")
+            val kgitCommit = runKg(kgitRepo, "commit", "-m", "change")
+            assertEquals(0, gitCommit.exitCode, gitCommit.stderr)
+            assertEquals(0, kgitCommit.exitCode, kgitCommit.stderr)
+            assertEquals(
+                gitCommit.stdoutText().lines().drop(1),
+                kgitCommit.stdoutText().lines().drop(1)
+            )
+            assertTrue(
+                kgitCommit.stdoutText().contains("rename old.txt => new.txt"),
+                kgitCommit.stdoutText()
+            )
+            assertTrue(
+                kgitCommit.stdoutText().contains("create mode 100644 added.txt"),
+                kgitCommit.stdoutText()
+            )
+            assertTrue(
+                kgitCommit.stdoutText().contains("delete mode 100644 del.txt"),
+                kgitCommit.stdoutText()
+            )
+            assertTrue(
+                kgitCommit.stdoutText().contains("mode change 100644 => 100755 chmod.sh"),
+                kgitCommit.stdoutText()
+            )
+        }
+    }
+
 }

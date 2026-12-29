@@ -6,6 +6,7 @@ import org.kgit.cli.host.CliOutput
 import org.kgit.core.ObjectId
 import org.kgit.core.ObjectType
 import org.kgit.core.diff.DiffService
+import org.kgit.core.diff.DiffStatus
 import org.kgit.core.diff.UnifiedDiffFormatter
 import org.kgit.core.diff.UnifiedDiffOptions
 import org.kgit.core.errors.AmbiguousObjectException
@@ -4807,13 +4808,11 @@ object Cli {
                 )
                 // An amendment is compared with the new commit's first parent, not
                 // with the old HEAD it replaced.
-                val changed = changedPathCount(
-                    repository,
-                    result.parents.firstOrNull(),
-                    result.tree
-                )
-                if (changed > 0 && !mergeInProgress) {
-                    out.line(" $changed file${if (changed == 1) "" else "s"} changed")
+                if (!mergeInProgress) {
+                    val previousTree = result.parents.firstOrNull()?.let { parent ->
+                        Commit.parse(repository.objectDatabase.readRaw(parent).data).tree
+                    }
+                    printCommitSummary(out, repository, previousTree, result.tree)
                 }
             }
             return 0
@@ -12204,22 +12203,49 @@ object Cli {
         }
     }
 
-    private fun changedPathCount(
+    /**
+     * Prints Git's commit summary: the changed-file and line-count line,
+     * followed by create/delete/rename/mode-change lines for each entry.
+     */
+    private fun printCommitSummary(
+        out: Output,
         repository: Repository,
-        previousHead: ObjectId?,
+        previousTree: ObjectId?,
         newTree: ObjectId
-    ): Int {
-        val oldItems = previousHead?.let { treeItemsForCommit(repository, it) } ?: emptyMap()
-        val newItems = TreeFlattener(repository.objectDatabase)
-            .flatten(newTree)
-            .associateBy { it.path }
-        val paths = LinkedHashSet<String>()
-        paths.addAll(oldItems.keys)
-        paths.addAll(newItems.keys)
-        return paths.count { path ->
-            val old = oldItems[path]
-            val new = newItems[path]
-            old == null || new == null || old.mode != new.mode || old.id != new.id
+    ) {
+        val entries = DiffService(repository).treeToTree(previousTree, newTree)
+        if (entries.isEmpty()) return
+        val stat = UnifiedDiffFormatter(UnifiedDiffOptions(stat = true))
+            .format(entries)
+            .decodeToString()
+        val summaryLine = stat.trimEnd('\n').substringAfterLast('\n')
+        if (summaryLine.isNotEmpty()) out.line(summaryLine)
+        val quotePaths = repository.config.getBoolean("core", null, "quotepath") ?: true
+        fun display(bytes: ByteArray): String =
+            GitPathQuote.quote(bytes, quotePaths).decodeToString()
+        fun modeText(mode: FileMode?): String =
+            (mode ?: FileMode.REGULAR_FILE).toString().padStart(6, '0')
+        for (entry in entries) {
+            val line = when (entry.status) {
+                DiffStatus.ADDED ->
+                    " create mode ${modeText(entry.newMode)} ${display(entry.pathBytes)}"
+                DiffStatus.DELETED ->
+                    " delete mode ${modeText(entry.oldMode)} ${display(entry.pathBytes)}"
+                DiffStatus.RENAMED ->
+                    " rename ${display(entry.oldPathBytes ?: entry.pathBytes)} => " +
+                        "${display(entry.pathBytes)} (${entry.similarity ?: 100}%)"
+                else -> {
+                    val oldMode = entry.oldMode
+                    val newMode = entry.newMode
+                    if (oldMode != null && newMode != null && oldMode != newMode) {
+                        " mode change ${modeText(oldMode)} => ${modeText(newMode)} " +
+                            display(entry.pathBytes)
+                    } else {
+                        null
+                    }
+                }
+            }
+            if (line != null) out.line(line)
         }
     }
 
