@@ -218,7 +218,14 @@ class MergeService(private val repository: Repository) {
     ): MergeResult {
         val targetName = targetArg ?: target.name()
         val label = targetLabel ?: targetName
-        val mergeMode = if (noFf) "no-ff".encodeToByteArray() else ByteArray(0)
+        val fastForwardPolicy = when {
+            ffOnly -> FastForwardPolicy.ONLY
+            noFf -> FastForwardPolicy.NEVER
+            ff -> FastForwardPolicy.ALLOW
+            else -> configuredFastForwardPolicy()
+        }
+        val effectiveNoFf = noFf || fastForwardPolicy == FastForwardPolicy.NEVER
+        val mergeMode = if (effectiveNoFf) "no-ff".encodeToByteArray() else ByteArray(0)
         // Git treats an explicitly supplied blank message differently from no
         // message at all: a merge commit cannot be created with it.
         val emptyMessageRequested = message != null && message.isBlank()
@@ -274,12 +281,6 @@ class MergeService(private val repository: Repository) {
             )
         }
 
-        val fastForwardPolicy = when {
-            ffOnly -> FastForwardPolicy.ONLY
-            noFf -> FastForwardPolicy.NEVER
-            ff -> FastForwardPolicy.ALLOW
-            else -> configuredFastForwardPolicy()
-        }
         val canFastForward = MergeBase.isAncestor(repository, previousHead, targetCommitId)
         if (canFastForward && fastForwardPolicy != FastForwardPolicy.NEVER) {
             ensureClean(
@@ -707,7 +708,14 @@ class MergeService(private val repository: Repository) {
             )
         }
         val headCommit = readCommit(previousHead)
-        val mergeMode = if (noFf) "no-ff".encodeToByteArray() else ByteArray(0)
+        val fastForwardPolicy = when {
+            ffOnly -> FastForwardPolicy.ONLY
+            noFf -> FastForwardPolicy.NEVER
+            ff -> FastForwardPolicy.ALLOW
+            else -> configuredFastForwardPolicy()
+        }
+        val effectiveNoFf = noFf || fastForwardPolicy == FastForwardPolicy.NEVER
+        val mergeMode = if (effectiveNoFf) "no-ff".encodeToByteArray() else ByteArray(0)
         val unmerged = repository.indexFile.read().entries
             .filter { it.stage != 0 }
             .map { it.path }
@@ -723,13 +731,7 @@ class MergeService(private val repository: Repository) {
             )
         }
 
-        val policy = when {
-            ffOnly -> FastForwardPolicy.ONLY
-            noFf -> FastForwardPolicy.NEVER
-            ff -> FastForwardPolicy.ALLOW
-            else -> configuredFastForwardPolicy()
-        }
-        if (policy == FastForwardPolicy.ONLY) {
+        if (fastForwardPolicy == FastForwardPolicy.ONLY) {
             // No sequence of two or more heads can be a single fast-forward.
             throw MergeNotFastForwardException()
         }
@@ -864,7 +866,7 @@ class MergeService(private val repository: Repository) {
                         rollbackFailure
                     )
                 }
-                val conflictParents = if (startFromFirst && !noFf) {
+                val conflictParents = if (startFromFirst && !effectiveNoFf) {
                     targets
                 } else {
                     listOf(previousHead) + targets
@@ -899,7 +901,7 @@ class MergeService(private val repository: Repository) {
             currentId = targetId
         }
 
-        val parents = if (startFromFirst && !noFf) {
+        val parents = if (startFromFirst && !effectiveNoFf) {
             targets
         } else {
             listOf(previousHead) + targets
@@ -958,7 +960,6 @@ class MergeService(private val repository: Repository) {
         }
 
         if (!commit) {
-            val mergeMode = if (noFf) "no-ff".encodeToByteArray() else ByteArray(0)
             val guard = headUpdater.beginGuard(headSnapshot)
             val stateTransaction = try {
                 state.beginTransaction()

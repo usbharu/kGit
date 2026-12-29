@@ -104,6 +104,12 @@ class Wave1MergeDiffAttrsInteropTest {
         }
     }
 
+    private fun parentIds(repo: Path): List<String> =
+        gitOk(repo, "rev-list", "--parents", "-n", "1", "HEAD")
+            .trim()
+            .split(' ')
+            .drop(1)
+
     private fun buildConflictingOctopus(repo: Path, branches: List<String>) {
         initRepo(repo)
         write(repo, "conflict.txt", "base\n")
@@ -160,6 +166,143 @@ class Wave1MergeDiffAttrsInteropTest {
                     "$label git conflict markers must not be written"
                 )
             }
+        }
+    }
+
+    private fun buildFastForwardWorld(repo: Path) {
+        initRepo(repo)
+        write(repo, "a.txt", "base\n")
+        write(repo, "s.txt", "base\n")
+        commit(repo, "base")
+        gitOk(repo, "checkout", "-q", "-b", "side")
+        write(repo, "s.txt", "side\n")
+        write(repo, "extra.txt", "extra\n")
+        commit(repo, "side")
+        gitOk(repo, "checkout", "-q", "main")
+        gitOk(repo, "config", "merge.ff", "false")
+    }
+
+    @Test
+    fun mergeFfFalseWritesNoFfModeAndKeepsHeadAsOctopusParent() {
+        requireGit()
+
+        // Regular --no-commit merge under merge.ff=false records MERGE_MODE=no-ff.
+        withPair({ buildFastForwardWorld(it) }) { repo, reference ->
+            val gitMerge = gitIn(reference, "merge", "--no-commit", "side")
+            val kgitMerge = kg(repo, "merge", "--no-commit", "side")
+
+            assertEquals(0, gitMerge.exitCode, gitMerge.stderr)
+            assertEquals(gitMerge.exitCode, kgitMerge.exitCode, kgitMerge.stderr)
+            assertEquals(
+                Files.readString(reference.resolve(".git/MERGE_HEAD")),
+                Files.readString(repo.resolve(".git/MERGE_HEAD"))
+            )
+            assertEquals(
+                Files.readString(reference.resolve(".git/MERGE_MSG")),
+                Files.readString(repo.resolve(".git/MERGE_MSG"))
+            )
+            assertContentEquals(
+                Files.readAllBytes(reference.resolve(".git/MERGE_MODE")),
+                Files.readAllBytes(repo.resolve(".git/MERGE_MODE")),
+                "merge.ff=false must record no-ff in MERGE_MODE"
+            )
+            assertEquals("no-ff", Files.readString(repo.resolve(".git/MERGE_MODE")))
+
+            val gitCommit = gitIn(reference, "commit", "--no-edit")
+            val kgitCommit = kg(repo, "commit", "--no-edit")
+            assertEquals(0, gitCommit.exitCode, gitCommit.stderr)
+            assertEquals(gitCommit.exitCode, kgitCommit.exitCode, kgitCommit.stderr)
+            assertEquals(parentIds(reference), parentIds(repo))
+            assertEquals(2, parentIds(repo).size)
+        }
+
+        // Octopus merge under merge.ff=false keeps the old HEAD as first parent.
+        fun buildOctopus(repo: Path) {
+            initRepo(repo)
+            write(repo, "base.txt", "base\n")
+            commit(repo, "base")
+            for (branch in listOf("b", "c")) {
+                gitOk(repo, "branch", branch)
+            }
+            for (branch in listOf("b", "c")) {
+                gitOk(repo, "checkout", "-q", branch)
+                write(repo, "$branch.txt", "$branch\n")
+                commit(repo, branch)
+            }
+            gitOk(repo, "checkout", "-q", "main")
+            gitOk(repo, "config", "merge.ff", "false")
+        }
+
+        withPair({ buildOctopus(it) }) { repo, reference ->
+            val gitMerge = gitIn(reference, "merge", "b", "c")
+            val kgitMerge = kg(repo, "merge", "b", "c")
+            assertEquals(0, gitMerge.exitCode, gitMerge.stderr)
+            assertEquals(gitMerge.exitCode, kgitMerge.exitCode, kgitMerge.stderr)
+            assertEquals(parentIds(reference), parentIds(repo))
+            assertEquals(3, parentIds(repo).size)
+            assertNoMergeState(repo)
+        }
+
+        // The same holds when the octopus merge is left for a later commit.
+        withPair({ buildOctopus(it) }) { repo, reference ->
+            val gitMerge = gitIn(reference, "merge", "--no-commit", "b", "c")
+            val kgitMerge = kg(repo, "merge", "--no-commit", "b", "c")
+            assertEquals(0, gitMerge.exitCode, gitMerge.stderr)
+            assertEquals(gitMerge.exitCode, kgitMerge.exitCode, kgitMerge.stderr)
+            assertContentEquals(
+                Files.readAllBytes(reference.resolve(".git/MERGE_MODE")),
+                Files.readAllBytes(repo.resolve(".git/MERGE_MODE")),
+                "octopus --no-commit must record no-ff in MERGE_MODE"
+            )
+            val gitCommit = gitIn(reference, "commit", "--no-edit")
+            val kgitCommit = kg(repo, "commit", "--no-edit")
+            assertEquals(0, gitCommit.exitCode, gitCommit.stderr)
+            assertEquals(gitCommit.exitCode, kgitCommit.exitCode, kgitCommit.stderr)
+            assertEquals(parentIds(reference), parentIds(repo))
+            assertEquals(3, parentIds(repo).size)
+        }
+    }
+
+    @Test
+    fun explicitFastForwardOverridesMergeFfFalse() {
+        requireGit()
+        withPair({ buildFastForwardWorld(it) }) { repo, reference ->
+            val gitMerge = gitIn(reference, "merge", "--ff", "side")
+            val kgitMerge = kg(repo, "merge", "--ff", "side")
+            assertEquals(0, gitMerge.exitCode, gitMerge.stderr)
+            assertEquals(gitMerge.exitCode, kgitMerge.exitCode, kgitMerge.stderr)
+            assertEquals(
+                gitOk(reference, "rev-parse", "HEAD").trim(),
+                gitOk(repo, "rev-parse", "HEAD").trim()
+            )
+            assertEquals(parentIds(reference), parentIds(repo))
+            assertEquals(1, parentIds(repo).size)
+            assertNoMergeState(repo)
+        }
+
+        fun buildOctopus(repo: Path) {
+            initRepo(repo)
+            write(repo, "base.txt", "base\n")
+            commit(repo, "base")
+            for (branch in listOf("b", "c")) {
+                gitOk(repo, "branch", branch)
+            }
+            for (branch in listOf("b", "c")) {
+                gitOk(repo, "checkout", "-q", branch)
+                write(repo, "$branch.txt", "$branch\n")
+                commit(repo, branch)
+            }
+            gitOk(repo, "checkout", "-q", "main")
+            gitOk(repo, "config", "merge.ff", "false")
+        }
+
+        withPair({ buildOctopus(it) }) { repo, reference ->
+            val gitMerge = gitIn(reference, "merge", "--ff", "b", "c")
+            val kgitMerge = kg(repo, "merge", "--ff", "b", "c")
+            assertEquals(0, gitMerge.exitCode, gitMerge.stderr)
+            assertEquals(gitMerge.exitCode, kgitMerge.exitCode, kgitMerge.stderr)
+            assertEquals(parentIds(reference), parentIds(repo))
+            assertEquals(2, parentIds(repo).size)
         }
     }
 }
