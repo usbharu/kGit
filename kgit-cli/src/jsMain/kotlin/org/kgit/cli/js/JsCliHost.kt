@@ -7,6 +7,7 @@ import org.kgit.cli.fs.OkioFileStore
 import org.kgit.cli.fs.OkioRepositoryPath
 import org.kgit.cli.host.CliHost
 import org.kgit.cli.host.CliOutput
+import org.kgit.cli.host.gitConfigHost
 import org.kgit.core.fs.FileStore
 import org.kgit.core.fs.RootedFileStore
 import org.kgit.core.repo.GitConfig
@@ -152,10 +153,13 @@ class JsCliHost(
         } else {
             resolveDotGitFile(workTree)
         }
+        val configHost = configHost(workTree)
         val repository = Repository.init(
             fileStore(gitDir),
             if (bare) null else fileStore(workTree),
-            initialBranch
+            initialBranch,
+            externalConfigs = configHost.loadExternalConfigs(gitDir),
+            localConfigIncludeResolver = configHost.repositoryIncludeResolver(gitDir)
         )
         attachRepositoryHooks(repository)
         return repository
@@ -167,10 +171,13 @@ class JsCliHost(
         bare: Boolean,
         initialBranch: String
     ): Repository {
+        val configHost = configHost(gitDir)
         val repository = Repository.init(
             fileStore(gitDir),
             if (bare) null else workTree?.let { fileStore(it) },
-            initialBranch
+            initialBranch,
+            externalConfigs = configHost.loadExternalConfigs(gitDir),
+            localConfigIncludeResolver = configHost.repositoryIncludeResolver(gitDir)
         )
         attachRepositoryHooks(repository)
         return repository
@@ -192,16 +199,35 @@ class JsCliHost(
         OkioRepositoryPath(fileSystem, HostPath.normalize(path, windows), windows)
 
     private fun openLocation(location: RepositoryLocation, inferWorkTree: Boolean): Repository {
-        val gitStore = fileStore(location.gitDir.value)
+        val gitDirPath = location.gitDir.value
+        val gitStore = fileStore(gitDirPath)
         var workTree = location.workTree
         if (workTree == null && inferWorkTree) {
             val config = GitConfig.load(gitStore, "config", missingOk = true)
             val bare = config.getBoolean("core", null, "bare") ?: true
             if (!bare) workTree = location.gitDir.parent()
         }
-        val repository = Repository.open(gitStore, workTree?.let { fileStore(it.value) })
+        val configHost = configHost(gitDirPath)
+        val repository = Repository.open(
+            gitStore,
+            workTree?.let { fileStore(it.value) },
+            externalConfigs = configHost.loadExternalConfigs(gitDirPath),
+            localConfigIncludeResolver = configHost.repositoryIncludeResolver(gitDirPath)
+        )
         attachRepositoryHooks(repository)
         return repository
+    }
+
+    private fun configHost(gitDir: String) = gitConfigHost(
+        basePath = gitDir,
+        isWindows = windows,
+        canonicalizePath = ::canonicalizeConfigPath
+    )
+
+    private fun canonicalizeConfigPath(path: String): String = try {
+        fileSystem.canonicalize(path.toPath()).toString()
+    } catch (_: Throwable) {
+        normalizePath(path)
     }
 
     private fun resolveDotGitFile(workTree: String): String {

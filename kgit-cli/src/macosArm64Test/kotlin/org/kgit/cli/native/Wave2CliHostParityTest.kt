@@ -1,0 +1,30 @@
+package org.kgit.cli.native
+
+import okio.FileSystem
+import org.kgit.cli.exerciseGlobalConfigAndIncludeParity
+import org.kgit.cli.fs.okioTestTempDirectory
+import kotlin.test.Test
+
+/** Wave 2 parity checks for the macOS Native host. */
+class Wave2CliHostParityTest {
+    @Test
+    fun globalConfigAndIncludesMatchGitSemantics() {
+        val root = okioTestTempDirectory(FileSystem.SYSTEM, "kgit-native-wave2-")
+        try {
+            exerciseGlobalConfigAndIncludeParity(root.toString(), windows = false) {
+                    cwd,
+                    env,
+                    stdout,
+                    stderr ->
+                NativeCliHost(
+                    cwd = cwd,
+                    envOverrides = env,
+                    stdout = stdout,
+                    stderr = stderr
+                )
+            }
+        } finally {
+            FileSystem.SYSTEM.deleteRecursively(root, mustExist = false)
+        }
+    }
+}

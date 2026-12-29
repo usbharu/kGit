@@ -1,6 +1,8 @@
 package org.kgit.cli.host
 
 import org.kgit.core.fs.FileStore
+import org.kgit.core.repo.GitConfigHostContext
+import org.kgit.core.repo.HostGitConfigDefaults
 import org.kgit.core.repo.Repository
 
 /**
@@ -172,4 +174,41 @@ interface CliHost {
 
     /** Host path of [repository]'s working tree, or `null` for a bare repo. */
     fun workTreePath(repository: Repository): String?
+}
+
+/**
+ * Builds the host configuration context shared by [CliHost.openRepository],
+ * [CliHost.openRepositoryAt] and [CliHost.initRepository].
+ *
+ * Relative `GIT_CONFIG_SYSTEM` / `GIT_CONFIG_GLOBAL` values resolve against
+ * [basePath], matching how command-line code resolves them against the working
+ * directory.
+ */
+fun CliHost.gitConfigHost(
+    basePath: String,
+    isWindows: Boolean,
+    canonicalizePath: (String) -> String = { normalizePath(it) },
+    readAbsoluteFile: (String) -> ByteArray? = { path ->
+        try {
+            if (isRegularFile(path)) readFile(path) else null
+        } catch (_: Throwable) {
+            null
+        }
+    }
+): GitConfigHostContext {
+    val home = HostGitConfigDefaults.homeDirectory(env)
+    val xdg = HostGitConfigDefaults.xdgConfigHome(env, home)
+    return GitConfigHostContext(
+        environment = env,
+        homeDirectory = home,
+        xdgConfigHome = xdg,
+        isWindows = isWindows,
+        basePath = basePath,
+        resolvePath = { base, value -> resolvePath(base, value) },
+        normalizePath = { path -> normalizePath(path) },
+        parentPath = { path -> parentPath(path) },
+        isAbsolutePath = { path -> isAbsolutePath(path) },
+        canonicalizePath = canonicalizePath,
+        readFile = readAbsoluteFile
+    )
 }

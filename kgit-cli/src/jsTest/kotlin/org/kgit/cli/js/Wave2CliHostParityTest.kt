@@ -1,0 +1,33 @@
+package org.kgit.cli.js
+
+import okio.NodeJsFileSystem
+import okio.Path.Companion.toPath
+import org.kgit.cli.exerciseGlobalConfigAndIncludeParity
+import kotlin.test.Test
+
+/** Wave 2 parity checks for the Node.js (Kotlin/JS) host. */
+class Wave2CliHostParityTest {
+    private val windows = NodeProcess.platform == "win32"
+
+    @Test
+    fun globalConfigAndIncludesMatchGitSemantics() {
+        val root = NodeFs.mkdtempSync(HostPathTestSupport.join(NodeOs.tmpdir(), "kgit-js-wave2-"))
+        try {
+            exerciseGlobalConfigAndIncludeParity(root, windows) { cwd, env, stdout, stderr ->
+                JsCliHost(
+                    cwd = cwd,
+                    envOverrides = env,
+                    stdout = stdout,
+                    stderr = stderr
+                )
+            }
+        } finally {
+            NodeJsFileSystem.deleteRecursively(root.toPath(), mustExist = false)
+        }
+    }
+}
+
+private object HostPathTestSupport {
+    fun join(base: String, name: String): String =
+        if (base.endsWith("/") || base.endsWith("\\")) "$base$name" else "$base/$name"
+}

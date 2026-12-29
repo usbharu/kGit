@@ -5,8 +5,6 @@ import org.kgit.core.fs.NioFileStore
 import java.io.IOException
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
-import java.nio.file.InvalidPathException
-import java.nio.file.LinkOption
 import java.nio.file.Path
 
 /**
@@ -26,8 +24,14 @@ import java.nio.file.Path
 data class JvmHostEnvironment(
     val environment: Map<String, String> = System.getenv(),
     val osName: String = System.getProperty("os.name").orEmpty(),
-    val homeDirectory: String? = homeDirectoryFrom(environment),
-    val xdgConfigHome: String? = xdgConfigHomeFrom(environment, homeDirectory)
+    val homeDirectory: String? = HostGitConfigDefaults.homeDirectory(
+        environment,
+        System.getProperty("user.home")
+    ),
+    val xdgConfigHome: String? = HostGitConfigDefaults.xdgConfigHome(
+        environment,
+        homeDirectory
+    )
 ) {
     /** True on Windows, where `core.ignorecase` defaults to true. */
     val isWindows: Boolean
@@ -37,20 +41,6 @@ data class JvmHostEnvironment(
     val isMac: Boolean
         get() = osName.startsWith("Mac", ignoreCase = true) ||
             osName.contains("Darwin", ignoreCase = true)
-}
-
-private fun homeDirectoryFrom(environment: Map<String, String>): String? =
-    environment["HOME"]?.takeIf { it.isNotEmpty() }
-        ?: environment["USERPROFILE"]?.takeIf { it.isNotEmpty() }
-        ?: System.getProperty("user.home")?.takeIf { it.isNotEmpty() }
-
-private fun xdgConfigHomeFrom(
-    environment: Map<String, String>,
-    homeDirectory: String?
-): String? {
-    environment["XDG_CONFIG_HOME"]?.takeIf { it.isNotEmpty() }?.let { return it }
-    val home = homeDirectory?.takeIf { it.isNotEmpty() } ?: return null
-    return home.trimEnd('/', '\\') + "/.config"
 }
 
 /**
@@ -182,10 +172,11 @@ object JvmRepository {
         val gitDir = gitDirPath.toAbsolutePath().normalize()
         if (!isGitDir(gitDir)) throw RepositoryNotFoundException(gitDir.toString())
 
-        val commonDir = commonRepositoryDir(gitDir)
+        val configHost = configHost(host)
+        val commonDir = Path.of(configHost.commonRepositoryDir(gitDir.toString()))
         val config = GitConfig.load(NioFileStore(commonDir), "config", missingOk = true)
-            .withInlineIncludes(repositoryIncludeResolver(gitDir, host))
-            .withFallbacks(loadExternalConfigs(gitDir, host))
+            .withInlineIncludes(configHost.repositoryIncludeResolver(gitDir.toString()))
+            .withFallbacks(configHost.loadExternalConfigs(gitDir.toString()))
         val bare = config.getBoolean("core", null, "bare") ?: true
         if (bare) return openWithGitDir(gitDir, null, limits, host)
 
@@ -305,322 +296,50 @@ object JvmRepository {
     internal fun loadExternalConfigs(
         gitDir: Path,
         host: JvmHostEnvironment = JvmHostEnvironment()
-    ): List<GitConfig> {
-        val layers = ArrayList<GitConfig>()
+    ): List<GitConfig> = configHost(host).loadExternalConfigs(gitDir.toString())
 
-        host.systemConfigPath()?.let { path ->
-            loadExpandedConfig(path, gitDir, host, 0, HashSet())?.let(layers::add)
-        }
-        for (path in host.globalConfigPaths()) {
-            loadExpandedConfig(path, gitDir, host, 0, HashSet())?.let(layers::add)
-        }
-
-        return layers
-    }
-
-    private fun JvmHostEnvironment.systemConfigPath(): Path? {
-        if (isGitBooleanTrue(environment["GIT_CONFIG_NOSYSTEM"])) return null
-        environment["GIT_CONFIG_SYSTEM"]?.takeIf { it.isNotEmpty() }?.let { value ->
-            return pathOrNull(value)
-        }
-        if (isWindows) {
-            val programFiles = environment["PROGRAMFILES"]
-                ?: environment["ProgramFiles"]
-                ?: return null
-            return pathOrNull("$programFiles/Git/etc/gitconfig")
-        }
-        return Path.of("/etc/gitconfig")
-    }
-
-    private fun JvmHostEnvironment.globalConfigPaths(): List<Path> {
-        environment["GIT_CONFIG_GLOBAL"]?.takeIf { it.isNotEmpty() }?.let { value ->
-            return listOfNotNull(pathOrNull(value))
-        }
-        val paths = ArrayList<Path>()
-        xdgConfigHome?.takeIf { it.isNotEmpty() }?.let { configHome ->
-            pathOrNull("$configHome/git/config")?.let(paths::add)
-        }
-        homeDirectory?.takeIf { it.isNotEmpty() }?.let { home ->
-            pathOrNull("$home/.gitconfig")?.let(paths::add)
-        }
-        return paths
-    }
-
-    /**
-     * Builds the resolver for `include`/`includeIf` directives in the
-     * repository's own config. The config file lives in the common Git
-     * directory (which differs from the private directory for a linked
-     * worktree), so relative include paths and `./` conditions resolve there,
-     * while `gitdir:` conditions still match the worktree's actual Git
-     * directory.
-     */
     private fun repositoryIncludeResolver(
         gitDir: Path,
         host: JvmHostEnvironment
-    ): GitConfigIncludeResolver {
-        val configPath = commonRepositoryDir(gitDir).resolve("config")
-        val configDirectory = configPath.parent ?: configPath
-        return { section, subsection, value ->
-            if (!includeConditionMatches(section, subsection, gitDir, configDirectory, host)) {
-                null
-            } else {
-                val includedPath = resolveIncludePath(value, configDirectory, host)
-                if (includedPath == null) {
-                    null
+    ): GitConfigIncludeResolver =
+        configHost(host).repositoryIncludeResolver(gitDir.toString())
+
+    private fun configHost(host: JvmHostEnvironment): GitConfigHostContext =
+        GitConfigHostContext(
+            environment = host.environment,
+            homeDirectory = host.homeDirectory,
+            xdgConfigHome = host.xdgConfigHome,
+            isWindows = host.isWindows,
+            basePath = Path.of("").toAbsolutePath().normalize().toString(),
+            resolvePath = { base, value ->
+                val path = Path.of(value)
+                if (path.isAbsolute) {
+                    path.normalize().toString()
                 } else {
-                    val active = HashSet<Path>()
-                    active.add(canonicalPath(configPath))
-                    try {
-                        loadExpandedConfig(includedPath, gitDir, host, 1, active)
-                    } finally {
-                        active.clear()
-                    }
+                    Path.of(base).resolve(path).normalize().toString()
+                }
+            },
+            normalizePath = { path ->
+                Path.of(path).toAbsolutePath().normalize().toString()
+            },
+            parentPath = { path -> Path.of(path).parent?.toString() },
+            isAbsolutePath = { path -> Path.of(path).isAbsolute },
+            canonicalizePath = { path ->
+                try {
+                    Path.of(path).toRealPath().toString()
+                } catch (_: IOException) {
+                    Path.of(path).toAbsolutePath().normalize().toString()
+                }
+            },
+            readFile = { path ->
+                try {
+                    val file = Path.of(path)
+                    if (Files.isRegularFile(file)) Files.readAllBytes(file) else null
+                } catch (_: Exception) {
+                    null
                 }
             }
-        }
-    }
-
-    /** Resolves the common Git directory path for a main or linked worktree. */
-    private fun commonRepositoryDir(gitDir: Path): Path {
-        val marker = gitDir.resolve("commondir")
-        if (!Files.isRegularFile(marker)) return gitDir
-        val value = try {
-            Files.readAllBytes(marker).decodeToString().trim()
-        } catch (_: Exception) {
-            return gitDir
-        }
-        if (value.isEmpty()) return gitDir
-        return try {
-            val path = Path.of(value)
-            (if (path.isAbsolute) path else gitDir.resolve(path)).normalize()
-        } catch (_: InvalidPathException) {
-            gitDir
-        }
-    }
-
-    private fun loadExpandedConfig(
-        path: Path,
-        gitDir: Path,
-        host: JvmHostEnvironment,
-        depth: Int,
-        active: MutableSet<Path>
-    ): GitConfig? {
-        if (depth > MAX_INCLUDE_DEPTH) return null
-        val canonical = canonicalPath(path)
-        if (!active.add(canonical)) return null
-        val absolute = path.toAbsolutePath().normalize()
-        val configDirectory = absolute.parent ?: absolute
-        try {
-            val raw = loadRawConfig(absolute) ?: return null
-            return raw.expandIncludes { section, subsection, value ->
-                if (!includeConditionMatches(section, subsection, gitDir, configDirectory, host)) {
-                    return@expandIncludes null
-                }
-                resolveIncludePath(value, configDirectory, host)?.let { includedPath ->
-                    loadExpandedConfig(includedPath, gitDir, host, depth + 1, active)
-                }
-            }
-        } finally {
-            active.remove(canonical)
-        }
-    }
-
-    private fun loadRawConfig(path: Path): GitConfig? {
-        if (!Files.isRegularFile(path)) return null
-        val bytes = try {
-            Files.readAllBytes(path)
-        } catch (_: Exception) {
-            return null
-        }
-        return GitConfig.parse(bytes.decodeToString())
-    }
-
-    private fun includeConditionMatches(
-        section: String,
-        subsection: String?,
-        gitDir: Path,
-        configDirectory: Path,
-        host: JvmHostEnvironment
-    ): Boolean {
-        if (section.equals("include", ignoreCase = true)) return true
-        if (!section.equals("includeif", ignoreCase = true)) return false
-        val condition = subsection ?: return false
-        return gitDirConditionMatches(condition, gitDir, configDirectory, host)
-    }
-
-    /**
-     * Matches `gitdir:` and `gitdir/i:` include conditions.
-     *
-     * The glob support is intentionally small but anchored. Conditions whose
-     * prefix is not understood return false, so kGit never reads an
-     * `onbranch:`/`hasconfig:` include it cannot evaluate.
-     */
-    private fun gitDirConditionMatches(
-        condition: String,
-        gitDir: Path,
-        configDirectory: Path,
-        host: JvmHostEnvironment
-    ): Boolean {
-        val lower = condition.lowercase()
-        val ignoreCase: Boolean
-        val rawPattern: String
-        when {
-            lower.startsWith("gitdir/i:") -> {
-                ignoreCase = true
-                rawPattern = condition.substring("gitdir/i:".length)
-            }
-            lower.startsWith("gitdir:") -> {
-                ignoreCase = false
-                rawPattern = condition.substring("gitdir:".length)
-            }
-            else -> return false
-        }
-
-        var pattern = rawPattern.trim()
-        if (pattern.isEmpty()) return false
-        pattern = expandHomePath(pattern, host.homeDirectory) ?: return false
-        pattern = when {
-            pattern.startsWith("./") || pattern.startsWith(".\\") -> try {
-                configDirectory.resolve(pattern.substring(2)).normalize().toString()
-            } catch (_: InvalidPathException) {
-                return false
-            }
-            isAbsolutePattern(pattern) -> pattern
-            else -> "**/$pattern"
-        }
-        pattern = pattern.replace('\\', '/')
-        if (pattern.endsWith("/")) pattern += "**"
-
-        val regex = globRegex(pattern, ignoreCase)
-        return gitDirMatchTargets(gitDir).any { regex.matches(it) }
-    }
-
-    private fun expandHomePath(value: String, homeDirectory: String?): String? {
-        if (!value.startsWith("~")) return value
-        if (value != "~" && !value.startsWith("~/")) return null
-        val home = homeDirectory?.takeIf { it.isNotEmpty() } ?: return null
-        if (value == "~") return home
-        return home.trimEnd('/', '\\') + "/" + value.substring(2)
-    }
-
-    private fun isAbsolutePattern(value: String): Boolean =
-        value.startsWith("/") || value.startsWith("\\") ||
-            (value.length >= 3 && value[1] == ':' &&
-                (value[2] == '/' || value[2] == '\\') && value[0].isLetter())
-
-    private fun gitDirMatchTargets(gitDir: Path): List<String> {
-        val targets = LinkedHashSet<String>()
-        targets.add(gitDir.toAbsolutePath().normalize().toString())
-        try {
-            targets.add(gitDir.toRealPath().toString())
-        } catch (_: IOException) {
-            // The lexical path above is still a useful match target.
-        }
-        return targets.map { it.replace('\\', '/') }
-    }
-
-    private fun resolveIncludePath(
-        value: String,
-        configDirectory: Path,
-        host: JvmHostEnvironment
-    ): Path? {
-        val expanded = expandHomePath(value.trim(), host.homeDirectory) ?: return null
-        if (expanded.isEmpty()) return null
-        return try {
-            val path = Path.of(expanded)
-            if (path.isAbsolute) path.normalize() else configDirectory.resolve(path).normalize()
-        } catch (_: InvalidPathException) {
-            null
-        }
-    }
-
-    private fun globRegex(pattern: String, ignoreCase: Boolean): Regex {
-        val regex = StringBuilder("^")
-        var index = 0
-        while (index < pattern.length) {
-            when (val character = pattern[index]) {
-                '*' -> {
-                    var end = index
-                    while (end < pattern.length && pattern[end] == '*') end++
-                    if (end - index >= 2) {
-                        if (end < pattern.length && pattern[end] == '/') {
-                            regex.append("(?:.*/)?")
-                            end++
-                        } else {
-                            regex.append(".*")
-                        }
-                    } else {
-                        regex.append("[^/]*")
-                    }
-                    index = end
-                }
-                '?' -> {
-                    regex.append("[^/]")
-                    index++
-                }
-                '[' -> {
-                    val closing = characterClassEnd(pattern, index + 1)
-                    if (closing < 0) {
-                        regex.append("\\[")
-                        index++
-                    } else {
-                        val content = pattern.substring(index + 1, closing)
-                        val negated = content.startsWith("!") || content.startsWith("^")
-                        regex.append('[')
-                        if (negated) regex.append('^')
-                        val body = if (negated) content.substring(1) else content
-                        for (part in body) {
-                            if (part == '\\' || part == ']' || part == '[') regex.append('\\')
-                            regex.append(part)
-                        }
-                        regex.append(']')
-                        index = closing + 1
-                    }
-                }
-                else -> {
-                    if (character in "\\.^$|+(){}") regex.append('\\')
-                    regex.append(character)
-                    index++
-                }
-            }
-        }
-        regex.append('$')
-        return if (ignoreCase) {
-            Regex(regex.toString(), RegexOption.IGNORE_CASE)
-        } else {
-            Regex(regex.toString())
-        }
-    }
-
-    private fun characterClassEnd(pattern: String, start: Int): Int {
-        var index = start
-        if (index < pattern.length && (pattern[index] == '!' || pattern[index] == '^')) index++
-        if (index < pattern.length && pattern[index] == ']') index++
-        while (index < pattern.length) {
-            if (pattern[index] == ']') return index
-            index++
-        }
-        return -1
-    }
-
-    private fun canonicalPath(path: Path): Path = try {
-        path.toRealPath()
-    } catch (_: IOException) {
-        path.toAbsolutePath().normalize()
-    }
-
-    private fun pathOrNull(value: String): Path? = try {
-        Path.of(value)
-    } catch (_: InvalidPathException) {
-        null
-    }
-
-    private fun isGitBooleanTrue(value: String?): Boolean = when (value?.trim()?.lowercase()) {
-        "true", "yes", "on", "1" -> true
-        else -> value?.trim()?.toIntOrNull()?.let { it != 0 } ?: false
-    }
-
-    private const val MAX_INCLUDE_DEPTH = 10
+        )
 
     private fun isGitDir(path: Path): Boolean =
         Files.isDirectory(path) && Repository.isGitDir(NioFileStore(path))
