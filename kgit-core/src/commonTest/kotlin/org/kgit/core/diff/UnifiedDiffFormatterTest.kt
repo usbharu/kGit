@@ -5,6 +5,9 @@ import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 import org.kgit.core.ObjectId
 import org.kgit.core.objects.FileMode
+import org.kgit.core.objects.GitObject
+import org.kgit.core.storage.ObjectReader
+import org.kgit.core.storage.RawObject
 import org.kgit.core.testing.MutationTest
 import org.kgit.core.testing.runUnderTest
 
@@ -227,6 +230,72 @@ class UnifiedDiffFormatterTest {
             """.trimIndent(),
             format(entry)
         )
+    }
+
+    @Test
+    fun indexAbbreviationUsesConfiguredLengthAndZeroPadding() {
+        val deleted = entry(
+            path = "file.txt",
+            status = DiffStatus.DELETED,
+            oldMode = FileMode.REGULAR_FILE,
+            newMode = null,
+            oldId = idA,
+            newId = null,
+            oldData = "old\n".encodeToByteArray(),
+            newData = null
+        )
+        val formatted = runUnderTest {
+            UnifiedDiffFormatter(UnifiedDiffOptions(abbreviationLength = 12))
+                .formatToString(listOf(deleted))
+        }
+        assertTrue(formatted.contains("index aaaaaaaaaaaa..000000000000\n"), formatted)
+
+        val modified = entry(
+            path = "file.txt",
+            status = DiffStatus.MODIFIED,
+            oldMode = FileMode.REGULAR_FILE,
+            newMode = FileMode.REGULAR_FILE,
+            oldId = idA,
+            newId = idB,
+            oldData = "old\n".encodeToByteArray(),
+            newData = "new\n".encodeToByteArray()
+        )
+        val twelve = runUnderTest {
+            UnifiedDiffFormatter(UnifiedDiffOptions(abbreviationLength = 12))
+                .formatToString(listOf(modified))
+        }
+        assertTrue(twelve.contains("index aaaaaaaaaaaa..bbbbbbbbbbbb 100644\n"), twelve)
+    }
+
+    @Test
+    fun ambiguousObjectAbbreviationExtendsUntilUnique() {
+        val reader = object : ObjectReader {
+            override fun has(id: ObjectId): Boolean = false
+            override fun read(id: ObjectId): GitObject = error("unused")
+            override fun readRaw(id: ObjectId): RawObject = error("unused")
+            override fun resolveAbbrev(prefix: String): List<ObjectId> {
+                val other = ObjectId.fromString("aaaaaaaabbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+                val first = idA
+                val candidates = listOf(first, other).filter { it.name().startsWith(prefix) }
+                return candidates
+            }
+        }
+        val entry = entry(
+            path = "file.txt",
+            status = DiffStatus.MODIFIED,
+            oldMode = FileMode.REGULAR_FILE,
+            newMode = FileMode.REGULAR_FILE,
+            oldId = idA,
+            newId = idB,
+            oldData = "old\n".encodeToByteArray(),
+            newData = "new\n".encodeToByteArray()
+        )
+        val formatted = runUnderTest {
+            UnifiedDiffFormatter(
+                UnifiedDiffOptions(abbreviationLength = 7, objectReader = reader)
+            ).formatToString(listOf(entry))
+        }
+        assertTrue(formatted.contains("index aaaaaaaaa..bbbbbbb 100644\n"), formatted)
     }
 
     @Test

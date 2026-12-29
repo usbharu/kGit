@@ -2,6 +2,7 @@ package org.kgit.core.diff
 
 import org.kgit.core.ObjectId
 import org.kgit.core.objects.FileMode
+import org.kgit.core.storage.ObjectReader
 import org.kgit.core.util.ByteArrayBuilder
 import org.kgit.core.util.GitPathQuote
 
@@ -13,10 +14,21 @@ data class UnifiedDiffOptions(
     val stat: Boolean = false,
     val quotePaths: Boolean = true,
     /** Match `git diff`'s default indent heuristic; `--no-indent-heuristic` turns it off. */
-    val indentHeuristic: Boolean = true
+    val indentHeuristic: Boolean = true,
+    /** Minimum hex length for object ids in `index` headers (Git default 7). */
+    val abbreviationLength: Int = ObjectId.DEFAULT_ABBREVIATION,
+    /**
+     * Optional object database used to extend an abbreviation when the
+     * minimum prefix is ambiguous, matching Git's collision handling.
+     */
+    val objectReader: ObjectReader? = null
 ) {
     init {
         require(contextLines >= 0) { "contextLines must not be negative: $contextLines" }
+        require(abbreviationLength in 1..ObjectId.HEX_CHARS) {
+            "abbreviationLength must be in 1..${ObjectId.HEX_CHARS}, " +
+                "was $abbreviationLength"
+        }
     }
 }
 
@@ -816,8 +828,25 @@ class UnifiedDiffFormatter(
     private fun modeText(mode: FileMode): String =
         mode.toString().padStart(6, '0')
 
-    private fun abbreviate(id: ObjectId?): String =
-        if (id == null) "0000000" else id.name().substring(0, 7)
+    private fun abbreviate(id: ObjectId?): String {
+        val minimum = options.abbreviationLength
+        if (id == null) return "0".repeat(minimum)
+        val hex = id.name()
+        var length = minimum
+        val reader = options.objectReader
+        if (reader != null) {
+            while (length < hex.length) {
+                val matches = try {
+                    reader.resolveAbbrev(hex.substring(0, length))
+                } catch (_: Exception) {
+                    emptyList()
+                }
+                if (matches.size <= 1) break
+                length++
+            }
+        }
+        return hex.substring(0, length)
+    }
 
     private fun idOrZero(id: ObjectId?): ObjectId = id ?: ObjectId.ZERO
 
