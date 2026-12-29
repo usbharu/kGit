@@ -200,6 +200,7 @@ object Cli {
     ): Int {
         var workDir = initialCwd
         var gitDirValue: String? = null
+        val optionConfigs = mutableListOf<String>()
         var index = 0
 
         fun changeDirectory(value: String) {
@@ -240,11 +241,28 @@ object Cli {
                     gitDirValue = argument.substringAfter('=')
                     index++
                 }
+                argument == "-c" -> {
+                    val value = args.getOrNull(index + 1)
+                        ?: throw CliFailure(
+                            "-c expects a configuration string\n$TOP_LEVEL_USAGE",
+                            exitCode = 129,
+                            prefix = "error"
+                        )
+                    optionConfigs.add(value)
+                    index += 2
+                }
+                argument == "--no-pager" || argument == "-P" -> index++
+                argument == "--bare" -> {
+                    // Git resolves a bare invocation against the directory
+                    // selected by the -C options seen so far.
+                    gitDirValue = workDir
+                    index++
+                }
                 argument == "-h" || argument == "--help" -> {
                     out.text(topLevelHelp())
                     return 0
                 }
-                argument == "--version" -> {
+                argument == "-v" || argument == "--version" -> {
                     out.line("kgit version $KGIT_VERSION")
                     return 0
                 }
@@ -276,51 +294,57 @@ object Cli {
         val gitDirOption = gitDirValue?.let { resolvePath(host, workDir, it) }
         val command = args[index]
         val rest = args.subList(index + 1, args.size)
+        val configOverrides = parseGlobalConfigOverrides(host.env, optionConfigs)
+        val effectiveHost = if (configOverrides.isEmpty()) {
+            host
+        } else {
+            ConfigOverrideCliHost(host, configOverrides)
+        }
         return try {
             when (command) {
-                "init" -> commandInit(rest, workDir, gitDirOption, out, host)
-                "config" -> commandConfig(rest, workDir, gitDirOption, out, err, host)
-                "hash-object" -> commandHashObject(rest, workDir, gitDirOption, out, host)
-                "cat-file" -> commandCatFile(rest, workDir, gitDirOption, out, host)
-                "ls-tree" -> commandLsTree(rest, workDir, gitDirOption, out, host)
-                "rev-parse" -> commandRevParse(rest, workDir, gitDirOption, out, err, host)
-                "update-ref" -> commandUpdateRef(rest, workDir, gitDirOption, out, err, host)
-                "symbolic-ref" -> commandSymbolicRef(rest, workDir, gitDirOption, out, host)
-                "show-ref" -> commandShowRef(rest, workDir, gitDirOption, out, err, host)
-                "add" -> commandAdd(rest, workDir, gitDirOption, out, err, host)
-                "rm" -> commandRemove(rest, workDir, gitDirOption, out, host)
-                "ls-files" -> commandLsFiles(rest, workDir, gitDirOption, out, host)
-                "write-tree" -> commandWriteTree(rest, workDir, gitDirOption, out, host)
+                "init" -> commandInit(rest, workDir, gitDirOption, out, effectiveHost)
+                "config" -> commandConfig(rest, workDir, gitDirOption, out, err, effectiveHost)
+                "hash-object" -> commandHashObject(rest, workDir, gitDirOption, out, effectiveHost)
+                "cat-file" -> commandCatFile(rest, workDir, gitDirOption, out, effectiveHost)
+                "ls-tree" -> commandLsTree(rest, workDir, gitDirOption, out, effectiveHost)
+                "rev-parse" -> commandRevParse(rest, workDir, gitDirOption, out, err, effectiveHost)
+                "update-ref" -> commandUpdateRef(rest, workDir, gitDirOption, out, err, effectiveHost)
+                "symbolic-ref" -> commandSymbolicRef(rest, workDir, gitDirOption, out, effectiveHost)
+                "show-ref" -> commandShowRef(rest, workDir, gitDirOption, out, err, effectiveHost)
+                "add" -> commandAdd(rest, workDir, gitDirOption, out, err, effectiveHost)
+                "rm" -> commandRemove(rest, workDir, gitDirOption, out, effectiveHost)
+                "ls-files" -> commandLsFiles(rest, workDir, gitDirOption, out, effectiveHost)
+                "write-tree" -> commandWriteTree(rest, workDir, gitDirOption, out, effectiveHost)
                 "commit-tree" -> commandCommitTree(
-                    rest, workDir, gitDirOption, out, host
+                    rest, workDir, gitDirOption, out, effectiveHost
                 )
-                "commit" -> commandCommit(rest, workDir, gitDirOption, out, err, host)
-                "log" -> commandLog(rest, workDir, gitDirOption, out, host)
-                "rev-list" -> commandRevList(rest, workDir, gitDirOption, out, host)
-                "diff" -> commandDiff(rest, workDir, gitDirOption, out, host)
-                "show" -> commandShow(rest, workDir, gitDirOption, out, host)
-                "status" -> commandStatus(rest, workDir, gitDirOption, out, host)
-                "checkout" -> commandCheckout(rest, workDir, gitDirOption, out, err, host)
-                "switch" -> commandSwitch(rest, workDir, gitDirOption, out, err, host)
-                "branch" -> commandBranch(rest, workDir, gitDirOption, out, err, host)
-                "reset" -> commandReset(rest, workDir, gitDirOption, out, err, host)
-                "merge" -> commandMerge(rest, workDir, gitDirOption, out, err, host)
-                "tag" -> commandTag(rest, workDir, gitDirOption, out, err, host)
-                "gc" -> commandGc(rest, workDir, gitDirOption, out, host)
-                "count-objects" -> commandCountObjects(rest, workDir, gitDirOption, out, host)
-                "reflog" -> commandReflog(rest, workDir, gitDirOption, out, err, host)
-                "remote" -> commandRemote(rest, workDir, gitDirOption, out, err, host)
-                "for-each-ref" -> commandForEachRef(rest, workDir, gitDirOption, out, host)
-                "clean" -> commandClean(rest, workDir, gitDirOption, out, err, host)
-                "describe" -> commandDescribe(rest, workDir, gitDirOption, out, host)
-                "fsck" -> commandFsck(rest, workDir, gitDirOption, out, err, host)
-                "push" -> commandPush(rest, workDir, gitDirOption, out, err, host)
-                "fetch" -> commandFetch(rest, workDir, gitDirOption, out, err, host)
-                "worktree" -> commandWorktree(rest, workDir, gitDirOption, out, err, host)
+                "commit" -> commandCommit(rest, workDir, gitDirOption, out, err, effectiveHost)
+                "log" -> commandLog(rest, workDir, gitDirOption, out, effectiveHost)
+                "rev-list" -> commandRevList(rest, workDir, gitDirOption, out, effectiveHost)
+                "diff" -> commandDiff(rest, workDir, gitDirOption, out, effectiveHost)
+                "show" -> commandShow(rest, workDir, gitDirOption, out, effectiveHost)
+                "status" -> commandStatus(rest, workDir, gitDirOption, out, effectiveHost)
+                "checkout" -> commandCheckout(rest, workDir, gitDirOption, out, err, effectiveHost)
+                "switch" -> commandSwitch(rest, workDir, gitDirOption, out, err, effectiveHost)
+                "branch" -> commandBranch(rest, workDir, gitDirOption, out, err, effectiveHost)
+                "reset" -> commandReset(rest, workDir, gitDirOption, out, err, effectiveHost)
+                "merge" -> commandMerge(rest, workDir, gitDirOption, out, err, effectiveHost)
+                "tag" -> commandTag(rest, workDir, gitDirOption, out, err, effectiveHost)
+                "gc" -> commandGc(rest, workDir, gitDirOption, out, effectiveHost)
+                "count-objects" -> commandCountObjects(rest, workDir, gitDirOption, out, effectiveHost)
+                "reflog" -> commandReflog(rest, workDir, gitDirOption, out, err, effectiveHost)
+                "remote" -> commandRemote(rest, workDir, gitDirOption, out, err, effectiveHost)
+                "for-each-ref" -> commandForEachRef(rest, workDir, gitDirOption, out, effectiveHost)
+                "clean" -> commandClean(rest, workDir, gitDirOption, out, err, effectiveHost)
+                "describe" -> commandDescribe(rest, workDir, gitDirOption, out, effectiveHost)
+                "fsck" -> commandFsck(rest, workDir, gitDirOption, out, err, effectiveHost)
+                "push" -> commandPush(rest, workDir, gitDirOption, out, err, effectiveHost)
+                "fetch" -> commandFetch(rest, workDir, gitDirOption, out, err, effectiveHost)
+                "worktree" -> commandWorktree(rest, workDir, gitDirOption, out, err, effectiveHost)
                 "verify-pack" -> commandVerifyPack(
-                    rest, workDir, gitDirOption, out, err, host
+                    rest, workDir, gitDirOption, out, err, effectiveHost
                 )
-                "clone" -> commandClone(rest, workDir, out, err, host)
+                "clone" -> commandClone(rest, workDir, out, err, effectiveHost)
                 "help" -> commandHelp(rest, out, err)
                 else -> {
                     err.line("kgit: '$command' is not a kgit command.")
@@ -331,6 +355,122 @@ object Cli {
             out.text(commandUsage(help.command) + "\n")
             0
         }
+    }
+
+    private fun configOverrideFailure(message: String): Nothing =
+        throw CliFailure(
+            "$message\nfatal: unable to parse command-line config",
+            exitCode = 128,
+            prefix = "error"
+        )
+
+    /**
+     * Collects Git's command-scoped configuration from
+     * `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_*`/`GIT_CONFIG_VALUE_*` and `-c`
+     * options, in ascending precedence order.
+     */
+    private fun parseGlobalConfigOverrides(
+        env: Map<String, String>,
+        optionConfigs: List<String>
+    ): List<Pair<String, String>> {
+        val overrides = ArrayList<Pair<String, String>>()
+        val rawCount = env["GIT_CONFIG_COUNT"]
+        if (rawCount != null) {
+            val count = if (rawCount.isEmpty()) {
+                0
+            } else {
+                rawCount.toIntOrNull()
+                    ?: configOverrideFailure("bogus count in GIT_CONFIG_COUNT")
+            }
+            if (count < 0) {
+                configOverrideFailure("too many entries in GIT_CONFIG_COUNT")
+            }
+            for (position in 0 until count) {
+                val key = env["GIT_CONFIG_KEY_$position"]
+                    ?: configOverrideFailure("missing config key GIT_CONFIG_KEY_$position")
+                val value = env["GIT_CONFIG_VALUE_$position"]
+                    ?: configOverrideFailure("missing config value GIT_CONFIG_VALUE_$position")
+                validateConfigOverride(key, value, overrides)
+            }
+        }
+        for (entry in optionConfigs) {
+            val separator = entry.indexOf('=')
+            val key = if (separator < 0) entry else entry.substring(0, separator)
+            val value = if (separator < 0) "" else entry.substring(separator + 1)
+            validateConfigOverride(key, value, overrides)
+        }
+        return overrides
+    }
+
+    private fun validateConfigOverride(
+        rawKey: String,
+        value: String,
+        target: MutableList<Pair<String, String>>
+    ) {
+        try {
+            parseConfigKey(rawKey)
+        } catch (failure: CliFailure) {
+            configOverrideFailure(failure.message ?: "invalid key: $rawKey")
+        }
+        target.add(rawKey to value)
+    }
+
+    private fun applyCommandLineOverrides(
+        repository: Repository,
+        overrides: List<Pair<String, String>>
+    ) {
+        if (overrides.isEmpty()) return
+        val commandLine = GitConfig()
+        for ((rawKey, value) in overrides) {
+            val key = parseConfigKey(rawKey)
+            commandLine.addString(key.section, key.subsection, key.key, value)
+        }
+        val worktreeLayers = if (
+            repository.config.getBoolean("extensions", null, "worktreeConfig") == true
+        ) {
+            listOf(GitConfig.load(repository.gitDir, "config.worktree", missingOk = true))
+        } else {
+            emptyList()
+        }
+        repository.config.withOverrides(worktreeLayers + commandLine)
+    }
+
+    /**
+     * Host wrapper that applies command-line configuration (`-c` and
+     * `GIT_CONFIG_COUNT`) to every repository it opens.
+     */
+    private class ConfigOverrideCliHost(
+        private val delegate: CliHost,
+        val overrides: List<Pair<String, String>>
+    ) : CliHost by delegate {
+        override fun openRepository(workDir: String, gitDirOption: String?): Repository =
+            delegate.openRepository(workDir, gitDirOption).also {
+                applyCommandLineOverrides(it, overrides)
+            }
+
+        override fun openRepositoryAt(path: String): Repository =
+            delegate.openRepositoryAt(path).also {
+                applyCommandLineOverrides(it, overrides)
+            }
+
+        override fun initRepository(
+            path: String,
+            bare: Boolean,
+            initialBranch: String
+        ): Repository =
+            delegate.initRepository(path, bare, initialBranch).also {
+                applyCommandLineOverrides(it, overrides)
+            }
+
+        override fun initRepository(
+            gitDir: String,
+            workTree: String?,
+            bare: Boolean,
+            initialBranch: String
+        ): Repository =
+            delegate.initRepository(gitDir, workTree, bare, initialBranch).also {
+                applyCommandLineOverrides(it, overrides)
+            }
     }
 
     private fun commandHelp(args: List<String>, out: Output, err: Output): Int {
@@ -893,6 +1033,32 @@ object Cli {
             null
         }
 
+        val commandLineOverrides =
+            (host as? ConfigOverrideCliHost)?.overrides.orEmpty()
+        val commandLineLayer = if (commandLineOverrides.isEmpty()) {
+            null
+        } else {
+            val commandConfig = GitConfig()
+            for ((rawKey, value) in commandLineOverrides) {
+                val parsed = parseConfigKey(rawKey)
+                commandConfig.addString(
+                    parsed.section,
+                    parsed.subsection,
+                    parsed.key,
+                    value
+                )
+            }
+            ConfigLayer(
+                scope = "command",
+                displayPath = "command line:",
+                store = host.fileStore(workDir),
+                fileName = "config",
+                exists = true,
+                config = commandConfig,
+                commandLine = true
+            )
+        }
+
         val readLayers = when (scope) {
             ConfigScope.FILE -> listOfNotNull(fileLayer)
             ConfigScope.LOCAL -> listOfNotNull(localLayer(required = true))
@@ -911,6 +1077,7 @@ object Cli {
                     explicit = false,
                     forAnyRead = true
                 )?.let(layers::add)
+                commandLineLayer?.let(layers::add)
                 layers
             }
         }
@@ -1036,7 +1203,8 @@ object Cli {
             null -> entryValue(entry)
         }
 
-        fun originOf(layer: ConfigLayer): String = "file:${layer.displayPath}"
+        fun originOf(layer: ConfigLayer): String =
+            if (layer.commandLine) layer.displayPath else "file:${layer.displayPath}"
 
         fun writeRecord(scopeLabel: String, origin: String, record: String) {
             if (nulTerminated) {
@@ -12898,7 +13066,8 @@ object Cli {
         val store: FileStore,
         val fileName: String,
         val exists: Boolean,
-        val config: GitConfig
+        val config: GitConfig,
+        val commandLine: Boolean = false
     ) {
         fun save() {
             config.save(store, fileName)
