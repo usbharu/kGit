@@ -38,6 +38,8 @@ class JvmCliHost(
     override val cwd: String = Path.of(cwd).toAbsolutePath().normalize().toString()
     override val stdout: CliOutput = StreamCliOutput(stdout)
     override val stderr: CliOutput = StreamCliOutput(stderr)
+    override val isWindows: Boolean
+        get() = hostEnvironment.isWindows
 
     /**
      * The injected environment also drives Git config discovery, so tests and
@@ -116,6 +118,13 @@ class JvmCliHost(
 
     override fun readFile(path: String): ByteArray =
         Files.readAllBytes(Path.of(path))
+
+    override fun readHostFile(path: String): ByteArray? = try {
+        val file = Path.of(path)
+        if (Files.isRegularFile(file)) Files.readAllBytes(file) else null
+    } catch (_: Exception) {
+        null
+    }
 
     override fun writeFile(path: String, data: ByteArray) {
         Files.write(Path.of(path), data)

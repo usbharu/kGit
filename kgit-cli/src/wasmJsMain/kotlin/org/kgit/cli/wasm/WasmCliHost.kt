@@ -3,6 +3,7 @@ package org.kgit.cli.wasm
 import org.kgit.cli.fs.HostPath
 import org.kgit.cli.host.CliHost
 import org.kgit.cli.host.CliOutput
+import org.kgit.cli.host.attachHostConfiguration
 import org.kgit.cli.host.gitConfigHost
 import org.kgit.core.fs.FileStore
 import org.kgit.core.fs.RootedFileStore
@@ -29,6 +30,7 @@ class WasmCliHost(
     override val stderr: CliOutput = NodeFdCliOutput(2)
 ) : CliHost {
     private val windows: Boolean = nodePlatform() == "win32"
+    override val isWindows: Boolean get() = windows
 
     override val env: Map<String, String> = NodeEnvironment(envOverrides)
 
@@ -86,6 +88,12 @@ class WasmCliHost(
 
     override fun readFile(path: String): ByteArray =
         decodeNodeBytes(path, nodeReadFile(path))
+
+    override fun readHostFile(path: String): ByteArray? = try {
+        if (!isRegularFile(path)) null else decodeNodeBytes(path, nodeReadFile(path))
+    } catch (_: Throwable) {
+        null
+    }
 
     override fun writeFile(path: String, data: ByteArray) {
         decodeNodeUnit(
@@ -183,12 +191,7 @@ class WasmCliHost(
     }
 
     override fun attachRepositoryHooks(repository: Repository) {
-        // Core common code cannot open arbitrary absolute host paths, so the
-        // Wasm host leaves `core.excludesFile` outside the repository unread.
-        // `~` expansion still works through homeDirectory.
-        repository.externalFileReader = null
-        repository.homeDirectory =
-            (env["HOME"] ?: env["USERPROFILE"])?.takeIf { it.isNotEmpty() }
+        attachHostConfiguration(repository)
     }
 
     override fun gitDirPath(repository: Repository): String =

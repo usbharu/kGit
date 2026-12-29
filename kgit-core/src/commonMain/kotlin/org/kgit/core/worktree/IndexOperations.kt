@@ -40,6 +40,7 @@ class IndexOperations(private val repository: Repository) {
         repository.config,
         repository.externalFileReader,
         repository.homeDirectory,
+        repository.xdgConfigHome,
         ignoreCase = repository.ignoreCase
     )
     private val workingTree = WorkingTree(workTree, ignoreRules, ignoreCase = repository.ignoreCase)

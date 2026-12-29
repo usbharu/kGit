@@ -7,6 +7,7 @@ import org.kgit.cli.fs.OkioFileStore
 import org.kgit.cli.fs.OkioRepositoryPath
 import org.kgit.cli.host.CliHost
 import org.kgit.cli.host.CliOutput
+import org.kgit.cli.host.attachHostConfiguration
 import org.kgit.cli.host.gitConfigHost
 import org.kgit.core.fs.FileStore
 import org.kgit.core.fs.RootedFileStore
@@ -32,6 +33,7 @@ class JsCliHost(
     override val stderr: CliOutput = NodeFdCliOutput(2)
 ) : CliHost {
     private val windows: Boolean = NodeProcess.platform == "win32"
+    override val isWindows: Boolean get() = windows
     private val fileSystem = NodeJsFileSystem
 
     override val env: Map<String, String> = NodeEnvironment(envOverrides)
@@ -79,6 +81,16 @@ class JsCliHost(
         fileSystem.list(path.toPath()).map { it.name }.sorted()
 
     override fun readFile(path: String): ByteArray = NodeFs.readBase64(path).fromNodeBase64()
+
+    override fun readHostFile(path: String): ByteArray? = try {
+        if (!isRegularFile(path)) {
+            null
+        } else {
+            fileSystem.read(path.toPath()) { readByteArray() }
+        }
+    } catch (_: Throwable) {
+        null
+    }
 
     override fun writeFile(path: String, data: ByteArray) {
         NodeFs.writeBase64(path, data)
@@ -184,8 +196,7 @@ class JsCliHost(
     }
 
     override fun attachRepositoryHooks(repository: Repository) {
-        repository.externalFileReader = null
-        repository.homeDirectory = (env["HOME"] ?: env["USERPROFILE"])?.takeIf { it.isNotEmpty() }
+        attachHostConfiguration(repository)
     }
 
     override fun gitDirPath(repository: Repository): String =

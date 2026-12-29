@@ -52,6 +52,7 @@ class CleanService(private val repository: Repository) {
         repository.config,
         repository.externalFileReader,
         repository.homeDirectory,
+        repository.xdgConfigHome,
         ignoreCase = repository.ignoreCase
     )
 

@@ -111,6 +111,19 @@ interface CliHost {
 
     fun readFile(path: String): ByteArray
 
+    /**
+     * Reads the absolute host path [path], or returns `null` when it does not
+     * exist or cannot be read as a regular file.
+     *
+     * This is the callback installed as `Repository.externalFileReader` for
+     * settings such as `core.excludesFile` and external configuration files
+     * that live outside the repository's rooted [FileStore].
+     */
+    fun readHostFile(path: String): ByteArray?
+
+    /** True when the host operating system is Windows. */
+    val isWindows: Boolean
+
     fun writeFile(path: String, data: ByteArray)
 
     fun readText(path: String): String
@@ -186,15 +199,9 @@ interface CliHost {
  */
 fun CliHost.gitConfigHost(
     basePath: String,
-    isWindows: Boolean,
+    isWindows: Boolean = this.isWindows,
     canonicalizePath: (String) -> String = { normalizePath(it) },
-    readAbsoluteFile: (String) -> ByteArray? = { path ->
-        try {
-            if (isRegularFile(path)) readFile(path) else null
-        } catch (_: Throwable) {
-            null
-        }
-    }
+    readAbsoluteFile: (String) -> ByteArray? = { path -> readHostFile(path) }
 ): GitConfigHostContext {
     val home = HostGitConfigDefaults.homeDirectory(env)
     val xdg = HostGitConfigDefaults.xdgConfigHome(env, home)
@@ -211,4 +218,19 @@ fun CliHost.gitConfigHost(
         canonicalizePath = canonicalizePath,
         readFile = readAbsoluteFile
     )
+}
+
+/**
+ * Installs the host's file reader, home directory, XDG config directory and
+ * Windows flag on [repository]. Used by non-JVM hosts after opening or
+ * initializing a repository.
+ */
+fun CliHost.attachHostConfiguration(repository: Repository) {
+    val home = HostGitConfigDefaults.homeDirectory(env)
+    val xdg = HostGitConfigDefaults.xdgConfigHome(env, home)
+    repository.externalFileReader = { path -> readHostFile(path) }
+    repository.homeDirectory = home
+    repository.xdgConfigHome = xdg
+    repository.isWindows = isWindows
+    repository.config.xdgConfigHome = xdg
 }

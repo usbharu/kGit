@@ -10,6 +10,7 @@ import org.kgit.cli.fs.OkioFileStore
 import org.kgit.cli.fs.OkioRepositoryPath
 import org.kgit.cli.host.CliHost
 import org.kgit.cli.host.CliOutput
+import org.kgit.cli.host.attachHostConfiguration
 import org.kgit.cli.host.gitConfigHost
 import org.kgit.core.fs.FileStore
 import org.kgit.core.fs.RootedFileStore
@@ -41,6 +42,7 @@ class NativeCliHost(
     override val stderr: CliOutput = nativeStderrOutput()
 ) : CliHost {
     private val windows: Boolean = Platform.osFamily == OsFamily.WINDOWS
+    override val isWindows: Boolean get() = windows
     private val fileSystem = FileSystem.SYSTEM
 
     override val env: Map<String, String> = NativeEnvironment(envOverrides)
@@ -89,6 +91,16 @@ class NativeCliHost(
 
     override fun readFile(path: String): ByteArray =
         fileSystem.read(path.toPath()) { readByteArray() }
+
+    override fun readHostFile(path: String): ByteArray? = try {
+        if (!isRegularFile(path)) {
+            null
+        } else {
+            fileSystem.read(path.toPath()) { readByteArray() }
+        }
+    } catch (_: Throwable) {
+        null
+    }
 
     override fun writeFile(path: String, data: ByteArray) {
         fileSystem.write(path.toPath()) { write(data) }
@@ -206,8 +218,7 @@ class NativeCliHost(
     }
 
     override fun attachRepositoryHooks(repository: Repository) {
-        repository.externalFileReader = null
-        repository.homeDirectory = (env["HOME"] ?: env["USERPROFILE"])?.takeIf { it.isNotEmpty() }
+        attachHostConfiguration(repository)
     }
 
     override fun gitDirPath(repository: Repository): String =
