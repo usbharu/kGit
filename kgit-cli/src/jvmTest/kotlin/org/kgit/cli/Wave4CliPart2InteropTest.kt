@@ -269,4 +269,32 @@ class Wave4CliPart2InteropTest {
         }
     }
 
+    @Test
+    fun clonePrintsDoneOnSuccessUnlessQuiet() {
+        requireGit()
+        withTempDir { root ->
+            val source = initRepo(root, "source")
+
+            val gitResult = runGit(root, "clone", source.toString(), "git-dest")
+            assertEquals(0, gitResult.exitCode, gitResult.stderr)
+
+            val kgitResult = runKg(root, "clone", source.toString(), "kgit-dest")
+            assertEquals(0, kgitResult.exitCode, kgitResult.stderr)
+            assertEquals("", kgitResult.stdoutText())
+            assertEquals(
+                "Cloning into 'kgit-dest'...\ndone.\n",
+                kgitResult.stderr
+            )
+            assertEquals(
+                gitResult.stderr.trim().lines().size,
+                kgitResult.stderr.trim().lines().size
+            )
+            assertTrue(gitResult.stderr.endsWith("done.\n"), gitResult.stderr)
+
+            val quietResult = runKg(root, "clone", "-q", source.toString(), "quiet-dest")
+            assertEquals(0, quietResult.exitCode, quietResult.stderr)
+            assertEquals("", quietResult.stderr)
+        }
+    }
+
 }

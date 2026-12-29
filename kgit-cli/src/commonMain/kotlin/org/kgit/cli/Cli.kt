@@ -11859,6 +11859,7 @@ object Cli {
             host.atomicMove(staging, target, replaceExisting = destinationExisted)
             published = true
             host.openRepositoryAt(target)
+            if (!quiet) err.line("done.")
             return 0
         } catch (failure: Throwable) {
             // Only ever remove the staging tree. The requested destination is
