@@ -199,16 +199,20 @@ class StatusService(private val repository: Repository) {
         repository.xdgConfigHome,
         ignoreCase = repository.ignoreCase
     )
-    private val workingTree = WorkingTree(
-        workTree,
-        ignoreRules,
-        ignoreCase = repository.ignoreCase
-    )
     private val attributes = GitAttributes(
         workTree,
         repository.config,
         repository.isWindows,
         gitDir = repository.gitDir
+    )
+    private val fileModeTrusted: Boolean =
+        repository.config.getBoolean("core", null, "filemode") ?: true
+    private val workingTree = WorkingTree(
+        workTree,
+        ignoreRules,
+        ignoreCase = repository.ignoreCase,
+        attributes = attributes,
+        fileModeTrusted = fileModeTrusted
     )
 
     /** Computes status with Git's default untracked-files mode. */
@@ -239,8 +243,6 @@ class StatusService(private val repository: Repository) {
         ignoredFiles: IgnoredFilesMode = IgnoredFilesMode.NO
     ): Status {
         val index: DirCache = repository.indexFile.read()
-        val fileModeTrusted: Boolean =
-            repository.config.getBoolean("core", null, "filemode") ?: true
         val branch = branchInfo(trackUpstream)
         val headItems = headTreeItems(branch.headId)
         val stageZero = LinkedHashMap<String, DirCacheEntry>()

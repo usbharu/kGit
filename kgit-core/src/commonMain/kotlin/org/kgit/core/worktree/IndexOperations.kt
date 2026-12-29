@@ -43,7 +43,6 @@ class IndexOperations(private val repository: Repository) {
         repository.xdgConfigHome,
         ignoreCase = repository.ignoreCase
     )
-    private val workingTree = WorkingTree(workTree, ignoreRules, ignoreCase = repository.ignoreCase)
     private val attributes = GitAttributes(
         workTree,
         repository.config,
@@ -52,6 +51,13 @@ class IndexOperations(private val repository: Repository) {
     )
     private val fileModeTrusted: Boolean =
         repository.config.getBoolean("core", null, "filemode") ?: true
+    private val workingTree = WorkingTree(
+        workTree,
+        ignoreRules,
+        ignoreCase = repository.ignoreCase,
+        attributes = attributes,
+        fileModeTrusted = fileModeTrusted
+    )
 
     /**
      * Stages files and deletions.

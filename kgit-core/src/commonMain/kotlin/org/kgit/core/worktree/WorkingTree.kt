@@ -6,6 +6,8 @@ import org.kgit.core.fs.FileStore
 import org.kgit.core.index.DirCacheEntry
 import org.kgit.core.objects.FileMode
 import org.kgit.core.objects.GitObjectCodec
+import org.kgit.core.repo.GitConfig
+import org.kgit.core.repo.Repository
 
 /** One file, symlink or embedded-repository boundary discovered in the working tree. */
 data class WorkTreeFile(
@@ -37,9 +39,42 @@ class WorkingTree(
     private val workTree: FileStore,
     private val ignore: IgnoreRules,
     /** Honours `core.ignorecase` when resolving an index path on disk. */
-    private val ignoreCase: Boolean = false
+    private val ignoreCase: Boolean = false,
+    /**
+     * Attributes used to clean working-tree content before hashing. When
+     * `null`, a [GitAttributes] built from the repository configuration is used
+     * (falling back to `.git/config` under the work tree for callers that only
+     * have a work tree).
+     */
+    private val attributes: GitAttributes? = null,
+    /** Repository supplying configuration, attributes and `core.filemode`. */
+    private val repository: Repository? = null,
+    /** When null, resolved from `core.filemode` (default true). */
+    private val fileModeTrusted: Boolean? = null
 ) {
     private var caseFoldIndex: Map<String, String>? = null
+
+    private val fallbackConfig: GitConfig by lazy {
+        try {
+            GitConfig.load(workTree, ".git/config", missingOk = true)
+        } catch (_: Exception) {
+            GitConfig()
+        }
+    }
+
+    private val resolvedAttributes: GitAttributes by lazy {
+        attributes ?: repository?.let {
+            GitAttributes(workTree, it.config, it.isWindows, gitDir = it.gitDir)
+        } ?: GitAttributes(workTree, fallbackConfig)
+    }
+
+    private val resolvedFileModeTrusted: Boolean by lazy {
+        fileModeTrusted ?: repository?.config?.getBoolean("core", null, "filemode") ?: try {
+            fallbackConfig.getBoolean("core", null, "filemode") ?: true
+        } catch (_: Exception) {
+            true
+        }
+    }
 
     /**
      * Resolves [path] to its actual worktree spelling.
@@ -223,8 +258,12 @@ class WorkingTree(
         if (entry.mode.isSymlink != symbolicLink) return false
         if (!symbolicLink) {
             if (!workTree.isRegularFile(path)) return false
-            if (entry.mode.isExecutableFile != isExecutable(path)) return false
-            if (entry.size != workTree.size(path)) return false
+            if (resolvedFileModeTrusted && entry.mode.isExecutableFile != isExecutable(path)) {
+                return false
+            }
+            // Do not compare raw byte sizes: `.gitattributes` clean conversion
+            // can change the size (for example CRLF in the worktree vs LF in
+            // the index), and contentEquals compares the cleaned bytes.
         }
         return contentEquals(entry)
     }
@@ -247,7 +286,12 @@ class WorkingTree(
             // instead of aborting the whole status/checkout.
             return false
         }
-        return GitObjectCodec.hashObject(ObjectType.BLOB, data) == entry.objectId
+        val cleaned = if (entry.mode.isSymlink) {
+            data
+        } else {
+            resolvedAttributes.clean(entry.path, data)
+        }
+        return GitObjectCodec.hashObject(ObjectType.BLOB, cleaned) == entry.objectId
     }
 
     private fun isExecutable(path: String): Boolean = try {

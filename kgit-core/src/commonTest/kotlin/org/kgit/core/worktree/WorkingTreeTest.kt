@@ -95,6 +95,48 @@ class WorkingTreeTest {
     }
 
     @Test
+    fun isUpToDateAndContentEqualsApplyGitAttributesCleanConversion() {
+        val f = Fixture()
+        f.workTree.write(".gitattributes", "*.txt text eol=crlf\n".encodeToByteArray())
+        f.workTree.write("crlf.txt", "line1\r\nline2\r\n".encodeToByteArray())
+        val lfId = GitObjectCodec.hashObject(
+            ObjectType.BLOB,
+            "line1\nline2\n".encodeToByteArray()
+        )
+        val entry = DirCacheEntry(
+            path = "crlf.txt",
+            objectId = lfId,
+            mode = FileMode.REGULAR_FILE
+        ).withStat(f.workTree.lastModified("crlf.txt"), 12)
+
+        assertTrue(runUnderTest { f.tree.isUpToDate(entry) })
+        assertEquals(true, runUnderTest { f.tree.contentEquals(entry) })
+
+        f.workTree.write("crlf.txt", "line1\r\nchanged\r\n".encodeToByteArray())
+        assertFalse(runUnderTest { f.tree.isUpToDate(entry) })
+        assertFalse(runUnderTest { f.tree.contentEquals(entry) })
+    }
+
+    @Test
+    fun isUpToDateHonorsCoreFilemodeFromRepositoryConfig() {
+        val f = Fixture()
+        f.workTree.write(
+            ".git/config",
+            "[core]\n\tfilemode = false\n".encodeToByteArray()
+        )
+        val entry = DirCacheEntry(
+            path = "src/main.kt",
+            objectId = GitObjectCodec.hashObject(
+                ObjectType.BLOB,
+                "fun main() {}\n".encodeToByteArray()
+            ),
+            mode = FileMode.EXECUTABLE_FILE
+        )
+
+        assertTrue(runUnderTest { f.tree.isUpToDate(entry) })
+    }
+
+    @Test
     fun pathspecsSelectFilesAndDirectoryPrefixes() {
         val f = Fixture()
         assertEquals(listOf("src/main.kt"), runUnderTest { f.tree.walk(listOf("src")) }.map { it.path })

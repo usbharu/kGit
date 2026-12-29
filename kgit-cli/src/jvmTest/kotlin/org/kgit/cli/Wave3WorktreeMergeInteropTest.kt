@@ -213,4 +213,33 @@ class Wave3WorktreeMergeInteropTest {
             assertEquals(expected, actual.stdoutText())
         }
     }
+
+    @Test
+    fun lsFilesModifiedRespectsAttributesCleanAndCoreFilemode() {
+        requireGit()
+        withTempDir { root ->
+            val repo = root.resolve("repo")
+            initRepo(repo)
+            write(repo, ".gitattributes", "*.txt text eol=crlf\n")
+            val target = repo.resolve("crlf.txt")
+            Files.writeString(target, "line1\r\nline2\r\n")
+            commit(repo, "base")
+            assertEquals("", gitOk(repo, "ls-files", "-m").trim())
+
+            val modified = runKg(repo, "ls-files", "-m")
+            assertEquals(0, modified.exitCode, modified.stderr)
+            assertEquals("", modified.stdoutText())
+
+            gitOk(repo, "config", "core.filemode", "false")
+            // Change only the executable bit; Git ignores it with filemode=false.
+            gitOk(repo, "update-index", "--chmod=+x", "crlf.txt")
+            val permissionOnly = runKg(repo, "ls-files", "-m")
+            assertEquals(0, permissionOnly.exitCode, permissionOnly.stderr)
+            assertEquals("", permissionOnly.stdoutText())
+
+            Files.writeString(target, "line1\r\nchanged\r\n")
+            val changed = runKg(repo, "ls-files", "-m")
+            assertEquals("crlf.txt\n", changed.stdoutText())
+        }
+    }
 }
