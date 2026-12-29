@@ -61,6 +61,11 @@ class FsckService(private val repository: Repository) {
     private var errors = 0
 
     fun check(options: FsckOptions): FsckResult {
+        stdout.clear()
+        stderr.clear()
+        infos.clear()
+        corrupt.clear()
+        errors = 0
         val objects = repository.objectDatabase
         // Git reports a damaged pack as a fatal error (exit 128) instead of
         // silently skipping the objects it cannot read or downgrading it to an

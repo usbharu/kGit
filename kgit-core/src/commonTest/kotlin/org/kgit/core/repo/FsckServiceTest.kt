@@ -44,6 +44,25 @@ class FsckServiceTest {
     }
 
     @Test
+    fun repeatedChecksStartFromCleanState() {
+        val gitDir = MemoryFileStore()
+        val repository = runUnderTest { Repository.init(gitDir, MemoryFileStore()) }
+        runUnderTest {
+            repository.objectDatabase.insert(ObjectType.BLOB, "unreachable\n".encodeToByteArray())
+            repository.refDatabase.link("refs/heads/dangling", "refs/heads/missing")
+        }
+
+        val service = FsckService(repository)
+        val first = runUnderTest { service.check(FsckOptions()) }
+        val second = runUnderTest { service.check(FsckOptions()) }
+
+        assertEquals(2, first.exitCode)
+        assertTrue(first.stderr.isNotEmpty(), "first check should report the dangling ref")
+        assertTrue(first.stdout.isNotEmpty(), "first check should report the dangling blob")
+        assertEquals(first, second, "a second check must not accumulate state from the first")
+    }
+
+    @Test
     fun rejectsCorruptPacksBeforeWalkingObjects() {
         val gitDir = MemoryFileStore()
         val workTree = MemoryFileStore()
