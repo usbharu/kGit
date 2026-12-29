@@ -465,16 +465,54 @@ class OkioFileStore(
         try {
             fileSystem.atomicMove(source, target)
         } catch (first: IOException) {
-            if (fileSystem.metadataOrNull(target) == null) throw first
-            // Windows rename does not replace an existing destination. Delete it
-            // first and retry. POSIX hosts normally take the branch above.
-            fileSystem.delete(target, mustExist = false)
+            val targetMetadata = try {
+                fileSystem.metadataOrNull(target)
+            } catch (_: IOException) {
+                null
+            } ?: throw first
+            // Never replace a real directory, empty or not.
+            if (targetMetadata.isDirectory && targetMetadata.symlinkTarget == null) throw first
+            val sourceMetadata = try {
+                fileSystem.metadataOrNull(source)
+            } catch (_: IOException) {
+                null
+            } ?: throw first
+            if (sourceMetadata.isDirectory && sourceMetadata.symlinkTarget == null) throw first
+            // Only a same-parent destination conflict is safe to retry by
+            // removing the file being replaced. Cross-device moves, permission
+            // failures and a vanished source must leave the target intact.
+            if (source.parent != target.parent) throw first
+            if (!isReplaceConflict(first)) throw first
+            try {
+                fileSystem.delete(target, mustExist = false)
+            } catch (_: IOException) {
+                throw first
+            }
             try {
                 fileSystem.atomicMove(source, target)
             } catch (_: IOException) {
                 throw first
             }
         }
+    }
+
+    private fun isReplaceConflict(failure: IOException): Boolean {
+        val message = buildString {
+            append(failure.message ?: "")
+            failure.cause?.let { append(' ').append(it.message ?: "") }
+        }.lowercase()
+        val notAConflict = listOf(
+            "eacces", "eperm", "permission", "exdev", "cross-device", "cross device",
+            "enoent", "no such file", "enotdir", "not a directory",
+            "enotempty", "directory not empty", "input/output"
+        )
+        if (notAConflict.any { it in message }) return false
+        if (OkioPlatformOps.isPosixHost) {
+            return listOf(
+                "eexist", "already exists", "file exists", "conflict", "target exists"
+            ).any { it in message }
+        }
+        return true
     }
 
     /**

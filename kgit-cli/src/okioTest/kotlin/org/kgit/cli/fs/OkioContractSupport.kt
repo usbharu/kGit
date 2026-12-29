@@ -1,6 +1,8 @@
 package org.kgit.cli.fs
 
 import okio.FileSystem
+import okio.ForwardingFileSystem
+import okio.IOException
 import okio.Path
 import okio.Path.Companion.toPath
 import org.kgit.core.errors.FileTooLargeException
@@ -70,6 +72,23 @@ internal fun exerciseOkioFileStore(
     store.move("moved/replacement.txt", "moved/new/deep.txt")
     assertFalse(store.exists("moved/replacement.txt"))
     assertEquals("replacement", store.read("moved/new/deep.txt").decodeToString())
+
+    // Failed moves must never destroy an existing destination directory or file.
+    store.write("move-source.txt", "new-content".encodeToByteArray())
+    store.mkdirs("move-dest-dir")
+    store.write("move-dest-dir/keep.txt", "keep".encodeToByteArray())
+    assertFailsWith<IOException> { store.move("move-source.txt", "move-dest-dir") }
+    assertEquals("new-content", store.read("move-source.txt").decodeToString())
+    assertEquals("keep", store.read("move-dest-dir/keep.txt").decodeToString())
+    store.delete("move-source.txt")
+    store.deleteRecursively("move-dest-dir")
+
+    store.write("existing-target.txt", "keep-target".encodeToByteArray())
+    assertFailsWith<NoSuchFileException> {
+        store.move("missing-source.txt", "existing-target.txt")
+    }
+    assertEquals("keep-target", store.read("existing-target.txt").decodeToString())
+    store.delete("existing-target.txt")
 
     // Directory operations, recursive delete and file delete.
     store.mkdirs("a/b/c")
@@ -219,6 +238,54 @@ internal fun exerciseOkioFileStore(
         assertFailsWith<IllegalArgumentException> {
             OkioFileStore(fileSystem, fileLink.toString())
         }
+    }
+
+    // Fault-injected moves: a vanished source must preserve the destination,
+    // while a real same-parent destination conflict can still be replaced.
+    val faultRoot = (scratch / "fault-store").toString()
+    val disappearing = DisappearingSourceFileSystem(fileSystem)
+    val disappearingStore = OkioFileStore(disappearing, faultRoot)
+    disappearingStore.write("source.txt", "new".encodeToByteArray())
+    disappearingStore.write("target.txt", "old".encodeToByteArray())
+    disappearing.failNextMove = true
+    assertFailsWith<IOException> { disappearingStore.move("source.txt", "target.txt") }
+    assertFalse(disappearingStore.exists("source.txt"))
+    assertEquals("old", disappearingStore.read("target.txt").decodeToString())
+    disappearingStore.delete("target.txt")
+
+    val conflict = ConflictOnceFileSystem(fileSystem)
+    val conflictStore = OkioFileStore(conflict, faultRoot)
+    conflictStore.write("source.txt", "new".encodeToByteArray())
+    conflictStore.write("target.txt", "old".encodeToByteArray())
+    assertTrue(conflict.failNextMove)
+    conflictStore.move("source.txt", "target.txt")
+    assertFalse(conflictStore.exists("source.txt"))
+    assertEquals("new", conflictStore.read("target.txt").decodeToString())
+    conflictStore.delete("target.txt")
+}
+
+private class DisappearingSourceFileSystem(delegate: FileSystem) : ForwardingFileSystem(delegate) {
+    var failNextMove = false
+
+    override fun atomicMove(source: Path, target: Path) {
+        if (failNextMove) {
+            failNextMove = false
+            delete(source, mustExist = false)
+            throw IOException("source disappeared during rename")
+        }
+        super.atomicMove(source, target)
+    }
+}
+
+private class ConflictOnceFileSystem(delegate: FileSystem) : ForwardingFileSystem(delegate) {
+    var failNextMove = true
+
+    override fun atomicMove(source: Path, target: Path) {
+        if (failNextMove && metadataOrNull(target) != null) {
+            failNextMove = false
+            throw IOException("EEXIST: target already exists")
+        }
+        super.atomicMove(source, target)
     }
 }
 
