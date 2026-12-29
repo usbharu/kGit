@@ -1,6 +1,9 @@
+@file:OptIn(kotlin.js.ExperimentalWasmJsInterop::class)
+
 package org.kgit.cli.wasm
 
 import org.kgit.cli.fs.HostPath
+import org.kgit.cli.fs.platformIsExecutable
 import org.kgit.core.errors.FileTooLargeException
 import org.kgit.core.errors.NoSuchFileException
 import kotlin.test.Test
@@ -174,4 +177,41 @@ class WasmNodeFileStoreTest {
             wasmTestCleanup(scratch)
         }
     }
+
+    @Test
+    fun executableCheckUsesOwnerExecuteBitOnly() {
+        if (windows) return
+        val scratch = wasmTestTempRoot("kgit-wasm-exec-")
+        try {
+            val root = HostPath.resolve(scratch, "store", windows)
+            val store = WasmNodeFileStore(root)
+            val path = HostPath.resolve(root, "mode.sh", windows)
+            store.write("mode.sh", "#!/bin/sh\n".encodeToByteArray())
+
+            // Group execute alone is not an executable file for git/kGit.
+            wasmTestChmod(path, 0x8)
+            assertFalse(store.isExecutable("mode.sh"))
+            assertFalse(platformIsExecutable(path))
+
+            // Owner execute is the single bit that counts.
+            wasmTestChmod(path, 0x40)
+            assertTrue(store.isExecutable("mode.sh"))
+            assertTrue(platformIsExecutable(path))
+        } finally {
+            wasmTestCleanup(scratch)
+        }
+    }
 }
+
+@JsFun(
+    """(path, mode) => {
+        try {
+            const fs = process.getBuiltinModule('fs');
+            fs.chmodSync(path, mode);
+            return 'K';
+        } catch (e) {
+            return 'E|' + ((e && e.code) || 'EIO') + '|' + String((e && e.message) || e);
+        }
+    }"""
+)
+private external fun wasmTestChmod(path: String, mode: Int): String

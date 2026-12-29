@@ -137,7 +137,7 @@ class WasmNodeFileStore(rootPath: String) : RootedFileStore {
         if (windows) return false
         val metadata = decodeNodeMetadataOrNull(path, nodeLstat(resolve(path))) ?: return false
         if (!metadata.isFile) return false
-        return metadata.mode and 0x49 != 0 // 0o111: owner/group/other execute bits
+        return metadata.mode and 0x40 != 0 // 0o100: owner execute bit
     }
 
     override fun read(path: String): ByteArray {
