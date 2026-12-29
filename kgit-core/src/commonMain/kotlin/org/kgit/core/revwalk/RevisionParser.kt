@@ -8,6 +8,7 @@ import org.kgit.core.objects.Tag
 import org.kgit.core.objects.Tree
 import org.kgit.core.repo.Ref
 import org.kgit.core.repo.ReflogWriter
+import org.kgit.core.repo.RemoteTrackingRefs
 import org.kgit.core.repo.Repository
 import org.kgit.core.repo.SymbolicRef
 
@@ -388,7 +389,11 @@ class RevisionParser(private val repository: Repository) {
         val upstreamRef = if (remote == ".") {
             merge
         } else {
-            "refs/remotes/$remote/" + merge.removePrefix("refs/heads/")
+            RemoteTrackingRefs.resolve(repository, remote, merge)
+                ?: throw IllegalArgumentException(
+                    "ambiguous argument '$spec': upstream branch '$merge' " +
+                        "is not stored as a remote-tracking branch"
+                )
         }
         return refs.resolve(upstreamRef) ?: throw IllegalArgumentException(
             "ambiguous argument '$spec': upstream ref '$upstreamRef' does not exist"

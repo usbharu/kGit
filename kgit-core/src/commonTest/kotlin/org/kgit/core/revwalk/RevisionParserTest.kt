@@ -163,6 +163,32 @@ class RevisionParserTest {
     }
 
     @Test
+    fun resolvesUpstreamThroughCustomFetchRefspec() {
+        val fixture = Fixture()
+        fixture.repository.config.setString("branch", "main", "remote", "origin")
+        fixture.repository.config.setString("branch", "main", "merge", "refs/heads/feature")
+        fixture.repository.config.setString(
+            "remote",
+            "origin",
+            "fetch",
+            "+refs/heads/*:refs/remotes/origin/mirror/*"
+        )
+        fixture.repository.refDatabase.update(
+            "refs/remotes/origin/feature",
+            fixture.first,
+            ObjectId.ZERO
+        )
+        fixture.repository.refDatabase.update(
+            "refs/remotes/origin/mirror/feature",
+            fixture.second,
+            ObjectId.ZERO
+        )
+
+        assertEquals(fixture.second, runUnderTest { fixture.parser.resolve("main@{u}") })
+        assertEquals(fixture.second, runUnderTest { fixture.parser.resolve("HEAD@{upstream}") })
+    }
+
+    @Test
     fun peelsAnnotatedTagsAndKeepsObjectIdentity() {
         val fixture = Fixture()
         assertEquals(fixture.annotated, runUnderTest { fixture.parser.resolve("v1") })

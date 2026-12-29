@@ -355,8 +355,7 @@ class PushService(
     private fun updateTracking(update: Update, id: ObjectId) {
         val remote = remoteName ?: return
         if (remote == "." || !update.destinationRef.startsWith("refs/heads/")) return
-        val branch = update.destinationRef.removePrefix("refs/heads/")
-        val tracking = "refs/remotes/$remote/$branch"
+        val tracking = RemoteTrackingRefs.resolve(local, remote, update.destinationRef) ?: return
         val old = local.refDatabase.resolve(tracking)
         local.refDatabase.update(tracking, id, old ?: ObjectId.ZERO)
         ReflogWriter(local.gitDir, local.config).append(
@@ -370,9 +369,8 @@ class PushService(
 
     private fun removeTracking(update: Update) {
         val remote = remoteName ?: return
-        if (!update.destinationRef.startsWith("refs/heads/")) return
-        val branch = update.destinationRef.removePrefix("refs/heads/")
-        val tracking = "refs/remotes/$remote/$branch"
+        if (remote == "." || !update.destinationRef.startsWith("refs/heads/")) return
+        val tracking = RemoteTrackingRefs.resolve(local, remote, update.destinationRef) ?: return
         if (local.refDatabase.resolve(tracking) != null) {
             local.refDatabase.delete(tracking)
         }

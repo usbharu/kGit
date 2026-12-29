@@ -41,6 +41,10 @@ class Wave3TransferBranchInteropTest {
         gitOk(directory, "-c", "commit.gpgsign=false", "commit", "-q", "-m", message)
     }
 
+    private fun normalize(text: String, remote: Path): String =
+        text.replace(remote.toString(), "<remote>")
+            .replace(remote.toString().removeSuffix(".git"), "<remote>")
+
     @Test
     fun cloneBranchOptionFallsBackToTagsAndDetachesHeadLikeGit() {
         requireGit()
@@ -119,6 +123,145 @@ class Wave3TransferBranchInteropTest {
             assertFalse(Files.exists(root.resolve("kgit-blob")))
             assertFalse(Files.exists(root.resolve("kgit-missing")))
             assertTrue(kgitBlob.stderr.isNotBlank())
+        }
+    }
+
+    @Test
+    fun customFetchRefspecDrivesBranchUpstreamAndPushTrackingLikeGit() {
+        requireGit()
+        withTempDir { root ->
+            data class World(val remote: Path, val local: Path)
+
+            fun setup(name: String): World {
+                val base = root.resolve(name)
+                val remote = base.resolve("remote.git")
+                gitOk(root, "init", "-q", "--bare", "-b", "main", remote.toString())
+                val seed = base.resolve("seed")
+                gitOk(root, "clone", "-q", remote.toString(), seed.toString())
+                gitOk(seed, "config", "user.name", "Wave User")
+                gitOk(seed, "config", "user.email", "wave@example.com")
+                addCommit(seed, "f.txt", "one\n", "one")
+                gitOk(seed, "push", "-q", "origin", "main")
+                gitOk(seed, "checkout", "-q", "-b", "feature")
+                addCommit(seed, "f.txt", "two\n", "two")
+                gitOk(seed, "push", "-q", "origin", "feature")
+                gitOk(seed, "checkout", "-q", "main")
+
+                val local = base.resolve("local")
+                gitOk(root, "clone", "-q", remote.toString(), local.toString())
+                gitOk(local, "config", "user.name", "Wave User")
+                gitOk(local, "config", "user.email", "wave@example.com")
+                gitOk(local, "config", "--unset-all", "remote.origin.fetch")
+                gitOk(
+                    local,
+                    "config",
+                    "--add",
+                    "remote.origin.fetch",
+                    "+refs/heads/*:refs/remotes/origin/mirror/*"
+                )
+                gitOk(local, "fetch", "-q", "origin")
+                // Stale conventional tracking refs that must not be consulted.
+                val first = gitOk(seed, "rev-parse", "refs/heads/feature~1").trim()
+                gitOk(local, "update-ref", "refs/remotes/origin/feature", first)
+                gitOk(local, "update-ref", "refs/remotes/origin/main", first)
+                return World(remote, local)
+            }
+
+            val gitWorld = setup("git-world")
+            val kgitWorld = setup("kgit-world")
+            val firstCommit = gitOk(gitWorld.local, "rev-parse", "refs/heads/main").trim()
+
+            // The branch's configured upstream maps to mirror/feature, not the
+            // stale default origin/feature ref.
+            for (world in listOf(gitWorld, kgitWorld)) {
+                gitOk(
+                    world.local,
+                    "checkout",
+                    "-q",
+                    "-b",
+                    "topic",
+                    "refs/remotes/origin/mirror/feature"
+                )
+                gitOk(world.local, "config", "branch.topic.remote", "origin")
+                gitOk(world.local, "config", "branch.topic.merge", "refs/heads/feature")
+                gitOk(world.local, "checkout", "-q", "main")
+            }
+            val gitDelete = gitRun(gitWorld.local, "branch", "-d", "topic")
+            val kgitDelete = kg(kgitWorld.local, "branch", "-d", "topic")
+            assertEquals(0, gitDelete.exitCode, gitDelete.stderr)
+            assertEquals(gitDelete.exitCode, kgitDelete.exitCode, kgitDelete.stderr)
+            assertTrue(kgitDelete.stderr.contains("refs/remotes/origin/mirror/feature"), kgitDelete.stderr)
+            assertEquals(
+                1,
+                gitRun(kgitWorld.local, "rev-parse", "--verify", "-q", "refs/heads/topic").exitCode
+            )
+
+            addCommit(gitWorld.local, "f.txt", "three\n", "three")
+            addCommit(kgitWorld.local, "f.txt", "three\n", "three")
+
+            fun assertPushMatches(
+                label: String,
+                gitArgs: List<String>,
+                kgitArgs: List<String>
+            ) {
+                val gitResult = gitRun(gitWorld.local, "push", *gitArgs.toTypedArray())
+                val kgitResult = kg(kgitWorld.local, "push", *kgitArgs.toTypedArray())
+                assertEquals(gitResult.exitCode, kgitResult.exitCode, label)
+                assertEquals(
+                    normalize(gitResult.stderr, gitWorld.remote),
+                    normalize(kgitResult.stderr, kgitWorld.remote),
+                    label
+                )
+                assertEquals(
+                    normalize(gitResult.stdoutText(), gitWorld.remote),
+                    normalize(kgitResult.stdoutText(), kgitWorld.remote),
+                    label
+                )
+                assertEquals(
+                    gitOk(gitWorld.local, "for-each-ref", "--format=%(refname) %(objectname)"),
+                    gitOk(kgitWorld.local, "for-each-ref", "--format=%(refname) %(objectname)"),
+                    label
+                )
+                assertEquals(
+                    gitOk(gitWorld.remote, "for-each-ref", "--format=%(refname) %(objectname)"),
+                    gitOk(kgitWorld.remote, "for-each-ref", "--format=%(refname) %(objectname)"),
+                    label
+                )
+            }
+
+            assertPushMatches("update-main", listOf("origin", "main"), listOf("origin", "main"))
+            val newHead = gitOk(gitWorld.local, "rev-parse", "HEAD").trim()
+            assertEquals(
+                newHead,
+                gitOk(kgitWorld.local, "rev-parse", "refs/remotes/origin/mirror/main").trim()
+            )
+            assertEquals(
+                firstCommit,
+                gitOk(kgitWorld.local, "rev-parse", "refs/remotes/origin/main").trim()
+            )
+
+            for (world in listOf(gitWorld, kgitWorld)) {
+                gitOk(world.local, "branch", "other")
+            }
+            assertPushMatches("push-other", listOf("origin", "other"), listOf("origin", "other"))
+            assertEquals(
+                newHead,
+                gitOk(kgitWorld.local, "rev-parse", "refs/remotes/origin/mirror/other").trim()
+            )
+            assertEquals(
+                1,
+                gitRun(kgitWorld.local, "rev-parse", "--verify", "-q", "refs/remotes/origin/other").exitCode
+            )
+
+            assertPushMatches(
+                "delete-other",
+                listOf("origin", "--delete", "other"),
+                listOf("origin", "--delete", "other")
+            )
+            assertEquals(
+                1,
+                gitRun(kgitWorld.local, "rev-parse", "--verify", "-q", "refs/remotes/origin/mirror/other").exitCode
+            )
         }
     }
 }

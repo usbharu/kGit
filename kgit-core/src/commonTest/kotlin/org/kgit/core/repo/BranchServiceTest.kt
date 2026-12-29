@@ -5,6 +5,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
+import org.kgit.core.ObjectId
 import org.kgit.core.testing.MutationTest
 import org.kgit.core.testing.runUnderTest
 import org.kgit.core.worktree.TestFile
@@ -135,6 +136,51 @@ class BranchServiceTest {
         }
         assertEquals("feat2", refused.branchName)
         assertNotNull(fixture.base.repository.refDatabase.resolve("refs/heads/feat2"))
+    }
+
+    @Test
+    fun resolvesMergedUpstreamThroughCustomFetchRefspec() {
+        val fixture = Fixture()
+        val service = fixture.service()
+        val mergedIntoFeature = fixture.base.commit(
+            fixture.treeB,
+            listOf(fixture.commitB, fixture.commitC),
+            "merge feat into feature"
+        )
+        fixture.base.setBranch("feat", fixture.commitC)
+        fixture.base.repository.config.setString("branch", "feat", "remote", "origin")
+        fixture.base.repository.config.setString(
+            "branch",
+            "feat",
+            "merge",
+            "refs/heads/feature"
+        )
+        fixture.base.repository.config.setString(
+            "remote",
+            "origin",
+            "fetch",
+            "+refs/heads/*:refs/remotes/origin/mirror/*"
+        )
+        // The conventional ref is stale and does not contain feat; only the
+        // custom fetch mapping's tracking ref proves feat is merged upstream.
+        fixture.base.repository.refDatabase.update(
+            "refs/remotes/origin/feature",
+            fixture.commitA,
+            ObjectId.ZERO
+        )
+        fixture.base.repository.refDatabase.update(
+            "refs/remotes/origin/mirror/feature",
+            mergedIntoFeature,
+            ObjectId.ZERO
+        )
+
+        val deleted = runUnderTest { service.delete("feat") }
+        assertEquals(fixture.commitC, deleted.objectId)
+        assertTrue(
+            deleted.warnings.single().contains("refs/remotes/origin/mirror/feature"),
+            deleted.warnings.toString()
+        )
+        assertEquals(null, fixture.base.repository.refDatabase.resolve("refs/heads/feat"))
     }
 
     @Test
