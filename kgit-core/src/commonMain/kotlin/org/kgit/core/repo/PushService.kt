@@ -56,6 +56,7 @@ class PushService(
         val stderr = ArrayList<String>()
         val stdout = ArrayList<String>()
         val updates = ArrayList<Update>()
+        var resolutionFailed = false
 
         fun normalizeSource(value: String): String? {
             if (value.startsWith("refs/")) {
@@ -79,6 +80,20 @@ class PushService(
             val sourceId = sourceRef?.let { local.refDatabase.resolve(it) }
             val destinationRef = when {
                 destination.startsWith("refs/") -> destination
+                source == null -> {
+                    // Deletions accept a short name from either namespace on
+                    // the receiving repository, like Git's ref dwim.
+                    val branchRef = "refs/heads/$destination"
+                    val tagRef = "refs/tags/$destination"
+                    val branchExists = target.refDatabase.resolve(branchRef) != null
+                    val tagExists = target.refDatabase.resolve(tagRef) != null
+                    if (branchExists && tagExists) {
+                        stderr.add("error: dst refspec $destination matches more than one")
+                        resolutionFailed = true
+                        return
+                    }
+                    if (tagExists) tagRef else branchRef
+                }
                 sourceRef?.startsWith("refs/tags/") == true -> "refs/tags/$destination"
                 else -> "refs/heads/$destination"
             }
@@ -100,8 +115,12 @@ class PushService(
                 return PushResult(128, stdout, stderr)
             }
             for (spec in options.refspecs) {
-                val name = spec.removePrefix("refs/heads/")
-                addUpdate(null, name, force = true, displaySource = name)
+                if ('*' in spec) {
+                    val rendered = if (spec.startsWith(":")) spec else ":$spec"
+                    stderr.add("fatal: invalid refspec '$rendered'")
+                    return PushResult(128, stdout, stderr)
+                }
+                addUpdate(null, spec, force = true)
             }
         } else if (options.all) {
             for (ref in local.refDatabase.list("refs/heads/")) {
@@ -112,6 +131,7 @@ class PushService(
                 addUpdate(ref.name, ref.name, options.force)
             }
         } else if (options.refspecs.isNotEmpty()) {
+            val localRefs = local.refDatabase.list("refs/").map { it.name }.sorted()
             for (raw in options.refspecs) {
                 var spec = raw
                 var force = options.force
@@ -124,9 +144,40 @@ class PushService(
                     val source = spec.substring(0, colon)
                     val destination = spec.substring(colon + 1)
                     if (source.isEmpty()) {
+                        if ('*' in destination) {
+                            stderr.add("fatal: invalid refspec '$raw'")
+                            return PushResult(128, stdout, stderr)
+                        }
                         addUpdate(null, destination, force = true, displaySource = null)
+                        continue
+                    }
+                    if (destination.isEmpty()) {
+                        stderr.add("fatal: invalid refspec '$raw'")
+                        return PushResult(128, stdout, stderr)
+                    }
+                    val wildcard = '*' in source || '*' in destination
+                    if (wildcard) {
+                        if (source.count { it == '*' } != 1 ||
+                            destination.count { it == '*' } != 1
+                        ) {
+                            stderr.add("fatal: invalid refspec '$raw'")
+                            return PushResult(128, stdout, stderr)
+                        }
+                        for (ref in localRefs) {
+                            val mapped = mapWildcardRef(source, destination, ref) ?: continue
+                            addUpdate(ref, mapped, force)
+                        }
                     } else {
                         addUpdate(source, destination, force)
+                    }
+                } else if ('*' in spec) {
+                    if (spec.count { it == '*' } != 1) {
+                        stderr.add("fatal: invalid refspec '$raw'")
+                        return PushResult(128, stdout, stderr)
+                    }
+                    for (ref in localRefs) {
+                        val mapped = mapWildcardRef(spec, spec, ref) ?: continue
+                        addUpdate(ref, mapped, force)
                     }
                 } else {
                     val sourceRef = normalizeSource(spec)
@@ -156,8 +207,17 @@ class PushService(
             addUpdate(branch, merge, options.force)
         }
 
+        if (resolutionFailed) {
+            stderr.add("error: failed to push some refs to '$remoteUrl'")
+            return PushResult(1, stdout, stderr)
+        }
+
         if (updates.isEmpty()) {
-            return PushResult(if (stderr.isEmpty()) 0 else 1, stdout, stderr)
+            if (stderr.isEmpty()) {
+                if (!options.quiet) stderr.add("Everything up-to-date")
+                return PushResult(0, stdout, stderr)
+            }
+            return PushResult(1, stdout, stderr)
         }
 
         var rejected = false
@@ -327,6 +387,24 @@ class PushService(
         if (target.isBare || !ref.startsWith("refs/heads/")) return false
         val branch = ref.removePrefix("refs/heads/")
         return LinkedWorktree.branchInUse(target, branch) != null
+    }
+
+    /** Maps one ref matched by a wildcard push refspec to its destination. */
+    private fun mapWildcardRef(
+        sourcePattern: String,
+        destinationPattern: String,
+        sourceRef: String
+    ): String? {
+        val star = sourcePattern.indexOf('*')
+        if (star < 0) {
+            return if (sourcePattern == sourceRef) destinationPattern else null
+        }
+        val prefix = sourcePattern.substring(0, star)
+        val suffix = sourcePattern.substring(star + 1)
+        if (sourceRef.length < prefix.length + suffix.length) return null
+        if (!sourceRef.startsWith(prefix) || !sourceRef.endsWith(suffix)) return null
+        val matched = sourceRef.substring(prefix.length, sourceRef.length - suffix.length)
+        return destinationPattern.replace("*", matched)
     }
 
     private fun peelToCommit(id: ObjectId): ObjectId? {

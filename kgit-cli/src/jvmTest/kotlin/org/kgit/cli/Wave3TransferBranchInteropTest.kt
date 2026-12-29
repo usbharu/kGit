@@ -264,4 +264,126 @@ class Wave3TransferBranchInteropTest {
             )
         }
     }
+
+    @Test
+    fun pushDeleteShortTagNamesAndWildcardRefspecsMatchGit() {
+        requireGit()
+        withTempDir { root ->
+            data class PushWorld(val remote: Path, val local: Path)
+
+            fun setup(name: String): PushWorld {
+                val base = root.resolve(name)
+                val remote = base.resolve("remote.git")
+                val local = base.resolve("local")
+                gitOk(root, "init", "-q", "--bare", "-b", "main", remote.toString())
+                gitOk(root, "init", "-q", "-b", "main", local.toString())
+                gitOk(local, "config", "user.name", "Wave User")
+                gitOk(local, "config", "user.email", "wave@example.com")
+                gitOk(local, "remote", "add", "origin", remote.toString())
+                addCommit(local, "f.txt", "one\n", "one")
+                gitOk(local, "push", "-q", "-u", "origin", "main")
+                gitOk(local, "tag", "v1")
+                gitOk(local, "-c", "tag.gpgSign=false", "tag", "-a", "annotated", "-m", "annotated")
+                gitOk(local, "tag", "colontag")
+                gitOk(local, "branch", "br")
+                gitOk(local, "tag", "same")
+                gitOk(local, "branch", "same")
+                gitOk(
+                    local,
+                    "push",
+                    "-q",
+                    "origin",
+                    "v1",
+                    "annotated",
+                    "colontag",
+                    "refs/heads/br:refs/heads/br",
+                    "refs/heads/same:refs/heads/same",
+                    "refs/tags/same:refs/tags/same"
+                )
+                return PushWorld(remote, local)
+            }
+
+            val gitWorld = setup("git-push")
+            val kgitWorld = setup("kgit-push")
+
+            fun runBoth(label: String, vararg args: String) {
+                val expected = gitRun(gitWorld.local, "push", *args)
+                val actual = kg(kgitWorld.local, "push", *args)
+                assertEquals(expected.exitCode, actual.exitCode, label)
+                assertEquals(
+                    normalize(expected.stderr, gitWorld.remote),
+                    normalize(actual.stderr, kgitWorld.remote),
+                    label
+                )
+                assertEquals(
+                    normalize(expected.stdoutText(), gitWorld.remote),
+                    normalize(actual.stdoutText(), kgitWorld.remote),
+                    label
+                )
+                assertEquals(
+                    gitOk(gitWorld.remote, "for-each-ref", "--format=%(refname) %(objectname)"),
+                    gitOk(kgitWorld.remote, "for-each-ref", "--format=%(refname) %(objectname)"),
+                    label
+                )
+            }
+
+            runBoth("delete-tag", "origin", "--delete", "v1")
+            assertEquals(
+                1,
+                gitRun(kgitWorld.remote, "rev-parse", "--verify", "-q", "refs/tags/v1").exitCode
+            )
+            assertEquals(
+                1,
+                gitRun(kgitWorld.local, "rev-parse", "--verify", "-q", "refs/remotes/origin/v1").exitCode
+            )
+            runBoth("delete-annotated-tag", "origin", "--delete", "annotated")
+            runBoth("delete-branch", "origin", "--delete", "br")
+            runBoth("delete-colon-tag-short", "origin", ":colontag")
+            assertEquals(
+                1,
+                gitRun(kgitWorld.remote, "rev-parse", "--verify", "-q", "refs/tags/colontag").exitCode
+            )
+            assertEquals(
+                0,
+                gitRun(kgitWorld.remote, "rev-parse", "--verify", "-q", "refs/heads/same").exitCode
+            )
+            runBoth("delete-short-missing", "origin", "--delete", "missing")
+            runBoth("delete-ambiguous", "origin", "--delete", "same")
+
+            for (world in listOf(gitWorld, kgitWorld)) {
+                gitOk(world.local, "branch", "alpha")
+                gitOk(world.local, "branch", "zeta")
+                gitOk(world.local, "branch", "feature/x")
+                gitOk(world.local, "branch", "feature/y")
+                gitOk(world.local, "branch", "release/one")
+            }
+            runBoth("wildcard-heads", "origin", "refs/heads/*:refs/heads/*")
+            for (ref in listOf("refs/heads/alpha", "refs/heads/zeta", "refs/heads/feature/x")) {
+                assertEquals(0, gitRun(kgitWorld.remote, "rev-parse", "--verify", "-q", ref).exitCode, ref)
+            }
+            runBoth(
+                "wildcard-prefix",
+                "origin",
+                "refs/heads/feature/*:refs/heads/mirror/*"
+            )
+            assertEquals(
+                0,
+                gitRun(kgitWorld.remote, "rev-parse", "--verify", "-q", "refs/heads/mirror/y").exitCode
+            )
+            for (world in listOf(gitWorld, kgitWorld)) {
+                gitOk(world.local, "branch", "solo/one")
+            }
+            runBoth("wildcard-source-only", "origin", "refs/heads/solo/*")
+            assertEquals(
+                0,
+                gitRun(kgitWorld.remote, "rev-parse", "--verify", "-q", "refs/heads/solo/one").exitCode
+            )
+            runBoth(
+                "wildcard-no-match",
+                "origin",
+                "refs/heads/nope/*:refs/heads/nope/*"
+            )
+            runBoth("wildcard-delete-invalid", "origin", "--delete", "refs/heads/*")
+        }
+    }
 }
