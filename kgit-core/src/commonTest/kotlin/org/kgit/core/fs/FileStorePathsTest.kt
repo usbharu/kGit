@@ -12,7 +12,8 @@ class FileStorePathsTest {
     fun backslashIsAnOrdinaryFileNameCharacter() {
         assertEquals("back\\slash.txt", runUnderTest { FileStorePaths.normalize("back\\slash.txt") })
         assertEquals("dir/back\\slash.txt", runUnderTest { FileStorePaths.normalize("dir/back\\slash.txt") })
-        assertEquals("\\leading.txt", runUnderTest { FileStorePaths.normalize("\\leading.txt") })
+        assertEquals("dir\\file", runUnderTest { FileStorePaths.normalize("dir\\file") })
+        assertEquals("dir/B:c", runUnderTest { FileStorePaths.normalize("dir/B:c") })
         // Parent traversal remains rejected even when it uses the canonical
         // separator, and a component merely containing dots is not special.
         assertEquals("..hidden", runUnderTest { FileStorePaths.normalize("..hidden") })
@@ -25,5 +26,9 @@ class FileStorePathsTest {
         assertFailsWith<IllegalArgumentException> { runUnderTest { FileStorePaths.normalize("a/../..") } }
         assertFailsWith<IllegalArgumentException> { runUnderTest { FileStorePaths.normalize("C:/windows") } }
         assertFailsWith<IllegalArgumentException> { runUnderTest { FileStorePaths.normalize("C:\\windows") } }
+        assertFailsWith<IllegalArgumentException> { runUnderTest { FileStorePaths.normalize("\\foo") } }
+        assertFailsWith<IllegalArgumentException> { runUnderTest { FileStorePaths.normalize("\\\\server\\share") } }
+        assertFailsWith<IllegalArgumentException> { runUnderTest { FileStorePaths.normalize("C:") } }
+        assertFailsWith<IllegalArgumentException> { runUnderTest { FileStorePaths.normalize("C:foo") } }
     }
 }

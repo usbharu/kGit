@@ -263,7 +263,18 @@ object FileStorePaths {
     fun normalize(path: String): String {
         require('\u0000' !in path) { "path must not contain NUL: $path" }
         require(!path.startsWith("/")) { "absolute paths are not allowed: $path" }
-        require(!isWindowsAbsolute(path)) { "absolute paths are not allowed: $path" }
+        // A leading backslash is root-relative on Windows, and two leading
+        // backslashes start a UNC path. Neither may enter the store root. The
+        // CLI escapes a leading wildcard directory name in a pathspec with a
+        // backslash (`\[ab]/...`); keep that escaped spelling as a literal
+        // candidate so pathspec probing does not fail before unescaping.
+        require(!path.startsWith("\\") || isEscapedPathspecPrefix(path)) {
+            "absolute paths are not allowed: $path"
+        }
+        // Reject drive-absolute (`C:/x`) and drive-relative (`C:`, `C:foo`)
+        // paths. A backslash in the middle of a component is still an ordinary
+        // POSIX file-name character.
+        require(!isWindowsDrivePath(path)) { "absolute paths are not allowed: $path" }
 
         val components = path.split('/')
         val canonical = ArrayList<String>(components.size)
@@ -285,9 +296,11 @@ object FileStorePaths {
     private fun isWindowsDrive(component: String): Boolean =
         component.length == 2 && component[1] == ':' && component[0].isLetter()
 
-    private fun isWindowsAbsolute(path: String): Boolean =
-        path.length >= 3 && path[1] == ':' && path[0].isLetter() &&
-            (path[2] == '/' || path[2] == '\\')
+    private fun isWindowsDrivePath(path: String): Boolean =
+        path.length >= 2 && path[1] == ':' && path[0].isLetter()
+
+    private fun isEscapedPathspecPrefix(path: String): Boolean =
+        path.length >= 2 && (path[1] == '[' || path[1] == '*' || path[1] == '?')
 
     /** Returns the parent path of a canonical path, or `""` for a root child. */
     fun parent(path: String): String = path.substringBeforeLast('/', "")
