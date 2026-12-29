@@ -242,10 +242,19 @@ class FsckService(private val repository: Repository) {
         val database = repository.refDatabase
         val refs = database.list("refs/") + listOfNotNull(database.get("HEAD"))
         for (ref in refs) {
-            val id = database.resolve(ref.name)
+            val id = try {
+                database.resolve(ref.name)
+            } catch (_: IllegalStateException) {
+                null
+            }
             if (id == null) {
-                if (ref is DirectRef) {
-                    stderr.add("error: ${ref.name}: invalid sha1 pointer ${ref.objectId.name()}")
+                // An unborn HEAD is normal, but a symbolic ref below refs/
+                // that cannot resolve to an object is reported like Git's
+                // "invalid sha1 pointer 000...".
+                if (ref.name != "HEAD" && ref.name.startsWith("refs/")) {
+                    stderr.add(
+                        "error: ${ref.name}: invalid sha1 pointer ${ObjectId.ZERO.name()}"
+                    )
                     errors = errors or 2
                 }
                 continue
