@@ -3093,9 +3093,14 @@ object Cli {
         }
 
         val parser = RevisionParser(repository)
-        if (shortLength != null && revisions.size > 1 &&
-            revisions.none { isRevisionRange(parser, it) }
-        ) {
+        val hasRange = revisions.any { isRevisionRange(parser, it) }
+        if (verify && (revisions.size != 1 || hasRange)) {
+            throw CliFailure("Needed a single revision")
+        }
+        if (shortLength != null && hasRange && revisions.size == 1) {
+            throw CliFailure("Needed a single revision")
+        }
+        if (shortLength != null && revisions.size > 1 && !hasRange) {
             // Git's --short implies a single-revision request unless a range is
             // part of the argument list.
             throw CliFailure("Needed a single revision")
@@ -3139,7 +3144,6 @@ object Cli {
                     } else {
                         left?.let { out.line("^${abbreviate(repository, it, shortLength)}") }
                     }
-                    if (revisions.size == 1) throw CliFailure("Needed a single revision")
                 } else {
                     out.line(right.name())
                     if (range.symmetric) {
@@ -3149,7 +3153,6 @@ object Cli {
                         left?.let { out.line("^${it.name()}") }
                     }
                 }
-                if (verify) throw CliFailure("Needed a single revision")
                 continue
             }
             val id = try {

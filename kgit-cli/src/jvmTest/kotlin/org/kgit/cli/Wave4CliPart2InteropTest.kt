@@ -174,4 +174,37 @@ class Wave4CliPart2InteropTest {
         }
     }
 
+    @Test
+    fun revParseValidatesSingleRevisionBeforeWritingStdout() {
+        requireGit()
+        withTempDir { root ->
+            val repo = initRepo(root)
+            Files.writeString(repo.resolve("base.txt"), "second\n")
+            git(repo, "-c", "commit.gpgsign=false", "commit", "-q", "-am", "second")
+
+            val shortRange = runKg(repo, "rev-parse", "--short", "main..HEAD")
+            assertEquals(128, shortRange.exitCode)
+            assertEquals("", shortRange.stdoutText())
+            assertEquals("fatal: Needed a single revision\n", shortRange.stderr)
+
+            val verifyRange = runKg(repo, "rev-parse", "--verify", "main..HEAD")
+            assertEquals(128, verifyRange.exitCode)
+            assertEquals("", verifyRange.stdoutText())
+            assertEquals("fatal: Needed a single revision\n", verifyRange.stderr)
+
+            val multiple = runKg(repo, "rev-parse", "--short", "main", "HEAD")
+            assertEquals(128, multiple.exitCode)
+            assertEquals("", multiple.stdoutText())
+
+            // A range combined with another revision is not a single-revision
+            // request; the output matches git.
+            val mixedArgs = arrayOf("rev-parse", "--short", "main..HEAD", "HEAD")
+            val gitMixed = runGit(repo, *mixedArgs)
+            val kgitMixed = runKg(repo, *mixedArgs)
+            assertEquals(gitMixed.exitCode, kgitMixed.exitCode)
+            assertEquals(gitMixed.exitCode, 0)
+            assertEquals(gitMixed.stdoutText(), kgitMixed.stdoutText())
+        }
+    }
+
 }
