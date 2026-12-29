@@ -19,6 +19,17 @@ class Tree(entries: List<TreeEntry>) : GitObject {
     /** Canonically sorted entries. */
     val entries: List<TreeEntry>
 
+    /** Set by [parse] so [encode] can reproduce the original payload exactly. */
+    private var rawPayload: ByteArray? = null
+
+    /** False when the parsed payload's entries were stored out of Git's order. */
+    internal var parsedEntriesAreSorted: Boolean = true
+        private set
+
+    /** True when a parsed tree mode had leading zeroes such as `040000`. */
+    internal var parsedHasZeroPaddedFileMode: Boolean = false
+        private set
+
     init {
         val sorted = entries.sortedWith(TREE_ENTRY_ORDER)
         // Names, not sort keys, must be unique. A file and a tree can share a
@@ -37,6 +48,7 @@ class Tree(entries: List<TreeEntry>) : GitObject {
         get() = ObjectType.TREE
 
     override fun encode(): ByteArray {
+        rawPayload?.let { return it.copyOf() }
         val builder = ByteArrayBuilder(entries.size * 32)
         for (entry in entries) {
             builder.writeAscii(entry.mode.toString())
@@ -52,14 +64,25 @@ class Tree(entries: List<TreeEntry>) : GitObject {
         "Tree(entries=${entries.size}, ${entries.joinToString { "${it.mode} ${it.name}" }})"
 
     companion object {
-        /** Parses a raw tree payload, rejecting malformed and non-canonical data. */
+        /**
+         * Parses a raw tree payload.
+         *
+         * Malformed entries and duplicate names are rejected, but Git's
+         * ordinary readers also accept trees whose entries are out of order or
+         * whose modes are zero-padded (`040000`). Those trees are preserved
+         * verbatim through [encode] and their defects are reported by fsck via
+         * [parsedEntriesAreSorted] and [parsedHasZeroPaddedFileMode].
+         */
         fun parse(payload: ByteArray): Tree {
             val entries = ArrayList<TreeEntry>()
             var position = 0
+            var entriesAreSorted = true
+            var hasZeroPaddedFileMode = false
             while (position < payload.size) {
                 val space = indexOf(payload, ' '.code.toByte(), position)
                 if (space < 0) throw IllegalArgumentException("tree entry is missing its mode separator")
                 val modeText = ascii(payload, position, space)
+                if (modeText.startsWith('0')) hasZeroPaddedFileMode = true
                 val mode = FileMode.parse(modeText)
 
                 val nameStart = space + 1
@@ -75,22 +98,21 @@ class Tree(entries: List<TreeEntry>) : GitObject {
                     )
                 }
                 val id = ObjectId.fromRaw(payload.copyOfRange(idStart, idStart + ObjectId.RAW_BYTES))
-                entries.add(TreeEntry(mode, nameBytes, id))
+                val entry = TreeEntry(mode, nameBytes, id)
+                if (entries.isNotEmpty() &&
+                    TREE_ENTRY_ORDER.compare(entries.last(), entry) >= 0
+                ) {
+                    entriesAreSorted = false
+                }
+                entries.add(entry)
                 position = idStart + ObjectId.RAW_BYTES
             }
 
-            var index = 1
-            while (index < entries.size) {
-                val order = TREE_ENTRY_ORDER.compare(entries[index - 1], entries[index])
-                if (order >= 0) {
-                    throw IllegalArgumentException(
-                        "tree entries are not in canonical order: " +
-                            "'${entries[index - 1].name}' before '${entries[index].name}'"
-                    )
-                }
-                index++
-            }
-            return Tree(entries)
+            val tree = Tree(entries)
+            tree.rawPayload = payload.copyOf()
+            tree.parsedEntriesAreSorted = entriesAreSorted
+            tree.parsedHasZeroPaddedFileMode = hasZeroPaddedFileMode
+            return tree
         }
 
         private fun indexOf(data: ByteArray, value: Byte, start: Int): Int {

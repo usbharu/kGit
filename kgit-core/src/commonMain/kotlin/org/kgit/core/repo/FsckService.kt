@@ -91,6 +91,22 @@ class FsckService(private val repository: Repository) {
                             objectError(id, raw.type, failure)
                             Tree(emptyList())
                         }
+                        if (!tree.parsedEntriesAreSorted) {
+                            objectError(
+                                id,
+                                raw.type,
+                                IllegalArgumentException("treeNotSorted: not properly sorted")
+                            )
+                        }
+                        if (tree.parsedHasZeroPaddedFileMode) {
+                            objectError(
+                                id,
+                                raw.type,
+                                IllegalArgumentException(
+                                    "zeroPaddedFilemode: contains zero-padded file modes"
+                                )
+                            )
+                        }
                         Info(
                             raw.type,
                             tree.entries.mapNotNull { entry ->
