@@ -150,4 +150,42 @@ class Wave3WorktreeMergeInteropTest {
             assertEquals("a\nOURS\nc\n", Files.readString(conflictRepo.resolve("f.txt")))
         }
     }
+
+    @Test
+    fun mergeRespectsBinaryAndMinusMergeAttributes() {
+        requireGit()
+        for (attribute in listOf("binary", "-merge")) {
+            withTempDir { root ->
+                val repo = root.resolve("repo")
+                initRepo(repo)
+                write(repo, ".gitattributes", "f.txt $attribute\n")
+                write(repo, "f.txt", "a\nb\nc\n")
+                commit(repo, "base")
+                gitOk(repo, "checkout", "-q", "-b", "side")
+                write(repo, "f.txt", "a\nTHEIRS\nc\n")
+                commit(repo, "theirs")
+                gitOk(repo, "checkout", "-q", "main")
+                write(repo, "f.txt", "a\nOURS\nc\n")
+                commit(repo, "ours")
+
+                val merge = runKg(repo, "merge", "side")
+
+                assertEquals(1, merge.exitCode, "attribute=$attribute: ${merge.stderr}")
+                assertEquals("a\nOURS\nc\n", Files.readString(repo.resolve("f.txt")))
+                val stages = gitOk(repo, "ls-files", "-s", "--", "f.txt")
+                    .lineSequence()
+                    .filter { it.isNotBlank() }
+                    .map { it.split('\t').first().trim().split(' ').last() }
+                    .toList()
+                assertEquals(listOf("1", "2", "3"), stages)
+                assertTrue(
+                    "UU f.txt" in gitOk(repo, "status", "--porcelain").lineSequence(),
+                    "conflict must be recorded"
+                )
+                assertTrue(
+                    "Cannot merge binary files" in merge.stderr || "Cannot merge binary files" in merge.stdoutText()
+                )
+            }
+        }
+    }
 }

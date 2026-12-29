@@ -426,6 +426,31 @@ class MergeServiceTest {
     }
 
     @Test
+    fun gitattributesBinaryAndMinusMergeForceBinaryConflictKeepingOurs() {
+        for (attribute in listOf("binary", "-merge")) {
+            val fixture = fixture()
+            val attrs = TestFile.text(".gitattributes", "f.txt $attribute\n")
+            val baseFiles = listOf(attrs, TestFile.text("f.txt", "a\nb\nc\n"))
+            val (_, _, sideCommit) = diverged(
+                fixture,
+                baseFiles,
+                listOf(attrs, TestFile.text("f.txt", "a\nOURS\nc\n")),
+                listOf(attrs, TestFile.text("f.txt", "a\nTHEIRS\nc\n"))
+            )
+
+            val result = runUnderTest { merge(fixture, sideCommit) }
+
+            assertEquals(MergeStatus.CONFLICT, result.status)
+            val conflict = result.conflicts.single()
+            assertEquals("f.txt", conflict.path)
+            assertTrue(conflict.binary, "attribute=$attribute")
+            assertEquals("a\nOURS\nc\n", fixture.read("f.txt"))
+            assertEquals(listOf(1, 2, 3), stages(fixture, "f.txt").map { it.stage })
+            assertTrue(result.warnings.any { "Cannot merge binary files" in it })
+        }
+    }
+
+    @Test
     fun contentConflictWritesMarkersStagesAndMergeStateAndAbortRestoresEverything() {
         val fixture = fixture()
         val (_, ourCommit, sideCommit) = diverged(

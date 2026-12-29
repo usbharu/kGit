@@ -78,6 +78,27 @@ class GitAttributesTest {
     }
 
     @Test
+    fun binaryAndMinusMergeDisableThreeWayTextMerge() {
+        write(
+            ".gitattributes",
+            """
+            *.bin binary
+            *.txt -merge
+            *.md merge
+            override.txt -merge merge
+            """.trimIndent()
+        )
+        val attributes = attributes()
+
+        assertTrue(runUnderTest { attributes.isMergeDisabled("x.bin") })
+        assertTrue(runUnderTest { attributes.isMergeDisabled("x.txt") })
+        assertFalse(runUnderTest { attributes.isMergeDisabled("x.md") })
+        assertFalse(runUnderTest { attributes.isMergeDisabled("override.txt") })
+        // `binary` implies -merge, but -diff is tracked separately.
+        assertTrue(runUnderTest { attributes.isDiffDisabled("x.bin") })
+    }
+
+    @Test
     fun binaryMinusTextAndAutoDetectionSkipConversion() {
         write(
             ".gitattributes",

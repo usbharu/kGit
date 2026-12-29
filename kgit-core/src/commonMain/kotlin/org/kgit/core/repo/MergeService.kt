@@ -2212,26 +2212,32 @@ class MergeService(private val repository: Repository) {
         val ourData = readBlob(ours.id)
         val theirData = readBlob(theirs.id)
         autoMerging.add(path)
-        val result: FileMergeResult = contentMerge.merge(
-            baseData,
-            ourData,
-            theirData,
-            oursLabel = "HEAD",
-            theirsLabel = theirsLabel,
-            // `git merge` (tree merges included) applies the same conflict
-            // simplification as merge-file.
-            mergeFileStyle = true,
-            conflictStyle = mergeOptions.conflictStyle,
-            baseLabel = mergeOptions.baseLabel
-        )
-        if (result.binary) {
+        val attributesForceBinary = attributes.isMergeDisabled(path)
+        val result: FileMergeResult? = if (attributesForceBinary) {
+            null
+        } else {
+            contentMerge.merge(
+                baseData,
+                ourData,
+                theirData,
+                oursLabel = "HEAD",
+                theirsLabel = theirsLabel,
+                // `git merge` (tree merges included) applies the same conflict
+                // simplification as merge-file.
+                mergeFileStyle = true,
+                conflictStyle = mergeOptions.conflictStyle,
+                baseLabel = mergeOptions.baseLabel
+            )
+        }
+        if (result == null || result.binary) {
+            val type = when {
+                conflictType == MergeConflictType.ADD_ADD -> MergeConflictType.ADD_ADD
+                attributesForceBinary -> conflictType
+                else -> MergeConflictType.BINARY
+            }
             return conflict(
                 key,
-                if (conflictType == MergeConflictType.ADD_ADD) {
-                    MergeConflictType.ADD_ADD
-                } else {
-                    MergeConflictType.BINARY
-                },
+                type,
                 base,
                 ours,
                 theirs,

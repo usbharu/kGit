@@ -62,9 +62,9 @@ data class EolAttributes(
  * Reads `.gitattributes` files and Git's end-of-line configuration.
  *
  * Supported attributes are `text`, `-text`, `text=auto`, `eol=lf`,
- * `eol=crlf`, `diff`/`-diff` and the built-in `binary` macro (equivalent to
- * `-text -diff`). Other attributes are ignored, as are unsupported attribute
- * values.
+ * `eol=crlf`, `diff`/`-diff`, `merge`/`-merge` and the built-in `binary` macro
+ * (equivalent to `-text -diff -merge`). Other attributes are ignored, as are
+ * unsupported attribute values.
  *
  * `filter` and `working-tree-encoding` are parsed but not implemented: when a
  * path selects one of them, [clean] and [smudge] throw
@@ -165,6 +165,13 @@ class GitAttributes(
      */
     fun isDiffDisabled(path: String): Boolean = resolve(path).diffDisabled == true
 
+    /**
+     * True when `binary`, `-merge` or `merge=binary` marks [path] as not
+     * mergeable. Git keeps the current side and records a conflict without
+     * conflict markers.
+     */
+    fun isMergeDisabled(path: String): Boolean = resolve(path).mergeDisabled == true
+
     private fun resolve(path: String): ResolvedAttributes {
         val resolved = ResolvedAttributes()
         for (directory in attributeDirectories(path)) {
@@ -188,6 +195,7 @@ class GitAttributes(
         rule.text?.let { resolved.text = it }
         if (rule.eolAssigned) resolved.eol = rule.eol
         if (rule.diffAssigned) resolved.diffDisabled = rule.diffDisabled
+        if (rule.mergeAssigned) resolved.mergeDisabled = rule.mergeDisabled
         if (rule.filterAssigned) resolved.filter = rule.filter
         if (rule.encodingAssigned) resolved.workingTreeEncoding = rule.encoding
     }
@@ -198,6 +206,9 @@ class GitAttributes(
 
         /** `null` means no `diff` assignment; true means `-diff`/`binary`. */
         var diffDisabled: Boolean? = null
+
+        /** True when `-merge`/`binary` disables the built-in text merge. */
+        var mergeDisabled: Boolean? = null
 
         /** Non-null when the path selects a clean/smudge filter. */
         var filter: String? = null
@@ -363,6 +374,8 @@ class GitAttributes(
             var eol: LineEnding? = null
             var diffAssigned = false
             var diffDisabled: Boolean? = null
+            var mergeAssigned = false
+            var mergeDisabled: Boolean? = null
             var filterAssigned = false
             var filter: String? = null
             var encodingAssigned = false
@@ -373,11 +386,27 @@ class GitAttributes(
                         textState = TextState.BINARY
                         diffAssigned = true
                         diffDisabled = true
+                        mergeAssigned = true
+                        mergeDisabled = true
                     }
                     field == "-binary" -> {
                         textState = TextState.UNSPECIFIED
                         diffAssigned = true
                         diffDisabled = null
+                        mergeAssigned = true
+                        mergeDisabled = false
+                    }
+                    field == "merge" -> {
+                        mergeAssigned = true
+                        mergeDisabled = false
+                    }
+                    field == "-merge" || field == "!merge" -> {
+                        mergeAssigned = true
+                        mergeDisabled = true
+                    }
+                    field.startsWith("merge=") -> {
+                        mergeAssigned = true
+                        mergeDisabled = field.substring("merge=".length) == "binary"
                     }
                     field == "filter" -> {
                         filterAssigned = true
@@ -445,7 +474,7 @@ class GitAttributes(
                 }
             }
             if (textState == null && !eolAssigned && !diffAssigned &&
-                !filterAssigned && !encodingAssigned
+                !mergeAssigned && !filterAssigned && !encodingAssigned
             ) {
                 continue
             }
@@ -457,6 +486,8 @@ class GitAttributes(
                     eol = eol,
                     diffAssigned = diffAssigned,
                     diffDisabled = diffDisabled,
+                    mergeAssigned = mergeAssigned,
+                    mergeDisabled = mergeDisabled,
                     filterAssigned = filterAssigned,
                     filter = filter,
                     encodingAssigned = encodingAssigned,
@@ -523,6 +554,8 @@ class GitAttributes(
         val eol: LineEnding?,
         val diffAssigned: Boolean,
         val diffDisabled: Boolean?,
+        val mergeAssigned: Boolean,
+        val mergeDisabled: Boolean?,
         val filterAssigned: Boolean,
         val filter: String?,
         val encodingAssigned: Boolean,
