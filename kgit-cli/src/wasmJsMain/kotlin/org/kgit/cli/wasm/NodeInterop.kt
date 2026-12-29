@@ -299,20 +299,36 @@ internal external fun nodeReadFile(path: String): String
 
 @JsFun(
     """(path, maxBytesText) => {
+        let fd = -1;
         try {
             const fs = process.getBuiltinModule('fs');
+            const { Buffer } = process.getBuiltinModule('buffer');
             const maxBytes = Number(maxBytesText);
-            const st = fs.statSync(path);
-            if (st.size > maxBytes) {
-                return 'E|ETOOLARGE|' + st.size;
+            fd = fs.openSync(path, 'r');
+            const chunks = [];
+            const chunkSize = 64 * 1024;
+            let total = 0;
+            while (total <= maxBytes) {
+                const remaining = maxBytes === Number.MAX_SAFE_INTEGER
+                    ? chunkSize
+                    : Math.min(chunkSize, maxBytes + 1 - total);
+                if (remaining <= 0) break;
+                const buffer = Buffer.allocUnsafe(remaining);
+                const read = fs.readSync(fd, buffer, 0, remaining, null);
+                if (read <= 0) break;
+                total += read;
+                if (total > maxBytes) {
+                    return 'E|ETOOLARGE|' + total;
+                }
+                chunks.push(buffer.subarray(0, read));
             }
-            const data = fs.readFileSync(path);
-            if (data.length > maxBytes) {
-                return 'E|ETOOLARGE|' + data.length;
-            }
-            return 'R|' + data.toString('base64');
+            return 'R|' + Buffer.concat(chunks, total).toString('base64');
         } catch (e) {
             return 'E|' + ((e && e.code) || 'EIO') + '|' + String((e && e.message) || e);
+        } finally {
+            if (fd >= 0) {
+                try { process.getBuiltinModule('fs').closeSync(fd); } catch (_) {}
+            }
         }
     }"""
 )

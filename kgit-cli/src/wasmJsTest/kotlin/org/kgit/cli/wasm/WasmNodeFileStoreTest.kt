@@ -180,6 +180,38 @@ class WasmNodeFileStoreTest {
     }
 
     @Test
+    fun readLimitedAcceptsTheExactLimitAndRejectsOneExtraByte() {
+        val scratch = wasmTestTempRoot("kgit-wasm-limited-")
+        try {
+            val root = HostPath.resolve(scratch, "store", windows)
+            val store = WasmNodeFileStore(root)
+            // Cross a read chunk boundary while staying exact at the limit.
+            val data = ByteArray(64 * 1024 + 37) { index -> (index * 31).toByte() }
+            store.write("bounded.bin", data)
+            val path = HostPath.resolve(root, "bounded.bin", windows)
+
+            assertContentEquals(data, store.readLimited("bounded.bin", data.size.toLong()))
+
+            val failure = assertFailsWith<FileTooLargeException> {
+                store.readLimited("bounded.bin", data.size.toLong() - 1)
+            }
+            assertEquals(data.size.toLong(), failure.size)
+            assertEquals(data.size.toLong() - 1, failure.maxBytes)
+
+            // One byte over the limit must be rejected with exactly the
+            // observed size, without reading the rest of the file.
+            val encoded = nodeReadFileLimited(path, (data.size - 1).toString())
+            assertTrue(encoded.startsWith("E|ETOOLARGE|"), encoded)
+            assertEquals(
+                data.size.toLong(),
+                encoded.substringAfter("E|ETOOLARGE|").toLong()
+            )
+        } finally {
+            wasmTestCleanup(scratch)
+        }
+    }
+
+    @Test
     fun initFollowsSymlinkedGitDirectoryAndRejectsInvalidLinks() {
         if (windows) return
         val scratch = wasmTestTempRoot("kgit-wasm-gitlink-")
