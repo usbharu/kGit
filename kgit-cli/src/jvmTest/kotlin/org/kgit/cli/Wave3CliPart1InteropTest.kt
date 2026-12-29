@@ -799,6 +799,55 @@ class Wave3CliPart1InteropTest {
     }
 
     @Test
+    fun branchListAndTagListMultiplePatternsMatchGit() {
+        requireGit()
+        withTempDir { root ->
+            val home = Files.createDirectories(root.resolve("home"))
+            val xdg = Files.createDirectories(root.resolve("xdg"))
+            val env = isolatedEnv(home, xdg)
+            val repo = initRepo(root)
+            for (branch in listOf("p1", "p2", "other", "alpha")) {
+                git(repo, "branch", branch)
+            }
+            for (tag in listOf("t1", "t2", "t3", "zz")) {
+                git(repo, "tag", tag)
+            }
+            val head = git(repo, "rev-parse", "HEAD").trim()
+            git(repo, "update-ref", "refs/remotes/origin/main", head)
+            git(repo, "update-ref", "refs/remotes/origin/topic", head)
+
+            val cases = listOf(
+                arrayOf("branch", "--list", "p1", "p2"),
+                arrayOf("branch", "--list", "p*", "other"),
+                arrayOf("branch", "-l", "p1", "p2"),
+                arrayOf("branch", "--list", "p?", "alpha"),
+                arrayOf("branch", "--list", "nomatch"),
+                arrayOf("branch", "--list"),
+                arrayOf("branch", "-a", "--list", "p*", "origin/*"),
+                arrayOf("tag", "-l", "t1", "t2"),
+                arrayOf("tag", "--list", "t*"),
+                arrayOf("tag", "-l", "t*", "zz"),
+                arrayOf("tag", "--list", "t2", "nomatch"),
+                arrayOf("tag", "-l")
+            )
+            for (args in cases) {
+                val gitResult = runGit(repo, *args, environment = env)
+                val kgitResult = runKg(repo, *args, env = env)
+                assertEquals(
+                    gitResult.exitCode,
+                    kgitResult.exitCode,
+                    args.joinToString(" ") + ": " + kgitResult.stderr
+                )
+                assertEquals(
+                    gitResult.stdoutText(),
+                    kgitResult.stdoutText(),
+                    args.joinToString(" ")
+                )
+            }
+        }
+    }
+
+    @Test
     fun versionAndBareGlobalOptionsMatchGit() {
         requireGit()
         withTempDir { root ->

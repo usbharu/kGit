@@ -7176,7 +7176,7 @@ object Cli {
         var forceDelete = false
         var force = false
         var list = false
-        var listPattern: String? = null
+        val listPatterns = mutableListOf<String>()
         var quiet = false
         var showCurrent = false
         var move = false
@@ -7204,26 +7204,12 @@ object Cli {
                     move = true
                     positional.add(argument.substringAfter('='))
                 }
-                argument == "--list" -> {
-                    list = true
-                    val next = args.getOrNull(index + 1)
-                    if (next != null && !next.startsWith("-")) {
-                        listPattern = next
-                        index++
-                    }
-                }
+                argument == "--list" -> list = true
                 argument.startsWith("--list=") -> {
                     list = true
-                    listPattern = argument.substringAfter('=')
+                    listPatterns.add(argument.substringAfter('='))
                 }
-                argument == "-l" -> {
-                    list = true
-                    val next = args.getOrNull(index + 1)
-                    if (next != null && !next.startsWith("-")) {
-                        listPattern = next
-                        index++
-                    }
-                }
+                argument == "-l" -> list = true
                 argument == "-d" -> delete = true
                 argument == "-D" -> {
                     delete = true
@@ -7347,8 +7333,22 @@ object Cli {
                     exitCode = 129
                 )
             }
-            val pattern = listPattern ?: positional.firstOrNull()
-            val branches = service.list(includeRemotes = all, pattern = pattern)
+            val patterns = listPatterns + if (list) positional else emptyList()
+            val branches = service.list(includeRemotes = all, pattern = null)
+                .filter { branch ->
+                    patterns.isEmpty() || patterns.any { pattern ->
+                        when {
+                            branch.refName == "HEAD" ->
+                                WildMatch.matches(pattern, "HEAD")
+                            branch.remote -> {
+                                val short = branch.name.removePrefix("remotes/")
+                                WildMatch.matches(pattern, short) ||
+                                    WildMatch.matches(pattern, branch.name)
+                            }
+                            else -> WildMatch.matches(pattern, branch.name)
+                        }
+                    }
+                }
             val width = branches.maxOfOrNull { it.name.length } ?: 0
             for (branch in branches) {
                 val mark = if (branch.current) "* " else "  "
@@ -7895,7 +7895,7 @@ object Cli {
         host: CliHost
     ): Int {
         var list = false
-        var listPattern: String? = null
+        val listPatterns = mutableListOf<String>()
         var delete = false
         var annotate = false
         var force = false
@@ -7912,17 +7912,10 @@ object Cli {
             }
             when {
                 argument == "--" -> after = true
-                argument == "-l" || argument == "--list" -> {
-                    list = true
-                    val next = args.getOrNull(index + 1)
-                    if (next != null && !next.startsWith("-")) {
-                        listPattern = next
-                        index++
-                    }
-                }
+                argument == "-l" || argument == "--list" -> list = true
                 argument.startsWith("--list=") -> {
                     list = true
-                    listPattern = argument.substringAfter('=')
+                    listPatterns.add(argument.substringAfter('='))
                 }
                 argument == "-d" || argument == "--delete" -> delete = true
                 argument == "-a" || argument == "--annotate" -> annotate = true
@@ -8034,8 +8027,14 @@ object Cli {
                     exitCode = 129
                 )
             }
-            val pattern = listPattern ?: positional.firstOrNull()
-            for (tag in service.list(pattern)) out.line(tag.name)
+            val patterns = listPatterns + positional
+            for (tag in service.list(pattern = null)) {
+                if (patterns.isEmpty() ||
+                    patterns.any { WildMatch.matches(it, tag.name) }
+                ) {
+                    out.line(tag.name)
+                }
+            }
             return 0
         }
         if (positional.size > 2) throw CliFailure("too many arguments")
