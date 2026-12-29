@@ -66,10 +66,12 @@ data class EolAttributes(
  * (equivalent to `-text -diff -merge`). Other attributes are ignored, as are
  * unsupported attribute values.
  *
- * `filter` and `working-tree-encoding` are parsed but not implemented: when a
- * path selects one of them, [clean] and [smudge] throw
+ * `filter`, `working-tree-encoding` and `ident` are parsed but not implemented:
+ * when a path selects one of them, [clean] and [smudge] throw
  * [UnsupportedGitAttributeException] instead of silently storing or checking
- * out bytes that differ from what Git would produce.
+ * out bytes that differ from what Git would produce. Custom `[attr]` macro
+ * definitions are likewise refused when the file is consulted, because kGit
+ * does not expand them and must not treat the definition line as a pattern.
  *
  * Pattern matching follows Git's gitattributes rules: patterns are relative to
  * the directory containing the attributes file, a pattern without a slash
@@ -116,8 +118,8 @@ class GitAttributes(
 ) {
     private val autoCrlf: AutoCrlf = readAutoCrlf()
     private val coreEol: LineEnding = readCoreEol()
-    private val rulesByDirectory = HashMap<String, List<AttributeRule>>()
-    private val infoRules: List<AttributeRule> by lazy { loadInfoRules() }
+    private val rulesByDirectory = HashMap<String, AttributeFileRules>()
+    private val infoRules: AttributeFileRules by lazy { loadInfoRules() }
 
     /**
      * Resolves the effective conversion for [path].
@@ -176,7 +178,9 @@ class GitAttributes(
         val resolved = ResolvedAttributes()
         for (directory in attributeDirectories(path)) {
             val relative = relativePath(directory, path) ?: continue
-            for (rule in rules(directory)) {
+            val loaded = rules(directory)
+            rejectMacros(path, loaded)
+            for (rule in loaded.rules) {
                 if (!rule.pattern.matches(relative)) continue
                 applyRule(resolved, rule)
             }
@@ -184,7 +188,8 @@ class GitAttributes(
         // `$GIT_DIR/info/attributes` is the last word: Git gives it precedence
         // over every .gitattributes file and reads its patterns relative to the
         // repository root.
-        for (rule in infoRules) {
+        rejectMacros(path, infoRules)
+        for (rule in infoRules.rules) {
             if (!rule.pattern.matches(path)) continue
             applyRule(resolved, rule)
         }
@@ -196,8 +201,14 @@ class GitAttributes(
         if (rule.eolAssigned) resolved.eol = rule.eol
         if (rule.diffAssigned) resolved.diffDisabled = rule.diffDisabled
         if (rule.mergeAssigned) resolved.mergeDisabled = rule.mergeDisabled
+        if (rule.identAssigned) resolved.ident = rule.ident
         if (rule.filterAssigned) resolved.filter = rule.filter
         if (rule.encodingAssigned) resolved.workingTreeEncoding = rule.encoding
+    }
+
+    private fun rejectMacros(path: String, loaded: AttributeFileRules) {
+        val macro = loaded.unsupportedMacros.firstOrNull() ?: return
+        throw UnsupportedGitAttributeException(path, "[attr]", macro)
     }
 
     private class ResolvedAttributes {
@@ -209,6 +220,9 @@ class GitAttributes(
 
         /** True when `-merge`/`binary` disables the built-in text merge. */
         var mergeDisabled: Boolean? = null
+
+        /** `null` means no `ident` assignment; true means `ident` is set. */
+        var ident: Boolean? = null
 
         /** Non-null when the path selects a clean/smudge filter. */
         var filter: String? = null
@@ -232,6 +246,9 @@ class GitAttributes(
         val encoding = resolved.workingTreeEncoding
         if (encoding != null) {
             throw UnsupportedGitAttributeException(path, "working-tree-encoding", encoding)
+        }
+        if (resolved.ident == true) {
+            throw UnsupportedGitAttributeException(path, "ident", null)
         }
     }
 
@@ -321,20 +338,20 @@ class GitAttributes(
         else -> null
     }
 
-    private fun rules(directory: String): List<AttributeRule> =
+    private fun rules(directory: String): AttributeFileRules =
         rulesByDirectory.getOrPut(directory) { loadRules(directory) }
 
-    private fun loadRules(directory: String): List<AttributeRule> {
+    private fun loadRules(directory: String): AttributeFileRules {
         val path = if (directory.isEmpty()) {
             ATTRIBUTES_FILE
         } else {
             "$directory/$ATTRIBUTES_FILE"
         }
         val bytes = when {
-            attributeOverrides == null -> readWorkTreeFile(path) ?: return emptyList()
+            attributeOverrides == null -> readWorkTreeFile(path) ?: return AttributeFileRules.EMPTY
             fallbackToWorkTree ->
-                readWorkTreeFile(path) ?: attributeOverrides[path] ?: return emptyList()
-            else -> attributeOverrides[path] ?: return emptyList()
+                readWorkTreeFile(path) ?: attributeOverrides[path] ?: return AttributeFileRules.EMPTY
+            else -> attributeOverrides[path] ?: return AttributeFileRules.EMPTY
         }
         return parseRules(bytes)
     }
@@ -343,29 +360,38 @@ class GitAttributes(
      * Reads `$GIT_DIR/info/attributes`. A missing or unreadable file means no
      * repository-specific attributes, matching Git.
      */
-    private fun loadInfoRules(): List<AttributeRule> {
-        val store = gitDir ?: return emptyList()
+    private fun loadInfoRules(): AttributeFileRules {
+        val store = gitDir ?: return AttributeFileRules.EMPTY
         val bytes = try {
             store.read(INFO_ATTRIBUTES)
         } catch (_: NoSuchFileException) {
-            return emptyList()
+            return AttributeFileRules.EMPTY
         } catch (_: IllegalArgumentException) {
-            return emptyList()
+            return AttributeFileRules.EMPTY
         } catch (_: Exception) {
-            return emptyList()
+            return AttributeFileRules.EMPTY
         }
         return parseRules(bytes)
     }
 
-    private fun parseRules(bytes: ByteArray): List<AttributeRule> {
+    private fun parseRules(bytes: ByteArray): AttributeFileRules {
         val text = bytes.decodeToString()
         val rules = ArrayList<AttributeRule>()
+        val unsupportedMacros = ArrayList<String>()
         for (rawLine in text.lineSequence()) {
             val line = rawLine.trimEnd('\r').trim()
             if (line.isEmpty() || line.startsWith("#")) continue
             // Negative patterns are forbidden in attributes files. Git ignores
             // them; a leading escaped `!` is an ordinary character.
             if (line.startsWith("!")) continue
+            // `[attr]name ...` defines a macro. kGit does not expand custom
+            // macros, and must never compile the definition line as a pattern
+            // that could match unrelated paths.
+            if (line.startsWith("[attr]")) {
+                val fields = splitFields(line)
+                unsupportedMacros.add(fields.first().removePrefix("[attr]"))
+                continue
+            }
             val fields = splitFields(line)
             if (fields.isEmpty()) continue
             val pattern = AttributePattern.compile(fields.first()) ?: continue
@@ -376,6 +402,8 @@ class GitAttributes(
             var diffDisabled: Boolean? = null
             var mergeAssigned = false
             var mergeDisabled: Boolean? = null
+            var identAssigned = false
+            var ident: Boolean? = null
             var filterAssigned = false
             var filter: String? = null
             var encodingAssigned = false
@@ -432,6 +460,14 @@ class GitAttributes(
                         encodingAssigned = true
                         encoding = field.substring("working-tree-encoding=".length)
                     }
+                    field == "ident" || field.startsWith("ident=") -> {
+                        identAssigned = true
+                        ident = true
+                    }
+                    field == "-ident" || field == "!ident" -> {
+                        identAssigned = true
+                        ident = false
+                    }
                     field == "diff" -> {
                         diffAssigned = true
                         diffDisabled = false
@@ -474,7 +510,7 @@ class GitAttributes(
                 }
             }
             if (textState == null && !eolAssigned && !diffAssigned &&
-                !mergeAssigned && !filterAssigned && !encodingAssigned
+                !mergeAssigned && !identAssigned && !filterAssigned && !encodingAssigned
             ) {
                 continue
             }
@@ -488,6 +524,8 @@ class GitAttributes(
                     diffDisabled = diffDisabled,
                     mergeAssigned = mergeAssigned,
                     mergeDisabled = mergeDisabled,
+                    identAssigned = identAssigned,
+                    ident = ident,
                     filterAssigned = filterAssigned,
                     filter = filter,
                     encodingAssigned = encodingAssigned,
@@ -495,7 +533,7 @@ class GitAttributes(
                 )
             )
         }
-        return rules
+        return AttributeFileRules(rules, unsupportedMacros)
     }
 
     private fun readWorkTreeFile(path: String): ByteArray? = try {
@@ -556,11 +594,22 @@ class GitAttributes(
         val diffDisabled: Boolean?,
         val mergeAssigned: Boolean,
         val mergeDisabled: Boolean?,
+        val identAssigned: Boolean,
+        val ident: Boolean?,
         val filterAssigned: Boolean,
         val filter: String?,
         val encodingAssigned: Boolean,
         val encoding: String?
     )
+
+    private class AttributeFileRules(
+        val rules: List<AttributeRule>,
+        val unsupportedMacros: List<String>
+    ) {
+        companion object {
+            val EMPTY = AttributeFileRules(emptyList(), emptyList())
+        }
+    }
 
     private companion object {
         const val ATTRIBUTES_FILE = ".gitattributes"

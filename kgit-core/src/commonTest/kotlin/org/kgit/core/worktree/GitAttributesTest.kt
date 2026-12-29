@@ -300,6 +300,54 @@ class GitAttributesTest {
     }
 
     @Test
+    fun identAttributeFailsClosedInsteadOfSilentlyIgnoringKeywordExpansion() {
+        write(".gitattributes", "*.id ident\n*.plain -ident\n")
+        val attributes = attributes()
+        val data = "\$Id\$\n".encodeToByteArray()
+
+        val failure = assertFailsWith<UnsupportedGitAttributeException> {
+            runUnderTest { attributes.clean("f.id", data) }
+        }
+        assertEquals("f.id", failure.path)
+        assertEquals("ident", failure.attribute)
+        assertFailsWith<UnsupportedGitAttributeException> {
+            runUnderTest { attributes.smudge("f.id", data) }
+        }
+        // An explicit `-ident` unsets the attribute and stays usable.
+        assertContentEquals(data, runUnderTest { attributes.clean("f.plain", data) })
+    }
+
+    @Test
+    fun attrMacroDefinitionsFailClosedAndAreNeverAppliedAsPatterns() {
+        write(
+            ".gitattributes",
+            """
+            [attr]mine -text -diff
+            *.txt mine
+            """.trimIndent()
+        )
+        val attributes = attributes()
+        val data = "a\nb\n".encodeToByteArray()
+
+        val failure = assertFailsWith<UnsupportedGitAttributeException> {
+            runUnderTest { attributes.clean("a.txt", data) }
+        }
+        assertEquals("a.txt", failure.path)
+        assertEquals("[attr]", failure.attribute)
+        assertEquals("mine", failure.value)
+
+        // A macro line is not compiled as a pattern: a path that would match
+        // the broken character-class interpretation must fail instead of
+        // silently receiving -text/-diff.
+        write(".gitattributes", "[attr]mine -text\n")
+        val macroOnly = attributes()
+        val other = assertFailsWith<UnsupportedGitAttributeException> {
+            runUnderTest { macroOnly.clean("amine", data) }
+        }
+        assertEquals("[attr]", other.attribute)
+    }
+
+    @Test
     fun filterAndWorkingTreeEncodingFailClosedInsteadOfBeingIgnored() {
         write(
             ".gitattributes",
