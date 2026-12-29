@@ -2,10 +2,8 @@ package org.kgit.cli
 
 import java.nio.file.Files
 import java.nio.file.Path
-import java.util.Comparator
 import kotlin.test.Test
 import kotlin.test.assertEquals
-import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 import org.kgit.cli.testing.MutationTest
 
@@ -109,6 +107,103 @@ class Wave1CliSafetyInteropTest {
                     snapshotRepository(kgitRepo),
                     "$name: resulting repository state"
                 )
+            }
+        }
+    }
+
+    @Test
+    fun updateRefStdinTransactionsMatchGit() {
+        requireGit()
+        withTempDir { root ->
+            val base = root.resolve("base")
+            initGitRepository(base)
+            Files.writeString(base.resolve("a.txt"), "a\n")
+            git(base, "add", "-A")
+            git(base, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "one")
+            val first = git(base, "rev-parse", "HEAD").trim()
+            git(base, "branch", "side")
+            Files.writeString(base.resolve("b.txt"), "b\n")
+            git(base, "add", "-A")
+            git(base, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "two")
+            val second = git(base, "rev-parse", "HEAD").trim()
+            val updateLine = "update refs/heads/side $second"
+            val zUpdate = "update refs/heads/side\u0000$second\u0000\u0000"
+            val normal = listOf("update-ref", "--stdin")
+            val zero = listOf("update-ref", "--stdin", "-z")
+            val scenarios = listOf(
+                Triple(
+                    "normal start without commit",
+                    normal,
+                    "start\n$updateLine\n"
+                ),
+                Triple(
+                    "normal start commit",
+                    normal,
+                    "start\n$updateLine\ncommit\n"
+                ),
+                Triple(
+                    "normal start abort",
+                    normal,
+                    "start\n$updateLine\nabort\n"
+                ),
+                Triple(
+                    "normal start prepare commit",
+                    normal,
+                    "start\n$updateLine\nprepare\ncommit\n"
+                ),
+                Triple(
+                    "normal start prepare without commit",
+                    normal,
+                    "start\n$updateLine\nprepare\n"
+                ),
+                Triple(
+                    "z start without commit",
+                    zero,
+                    "start\u0000${zUpdate}"
+                ),
+                Triple(
+                    "z start commit",
+                    zero,
+                    "start\u0000${zUpdate}commit\u0000"
+                ),
+                Triple(
+                    "z start abort",
+                    zero,
+                    "start\u0000${zUpdate}abort\u0000"
+                ),
+                Triple(
+                    "z start prepare commit",
+                    zero,
+                    "start\u0000${zUpdate}prepare\u0000commit\u0000"
+                ),
+                Triple(
+                    "z start prepare without commit",
+                    zero,
+                    "start\u0000${zUpdate}prepare\u0000"
+                )
+            )
+            for ((name, arguments, input) in scenarios) {
+                val gitRepo = root.resolve("git-${name.replace(' ', '-')}")
+                val kgitRepo = root.resolve("kgit-${name.replace(' ', '-')}")
+                copyDirectory(base, gitRepo)
+                copyDirectory(base, kgitRepo)
+                val bytes = input.encodeToByteArray()
+                val expected = runGit(gitRepo, *arguments.toTypedArray(), input = bytes)
+                val actual = runKg(kgitRepo, *arguments.toTypedArray(), stdin = bytes)
+                assertEquals(expected.exitCode, actual.exitCode, "$name: ${actual.stderr}")
+                assertEquals(expected.stdoutText(), actual.stdoutText(), name)
+                assertEquals(expected.stderr, actual.stderr, name)
+                assertEquals(
+                    snapshotRepository(gitRepo),
+                    snapshotRepository(kgitRepo),
+                    "$name: resulting repository state"
+                )
+                val side = git(kgitRepo, "rev-parse", "refs/heads/side").trim()
+                if (!name.contains("without commit") && name.endsWith("commit")) {
+                    assertEquals(second, side, name)
+                } else {
+                    assertEquals(first, side, name)
+                }
             }
         }
     }

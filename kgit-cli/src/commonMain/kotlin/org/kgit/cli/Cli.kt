@@ -284,7 +284,7 @@ object Cli {
                 "cat-file" -> commandCatFile(rest, workDir, gitDirOption, out, host)
                 "ls-tree" -> commandLsTree(rest, workDir, gitDirOption, out, host)
                 "rev-parse" -> commandRevParse(rest, workDir, gitDirOption, out, err, host)
-                "update-ref" -> commandUpdateRef(rest, workDir, gitDirOption, err, host)
+                "update-ref" -> commandUpdateRef(rest, workDir, gitDirOption, out, err, host)
                 "symbolic-ref" -> commandSymbolicRef(rest, workDir, gitDirOption, out, host)
                 "show-ref" -> commandShowRef(rest, workDir, gitDirOption, out, err, host)
                 "add" -> commandAdd(rest, workDir, gitDirOption, out, err, host)
@@ -2952,6 +2952,7 @@ object Cli {
         args: List<String>,
         workDir: String,
         gitDirOption: String?,
+        out: Output,
         err: Output,
         host: CliHost
     ): Int {
@@ -3001,8 +3002,19 @@ object Cli {
             val message = reason.orEmpty()
             val pending = ArrayList<StdinRefOp>()
             var inTransaction = false
+            var prepared = false
+            var closed = false
 
-            fun applyPending() {
+            fun checkTransactionState(command: String) {
+                if (prepared && command != "commit" && command != "abort") {
+                    throw CliFailure("prepared transactions can only be closed")
+                }
+                if (closed && command != "start" && command != "commit" && command != "abort") {
+                    throw CliFailure("transaction is closed")
+                }
+            }
+
+            fun applyPending(commit: Boolean = true) {
                 if (pending.isEmpty()) return
                 val changes = ArrayList<RefChange>()
                 val reflogEntries = ArrayList<ReflogEntry>()
@@ -3147,6 +3159,7 @@ object Cli {
                     deleteExpectations.add(Triple(op, expected, headOld))
                 }
 
+                if (!commit) return
                 if (changes.isNotEmpty()) {
                     val transaction = database.beginTransaction(changes, reflogEntries)
                     for (warning in transaction.publish()) err.line("warning: $warning")
@@ -3185,6 +3198,7 @@ object Cli {
                     if (header.isEmpty()) continue
                     val command = header.substringBefore(' ')
                     val ref = header.substringAfter(' ', "")
+                    checkTransactionState(command)
                     when (command) {
                         "option" -> when (ref) {
                             "no-deref" -> noDeref = true
@@ -3192,18 +3206,31 @@ object Cli {
                         }
                         "start" -> {
                             if (inTransaction || pending.isNotEmpty()) {
-                                throw CliFailure("start: already a transaction in progress")
+                                throw CliFailure("cannot restart ongoing transaction")
                             }
                             inTransaction = true
+                            prepared = false
+                            closed = false
+                            out.line("start: ok")
                         }
-                        "prepare" -> applyPending()
+                        "prepare" -> {
+                            applyPending(commit = false)
+                            prepared = true
+                            out.line("prepare: ok")
+                        }
                         "commit" -> {
                             applyPending()
                             inTransaction = false
+                            prepared = false
+                            closed = true
+                            out.line("commit: ok")
                         }
                         "abort" -> {
                             pending.clear()
                             inTransaction = false
+                            prepared = false
+                            closed = true
+                            out.line("abort: ok")
                         }
                         "update", "create" -> {
                             if (ref.isEmpty()) throw CliFailure("$command: missing <ref>")
@@ -3242,32 +3269,51 @@ object Cli {
                         else -> throw CliFailure("unknown command: $command")
                     }
                 }
-                applyPending()
+                if (inTransaction || prepared) {
+                    pending.clear()
+                } else {
+                    applyPending()
+                }
                 return 0
             }
             host.readStdinRecords('\n'.code.toByte()) { record ->
                 val line = record.decodeToString().trim()
                 if (line.isEmpty()) return@readStdinRecords
                 val parts = line.split(Regex("[ \\t]+"))
-                when (val command = parts[0]) {
+                val command = parts[0]
+                checkTransactionState(command)
+                when (command) {
                     "option" -> when (val option = parts.getOrNull(1)) {
                         "no-deref" -> noDeref = true
                         else -> throw CliFailure("option: unknown option '${option ?: ""}'")
                     }
                     "start" -> {
                         if (inTransaction || pending.isNotEmpty()) {
-                            throw CliFailure("start: already a transaction in progress")
+                            throw CliFailure("cannot restart ongoing transaction")
                         }
                         inTransaction = true
+                        prepared = false
+                        closed = false
+                        out.line("start: ok")
                     }
-                    "prepare" -> applyPending()
+                    "prepare" -> {
+                        applyPending(commit = false)
+                        prepared = true
+                        out.line("prepare: ok")
+                    }
                     "commit" -> {
                         applyPending()
                         inTransaction = false
+                        prepared = false
+                        closed = true
+                        out.line("commit: ok")
                     }
                     "abort" -> {
                         pending.clear()
                         inTransaction = false
+                        prepared = false
+                        closed = true
+                        out.line("abort: ok")
                     }
                     "update", "create" -> {
                         val requested = parts.getOrNull(1)
@@ -3314,7 +3360,11 @@ object Cli {
                     else -> throw CliFailure("unknown command: $command")
                 }
             }
-            applyPending()
+            if (inTransaction || prepared) {
+                pending.clear()
+            } else {
+                applyPending()
+            }
             return 0
         }
         if (positional.isEmpty()) {
