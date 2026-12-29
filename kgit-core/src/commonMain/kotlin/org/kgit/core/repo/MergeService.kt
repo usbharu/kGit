@@ -793,7 +793,12 @@ class MergeService(private val repository: Repository) {
             val conflicts = outcomes.values.filterIsInstance<Outcome.Conflict>()
             if (conflicts.isNotEmpty()) {
                 val paths = conflicts.map { it.conflict.path }.distinct().sorted()
-                if (targets.size >= 3) {
+                // Git's octopus driver aborts without leaving merge state for
+                // every 4+ head merge, and for a 3-head merge whose first
+                // (non-fast-forward) target conflicts with HEAD. Only a
+                // 3-head conflict after the first target fast-forwarded or
+                // merged cleanly is recorded for resolution.
+                if (targets.size >= 3 || (!startFromFirst && index == 0)) {
                     throw OctopusMergeConflictException(
                         paths,
                         attemptedTargets = mergeTargetArgs.take(index + 1),
