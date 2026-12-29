@@ -2833,16 +2833,14 @@ object Cli {
             out.line(if (repository.isBare) "true" else "false")
         }
         if (showCommonDir) {
-            // Linked worktrees are not supported, so the common directory is
-            // always the repository's Git directory. Git prints it relative to
-            // the current directory and uses "." for the directory itself.
-            out.line(
-                if (host.isSamePath(workDir, gitDirPath)) {
-                    "."
-                } else {
-                    host.relativePath(workDir, gitDirPath)
-                }
-            )
+            val commonDir = commonDirPath(host, repository)
+            val output = when {
+                host.isSamePath(workDir, commonDir) -> "."
+                insideWorkTree && host.pathStartsWith(commonDir, workTreeRoot) ->
+                    host.relativePath(workDir, commonDir)
+                else -> commonDir
+            }
+            out.line(output)
         }
         if (showAbsoluteGitDir) {
             out.line(gitDirPath)

@@ -178,14 +178,25 @@ class CliReflogRevParseInteropTest {
             commitFile(repo)
             val nested = repo.resolve("sub/nested")
             Files.createDirectories(nested)
+            val linked = root.resolve("linked")
+            gitOk(repo, "worktree", "add", "-q", linked.toString(), "-b", "linked-branch")
+            val linkedNested = linked.resolve("sub/nested")
+            Files.createDirectories(linkedNested)
             val options = listOf(
                 "--show-prefix",
                 "--show-cdup",
                 "--is-inside-git-dir",
                 "--is-bare-repository",
+                "--git-dir",
                 "--git-common-dir"
             )
-            for (directory in listOf(repo, nested, repo.resolve(".git"))) {
+            for (directory in listOf(
+                repo,
+                nested,
+                repo.resolve(".git"),
+                linked,
+                linkedNested
+            )) {
                 for (option in options) {
                     val expected = runGit(directory, "rev-parse", option)
                     val actual = runKg(directory, "rev-parse", option)
@@ -194,11 +205,21 @@ class CliReflogRevParseInteropTest {
                         actual.exitCode,
                         "$option from $directory"
                     )
-                    assertEquals(
-                        expected.stdoutText(),
-                        actual.stdoutText(),
-                        "$option from $directory"
-                    )
+                    val expectedText = expected.stdoutText().trim()
+                    val actualText = actual.stdoutText().trim()
+                    if (expectedText.startsWith("/") && actualText.startsWith("/")) {
+                        assertEquals(
+                            Path.of(expectedText).toRealPath(),
+                            Path.of(actualText).toRealPath(),
+                            "$option from $directory"
+                        )
+                    } else {
+                        assertEquals(
+                            expectedText,
+                            actualText,
+                            "$option from $directory"
+                        )
+                    }
                 }
                 val absoluteExpected = runGit(directory, "rev-parse", "--absolute-git-dir")
                 val absoluteActual = runKg(directory, "rev-parse", "--absolute-git-dir")
@@ -208,6 +229,27 @@ class CliReflogRevParseInteropTest {
                     Path.of(absoluteActual.stdoutText().trim()).toRealPath()
                 )
             }
+
+            // The linked worktree's common directory is outside its own work
+            // tree, so Git reports it as an absolute path; the main worktree
+            // reports relative paths when its common directory is inside it.
+            val linkedCommon = runGit(linked, "rev-parse", "--git-common-dir").stdoutText().trim()
+            val linkedCommonKg = runKg(linked, "rev-parse", "--git-common-dir")
+                .stdoutText()
+                .trim()
+            val linkedCommonNestedKg = runKg(linkedNested, "rev-parse", "--git-common-dir")
+                .stdoutText()
+                .trim()
+            assertEquals(
+                Path.of(linkedCommon).toRealPath(),
+                Path.of(linkedCommonKg).toRealPath()
+            )
+            assertEquals(
+                Path.of(linkedCommon).toRealPath(),
+                Path.of(linkedCommonNestedKg).toRealPath()
+            )
+            assertTrue(Path.of(linkedCommonKg).isAbsolute, linkedCommonKg)
+            assertTrue(Path.of(linkedCommonNestedKg).isAbsolute, linkedCommonNestedKg)
 
             val bare = root.resolve("bare.git")
             gitOk(root, "init", "-q", "--bare", bare.toString())
