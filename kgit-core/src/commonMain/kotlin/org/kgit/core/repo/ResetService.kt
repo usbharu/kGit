@@ -275,7 +275,8 @@ class ResetService(private val repository: Repository) {
                 ResetMode.SOFT -> Unit
                 ResetMode.MIXED -> {
                     indexBefore = repository.indexFile.readRaw()
-                    val index = IndexBuilder.fromTree(objects, tree)
+                    val previousIndex = repository.indexFile.read()
+                    val index = IndexBuilder.fromTree(objects, tree, previousIndex)
                     repository.indexFile.update { index }
                     indexUpdated = true
                     if (repository.workTree != null) {

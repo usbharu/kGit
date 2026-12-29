@@ -46,6 +46,40 @@ class IndexBuilderTest {
     }
 
     @Test
+    fun fromTreeCarriesFlagsOnlyForPathsThatStillExist() {
+        val fixture = WorktreeFixture()
+        val tree = fixture.tree(
+            listOf(
+                TestFile.text("a.txt", "a\n"),
+                TestFile.text("b.txt", "b\n")
+            )
+        )
+        val previous = org.kgit.core.index.DirCache(
+            listOf(
+                org.kgit.core.index.DirCacheEntry(
+                    path = "a.txt",
+                    objectId = fixture.objects.insert(ObjectType.BLOB, "old\n".encodeToByteArray()),
+                    mode = FileMode.REGULAR_FILE,
+                    skipWorktree = true
+                ),
+                org.kgit.core.index.DirCacheEntry(
+                    path = "gone.txt",
+                    objectId = fixture.objects.insert(ObjectType.BLOB, "gone\n".encodeToByteArray()),
+                    mode = FileMode.REGULAR_FILE,
+                    assumeValid = true
+                )
+            ),
+            version = 3
+        )
+
+        val index = runUnderTest { IndexBuilder.fromTree(fixture.objects, tree, previous) }
+
+        assertTrue(index.getEntry("a.txt")!!.skipWorktree)
+        assertTrue(index.getEntry("b.txt")!!.let { !it.skipWorktree && !it.assumeValid })
+        assertEquals(null, index.getEntry("gone.txt"))
+    }
+
+    @Test
     fun anEmptyTreeProducesAnEmptyIndex() {
         val fixture = WorktreeFixture()
         val index = runUnderTest {

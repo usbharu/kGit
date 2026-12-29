@@ -92,6 +92,61 @@ class ResetServiceTest {
     }
 
     @Test
+    fun mixedResetInheritsSkipWorktreeAndAssumeUnchangedFlags() {
+        val fixture = Fixture()
+        val index = fixture.base.repository.indexFile.read()
+        fixture.base.repository.indexFile.update { current ->
+            DirCache(
+                current.entries.map { entry ->
+                    when (entry.path) {
+                        "a.txt" -> entry.withFlags(skipWorktree = true)
+                        "b.txt" -> entry.withFlags(assumeValid = true)
+                        else -> entry
+                    }
+                },
+                version = 3
+            )
+        }
+        assertEquals(3, index.size)
+
+        runUnderTest { fixture.service().reset(
+            ResetMode.MIXED,
+            fixture.commitA,
+            "HEAD~1",
+            fixture.base.ident
+        ) }
+
+        val after = fixture.base.repository.indexFile.read()
+        assertTrue(after.getEntry("a.txt")!!.skipWorktree)
+        assertFalse(after.getEntry("a.txt")!!.assumeValid)
+        assertTrue(after.getEntry("b.txt")!!.assumeValid)
+        assertFalse(after.getEntry("b.txt")!!.skipWorktree)
+    }
+
+    @Test
+    fun mixedResetDropsFlaggedEntryMissingFromTheTargetTree() {
+        val fixture = Fixture()
+        fixture.base.repository.indexFile.update { current ->
+            DirCache(
+                current.entries.map { entry ->
+                    if (entry.path == "c.txt") entry.withFlags(skipWorktree = true) else entry
+                },
+                version = 3
+            )
+        }
+
+        runUnderTest { fixture.service().reset(
+            ResetMode.MIXED,
+            fixture.commitA,
+            "HEAD~1",
+            fixture.base.ident
+        ) }
+
+        assertNull(fixture.base.repository.indexFile.read().getEntry("c.txt"))
+        assertFalse(fixture.base.repository.indexFile.read().getEntry("a.txt")!!.skipWorktree)
+    }
+
+    @Test
     fun pathspecResetRestoresOnlySelectedIndexEntriesAndKeepsTheWorktree() {
         val fixture = Fixture()
         val head = fixture.base.headId()
