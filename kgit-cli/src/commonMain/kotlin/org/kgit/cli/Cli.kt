@@ -9693,7 +9693,7 @@ object Cli {
             when {
                 argument == "--" -> afterTerminator = true
                 argument == "-q" || argument == "--quiet" -> quiet = true
-                argument == "--dry-run" -> dryRun = true
+                argument == "-n" || argument == "--dry-run" -> dryRun = true
                 argument == "-f" || argument == "--force" -> force = true
                 argument == "--all" -> all = true
                 argument == "--tags" -> tags = true
@@ -9705,6 +9705,9 @@ object Cli {
                 argument.startsWith("-") -> unknownOption("push", argument)
                 else -> positional.add(argument)
             }
+        }
+        if (all && tags) {
+            throw CliFailure("options '--tags' and '--all/--branches' cannot be used together")
         }
         val repository = openRepository(host, workDir, gitDirOption)
         val currentBranch = repository.headBranchName()

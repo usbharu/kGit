@@ -1,0 +1,75 @@
+package org.kgit.cli
+
+import java.nio.file.Files
+import java.nio.file.Path
+import kotlin.test.Test
+import kotlin.test.assertContentEquals
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
+import org.kgit.cli.testing.MutationTest
+
+/**
+ * Behavioural interoperability coverage for Wave 4 CLI compatibility fixes
+ * (Lane B4-B).
+ */
+@MutationTest
+class Wave4CliPart2InteropTest {
+    private fun initRepo(root: Path, name: String = "repo"): Path {
+        val repo = Files.createDirectories(root.resolve(name))
+        initGitRepository(repo)
+        Files.writeString(repo.resolve("base.txt"), "base\n")
+        git(repo, "add", "base.txt")
+        git(repo, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "initial")
+        return repo
+    }
+
+    private fun initBare(root: Path, name: String = "remote.git"): Path {
+        val bare = Files.createDirectories(root.resolve(name))
+        git(bare, "init", "-q", "--bare", "-b", "main")
+        return bare
+    }
+
+    @Test
+    fun pushRejectsAllWithTagsAndHonorsDryRun() {
+        requireGit()
+        withTempDir { root ->
+            val repo = initRepo(root)
+            val remote = initBare(root)
+            git(repo, "remote", "add", "origin", remote.toString())
+            git(repo, "tag", "v1")
+            git(repo, "branch", "feature")
+
+            val gitRejected = runGit(repo, "push", "--all", "--tags", "origin")
+            val kgitRejected = runKg(repo, "push", "--all", "--tags", "origin")
+            assertEquals(128, gitRejected.exitCode)
+            assertEquals(128, kgitRejected.exitCode)
+            assertEquals(
+                "fatal: options '--tags' and '--all/--branches' cannot be used together",
+                kgitRejected.stderr.trim()
+            )
+            assertTrue(gitRejected.stderr.contains("cannot be used together"))
+
+            val gitDryRun = runGit(repo, "push", "-n", "origin", "main")
+            val kgitDryRun = runKg(repo, "push", "-n", "origin", "main")
+            assertEquals(0, gitDryRun.exitCode, gitDryRun.stderr)
+            assertEquals(0, kgitDryRun.exitCode, kgitDryRun.stderr)
+            assertEquals(gitDryRun.stdoutText().isEmpty(), kgitDryRun.stdoutText().isEmpty())
+            // A dry-run reports what would happen but must not touch the remote.
+            assertTrue(kgitDryRun.stderr.contains("main -> main"), kgitDryRun.stderr)
+            assertEquals(
+                1,
+                runGit(remote, "show-ref", "--verify", "--quiet", "refs/heads/main").exitCode
+            )
+            assertEquals(
+                "", git(remote, "for-each-ref", "--format=%(refname)").trim()
+            )
+            // The long spelling behaves the same way.
+            val kgitLongDryRun = runKg(repo, "push", "--dry-run", "origin", "main")
+            assertEquals(0, kgitLongDryRun.exitCode, kgitLongDryRun.stderr)
+            assertEquals(
+                "", git(remote, "for-each-ref", "--format=%(refname)").trim()
+            )
+        }
+    }
+}
