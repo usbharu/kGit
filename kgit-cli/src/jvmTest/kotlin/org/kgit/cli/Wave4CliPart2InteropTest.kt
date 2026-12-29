@@ -437,4 +437,255 @@ class Wave4CliPart2InteropTest {
         }
     }
 
+    @Test
+    fun branchRemotesListsOnlyRemoteTrackingBranches() {
+        requireGit()
+        withTempDir { root ->
+            val source = initRepo(root, "source")
+            git(source, "branch", "topic")
+            git(root, "clone", "-q", source.toString(), "clone")
+            val clone = root.resolve("clone")
+            git(source, "branch", "later")
+            // Add a second remote ref manually so both namespaces exist.
+            git(clone, "update-ref", "refs/remotes/origin/later", git(source, "rev-parse", "topic").trim())
+            for (args in listOf(
+                arrayOf("branch", "-r"),
+                arrayOf("branch", "--remotes")
+            )) {
+                val gitResult = runGit(clone, *args)
+                val kgitResult = runKg(clone, *args)
+                assertEquals(0, gitResult.exitCode, gitResult.stderr)
+                assertEquals(0, kgitResult.exitCode, kgitResult.stderr)
+                assertEquals(gitResult.stdoutText(), kgitResult.stdoutText())
+                assertFalse(kgitResult.stdoutText().contains("* main"))
+                assertTrue(kgitResult.stdoutText().contains("origin/main"))
+                assertTrue(kgitResult.stdoutText().contains("origin/later"))
+            }
+        }
+    }
+
+    @Test
+    fun mergeNoEditUsesDefaultMergeMessage() {
+        requireGit()
+        withTempDir { root ->
+            fun prepare(name: String): Path {
+                val repo = initRepo(root, name)
+                git(repo, "checkout", "-q", "-b", "feature")
+                Files.writeString(repo.resolve("feature.txt"), "feature\n")
+                git(repo, "add", "feature.txt")
+                git(repo, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "feature work")
+                git(repo, "checkout", "-q", "main")
+                Files.writeString(repo.resolve("main.txt"), "main\n")
+                git(repo, "add", "main.txt")
+                git(repo, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "main work")
+                return repo
+            }
+            val gitRepo = prepare("git-merge")
+            val kgitRepo = prepare("kgit-merge")
+            val gitResult = runGit(gitRepo, "merge", "--no-edit", "feature")
+            val kgitResult = runKg(kgitRepo, "merge", "--no-edit", "feature")
+            assertEquals(0, gitResult.exitCode, gitResult.stderr)
+            assertEquals(0, kgitResult.exitCode, kgitResult.stderr)
+            assertEquals(
+                git(gitRepo, "log", "-1", "--format=%s"),
+                git(kgitRepo, "log", "-1", "--format=%s")
+            )
+            assertEquals("Merge branch 'feature'\n", git(kgitRepo, "log", "-1", "--format=%s"))
+            assertEquals("", git(kgitRepo, "status", "--porcelain"))
+        }
+    }
+
+    @Test
+    fun commitResetAuthorReplacesAuthorIdentityAndTimestamp() {
+        requireGit()
+        withTempDir { root ->
+            val repo = initRepo(root)
+            Files.writeString(repo.resolve("base.txt"), "old author\n")
+            git(repo, "add", "base.txt")
+            runGit(
+                repo,
+                "-c", "user.name=Old Author",
+                "-c", "user.email=old@example.com",
+                "-c", "commit.gpgsign=false",
+                "commit", "-q", "-m", "old commit",
+                environment = mapOf(
+                    "GIT_AUTHOR_DATE" to "2020-01-01T00:00:00Z",
+                    "GIT_COMMITTER_DATE" to "2020-01-01T00:00:00Z"
+                )
+            )
+            Files.writeString(repo.resolve("base.txt"), "amended\n")
+            git(repo, "add", "base.txt")
+
+            val amend = runKg(repo, "commit", "--amend", "--reset-author", "-m", "reset")
+            assertEquals(0, amend.exitCode, amend.stderr)
+            assertEquals(
+                "Alice Ünïcode <alice@example.com>",
+                git(repo, "log", "-1", "--format=%an <%ae>").trim()
+            )
+            val authorDate = git(repo, "log", "-1", "--format=%at").trim().toLong()
+            assertTrue(authorDate > 1700000000L, "author timestamp was not reset: $authorDate")
+            assertEquals(
+                "reset",
+                git(repo, "log", "-1", "--format=%s").trim()
+            )
+
+            // Git rejects --reset-author without --amend and with --author.
+            val noAmend = runKg(repo, "commit", "--reset-author", "-m", "x")
+            assertEquals(128, noAmend.exitCode)
+            assertEquals(
+                "fatal: --reset-author can be used only with -C, -c or --amend.\n",
+                noAmend.stderr
+            )
+            Files.writeString(repo.resolve("base.txt"), "again\n")
+            git(repo, "add", "base.txt")
+            val conflict = runKg(
+                repo, "commit", "--amend", "--reset-author",
+                "--author=Other <other@example.com>", "-m", "y"
+            )
+            assertEquals(128, conflict.exitCode)
+            assertEquals(
+                "fatal: options '--reset-author' and '--author' cannot be used together\n",
+                conflict.stderr
+            )
+        }
+    }
+
+    @Test
+    fun revParseReportsIsShallowRepository() {
+        requireGit()
+        withTempDir { root ->
+            val source = initRepo(root, "source")
+            commitFile(source, "base.txt", "two\n", "second")
+            val normalGit = runGit(source, "rev-parse", "--is-shallow-repository")
+            val normalKg = runKg(source, "rev-parse", "--is-shallow-repository")
+            assertEquals(0, normalKg.exitCode, normalKg.stderr)
+            assertEquals(normalGit.stdoutText(), normalKg.stdoutText())
+            assertEquals("false\n", normalKg.stdoutText())
+
+            val shallow = root.resolve("shallow")
+            git(root, "clone", "-q", "--depth=1", source.toUri().toString(), shallow.toString())
+            val shallowGit = runGit(shallow, "rev-parse", "--is-shallow-repository")
+            val shallowKg = runKg(shallow, "rev-parse", "--is-shallow-repository")
+            assertEquals(0, shallowKg.exitCode, shallowKg.stderr)
+            assertEquals(shallowGit.stdoutText(), shallowKg.stdoutText())
+            assertEquals("true\n", shallowKg.stdoutText())
+        }
+    }
+
+    @Test
+    fun logAndRevListSupportAuthorDateOrderAndRevisionSets() {
+        requireGit()
+        withTempDir { root ->
+            val repo = Files.createDirectories(root.resolve("repo"))
+            initGitRepository(repo)
+            Files.writeString(repo.resolve("base.txt"), "base\n")
+            git(repo, "add", "base.txt")
+            val initialDate = mapOf(
+                "GIT_AUTHOR_DATE" to "2020-01-01T00:00:00Z",
+                "GIT_COMMITTER_DATE" to "2020-01-01T00:00:00Z"
+            )
+            runGit(
+                repo, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "initial",
+                environment = initialDate
+            )
+            val initial = git(repo, "rev-parse", "HEAD").trim()
+
+            Files.writeString(repo.resolve("main.txt"), "main\n")
+            git(repo, "add", "main.txt")
+            runGit(
+                repo, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "main newer author",
+                environment = mapOf(
+                    "GIT_AUTHOR_DATE" to "2030-01-03T00:00:00Z",
+                    "GIT_COMMITTER_DATE" to "2030-01-01T00:00:00Z"
+                )
+            )
+            git(repo, "checkout", "-q", "-b", "side", initial)
+            Files.writeString(repo.resolve("side.txt"), "side\n")
+            git(repo, "add", "side.txt")
+            runGit(
+                repo, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "side older author",
+                environment = mapOf(
+                    "GIT_AUTHOR_DATE" to "2030-01-02T00:00:00Z",
+                    "GIT_COMMITTER_DATE" to "2030-01-03T00:00:00Z"
+                )
+            )
+            git(repo, "checkout", "-q", "main")
+            runGit(
+                repo, "-c", "commit.gpgsign=false", "merge", "-q", "--no-ff",
+                "side", "-m", "merge side",
+                environment = mapOf(
+                    "GIT_AUTHOR_DATE" to "2030-02-01T00:00:00Z",
+                    "GIT_COMMITTER_DATE" to "2030-02-01T00:00:00Z"
+                )
+            )
+
+            val authorOrderArgs = arrayOf("log", "--author-date-order", "--format=%s")
+            val gitAuthorOrder = runGit(repo, *authorOrderArgs)
+            val kgitAuthorOrder = runKg(repo, *authorOrderArgs)
+            assertEquals(0, gitAuthorOrder.exitCode, gitAuthorOrder.stderr)
+            assertEquals(0, kgitAuthorOrder.exitCode, kgitAuthorOrder.stderr)
+            assertEquals(gitAuthorOrder.stdoutText(), kgitAuthorOrder.stdoutText())
+            assertEquals(
+                "merge side\nmain newer author\nside older author\ninitial\n",
+                kgitAuthorOrder.stdoutText()
+            )
+            // Commit-time order differs, proving the author-date sort is wired.
+            val defaultOrderArgs = arrayOf("log", "--format=%s")
+            val gitDefault = runGit(repo, *defaultOrderArgs)
+            val kgitDefault = runKg(repo, *defaultOrderArgs)
+            assertEquals(gitDefault.stdoutText(), kgitDefault.stdoutText())
+            assertTrue(kgitDefault.stdoutText() != kgitAuthorOrder.stdoutText())
+
+            for (args in listOf(
+                authorOrderArgs,
+                defaultOrderArgs,
+                arrayOf("rev-list", "--author-date-order", "HEAD")
+            )) {
+                val gitResult = runGit(repo, *args)
+                val kgitResult = runKg(repo, *args)
+                assertEquals(0, gitResult.exitCode, gitResult.stderr)
+                assertEquals(0, kgitResult.exitCode, kgitResult.stderr)
+                assertEquals(gitResult.stdoutText(), kgitResult.stdoutText(), args.joinToString(" "))
+            }
+            for (args in listOf(
+                arrayOf("log", "--format=%s", "HEAD^!"),
+                arrayOf("log", "--format=%s", "HEAD^@"),
+                arrayOf("rev-list", "HEAD^!"),
+                arrayOf("rev-list", "HEAD^@"),
+                arrayOf("rev-list", "HEAD^1^@")
+            )) {
+                val gitResult = runGit(repo, *args)
+                val kgitResult = runKg(repo, *args)
+                assertEquals(0, gitResult.exitCode, gitResult.stderr)
+                assertEquals(0, kgitResult.exitCode, kgitResult.stderr)
+                assertEquals(gitResult.stdoutText(), kgitResult.stdoutText(), args.joinToString(" "))
+            }
+            assertEquals(
+                "merge side\n",
+                runKg(repo, "log", "--format=%s", "HEAD^!").stdoutText()
+            )
+        }
+    }
+
+    @Test
+    fun diffHonorsCoreAbbrevAndObjectReader() {
+        requireGit()
+        withTempDir { root ->
+            val repo = initRepo(root)
+            git(repo, "config", "core.abbrev", "10")
+            Files.writeString(repo.resolve("base.txt"), "changed\n")
+            git(repo, "add", "base.txt")
+            val gitResult = runGit(repo, "diff", "--cached")
+            val kgitResult = runKg(repo, "diff", "--cached")
+            assertEquals(0, gitResult.exitCode, gitResult.stderr)
+            assertEquals(0, kgitResult.exitCode, kgitResult.stderr)
+            assertEquals(gitResult.stdoutText(), kgitResult.stdoutText())
+            val indexLine = kgitResult.stdoutText().lines().first { it.startsWith("index ") }
+            assertTrue(
+                Regex("^index [0-9a-f]{10}\\.\\.[0-9a-f]{10} 100644$").matches(indexLine),
+                indexLine
+            )
+        }
+    }
+
 }

@@ -2975,6 +2975,7 @@ object Cli {
         var showCdup = false
         var isInsideGitDir = false
         var isBareRepository = false
+        var isShallowRepository = false
         var showCommonDir = false
         var showAbsoluteGitDir = false
         var abbrevRef = false
@@ -3003,6 +3004,7 @@ object Cli {
                 argument == "--show-cdup" -> showCdup = true
                 argument == "--is-inside-git-dir" -> isInsideGitDir = true
                 argument == "--is-bare-repository" -> isBareRepository = true
+                argument == "--is-shallow-repository" -> isShallowRepository = true
                 argument == "--git-common-dir" -> showCommonDir = true
                 argument == "--absolute-git-dir" -> showAbsoluteGitDir = true
                 argument == "--abbrev-ref" -> abbrevRef = true
@@ -3069,6 +3071,9 @@ object Cli {
         if (isBareRepository) {
             out.line(if (repository.isBare) "true" else "false")
         }
+        if (isShallowRepository) {
+            out.line(if (repository.shallowCommits.isNotEmpty()) "true" else "false")
+        }
         if (showCommonDir) {
             val commonDir = commonDirPath(host, repository)
             val output = when {
@@ -3086,7 +3091,7 @@ object Cli {
         if (revisions.isEmpty()) {
             val showedSomething = showGitDir || showTopLevel || isInsideWorkTree ||
                 showPrefix || showCdup || isInsideGitDir || isBareRepository ||
-                showCommonDir || showAbsoluteGitDir
+                isShallowRepository || showCommonDir || showAbsoluteGitDir
             if (!showedSomething) {
                 return usageFailure("rev-parse")
             }
@@ -4582,6 +4587,7 @@ object Cli {
         var quiet = false
         var sawMessageOption = false
         var sawFileOption = false
+        var resetAuthor = false
         var author: String? = null
         var afterTerminator = false
         val messageParts = mutableListOf<CommitMessage.Input>()
@@ -4601,6 +4607,7 @@ object Cli {
                 argument == "--amend" -> amend = true
                 argument == "--no-edit" -> noEdit = true
                 argument == "-q" || argument == "--quiet" -> quiet = true
+                argument == "--reset-author" -> resetAuthor = true
                 argument == "--author" -> {
                     author = requiredOptionValue(args, index, argument)
                     index++
@@ -4655,6 +4662,12 @@ object Cli {
             throw CliFailure(
                 "paths '${pathspecs.joinToString(" ")} ...' with -a does not make sense"
             )
+        }
+        if (resetAuthor && author != null) {
+            throw CliFailure("options '--reset-author' and '--author' cannot be used together")
+        }
+        if (resetAuthor && !amend) {
+            throw CliFailure("--reset-author can be used only with -C, -c or --amend.")
         }
 
         val repository = openWorkTreeRepository(host, workDir, gitDirOption)
@@ -4827,19 +4840,23 @@ object Cli {
 
             val result = try {
                 if (amend) {
-                    val amendAuthor = if (author == null) {
-                        // Without an explicit --author, --amend keeps the original
-                        // author identity even when GIT_AUTHOR_* is set.
-                        null
-                    } else {
-                        // --author replaces name/email but keeps the original
-                        // author timestamp unless --reset-author is given.
-                        PersonIdent(
-                            identities.author.name,
-                            identities.author.email,
-                            amendBaseCommit!!.author.whenSeconds,
-                            amendBaseCommit.author.tzOffsetMinutes
-                        )
+                    val amendAuthor = when {
+                        resetAuthor -> identities.author
+                        author == null -> {
+                            // Without an explicit --author, --amend keeps the original
+                            // author identity even when GIT_AUTHOR_* is set.
+                            null
+                        }
+                        else -> {
+                            // --author replaces name/email but keeps the original
+                            // author timestamp.
+                            PersonIdent(
+                                identities.author.name,
+                                identities.author.email,
+                                amendBaseCommit!!.author.whenSeconds,
+                                amendBaseCommit.author.tzOffsetMinutes
+                            )
+                        }
                     }
                     CommitService(repository).amend(
                         author = amendAuthor,
@@ -4944,6 +4961,7 @@ object Cli {
         var nameStatus = false
         var noPatch = false
         var graph = false
+        var authorDateOrder = false
         var afterTerminator = false
         val revisions = mutableListOf<String>()
         val rawPathspecs = mutableListOf<String>()
@@ -4959,6 +4977,7 @@ object Cli {
                 argument == "--" -> afterTerminator = true
                 argument == "--oneline" -> pretty = LogPretty.Oneline(fullHash = false)
                 argument == "--first-parent" -> firstParent = true
+                argument == "--author-date-order" -> authorDateOrder = true
                 argument == "--all" -> allRefs = true
                 argument == "--no-patch" || argument == "-s" -> noPatch = true
                 argument == "--graph" -> graph = true
@@ -5082,6 +5101,24 @@ object Cli {
                         starts.add(resolveCommitRevision(parser, range.toInclusive, spec))
                     }
                 }
+                spec.endsWith("^@") || spec.endsWith("^!") -> {
+                    val set = try {
+                        parser.resolveRevisionSet(spec)
+                    } catch (exception: IllegalArgumentException) {
+                        throw CliFailure("unknown revision: $spec (${exception.message})")
+                    }
+                    for (id in set.includes) {
+                        val commit = try {
+                            parser.peelToCommit(id, spec)
+                        } catch (_: IllegalArgumentException) {
+                            continue
+                        }
+                        starts.add(commit)
+                    }
+                    for (id in set.excludes) {
+                        exclusions.add(resolveCommitRevision(parser, id, spec))
+                    }
+                }
                 spec.startsWith("^") -> {
                     val id = try {
                         parser.resolveExclusion(spec)
@@ -5117,6 +5154,7 @@ object Cli {
             when {
                 firstParent -> RevSort.FIRST_PARENT
                 graph -> RevSort.TOPO
+                authorDateOrder -> RevSort.AUTHOR_DATE_DESC
                 else -> RevSort.COMMIT_TIME_DESC
             }
         )
@@ -5304,6 +5342,7 @@ object Cli {
         var maxCount: Int? = null
         var reverse = false
         var topoOrder = false
+        var authorDateOrder = false
         var firstParent = false
         var showParents = false
         var objectsMode = false
@@ -5338,8 +5377,18 @@ object Cli {
                 argument == "--remotes" -> remotes = true
                 argument == "--count" -> countOnly = true
                 argument == "--reverse" -> reverse = true
-                argument == "--topo-order" -> topoOrder = true
-                argument == "--date-order" -> topoOrder = false
+                argument == "--topo-order" -> {
+                    topoOrder = true
+                    authorDateOrder = false
+                }
+                argument == "--date-order" -> {
+                    topoOrder = false
+                    authorDateOrder = false
+                }
+                argument == "--author-date-order" -> {
+                    topoOrder = false
+                    authorDateOrder = true
+                }
                 argument == "--first-parent" -> firstParent = true
                 argument == "--parents" -> showParents = true
                 argument == "--objects" -> objectsMode = true
@@ -5497,6 +5546,17 @@ object Cli {
                         if (negated) exclusions.add(to) else starts.add(to)
                     }
                 }
+                spec.endsWith("^@") || spec.endsWith("^!") -> {
+                    val set = try {
+                        parser.resolveRevisionSet(spec)
+                    } catch (exception: IllegalArgumentException) {
+                        throw CliFailure("unknown revision: $spec (${exception.message})")
+                    }
+                    val includes = if (negated) set.excludes else set.includes
+                    val excludes = if (negated) set.includes else set.excludes
+                    for (id in includes) starts.add(resolveCommitRevision(parser, id, spec))
+                    for (id in excludes) exclusions.add(resolveCommitRevision(parser, id, spec))
+                }
                 spec.startsWith("^") -> {
                     val id = try {
                         parser.resolveExclusion(spec)
@@ -5536,7 +5596,11 @@ object Cli {
 
         val walk = RevWalk(repository)
         val sorts = mutableListOf<RevSort>()
-        if (topoOrder) sorts.add(RevSort.TOPO) else sorts.add(RevSort.COMMIT_TIME_DESC)
+        when {
+            topoOrder -> sorts.add(RevSort.TOPO)
+            authorDateOrder -> sorts.add(RevSort.AUTHOR_DATE_DESC)
+            else -> sorts.add(RevSort.COMMIT_TIME_DESC)
+        }
         if (firstParent) sorts.add(RevSort.FIRST_PARENT)
         // REVERSE is applied after limiting so `--reverse -n <n>` prints the
         // newest <n> commits in reverse, as Git does.
@@ -5957,7 +6021,9 @@ object Cli {
                 nameOnly = nameOnly,
                 nameStatus = nameStatus,
                 stat = stat,
-                quotePaths = quotePaths
+                quotePaths = quotePaths,
+                abbreviationLength = configuredAbbrev(repository),
+                objectReader = repository.objectDatabase
             )
         )
         // `--quiet` suppresses all output and, like `--exit-code`, reports a
@@ -7303,6 +7369,7 @@ object Cli {
         host: CliHost
     ): Int {
         var all = false
+        var remotesOnly = false
         var verbose = false
         var delete = false
         var forceDelete = false
@@ -7325,7 +7392,14 @@ object Cli {
             }
             when {
                 argument == "--" -> after = true
-                argument == "--all" -> all = true
+                argument == "--all" -> {
+                    all = true
+                    remotesOnly = false
+                }
+                argument == "--remotes" -> {
+                    remotesOnly = true
+                    all = false
+                }
                 argument == "--verbose" -> verbose = true
                 argument == "--delete" -> delete = true
                 argument == "--force" -> force = true
@@ -7347,7 +7421,14 @@ object Cli {
                     delete = true
                     forceDelete = true
                 }
-                argument == "-a" -> all = true
+                argument == "-a" -> {
+                    all = true
+                    remotesOnly = false
+                }
+                argument == "-r" -> {
+                    remotesOnly = true
+                    all = false
+                }
                 argument == "-v" -> verbose = true
                 argument == "-f" -> force = true
                 argument == "-q" -> quiet = true
@@ -7362,7 +7443,14 @@ object Cli {
                 argument.startsWith("-") && argument.length > 1 -> {
                     for (flag in argument.substring(1)) {
                         when (flag) {
-                            'a' -> all = true
+                            'a' -> {
+                                all = true
+                                remotesOnly = false
+                            }
+                            'r' -> {
+                                remotesOnly = true
+                                all = false
+                            }
                             'v' -> verbose = true
                             'd' -> delete = true
                             'D' -> {
@@ -7466,7 +7554,8 @@ object Cli {
                 )
             }
             val patterns = listPatterns + if (list) positional else emptyList()
-            val branches = service.list(includeRemotes = all, pattern = null)
+            val branches = service.list(includeRemotes = all || remotesOnly, pattern = null)
+                .filter { branch -> !remotesOnly || branch.remote }
                 .filter { branch ->
                     patterns.isEmpty() || patterns.any { pattern ->
                         when {
@@ -7481,17 +7570,20 @@ object Cli {
                         }
                     }
                 }
-            val width = branches.maxOfOrNull { it.name.length } ?: 0
+            fun branchDisplayName(branch: org.kgit.core.repo.BranchInfo): String =
+                if (remotesOnly) branch.name.removePrefix("remotes/") else branch.name
+            val width = branches.maxOfOrNull { branchDisplayName(it).length } ?: 0
             for (branch in branches) {
                 val mark = if (branch.current) "* " else "  "
+                val displayName = branchDisplayName(branch)
                 if (branch.symbolicTarget != null) {
-                    out.line("$mark${branch.name} -> ${branch.symbolicTarget}")
+                    out.line("$mark$displayName -> ${branch.symbolicTarget}")
                 } else if (verbose) {
                     val id = abbreviate(repository, branch.objectId, 7)
                     val subject = commitSubject(repository, branch.objectId)
-                    out.line("$mark${branch.name.padEnd(width)} $id $subject")
+                    out.line("$mark${displayName.padEnd(width)} $id $subject")
                 } else {
-                    out.line("$mark${branch.name}")
+                    out.line("$mark$displayName")
                 }
             }
             return 0
@@ -7613,6 +7705,7 @@ object Cli {
         var continueMerge = false
         var squash = false
         var noCommit = false
+        var noEdit = false
         val targetSpecs = mutableListOf<String>()
         val messageParts = mutableListOf<CommitMessage.Input>()
         var afterTerminator = false
@@ -7654,6 +7747,7 @@ object Cli {
                 argument == "--continue" -> continueMerge = true
                 argument == "--squash" -> squash = true
                 argument == "--no-commit" -> noCommit = true
+                argument == "--no-edit" -> noEdit = true
                 argument == "-m" || argument == "--message" -> {
                     messageParts.add(
                         CommitMessage.message(requiredOptionValue(args, index, argument))
