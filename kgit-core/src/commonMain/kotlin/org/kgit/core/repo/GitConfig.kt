@@ -4,6 +4,14 @@ import org.kgit.core.errors.NoSuchFileException
 import org.kgit.core.fs.FileStore
 
 /**
+ * Resolves an `include.path` or `includeIf.<condition>.path` directive value
+ * to the configuration file it names, or `null` when the condition does not
+ * match or the file cannot be read. The resolver owns path resolution,
+ * condition matching and cycle/depth limits.
+ */
+typealias GitConfigIncludeResolver = (section: String, subsection: String?, value: String) -> GitConfig?
+
+/**
  * One configuration entry as stored, in file order.
  *
  * [section] and [key] keep the spelling from the file; matching is
@@ -72,6 +80,17 @@ class GitConfig(private var fallbacks: List<GitConfig> = emptyList()) {
     private val sections = mutableListOf<Section>()
 
     /**
+     * Optional resolver for `include.path` / `includeIf.<condition>.path`
+     * directives evaluated inline when reading values, while [sections] keeps
+     * this configuration's own on-disk entries for mutation, [render] and
+     * [save].
+     */
+    private var inlineIncludeResolver: GitConfigIncludeResolver? = null
+
+    /** Cached inline-expanded view of [sections], invalidated on mutation. */
+    private var inlineExpandedSections: List<Section>? = null
+
+    /**
      * Host context used to resolve Git defaults that are not on-disk settings,
      * such as `$XDG_CONFIG_HOME/git/ignore` when `core.excludesFile` is unset.
      * It is never rendered by [render] or written by [save].
@@ -111,7 +130,7 @@ class GitConfig(private var fallbacks: List<GitConfig> = emptyList()) {
             override.getString(section, subsection, key)?.let { return it }
         }
         var result: String? = null
-        for (candidate in sections) {
+        for (candidate in effectiveSections()) {
             if (!candidate.matches(section, subsection)) continue
             for (entry in candidate.entries) {
                 if (entry.key.equals(key, ignoreCase = true)) result = entry.value
@@ -139,7 +158,7 @@ class GitConfig(private var fallbacks: List<GitConfig> = emptyList()) {
         for (fallback in fallbacks) {
             result.addAll(fallback.getAll(section, subsection, key))
         }
-        for (candidate in sections) {
+        for (candidate in effectiveSections()) {
             if (!candidate.matches(section, subsection)) continue
             for (entry in candidate.entries) {
                 if (entry.key.equals(key, ignoreCase = true)) result.add(entry.value)
@@ -195,6 +214,49 @@ class GitConfig(private var fallbacks: List<GitConfig> = emptyList()) {
     }
 
     /**
+     * Evaluates `include.path` and `includeIf.<condition>.path` directives
+     * inline at their file position for reads ([getString], [getAll],
+     * [subsections]), satisfying Git's precedence where included values appear
+     * between surrounding values of the including file.
+     *
+     * This configuration's own entries (including the directives) remain the
+     * only data targeted by [setString], [addString], [remove], [render] and
+     * [save], so included settings are never written back into the including
+     * file. The resolver runs once per directive and its result is reused by
+     * every read until the configuration is mutated.
+     *
+     * The resolver is responsible for path resolution, condition matching and
+     * cycle/depth limits; returning the including configuration (directly or
+     * indirectly) would recurse indefinitely.
+     */
+    fun withInlineIncludes(resolver: GitConfigIncludeResolver): GitConfig {
+        inlineIncludeResolver = resolver
+        inlineExpandedSections = null
+        return this
+    }
+
+    private fun effectiveSections(): List<Section> {
+        val resolver = inlineIncludeResolver ?: return sections
+        inlineExpandedSections?.let { return it }
+        val expanded = ArrayList<Section>()
+        for (section in sections) {
+            expanded.add(section)
+            if (!isIncludeSection(section)) continue
+            for (entry in section.entries) {
+                if (!entry.key.equals(PATH_KEY, ignoreCase = true)) continue
+                val included = resolver(section.name, section.subsection, entry.value) ?: continue
+                expanded.addAll(included.effectiveSections())
+            }
+        }
+        inlineExpandedSections = expanded
+        return expanded
+    }
+
+    private fun invalidateInlineIncludes() {
+        inlineExpandedSections = null
+    }
+
+    /**
      * Returns a copy in which every `include.path` and `includeIf.<condition>.path`
      * directive is replaced by the configuration returned by [resolver] at the
      * directive's position. A `null` result removes only the include's content;
@@ -203,9 +265,7 @@ class GitConfig(private var fallbacks: List<GitConfig> = emptyList()) {
      * The resolver is responsible for path resolution, condition matching and
      * cycle/depth limits; this method only preserves Git's file-order precedence.
      */
-    fun expandIncludes(
-        resolver: (section: String, subsection: String?, value: String) -> GitConfig?
-    ): GitConfig {
+    fun expandIncludes(resolver: GitConfigIncludeResolver): GitConfig {
         val result = GitConfig()
         result.rawBom = rawBom
         result.rawPreamble = rawPreamble
@@ -240,9 +300,7 @@ class GitConfig(private var fallbacks: List<GitConfig> = emptyList()) {
      * repository's includes as a layer below its own values without exposing the
      * included entries as local data that could be written back into `config`.
      */
-    fun includesOnly(
-        resolver: (section: String, subsection: String?, value: String) -> GitConfig?
-    ): GitConfig {
+    fun includesOnly(resolver: GitConfigIncludeResolver): GitConfig {
         val result = GitConfig()
         for (section in sections) {
             if (!isIncludeSection(section)) continue
@@ -355,6 +413,7 @@ class GitConfig(private var fallbacks: List<GitConfig> = emptyList()) {
             target.entries.add(Entry(key, value))
         }
         modified = true
+        invalidateInlineIncludes()
     }
 
     /**
@@ -367,6 +426,7 @@ class GitConfig(private var fallbacks: List<GitConfig> = emptyList()) {
             ?: Section(section, subsection).also { sections.add(it) }
         target.entries.add(Entry(key, value))
         modified = true
+        invalidateInlineIncludes()
     }
 
     /**
@@ -416,13 +476,16 @@ class GitConfig(private var fallbacks: List<GitConfig> = emptyList()) {
         if (carry != null) rawTrailing = concatBytes(carry, rawTrailing)
         sections.clear()
         sections.addAll(remaining)
-        if (removed) modified = true
+        if (removed) {
+            modified = true
+            invalidateInlineIncludes()
+        }
         return removed
     }
 
     /** Returns the distinct subsections of [section], in configuration order. */
     fun subsections(section: String): List<String> {
-        val own = sections
+        val own = effectiveSections()
             .filter { it.name.equals(section, ignoreCase = true) && it.subsection != null }
             .mapNotNull { it.subsection }
         val inherited = overrides.flatMap { it.subsections(section) }
@@ -452,7 +515,10 @@ class GitConfig(private var fallbacks: List<GitConfig> = emptyList()) {
             candidate.rawHeader = null
             renamed = true
         }
-        if (renamed) modified = true
+        if (renamed) {
+            modified = true
+            invalidateInlineIncludes()
+        }
         return renamed
     }
 
@@ -464,7 +530,10 @@ class GitConfig(private var fallbacks: List<GitConfig> = emptyList()) {
         val before = sections.size
         sections.removeAll { it.matches(section, subsection) }
         val removed = sections.size != before
-        if (removed) modified = true
+        if (removed) {
+            modified = true
+            invalidateInlineIncludes()
+        }
         return removed
     }
 

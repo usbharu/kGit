@@ -86,7 +86,8 @@ object JvmRepository {
                     limits,
                     externalConfigs = loadExternalConfigs(workTree, host),
                     ignoreCase = if (host.isMac || host.isWindows) true else null,
-                    precomposeUnicode = if (host.isMac) true else null
+                    precomposeUnicode = if (host.isMac) true else null,
+                    localConfigIncludeResolver = repositoryIncludeResolver(workTree, host)
                 ),
                 host
             )
@@ -107,7 +108,8 @@ object JvmRepository {
                 limits,
                 externalConfigs = loadExternalConfigs(gitDirPath, host),
                 ignoreCase = if (host.isMac || host.isWindows) true else null,
-                precomposeUnicode = if (host.isMac) true else null
+                precomposeUnicode = if (host.isMac) true else null,
+                localConfigIncludeResolver = repositoryIncludeResolver(gitDirPath, host)
             ),
             host
         )
@@ -138,7 +140,8 @@ object JvmRepository {
                 limits,
                 externalConfigs = loadExternalConfigs(gitDir, host),
                 ignoreCase = if (host.isMac || host.isWindows) true else null,
-                precomposeUnicode = if (host.isMac) true else null
+                precomposeUnicode = if (host.isMac) true else null,
+                localConfigIncludeResolver = repositoryIncludeResolver(gitDir, host)
             ),
             host
         )
@@ -179,7 +182,9 @@ object JvmRepository {
         val gitDir = gitDirPath.toAbsolutePath().normalize()
         if (!isGitDir(gitDir)) throw RepositoryNotFoundException(gitDir.toString())
 
-        val config = GitConfig.load(NioFileStore(gitDir), "config", missingOk = true)
+        val commonDir = commonRepositoryDir(gitDir)
+        val config = GitConfig.load(NioFileStore(commonDir), "config", missingOk = true)
+            .withInlineIncludes(repositoryIncludeResolver(gitDir, host))
             .withFallbacks(loadExternalConfigs(gitDir, host))
         val bare = config.getBoolean("core", null, "bare") ?: true
         if (bare) return openWithGitDir(gitDir, null, limits, host)
@@ -257,7 +262,8 @@ object JvmRepository {
                 gitStore,
                 workStore,
                 limits,
-                loadExternalConfigs(gitDir, host)
+                externalConfigs = loadExternalConfigs(gitDir, host),
+                localConfigIncludeResolver = repositoryIncludeResolver(gitDir, host)
             ),
             host
         )
@@ -288,12 +294,13 @@ object JvmRepository {
     }
 
     /**
-     * Loads Git's configuration layers that live outside `<gitDir>/config`.
+     * Loads Git's configuration layers that live outside `<commonDir>/config`.
      *
-     * The returned list is ordered from lowest to highest priority: system,
-     * global files, then content included by the repository config. Repository
-     * local values still override all of them when [Repository.open] attaches
-     * the list as fallbacks.
+     * The returned list is ordered from lowest to highest priority: system and
+     * global files, each with their own includes expanded inline. Repository
+     * local config includes are evaluated inline by [Repository.open] through
+     * [repositoryIncludeResolver], so local values keep their file-order
+     * precedence over both these layers and their own included files.
      */
     internal fun loadExternalConfigs(
         gitDir: Path,
@@ -308,7 +315,6 @@ object JvmRepository {
             loadExpandedConfig(path, gitDir, host, 0, HashSet())?.let(layers::add)
         }
 
-        loadRepositoryIncludes(gitDir, host)?.let(layers::add)
         return layers
     }
 
@@ -340,24 +346,56 @@ object JvmRepository {
         return paths
     }
 
-    private fun loadRepositoryIncludes(gitDir: Path, host: JvmHostEnvironment): GitConfig? {
-        val configPath = gitDir.resolve("config")
-        val raw = loadRawConfig(configPath) ?: return null
-        val active = HashSet<Path>()
-        active.add(canonicalPath(configPath))
-        val includes = try {
-            raw.includesOnly { section, subsection, value ->
-                if (!includeConditionMatches(section, subsection, gitDir, configPath.parent, host)) {
-                    return@includesOnly null
-                }
-                resolveIncludePath(value, configPath.parent, host)?.let { includedPath ->
-                    loadExpandedConfig(includedPath, gitDir, host, 1, active)
+    /**
+     * Builds the resolver for `include`/`includeIf` directives in the
+     * repository's own config. The config file lives in the common Git
+     * directory (which differs from the private directory for a linked
+     * worktree), so relative include paths and `./` conditions resolve there,
+     * while `gitdir:` conditions still match the worktree's actual Git
+     * directory.
+     */
+    private fun repositoryIncludeResolver(
+        gitDir: Path,
+        host: JvmHostEnvironment
+    ): GitConfigIncludeResolver {
+        val configPath = commonRepositoryDir(gitDir).resolve("config")
+        val configDirectory = configPath.parent ?: configPath
+        return { section, subsection, value ->
+            if (!includeConditionMatches(section, subsection, gitDir, configDirectory, host)) {
+                null
+            } else {
+                val includedPath = resolveIncludePath(value, configDirectory, host)
+                if (includedPath == null) {
+                    null
+                } else {
+                    val active = HashSet<Path>()
+                    active.add(canonicalPath(configPath))
+                    try {
+                        loadExpandedConfig(includedPath, gitDir, host, 1, active)
+                    } finally {
+                        active.clear()
+                    }
                 }
             }
-        } finally {
-            active.clear()
         }
-        return includes.takeIf { it.render().isNotEmpty() }
+    }
+
+    /** Resolves the common Git directory path for a main or linked worktree. */
+    private fun commonRepositoryDir(gitDir: Path): Path {
+        val marker = gitDir.resolve("commondir")
+        if (!Files.isRegularFile(marker)) return gitDir
+        val value = try {
+            Files.readAllBytes(marker).decodeToString().trim()
+        } catch (_: Exception) {
+            return gitDir
+        }
+        if (value.isEmpty()) return gitDir
+        return try {
+            val path = Path.of(value)
+            (if (path.isAbsolute) path else gitDir.resolve(path)).normalize()
+        } catch (_: InvalidPathException) {
+            gitDir
+        }
     }
 
     private fun loadExpandedConfig(

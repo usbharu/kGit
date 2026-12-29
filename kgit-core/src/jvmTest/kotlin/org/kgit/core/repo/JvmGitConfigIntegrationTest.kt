@@ -4,6 +4,7 @@ import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import org.kgit.core.fs.NioFileStore
 import org.kgit.core.testing.MutationTest
@@ -209,6 +210,183 @@ class JvmGitConfigIntegrationTest {
             val identity = runUnderTest { resolver.resolveCommitter() }
             assertEquals("Cycle Safe", identity.name)
             assertEquals("cycle@example.com", identity.email)
+        }
+    }
+
+    @Test
+    fun repositoryIncludesApplyInlineAndStayOutOfSavedConfig() {
+        requireGit()
+        withTempDirectory { root ->
+            val host = TestHost(Files.createDirectories(root.resolve("home")))
+            val repo = root.resolve("repo")
+            Files.createDirectories(repo)
+            git(repo, "init", "-q", "-b", "main", environment = host.environment)
+
+            Files.writeString(
+                repo.resolve(".git/inc"),
+                """
+                [user]
+                    name = Included Name
+                [kgit]
+                    order = included
+                    includeWins = included
+                    fromInclude = yes
+                """.trimIndent() + "\n"
+            )
+            Files.writeString(
+                repo.resolve(".git/config"),
+                """
+                [core]
+                    repositoryformatversion = 0
+                    filemode = true
+                    bare = false
+                [user]
+                    name = Local Before
+                    email = local@example.com
+                [kgit]
+                    order = local-before
+                    includeWins = local-before
+                [include]
+                    path = inc
+                [user]
+                    name = Local After
+                [kgit]
+                    order = local-after
+                """.trimIndent() + "\n"
+            )
+
+            // Git's view of the inline order.
+            assertEquals(
+                "Local After",
+                git(repo, "config", "--get", "user.name", environment = host.environment).trim()
+            )
+            assertEquals(
+                listOf("local-before", "included", "local-after"),
+                git(repo, "config", "--get-all", "kgit.order", environment = host.environment)
+                    .lineSequence().filter { it.isNotEmpty() }.toList()
+            )
+            assertEquals(
+                "included",
+                git(repo, "config", "--get", "kgit.includeWins", environment = host.environment).trim()
+            )
+
+            val repository = JvmRepository.open(repo, host = host.jvm)
+            assertEquals(
+                "Local After",
+                runUnderTest { repository.config.getString("user", null, "name") }
+            )
+            assertEquals(
+                listOf("local-before", "included", "local-after"),
+                runUnderTest { repository.config.getAll("kgit", null, "order") }
+            )
+            assertEquals(
+                "included",
+                runUnderTest { repository.config.getString("kgit", null, "includeWins") }
+            )
+            assertEquals(
+                "yes",
+                runUnderTest { repository.config.getString("kgit", null, "fromInclude") }
+            )
+
+            runUnderTest { repository.config.setString("kgit", null, "added", "local-only") }
+            runUnderTest { repository.saveConfig() }
+            val saved = Files.readString(repo.resolve(".git/config"))
+            assertTrue(saved.contains("path = inc"))
+            assertTrue(saved.contains("added = local-only"))
+            assertFalse(saved.contains("Included Name"))
+            assertFalse(saved.contains("fromInclude"))
+            assertEquals(
+                "local-only",
+                git(repo, "config", "--get", "kgit.added", environment = host.environment).trim()
+            )
+            assertEquals(
+                "yes",
+                git(repo, "config", "--get", "kgit.fromInclude", environment = host.environment).trim()
+            )
+            assertEquals(
+                "included",
+                git(repo, "config", "--get", "kgit.includeWins", environment = host.environment).trim()
+            )
+        }
+    }
+
+    @Test
+    fun linkedWorktreeResolvesCommonConfigIncludes() {
+        requireGit()
+        withTempDirectory { rawRoot ->
+            val root = rawRoot.toRealPath()
+            val host = TestHost(Files.createDirectories(root.resolve("home")))
+            val repo = root.resolve("repo")
+            val linked = root.resolve("linked")
+            Files.createDirectories(repo)
+            git(repo, "init", "-q", "-b", "main", environment = host.environment)
+            Files.writeString(repo.resolve("a.txt"), "a\n")
+            git(repo, "add", "a.txt", environment = host.environment)
+            git(
+                repo,
+                "-c", "user.name=Setup",
+                "-c", "user.email=setup@example.com",
+                "-c", "commit.gpgsign=false",
+                "commit", "-q", "-m", "baseline",
+                environment = host.environment
+            )
+
+            val configFile = repo.resolve(".git/config")
+            Files.writeString(
+                configFile,
+                Files.readString(configFile) +
+                    """
+                    [include]
+                        path = common.inc
+                    [includeIf "gitdir:./worktrees/linked"]
+                        path = conditional.inc
+                    """.trimIndent() + "\n"
+            )
+            Files.writeString(
+                repo.resolve(".git/common.inc"),
+                "[kgit]\n\tfromCommon = yes\n\torder = common\n"
+            )
+            Files.writeString(
+                repo.resolve(".git/conditional.inc"),
+                "[kgit]\n\tfromConditional = linked\n"
+            )
+            git(
+                repo,
+                "worktree", "add", "-q", linked.toString(), "-b", "linked",
+                environment = host.environment
+            )
+
+            assertEquals(
+                "yes",
+                git(linked, "config", "--get", "kgit.fromCommon", environment = host.environment).trim()
+            )
+            assertEquals(
+                "linked",
+                git(linked, "config", "--get", "kgit.fromConditional", environment = host.environment).trim()
+            )
+
+            val linkedRepository = JvmRepository.open(linked, host = host.jvm)
+            assertEquals(
+                "yes",
+                runUnderTest { linkedRepository.config.getString("kgit", null, "fromCommon") }
+            )
+            assertEquals(
+                "linked",
+                runUnderTest { linkedRepository.config.getString("kgit", null, "fromConditional") }
+            )
+            assertEquals(
+                "common",
+                runUnderTest { linkedRepository.config.getString("kgit", null, "order") }
+            )
+
+            val mainRepository = JvmRepository.open(repo, host = host.jvm)
+            assertEquals(
+                "yes",
+                runUnderTest { mainRepository.config.getString("kgit", null, "fromCommon") }
+            )
+            assertNull(
+                runUnderTest { mainRepository.config.getString("kgit", null, "fromConditional") }
+            )
         }
     }
 

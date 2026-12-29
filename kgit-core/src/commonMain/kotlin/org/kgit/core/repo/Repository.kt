@@ -256,7 +256,8 @@ class Repository private constructor(
             limits: RepositoryLimits? = null,
             externalConfigs: List<GitConfig> = emptyList(),
             ignoreCase: Boolean? = null,
-            precomposeUnicode: Boolean? = null
+            precomposeUnicode: Boolean? = null,
+            localConfigIncludeResolver: GitConfigIncludeResolver? = null
         ): Repository {
             val bare = workTree == null
             if (!RefDatabase(gitDir).isValidRefName("refs/heads/$initialBranch")) {
@@ -272,7 +273,13 @@ class Repository private constructor(
             }
 
             ensureLayout(gitDir)
-            return open(gitDir, workTree, limits, externalConfigs)
+            return open(
+                gitDir,
+                workTree,
+                limits,
+                externalConfigs,
+                localConfigIncludeResolver
+            )
         }
 
         /**
@@ -283,6 +290,10 @@ class Repository private constructor(
          * @param externalConfigs lower-priority configurations (system, global)
          * read by the platform factory. They are consulted for values the
          * repository configuration does not set, matching Git's precedence.
+         * @param localConfigIncludeResolver optional resolver for `include` /
+         * `includeIf` directives in the repository's own config file. Directives
+         * are evaluated inline at their file position while mutations, [render]
+         * and save continue to target only the repository file itself.
          * @throws RepositoryNotFoundException when [gitDir] does not contain a
          * Git directory.
          * @throws IllegalStateException when the repository format version is
@@ -292,7 +303,8 @@ class Repository private constructor(
             gitDir: FileStore,
             workTree: FileStore? = null,
             limits: RepositoryLimits? = null,
-            externalConfigs: List<GitConfig> = emptyList()
+            externalConfigs: List<GitConfig> = emptyList(),
+            localConfigIncludeResolver: GitConfigIncludeResolver? = null
         ): Repository {
             if (!isGitDir(gitDir)) {
                 throw RepositoryNotFoundException("not a git repository: missing HEAD, objects or refs")
@@ -305,6 +317,9 @@ class Repository private constructor(
                 null
             }
             val localConfig = GitConfig.load(commonDir, CONFIG, missingOk = true)
+            if (localConfigIncludeResolver != null) {
+                localConfig.withInlineIncludes(localConfigIncludeResolver)
+            }
             if (localConfig.getBoolean(EXTENSIONS_SECTION, null, "worktreeConfig") == true) {
                 val worktreeConfig = GitConfig.load(
                     gitDir,
