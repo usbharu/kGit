@@ -20,20 +20,34 @@ DirCache / RevWalk / Diff / Pack) を参考にしていますが、実装は Git
   読み込み、pack / idx v2 の書き出し (非 delta)、任意名の pack / idx、壊れた pack の
   隔離、`objects/info/alternates`、shallow 境界
 - **refs**: loose ref、`packed-refs`、シンボリック `HEAD`、one-level / pseudo-ref、
-  reflog の追記と `core.logAllRefUpdates`、ロックファイルによる更新
-- **index**: dircache v2/v3/v4 の読み書き、拡張の保持、stage エントリ、チェックサム検証、
-  skip-worktree / assume-unchanged、intent-to-add
+  reflog の追記と `core.logAllRefUpdates`、`reflog expire` / `reflog delete`、
+  ロックファイルによる更新、linked worktree 間の branch 所有権検査
+- **index**: dircache v2/v3/v4 の読み書き（v4 の varint prefix compression を含む）、
+  拡張の保持、stage エントリ、チェックサム検証、skip-worktree / assume-unchanged、
+  intent-to-add
 - **作業ツリー**: `status`、`add`、`rm`、`ls-files`、`.gitignore`、実行ビット・
   symlink・gitlink の保持、`core.ignorecase`、`core.autocrlf` / `.gitattributes`、
   FIFO / socket の安全な無視
-- **コミット履歴**: `commit`、`commit-tree`、`log`、`rev-parse`、`^` / `~n` /
-  `^{}` / `A..B` / `A...B` / `HEAD@{n}` などのリビジョン構文、`diff` / `show`
+- **設定**: `config` の get / set / unset / list / rename-section / remove-section と
+  subcommand 形式（`config get` 等）、`--local` / `--global` / `--system` / `--worktree` /
+  `--file`、`include.path` / `includeIf` の inline 展開、global options の `-c` /
+  `GIT_CONFIG_COUNT` / `-C` / `--git-dir` / `--no-pager`
+- **コミット履歴**: `commit`、`commit-tree`、`log`（`--graph` を含む）、`rev-list`、
+  `rev-parse`、`^` / `~n` / `^{}` / `A..B` / `A...B` / `HEAD@{n}` などのリビジョン構文、
+  `diff` / `show`、`ls-tree`、`for-each-ref`、`describe`
 - **ブランチ操作**: `branch`、`checkout`、`switch`、`reset`、`tag`
 - **マージ**: fast-forward、3-way merge、conflict marker と index stage、
-  `merge.conflictStyle` (merge / diff3 / zdiff3)、`merge --abort`、`--no-commit`、
+  `merge.conflictStyle` (merge / diff3 / zdiff3)、`merge --abort` / `--quit` /
+  `--continue`、`--no-commit`、`--squash`、`merge.ff`、非衝突の octopus merge、
   rename の基本検出と危険ケースの fail-closed
-- **保守**: `gc`、`count-objects`、`verify-pack`
-- **clone**: ローカルファイルシステムのパスからの clone (通常 / bare / shallow source)
+- **linked worktree**: `worktree add` / `list`（`-v` を含む）/ `remove` / `move` /
+  `repair` / `prune` / `lock` / `unlock`、per-worktree config (`config --worktree`)
+- **保守**: `gc`（pack 検証後の reflog 期限切れを含む）、`fsck`、`clean`、
+  `count-objects`、`verify-pack`
+- **転送**: ローカルパス / `file://` URL の `clone`（通常 / bare / shallow source）、
+  `fetch`、`push`、`remote`。fetch / push は checked out な branch を保護する
+- **マルチプラットフォーム CLI**: JVM、JS (Node.js)、WasmJs (Node.js)、macOS Arm64、
+  Linux x64、MinGW x64
 
 ## 破壊的操作の安全性
 
@@ -71,8 +85,8 @@ CLI の実行ファイル名は `kgit-cli` です。以下のコマンドはす�
 
 | コマンド | 説明 |
 | --- | --- |
-| `init` | 空のリポジトリを作成する |
-| `config` | リポジトリ・グローバル・システムの設定を読み書きする |
+| `init` | 空のリポジトリを作成する（既定ブランチは `main`） |
+| `config` | リポジトリ・グローバル・システム・worktree の設定を読み書きする（subcommand 形式を含む） |
 | `hash-object` | オブジェクト ID を計算し、必要ならオブジェクトを保存する |
 | `cat-file` | オブジェクトの型・サイズ・内容を表示する (`--batch` 系を含む) |
 | `rev-parse` | リビジョンを解決し、リポジトリのパス情報を表示する |
@@ -101,11 +115,11 @@ CLI の実行ファイル名は `kgit-cli` です。以下のコマンドはす�
 | `count-objects` | オブジェクトデータベースの統計を表示する |
 | `verify-pack` | pack index と pack ファイルを検証する |
 | `clone` | ローカルパスからリポジトリを clone する |
-| `reflog` | reflog を表示・削除・期限切れ処理する |
+| `reflog` | reflog を表示・削除・期限切れ処理する（`expire` は `--all` と ref 指定に対応） |
 | `remote` | remote の一覧・追加・削除・rename・URL 操作・prune・set-head・set-branches を行う |
-| `fetch` | ローカルの remote から branch / tag を取得する |
-| `push` | ローカルの remote に branch / tag を送る |
-| `worktree` | linked worktree を追加・一覧・削除する |
+| `fetch` | ローカルの remote から branch / tag を取得する（checked out な branch を保護） |
+| `push` | ローカルの remote に branch / tag を送る（checked out な branch を保護） |
+| `worktree` | linked worktree を追加・一覧・削除・移動・修復・prune・lock する |
 | `for-each-ref` | ref を指定形式で一覧表示する |
 | `clean` | 未追跡ファイルやディレクトリを削除する |
 | `describe` | コミットを直近の tag で説明する |
@@ -141,6 +155,8 @@ cd ..
 kgit-cli clone demo demo-clone
 ```
 
+`kgit-cli init` は `init.defaultBranch` が未設定のとき、既定ブランチを意図的に
+`main` にします（`--initial-branch` または `init.defaultBranch` で変更できます）。
 `kgit-cli help <command>` は `<command> --help` と同じ内容を表示します。
 `git` が使える環境では、kGit が作ったリポジトリをそのまま `git status` /
 `git log` / `git fsck` で確認できます。
@@ -153,8 +169,9 @@ CLI のコマンド実装も `kgit-cli` の commonMain にあり、環境変数�
 ホスト実装は JVM (`JvmCliHost`)、Node.js の JS (`JsCliHost`) と wasmJs
 (`WasmCliHost`)、Native (`NativeCliHost`) の 4 つです。wasmJs は Node の `fs` を
 `process.getBuiltinModule` 経由で同期的に呼び出す専用バックエンド
-(`WasmNodeFileStore`) を持ち、ブラウザや WASI では動作しません。テストや任意の
-プラットフォームでは `MemoryFileStore` を `Repository` に渡せます。
+(`WasmNodeFileStore`) を持ち、Node.js 24 以降が必須です。ブラウザや WASI では動作
+しません。テストや任意のプラットフォームでは `MemoryFileStore` を `Repository` に
+渡せます。
 
 ```kotlin
 import org.kgit.core.ObjectType
@@ -196,15 +213,15 @@ fun main() {
 | --- | --- | --- | --- | --- |
 | JVM | 対応 | 対応 (`JvmCliHost`) | `NioFileStore` (`java.nio.file`) | `jvmTest` 実行済み |
 | JS (Node.js) | 対応 | 対応 (`JsCliHost`) | `OkioFileStore` + `NodeJsFileSystem` | `jsTest` / JS 実行ファイル実行済み |
-| WasmJs (Node.js) | 対応 | 対応 (`WasmCliHost`) | `WasmNodeFileStore` (Node `fs` interop) | `wasmJsTest` / Wasm 実行ファイル実行済み |
+| WasmJs (Node.js) | 対応 | 対応 (`WasmCliHost`) | `WasmNodeFileStore` (Node `fs` interop) | `wasmJsTest` / Wasm 実行ファイル実行済み（Node.js 24 以降が必須） |
 | macOS Arm64 | 対応 | 対応 (`NativeCliHost`) | `OkioFileStore` + `FileSystem.SYSTEM` | `macosArm64Test` / 実行ファイル実行済み |
-| Linux x64 | 対応 | 対応 (`NativeCliHost`) | `OkioFileStore` + `FileSystem.SYSTEM` | クロスコンパイルのみ (実行は Linux 上で) |
-| MinGW x64 | 対応 | 対応 (`NativeCliHost`) | `OkioFileStore` + `FileSystem.SYSTEM` | クロスコンパイルのみ。実行ビットと symlink は Windows の制限に従う |
+| Linux x64 | 対応 | 対応 (`NativeCliHost`) | `OkioFileStore` + `FileSystem.SYSTEM` | CI の `linuxX64Test` で実行 (macOS ではクロスコンパイルと link を確認) |
+| MinGW x64 | 対応 | 対応 (`NativeCliHost`) | `OkioFileStore` + `FileSystem.SYSTEM` | CI の `mingwX64Test` で実行。実行ビットと symlink は Windows の制限に従う |
 
 CLI のコマンドロジックは `kgit-cli` の commonMain にあり、JVM の `kgit-cli-launcher` は
 `installDist` 用の起動スクリプトだけを持つ小さなランチャーです。JS / Wasm / Native の
 実行ファイルは `kgit-cli` から直接生成します。Wasm 実行ファイルは Node.js 専用で、
-`process.getBuiltinModule('fs')` / `('path')` を使うため Node 24 以降を推奨します。
+`process.getBuiltinModule('fs')` / `('path')` を使うため Node.js 24 以降が必須です。
 ブラウザ、WASI、Deno / Bun は対象外です。
 
 ### 実行ファイルの場所
@@ -272,7 +289,7 @@ Native 実行ファイルは自己完結した `.kexe` / `.exe` です。JS 実�
 
 ## 相互運用の検証
 
-git 2.56.0 を基準に、次のような検証を行っています。
+git 2.56.1 を基準に、次のような検証を行っています。
 
 - kGit が初期化・作成したリポジトリを `git fsck --strict` が受理する
 - JS / Wasm / Native の実行ファイルが作ったリポジトリも `git fsck --strict` と
@@ -284,18 +301,23 @@ git 2.56.0 を基準に、次のような検証を行っています。
 - `git write-tree` / `git commit-tree` と同一のオブジェクト ID になる
 - シード固定の差分 fuzz が、ランダムなファイル変更・refs・pathspec・config・
   merge/reset/checkout の各 step で HEAD / refs / index / 作業ツリー / 到達可能
-  object と読み取りコマンド出力を git と比較する
+  object と読み取りコマンド出力を git と比較する（通常実行の既定は 6 seeds × 30 steps、
+  実施済みキャンペーンは 50 seeds × 40 steps）
+- kGit の clone 結果を git が壊れていないと判定し、ref と作業ツリーを比較する
 
 ```sh
 # 差分 fuzz (既定 6 seeds × 30 steps、環境変数で延長)
 ./gradlew :kgit-cli:jvmTest --tests org.kgit.cli.CliDifferentialFuzzInteropTest
+# 長時間キャンペーンの例 (100 seeds × 50 steps)
 KGIT_FUZZ_SEEDS=100 KGIT_FUZZ_STEPS=50 \
+  ./gradlew :kgit-cli:jvmTest --tests org.kgit.cli.CliDifferentialFuzzInteropTest
+# 実施済みキャンペーンと同じ 50 seeds × 40 steps
+KGIT_FUZZ_SEEDS=50 KGIT_FUZZ_STEPS=40 \
   ./gradlew :kgit-cli:jvmTest --tests org.kgit.cli.CliDifferentialFuzzInteropTest
 ```
 
 fuzz は git の `HOME` / `XDG_CONFIG_HOME` / `GIT_CONFIG_GLOBAL` を一時ディレクトリに
 隔離し、`GIT_CONFIG_NOSYSTEM=1` を使うため、実ユーザーの git config を変更しません。
-- kGit の clone 結果を git が壊れていないと判定し、ref と作業ツリーを比較する
 
 `scripts/interop-smoke.sh` は、ビルド済み CLI と git を使って
 init → add → commit → log → diff → gc → clone を一通り検証します。
@@ -325,10 +347,12 @@ KGIT=/path/to/kgit-cli ./scripts/interop-smoke.sh
 
 ## 既知の制限
 
-詳細と回避方法は [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) を参照してください。
+詳細と回避方法は [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) を参照してください。
 
 - HTTP / HTTPS / SSH / git:// の network transport は未対応。`clone` / `fetch` /
   `push` はローカルパスと `file://` URL に対応
+- `refs/replace/*` による object 置換と `info/grafts` による履歴改変、lowercase
+  one-level root ref は未対応
 - `gc --prune=now` は未対応。到達不能オブジェクトの削除は行わない
 - `CloneService` の既定 (`ownsDestination = false`) は失敗時に宛先を削除しない。
   部分的な内容が残るため、呼び出し元が後始末する必要がある
@@ -343,7 +367,8 @@ KGIT=/path/to/kgit-cli ./scripts/interop-smoke.sh
   rename/delete、rename/add は変更前に拒否する。diff / status は exact rename と
   similarity rename に対応する
 - `gitattributes` の merge driver (`merge=...`)、`filter`、`working-tree-encoding`、
-  `core.safecrlf`、`$GIT_DIR/info/attributes` は未対応
+  `ident`、ユーザー定義 `[attr]` マクロ、`core.safecrlf` は未対応
+  （`$GIT_DIR/info/attributes` は `.gitattributes` より優先して対応）
 - `core.precomposeunicode` (NFC/NFD 正規化) は未対応
 - 非 UTF-8 の作業ツリーパスは制限付き。index / tree 内の raw bytes は保持するが、
   作業ツリー操作では UTF-8 へ往復できない名前を拒否する。raw 非 UTF-8 symlink target は
@@ -352,27 +377,39 @@ KGIT=/path/to/kgit-cli ./scripts/interop-smoke.sh
   `kgit.*` 設定または `RepositoryLimits` で変更できる
 - shallow は読み込みと shallow source の clone に対応するが、`clone --depth` /
   `--single-branch` で新規 shallow clone を作る機能はない
-- linked worktree は `add` / `list` / `remove` / `move` / `repair` / `prune` /
-  `lock` / `unlock` に対応。`extensions.worktreeConfig` と `config --worktree`
-  による per-worktree config にも対応
+- linked worktree は `add` / `list`（`-v` を含む）/ `remove` / `move` / `repair` /
+  `prune` / `lock` / `unlock` に対応。`extensions.worktreeConfig` と
+  `config --worktree` による per-worktree config、複数 worktree での同一 branch
+  checkout 防止、per-worktree `.lock`、`rev-parse --git-common-dir` にも対応
+- `init` の既定ブランチは `init.defaultBranch` 未設定時に意図的に `main`。
+  clone の detached source は git clone と同じく `init.defaultBranch`
+  （未設定時は `master`）を優先して候補 branch を選ぶ
+- `update-ref --stdin` は `start` から `commit` までを 1 トランザクションとし、
+  未 commit のまま EOF に到達した変更は破棄する。`prepare` は検証のみ、
+  `abort` は破棄する
 - octopus merge は非衝突の複数 head（`--squash` を含む）に対応。2 head の
-  conflict は再開・中止でき、3 head 以上で conflict した場合は git 同様に
-  state を残さず中止する
+  conflict は再開・中止でき、effective head が 3 個以上で conflict した場合は
+  git 同様に state を残さず中止する。fast-forward の `--squash` は `SQUASH_MSG`
+  のみを書き `AUTO_MERGE` を書かない（非 fast-forward と conflict は書く）
 - コミットメッセージの対話的エディタは起動しない (`-m` / `-F` が必要)
-- Wasm/Node の CLI ホストは Node.js 専用。Node の `fs` を直接呼ぶため、ブラウザや
-  WASI では動作しない。実行ビットは Node の `chmod`、symlink は Node の `symlink`
-  に依存し、Windows では実行ビットが常に false、symlink は権限・設定に依存する
+- Wasm/Node の CLI ホストは Node.js 専用で、Node.js 24 以降が必須
+  （`process.getBuiltinModule` を使用）。ブラウザや WASI では動作しない。
+  実行ビットは Node の `chmod`、symlink は Node の `symlink` に依存し、Windows では
+  実行ビットが常に false、symlink は権限・設定に依存する
 - Wasm/Node の `WasmNodeFileStore` は絶対パス・`..`・NUL を拒否し、読み書き時に
   `realpath` でストアルート外へ出る symlink を拒否する。ただし JVM / Okio と同様に
   検査と操作の間の TOCTOU の窓は残る
-- Wasm/Node は `core.excludesFile` の絶対パスを読まない (`externalFileReader = null`)。
-  `~` 展開は `HOME` / `USERPROFILE` を使って行う
+- 全ホストは `externalFileReader` 経由で絶対パスの `core.excludesFile` と system /
+  global config の include を読み、`~` 展開は `HOME` / `USERPROFILE` を使う
+  （`~user` 展開は未対応）
 - Windows (MinGW) では POSIX の実行ビットを設定できず、`isExecutable` は常に false。
-  symlink の作成は Windows の権限・設定に依存する
+  symlink の作成は Windows の権限・設定に依存する。MinGW の標準入出力は
+  `_O_BINARY` でバイナリモードに切り替える
 - JS / Native の `OkioFileStore` は Okio が公開しないメタデータ (作成時刻など) を
   0 として扱う。ファイルサイズと最終更新時刻は取得できる範囲で返す
 - JS / Native の symlink 検査も「検査してから操作する」方式のため、TOCTOU の窓は
-  JVM と同様に残る
+  JVM と同様に残る。POSIX の Okio は raw の `readlink` / `symlink` で symlink
+  target の表記を保持するが、invalid UTF-8 target は String 境界の制約を受ける
 
 ## 実装とライセンス
 
@@ -388,4 +425,4 @@ kGit は Git のオブジェクト形式・ref 形式・index 形式・pack 形�
 
 - [docs/ROADMAP.md](docs/ROADMAP.md): ステージごとの実装範囲と受け入れ条件
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): 設計、データ形式、既知の制限の詳細
-- [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md): git 2.56.0 との互換性と検証項目
+- [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md): git 2.56.1 との互換性と検証項目

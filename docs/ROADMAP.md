@@ -3,6 +3,11 @@
 各ステージは「受け入れ条件」を満たし、サブエージェントレビューとテスト通過の後にコミットする。
 実装とテストはサブエージェントに委託し、オーケストレーターが設計・統合・検証を担う。
 
+> 注記: このロードマップは各ステージ完了時点の歴史的な記録を含みます。本文中の
+> Codex レビュー / Codex CLI への言及は当時の記録であり、現行の開発プロセス
+> （OpenCode サブエージェントレビュー、Codex CLI 不使用。`AGENTS.md` 参照）とは
+> 異なります。
+
 ## Stage 0: プロジェクト基盤
 
 - [x] Gradle マルチモジュール (kgit-core / kgit-cli)
@@ -15,7 +20,7 @@
 ## Stage 1: オブジェクトデータベースとリポジトリ初期化
 
 状態: 完了 (2026-11-12)。JVM 234 tests + CLI 30 tests + JS/Wasm/macOS 184 tests (当時)。
-Codex レビュー 2 回の指摘 (ref ロック、展開爆弾、非 UTF-8 オブジェクト、config 重複節など) を反映済み。
+Codex レビュー 2 回（当時の記録）の指摘 (ref ロック、展開爆弾、非 UTF-8 オブジェクト、config 重複節など) を反映済み。
 NIO の TOCTOU は既知の制限として後続へ延期（linked worktree は Stage 6 で対応）。
 
 実装:
@@ -38,7 +43,7 @@ NIO の TOCTOU は既知の制限として後続へ延期（linked worktree は 
 
 状態: 完了 (2026-11-12)。JVM 389+ tests + CLI 74+ tests + JS/Wasm/macOS 329 tests (当時)。
 `git status --porcelain` / `write-tree` / `commit-tree` の ID / `log --oneline` を git と比較済み。
-Codex レビュー 2 回の指摘 (rm 安全判定、サブディレクトリ pathspec、index 拡張分類、
+Codex レビュー 2 回（当時の記録）の指摘 (rm 安全判定、サブディレクトリ pathspec、index 拡張分類、
 skip-worktree、reflog 警告、日付形式、ワイルドカード pathspec など) を反映済み。
 
 実装:
@@ -59,7 +64,7 @@ skip-worktree、reflog 警告、日付形式、ワイルドカード pathspec �
 
 状態: 完了 (2026-11-12)。JVM 528 tests + CLI 123 tests + JS/Wasm/macOS 465 tests (当時)。
 revision suffix/range、unified diff、checkout/reset/branch/tag、ff/3-way merge、
-conflict index stages を git と比較済み。Codex レビューの指摘 (merge abort の編集保持、
+conflict index stages を git と比較済み。Codex レビュー（当時の記録）の指摘 (merge abort の編集保持、
 worktree transaction、ORIG_HEAD/merge state、criss-cross の明示拒否、3-dot range、
 unmerged diff など) を反映済み。
 
@@ -117,7 +122,7 @@ CLI コマンド実装は `kgit-cli` commonMain に移設し、JVM / JS(Node) / 
 macOS Arm64 / Linux x64 / MinGW x64 の実行ファイルを持つ。JVM 用 `kgit-cli-launcher` は
 起動スクリプトのみで、コマンドロジックを持たない。
 CLI の help / usage / 終了コード、README、互換性文書、相互運用スモークテストを整備。
-Codex による全体レビューを 3 回実施し、公開順序のトランザクション、rollback、
+Codex による全体レビュー（当時の記録）を 3 回実施し、公開順序のトランザクション、rollback、
 gc prune、clone ownership、ref lock の解放を修正済み。
 
 - [x] CLI のエラーメッセージと終了コードの整備
@@ -129,7 +134,7 @@ gc prune、clone ownership、ref lock の解放を修正済み。
   テスト 590 件が成功、Linux x64 / MinGW x64 はコンパイル成功)
 - [x] API ドキュメント、README、利用例
   - [README.md](../README.md) を刷新し、[docs/COMPATIBILITY.md](COMPATIBILITY.md) を追加
-- [x] 全体の Codex レビューと修正
+- [x] 全体の Codex レビューと修正（当時の記録）
 - [x] CLI の KMP 化: 共通 `CliHost`、JVM/JS/Wasm/Native ホスト、各実行ファイル、
   マルチバックエンド相互運用スモーク (`scripts/interop-smoke-multiplatform.sh`)
 - [x] パフォーマンスの基礎確認 (10,000 ファイルの add / status の概算を README に記載)
@@ -143,7 +148,7 @@ gc prune、clone ownership、ref lock の解放を修正済み。
 
 状態: 実装継続中 (2026-12-04)。core JVM 975 tests + CLI JVM 371 tests。
 `config` / `ls-tree` / `rev-list` / `cat-file --batch` を追加。
-`scripts/interop-smoke.sh` と `git fsck --strict` も成功。Codex CLI レビューを
+`scripts/interop-smoke.sh` と `git fsck --strict` も成功。Codex CLI レビュー（当時の記録）を
 複数回実施し、指摘された pathspec の破壊的マッチ、config の生バイト保持、
 reflog の既存ログ追記、ignorecase の index 綴り、FIFO rollback などを修正済み。
 2026-11-27 にはシード固定の差分 fuzz (`CliDifferentialFuzzInteropTest`) を追加し、
