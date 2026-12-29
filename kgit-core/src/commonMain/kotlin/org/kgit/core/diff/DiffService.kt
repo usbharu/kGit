@@ -677,7 +677,7 @@ class DiffService(
         }
         val raw = try {
             if (symbolicLink) {
-                store.readSymbolicLink(path).encodeToByteArray()
+                store.readSymbolicLinkBytes(path)
             } else {
                 store.read(path)
             }

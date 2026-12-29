@@ -1,6 +1,7 @@
 package org.kgit.core.diff
 
 import kotlin.test.Test
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 import org.kgit.core.ObjectId
@@ -357,6 +358,41 @@ class DiffServiceTest {
         assertTrue("deleted file mode 160000" in deletedText, deletedText)
         assertTrue("-Subproject commit ${oldId.name()}" in deletedText, deletedText)
         assertTrue("Binary files" !in deletedText, deletedText)
+    }
+
+    @Test
+    fun symlinkDiffReadsRawTargetBytesWithoutUtf8Loss() {
+        val fixture = Fixture()
+        val rawTarget = byteArrayOf(0xFF.toByte(), 'x'.code.toByte(), 0xFE.toByte())
+        fixture.workTree.writeSymbolicLinkBytes("link", rawTarget)
+        val blobId = fixture.objects.insert(ObjectType.BLOB, rawTarget)
+        fixture.repository.indexFile.update {
+            DirCache(
+                listOf(
+                    DirCacheEntry(
+                        path = "link",
+                        objectId = blobId,
+                        mode = FileMode.SYMLINK
+                    ).withStat(
+                        fixture.workTree.lastModified("link"),
+                        fixture.workTree.size("link")
+                    )
+                )
+            )
+        }
+        val service = DiffService(fixture.repository)
+
+        assertEquals(emptyList(), runUnderTest { service.indexToWorktree() })
+
+        val changedTarget = byteArrayOf(0xFF.toByte(), 'y'.code.toByte())
+        fixture.workTree.writeSymbolicLinkBytes("link", changedTarget)
+        val entry = runUnderTest { service.indexToWorktree() }.single()
+        assertContentEquals(rawTarget, entry.oldData)
+        assertContentEquals(changedTarget, entry.newData)
+        assertEquals(
+            fixture.objects.insert(ObjectType.BLOB, changedTarget),
+            entry.newId
+        )
     }
 
     @Test
