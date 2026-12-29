@@ -233,13 +233,15 @@ class DiffService(
                 fileModeTrusted,
                 oldId
             )
-            if (current != null && current.mode == oldMode && current.id == oldId) {
-                continue
-            }
             val oldData = if (entry.intentToAdd) {
                 intentItem?.let { entryData(it) }
             } else {
                 entryData(entry.mode, entry.objectId)
+            }
+            if (current != null && current.mode == oldMode && current.id == oldId &&
+                oldData != null && current.data.contentEquals(oldData)
+            ) {
+                continue
             }
             if (current == null) {
                 if (oldMode != null) {
@@ -355,8 +357,10 @@ class DiffService(
             } else {
                 null
             }
+            val oldData = old?.let { entryData(it) }
             if (old != null && current != null &&
-                old.mode == current.mode && old.id == current.id
+                old.mode == current.mode && old.id == current.id &&
+                oldData != null && current.data.contentEquals(oldData)
             ) {
                 continue
             }
@@ -366,7 +370,7 @@ class DiffService(
                 pathBytes,
                 old?.mode,
                 old?.id,
-                old?.let { entryData(it) },
+                oldData,
                 current?.mode,
                 current?.id,
                 current?.data,
@@ -577,11 +581,13 @@ class DiffService(
         newFromWorktree: Boolean = false
     ) {
         if (oldMode == null && newMode == null) return
+        val dataDiffers = oldData != null && newData != null &&
+            !oldData.contentEquals(newData)
         val status = when {
             oldMode == null -> DiffStatus.ADDED
             newMode == null -> DiffStatus.DELETED
             kind(oldMode) != kind(newMode) -> DiffStatus.TYPE_CHANGED
-            oldId != newId || oldMode != newMode -> DiffStatus.MODIFIED
+            oldId != newId || oldMode != newMode || dataDiffers -> DiffStatus.MODIFIED
             else -> return
         }
         val forcedBinary = attributes
@@ -653,6 +659,10 @@ class DiffService(
             // this repository's object database. An unreadable HEAD is left
             // as the index id rather than reported as a deletion.
             val head = submoduleHead(path) ?: fallbackGitlinkId ?: return null
+            if (org.kgit.core.worktree.SubmoduleSupport.isDirty(store, path)) {
+                val dirtyText = "Subproject commit ${head.name()}-dirty\n".encodeToByteArray()
+                return WorkTreeContent(FileMode.GITLINK, dirtyText, head)
+            }
             return WorkTreeContent(FileMode.GITLINK, gitlinkText(head), head)
         }
         if (store.isDirectory(path)) return null

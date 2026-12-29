@@ -242,4 +242,57 @@ class Wave3WorktreeMergeInteropTest {
             assertEquals("crlf.txt\n", changed.stdoutText())
         }
     }
+
+    @Test
+    fun statusAndDiffDetectSubmoduleHeadChangeAndDirtyWorktree() {
+        requireGit()
+        withTempDir { root ->
+            val sub = root.resolve("sub-origin")
+            initRepo(sub)
+            write(sub, "a.txt", "one\n")
+            val one = commit(sub, "one")
+            write(sub, "a.txt", "two\n")
+            val two = commit(sub, "two")
+
+            val repo = root.resolve("super")
+            initRepo(repo)
+            gitOk(repo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", sub.toString(), "sub")
+            gitOk(repo, "commit", "-q", "-m", "add submodule")
+            val subWork = repo.resolve("sub")
+
+            // Checked-out submodule HEAD differs from the recorded gitlink.
+            gitOk(subWork, "checkout", "-q", one)
+            assertEquals(" M sub\n", runKg(repo, "status", "--porcelain").stdoutText())
+            assertEquals(" M sub\n", gitOk(repo, "status", "--porcelain"))
+            val mismatchDiff = runKg(repo, "diff")
+            assertEquals(0, mismatchDiff.exitCode, mismatchDiff.stderr)
+            assertTrue(
+                "-Subproject commit $two" in mismatchDiff.stdoutText(),
+                mismatchDiff.stdoutText()
+            )
+            assertTrue(
+                "+Subproject commit $one" in mismatchDiff.stdoutText(),
+                mismatchDiff.stdoutText()
+            )
+
+            // Dirty tracked file with HEAD restored to the recorded commit.
+            gitOk(subWork, "checkout", "-q", two)
+            write(subWork, "a.txt", "dirty\n")
+            assertEquals(" M sub\n", runKg(repo, "status", "--porcelain").stdoutText())
+            assertEquals(" M sub\n", gitOk(repo, "status", "--porcelain"))
+            val dirtyDiff = runKg(repo, "diff")
+            assertEquals(0, dirtyDiff.exitCode, dirtyDiff.stderr)
+            assertTrue(
+                "+Subproject commit $two-dirty" in dirtyDiff.stdoutText(),
+                dirtyDiff.stdoutText()
+            )
+            val dirtyGit = gitOk(repo, "diff", "--ignore-submodules=none")
+            assertTrue("+Subproject commit $two-dirty" in dirtyGit, dirtyGit)
+
+            // Untracked file inside the initialized submodule also marks it dirty.
+            gitOk(subWork, "checkout", "-q", "--", "a.txt")
+            write(subWork, "untracked.txt", "u\n")
+            assertEquals(" M sub\n", runKg(repo, "status", "--porcelain").stdoutText())
+        }
+    }
 }

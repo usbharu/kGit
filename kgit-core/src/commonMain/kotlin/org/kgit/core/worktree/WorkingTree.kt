@@ -1,5 +1,6 @@
 package org.kgit.core.worktree
 
+import org.kgit.core.ObjectId
 import org.kgit.core.ObjectType
 import org.kgit.core.errors.NoSuchFileException
 import org.kgit.core.fs.FileStore
@@ -357,4 +358,121 @@ class WorkingTree(
     private companion object {
         const val DOT_GIT = ".git"
     }
+}
+
+/**
+ * Inspects an initialized submodule (a gitlink whose worktree directory has a
+ * `.git` directory or gitdir file) by opening its repository through a
+ * path-prefixed view of the superproject work tree.
+ */
+internal data class SubmoduleState(
+    val head: ObjectId?,
+    val dirty: Boolean
+)
+
+internal object SubmoduleSupport {
+    fun inspect(workTree: FileStore, path: String): SubmoduleState? {
+        val gitDirPath = resolveGitDir(workTree, path) ?: return null
+        if (!workTree.isDirectory(gitDirPath)) return null
+        val repository = try {
+            Repository.open(
+                PrefixFileStore(workTree, gitDirPath),
+                PrefixFileStore(workTree, path)
+            )
+        } catch (_: Exception) {
+            return null
+        }
+        val head = try {
+            repository.headCommitId()
+        } catch (_: Exception) {
+            null
+        }
+        val dirty = try {
+            StatusService(repository).compute().entries.any { it.code != "  " }
+        } catch (_: Exception) {
+            false
+        }
+        return SubmoduleState(head, dirty)
+    }
+
+    fun isDirty(workTree: FileStore, path: String): Boolean =
+        inspect(workTree, path)?.dirty == true
+
+    private fun resolveGitDir(workTree: FileStore, path: String): String? {
+        val dotGit = if (path.isEmpty()) ".git" else "$path/.git"
+        if (workTree.isDirectory(dotGit)) return dotGit
+        if (!workTree.isFile(dotGit)) return null
+        val text = try {
+            workTree.read(dotGit).decodeToString()
+        } catch (_: Exception) {
+            return null
+        }
+        val line = text.lineSequence().firstOrNull { it.isNotBlank() }?.trim() ?: return null
+        if (!line.startsWith("gitdir:")) return null
+        val rawTarget = line.substringAfter("gitdir:").trim().replace('\\', '/')
+        if (rawTarget.isEmpty() || rawTarget.startsWith("/")) return null
+        val parts = ArrayList<String>()
+        val base = path.split('/').filter { it.isNotEmpty() }
+        parts.addAll(base)
+        for (component in rawTarget.split('/')) {
+            when (component) {
+                "", "." -> Unit
+                ".." -> {
+                    if (parts.isEmpty()) return null
+                    parts.removeAt(parts.size - 1)
+                }
+                else -> parts.add(component)
+            }
+        }
+        return parts.joinToString("/")
+    }
+}
+
+/** A [FileStore] view rooted at [prefix] inside [delegate]. */
+internal class PrefixFileStore(
+    private val delegate: FileStore,
+    private val prefix: String
+) : FileStore {
+    private fun at(path: String): String {
+        val normalized = if (path == ".") "" else path
+        return if (normalized.isEmpty()) prefix else "$prefix/$normalized"
+    }
+
+    override fun exists(path: String): Boolean =
+        if (path.isEmpty() || path == ".") delegate.exists(prefix) else delegate.exists(at(path))
+
+    override fun isDirectory(path: String): Boolean = delegate.isDirectory(at(path))
+    override fun isFile(path: String): Boolean = delegate.isFile(at(path))
+    override fun isRegularFile(path: String): Boolean = delegate.isRegularFile(at(path))
+    override fun isSymbolicLink(path: String): Boolean = delegate.isSymbolicLink(at(path))
+    override fun readSymbolicLink(path: String): String = delegate.readSymbolicLink(at(path))
+    override fun readSymbolicLinkBytes(path: String): ByteArray =
+        delegate.readSymbolicLinkBytes(at(path))
+
+    override fun writeSymbolicLink(path: String, target: String) =
+        delegate.writeSymbolicLink(at(path), target)
+
+    override fun writeSymbolicLinkBytes(path: String, target: ByteArray) =
+        delegate.writeSymbolicLinkBytes(at(path), target)
+
+    override fun isExecutable(path: String): Boolean = delegate.isExecutable(at(path))
+    override fun read(path: String): ByteArray = delegate.read(at(path))
+    override fun readRange(path: String, offset: Long, length: Int): ByteArray =
+        delegate.readRange(at(path), offset, length)
+
+    override fun write(path: String, data: ByteArray, executable: Boolean) =
+        delegate.write(at(path), data, executable)
+
+    override fun createNew(path: String, data: ByteArray, executable: Boolean): Boolean =
+        delegate.createNew(at(path), data, executable)
+
+    override fun mkdirs(path: String) = delegate.mkdirs(at(path))
+    override fun list(path: String): List<org.kgit.core.fs.FileInfo> = delegate.list(at(path))
+    override fun delete(path: String) = delegate.delete(at(path))
+    override fun deleteRecursively(path: String) = delegate.deleteRecursively(at(path))
+    override fun move(from: String, to: String) = delegate.move(at(from), at(to))
+    override fun size(path: String): Long = delegate.size(at(path))
+    override fun lastModified(path: String): Long = delegate.lastModified(at(path))
+    override fun setExecutable(path: String, executable: Boolean) =
+        delegate.setExecutable(at(path), executable)
 }

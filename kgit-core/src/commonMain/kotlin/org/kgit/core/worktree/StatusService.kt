@@ -719,10 +719,10 @@ class StatusService(private val repository: Repository) {
         // filesystem, or a simulated one (MemoryFileStore with core.ignorecase).
         val actual = workingTree.resolvePath(path) ?: return 'D'
         if (entry.mode.isGitlink) {
-            return when {
-                workTree.isDirectory(actual) -> null
-                else -> 'T'
-            }
+            if (!workTree.isDirectory(actual)) return 'T'
+            val submodule = SubmoduleSupport.inspect(workTree, actual) ?: return null
+            val head = submodule.head ?: return 'M'
+            return if (head == entry.objectId && !submodule.dirty) null else 'M'
         }
         if (workTree.isDirectory(actual)) return 'D'
 
