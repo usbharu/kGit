@@ -11,6 +11,13 @@ enum class RevSort {
     COMMIT_TIME_DESC,
 
     /**
+     * Newest author timestamp first, while still emitting a commit only after
+     * its children (Git's `--author-date-order`). Equal timestamps preserve
+     * the order in which commits entered the walk.
+     */
+    AUTHOR_DATE_DESC,
+
+    /**
      * Topological order: a commit is emitted before any of its parents. This
      * follows Git's `--topo-order` graph order: initial roots are seeded by
      * committer timestamp, then parents that become ready are consumed in
@@ -34,8 +41,9 @@ data class RevCommit(val id: ObjectId, val commit: Commit) {
 /**
  * Walks commit history starting from one or more marked commits.
  *
- * At minimum [RevSort.COMMIT_TIME_DESC] and [RevSort.FIRST_PARENT] are exact
- * for linear and simple merge histories. [RevSort.TOPO] is implemented as a
+ * At minimum [RevSort.COMMIT_TIME_DESC], [RevSort.AUTHOR_DATE_DESC] and
+ * [RevSort.FIRST_PARENT] are exact for linear and simple merge histories.
+ * [RevSort.TOPO] is implemented as a
  * full topological ordering (children before parents) using Git's graph-order
  * stack, which differs from date order after a merge. [RevSort.REVERSE]
  * buffers the walk and returns it backwards, matching `git log --reverse`.
@@ -166,7 +174,7 @@ class RevWalk(
     }
 
     private fun initializeDateQueue(): CommitHeap {
-        val queue = CommitHeap()
+        val queue = CommitHeap(authorDate = RevSort.AUTHOR_DATE_DESC in sorts)
         for (id in starts) {
             if (id in uninteresting || id in scheduled) continue
             scheduled.add(id)
@@ -291,8 +299,8 @@ class RevWalk(
         val order: Long = 0L
     )
 
-    /** Binary max-heap ordered by committer time and then object id. */
-    private class CommitHeap {
+    /** Binary max-heap ordered by committer or author time and object id. */
+    private class CommitHeap(private val authorDate: Boolean = false) {
         private val items = ArrayList<QueuedCommit>()
 
         fun isNotEmpty(): Boolean = items.isNotEmpty()
@@ -330,8 +338,16 @@ class RevWalk(
         }
 
         private fun before(left: QueuedCommit, right: QueuedCommit): Boolean {
-            val leftTime = left.commit.committer.whenSeconds
-            val rightTime = right.commit.committer.whenSeconds
+            val leftTime = if (authorDate) {
+                left.commit.author.whenSeconds
+            } else {
+                left.commit.committer.whenSeconds
+            }
+            val rightTime = if (authorDate) {
+                right.commit.author.whenSeconds
+            } else {
+                right.commit.committer.whenSeconds
+            }
             if (leftTime != rightTime) return leftTime > rightTime
             // Git's date-sorted commit list preserves insertion order for equal
             // dates, so multiple starts and merge parents stay in the order the
@@ -350,6 +366,7 @@ class RevWalk(
     companion object {
         /** Convenience aliases so callers can write `RevWalk.COMMIT_TIME_DESC`. */
         val COMMIT_TIME_DESC: RevSort = RevSort.COMMIT_TIME_DESC
+        val AUTHOR_DATE_DESC: RevSort = RevSort.AUTHOR_DATE_DESC
         val TOPO: RevSort = RevSort.TOPO
         val FIRST_PARENT: RevSort = RevSort.FIRST_PARENT
         val REVERSE: RevSort = RevSort.REVERSE

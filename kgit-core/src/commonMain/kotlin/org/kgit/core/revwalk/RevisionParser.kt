@@ -28,6 +28,18 @@ data class RevisionRange(
 )
 
 /**
+ * A revision argument expanded into positive and negative endpoints.
+ *
+ * Ordinary revisions and `@{-n}` yield a single include. `<rev>^@` expands to
+ * all parents of `<rev>` as includes, and `<rev>^!` includes `<rev>` while
+ * excluding all of its parents.
+ */
+data class RevisionSet(
+    val includes: List<ObjectId>,
+    val excludes: List<ObjectId> = emptyList()
+)
+
+/**
  * Resolves Git revision syntax against a repository.
  *
  * Supported forms:
@@ -40,8 +52,11 @@ data class RevisionRange(
  *   `refs/remotes/name`, `refs/remotes/name/HEAD`);
  * - reflog selectors `<ref>@{<n>}` such as `HEAD@{0}` and `main@{1}`, plus
  *   `@{upstream}`/`@{u}`;
+ * - the previous-checkout selector `@{-n}` for n >= 1, resolved from HEAD's
+ *   `checkout: moving from ...` reflog entries;
  * - the suffix chain `^`, `^0`, `^n`, `~`, `~n`, `^{}`, `^{commit}`,
- *   `^{tree}`, `^{tag}`, `^{blob}`, `^{object}` and `:path`.
+ *   `^{tree}`, `^{tag}`, `^{blob}`, `^{object}` and `:path`;
+ * - the multi-revision suffixes `^@` and `^!` through [resolveRevisionSet].
  *
  * Errors are reported as [IllegalArgumentException] with a message naming the
  * revision or object involved. Missing objects surface as
@@ -126,6 +141,35 @@ class RevisionParser(private val repository: Repository) {
 
     /** Returns true when [spec] is a range expression (contains `..`). */
     fun isRange(spec: String): Boolean = ".." in spec
+
+    /**
+     * Expands [spec] into positive and negative revision endpoints.
+     *
+     * `<rev>^@` yields every parent of the peeled commit named by `<rev>`;
+     * `<rev>^!` yields `<rev>` itself as the include and all of its parents as
+     * excludes. For every other non-colon-path revision the result has one
+     * include equal to [resolve] and no excludes.
+     */
+    fun resolveRevisionSet(spec: String): RevisionSet {
+        if (spec.isEmpty()) throw IllegalArgumentException("empty revision")
+        if (spec.length > 2 && spec.indexOf(':') < 0 && !spec.startsWith("^")) {
+            if (spec.endsWith("^@")) {
+                val commit = parseCommit(spec, spec.dropLast(2))
+                return RevisionSet(includes = commit.parents)
+            }
+            if (spec.endsWith("^!")) {
+                val base = resolve(spec.dropLast(2))
+                val commit = Commit.parse(objects.readRaw(peelToCommit(base, spec)).data)
+                return RevisionSet(includes = listOf(base), excludes = commit.parents)
+            }
+        }
+        return RevisionSet(includes = listOf(resolve(spec)))
+    }
+
+    private fun parseCommit(spec: String, baseSpec: String): Commit {
+        val commitId = peelToCommit(resolve(baseSpec), spec)
+        return Commit.parse(objects.readRaw(commitId).data)
+    }
 
     /**
      * Returns the fully qualified ref name selected by [spec] using Git's DWIM
@@ -274,6 +318,9 @@ class RevisionParser(private val repository: Repository) {
 
     private fun resolveBase(spec: String): ObjectId {
         if (spec == "@") return resolveHead(spec)
+        if (spec.startsWith("@{-") && spec.endsWith("}")) {
+            return resolveNthPriorCheckout(spec)
+        }
         reflogSelector(spec)?.let { (refToken, selector) ->
             return resolveReflog(spec, refToken, selector)
         }
@@ -314,6 +361,41 @@ class RevisionParser(private val repository: Repository) {
         refs.resolve("HEAD") ?: throw IllegalArgumentException(
             "unknown revision: $spec (HEAD is not resolvable)"
         )
+
+    /** Resolves `@{-n}` from HEAD's `checkout: moving from X to Y` reflog entries. */
+    private fun resolveNthPriorCheckout(spec: String): ObjectId {
+        val numberText = spec.substring(3, spec.length - 1)
+        val number = if (numberText.isNotEmpty() && numberText.all { it in '0'..'9' }) {
+            numberText.toIntOrNull()
+        } else {
+            null
+        }
+        if (number == null || number <= 0) {
+            throw IllegalArgumentException("unknown revision: $spec")
+        }
+        val text = ReflogWriter(repository.gitDir, repository.config).read("HEAD")
+            ?: throw IllegalArgumentException("unknown revision: $spec")
+        val checkouts = text.lineSequence()
+            .map { it.trimEnd('\r') }
+            .filter { it.isNotEmpty() }
+            .mapNotNull { line ->
+                val message = line.substringAfter('\t', "")
+                if (!message.startsWith("checkout: moving from ")) return@mapNotNull null
+                val rest = message.removePrefix("checkout: moving from ")
+                val marker = rest.indexOf(" to ")
+                if (marker <= 0) return@mapNotNull null
+                rest.substring(0, marker)
+            }
+            .toList()
+        val position = checkouts.size - number
+        if (position !in checkouts.indices) {
+            throw IllegalArgumentException("unknown revision: $spec")
+        }
+        val previous = checkouts[position]
+        return ObjectId.fromHexOrNull(previous)
+            ?: refs.resolve("refs/heads/$previous")
+            ?: throw IllegalArgumentException("unknown revision: $spec")
+    }
 
     /**
      * Splits `<ref>@{<selector>}`. The selector is kept as text so numeric and

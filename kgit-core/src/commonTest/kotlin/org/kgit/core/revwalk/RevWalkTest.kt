@@ -37,6 +37,21 @@ class RevWalkTest {
             )
         )
 
+        fun commitWithDates(
+            authorTime: Long,
+            committerTime: Long,
+            parents: List<ObjectId> = emptyList(),
+            message: String = "commit"
+        ): ObjectId = objects.insert(
+            Commit(
+                tree = tree,
+                parents = parents,
+                author = PersonIdent("A", "a@example.com", authorTime, 0),
+                committer = PersonIdent("A", "a@example.com", committerTime, 0),
+                message = message
+            )
+        )
+
         fun walk(): RevWalk = RevWalk(objects)
     }
 
@@ -102,6 +117,73 @@ class RevWalkTest {
         runUnderTest { walk.markStart(second) }
         // Git's date-sorted list is stable: equal timestamps keep insertion
         // order instead of being reordered by object id.
+        assertEquals(listOf(first, second, base), generate(walk).map { it.id })
+    }
+
+    @Test
+    fun authorDateOrderUsesAuthorTimestampsWhileKeepingChildrenFirst() {
+        val fixture = Fixture()
+        val base = fixture.commitWithDates(authorTime = 100, committerTime = 100)
+        val olderAuthor = fixture.commitWithDates(
+            authorTime = 200,
+            committerTime = 300,
+            parents = listOf(base),
+            message = "older-author-newer-committer"
+        )
+        val newerAuthor = fixture.commitWithDates(
+            authorTime = 300,
+            committerTime = 100,
+            parents = listOf(base),
+            message = "newer-author-older-committer"
+        )
+
+        val byCommitter = fixture.walk()
+        runUnderTest { byCommitter.markStart(olderAuthor) }
+        runUnderTest { byCommitter.markStart(newerAuthor) }
+        runUnderTest { byCommitter.sort(RevSort.COMMIT_TIME_DESC) }
+        assertEquals(
+            listOf(olderAuthor, newerAuthor, base),
+            generate(byCommitter).map { it.id }
+        )
+
+        val byAuthor = fixture.walk()
+        runUnderTest { byAuthor.markStart(olderAuthor) }
+        runUnderTest { byAuthor.markStart(newerAuthor) }
+        runUnderTest { byAuthor.sort(RevSort.AUTHOR_DATE_DESC) }
+        assertEquals(
+            listOf(newerAuthor, olderAuthor, base),
+            generate(byAuthor).map { it.id }
+        )
+
+        val reversed = fixture.walk()
+        runUnderTest { reversed.markStart(olderAuthor) }
+        runUnderTest { reversed.markStart(newerAuthor) }
+        runUnderTest { reversed.sort(RevSort.AUTHOR_DATE_DESC, RevSort.REVERSE) }
+        assertEquals(
+            listOf(base, olderAuthor, newerAuthor),
+            generate(reversed).map { it.id }
+        )
+    }
+
+    @Test
+    fun authorDateOrderBreaksTiesByStartOrder() {
+        val fixture = Fixture()
+        val base = fixture.commitWithDates(authorTime = 100, committerTime = 100)
+        val first = fixture.commitWithDates(
+            authorTime = 200,
+            committerTime = 400,
+            parents = listOf(base)
+        )
+        val second = fixture.commitWithDates(
+            authorTime = 200,
+            committerTime = 300,
+            parents = listOf(base)
+        )
+
+        val walk = fixture.walk()
+        runUnderTest { walk.markStart(first) }
+        runUnderTest { walk.markStart(second) }
+        runUnderTest { walk.sort(RevSort.AUTHOR_DATE_DESC) }
         assertEquals(listOf(first, second, base), generate(walk).map { it.id })
     }
 

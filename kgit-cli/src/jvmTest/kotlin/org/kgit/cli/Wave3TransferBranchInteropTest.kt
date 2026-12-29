@@ -388,6 +388,30 @@ class Wave3TransferBranchInteropTest {
     }
 
     @Test
+    fun previousCheckoutRevisionResolvesLikeGit() {
+        requireGit()
+        withTempDir { root ->
+            fun setup(name: String): Path {
+                val repo = root.resolve(name)
+                initGitRepository(repo)
+                addCommit(repo, "f.txt", "one\n", "one")
+                gitOk(repo, "checkout", "-q", "-b", "side")
+                addCommit(repo, "f.txt", "two\n", "two")
+                gitOk(repo, "checkout", "-q", "main")
+                return repo
+            }
+            val gitRepo = setup("git-prev")
+            val kgitRepo = setup("kgit-prev")
+            for (spec in listOf("@{-1}", "@{-2}", "@{-1}~1", "@{-3}")) {
+                val expected = gitRun(gitRepo, "rev-parse", "--verify", spec)
+                val actual = kg(kgitRepo, "rev-parse", "--verify", spec)
+                assertEquals(expected.exitCode, actual.exitCode, spec)
+                assertEquals(expected.stdoutText(), actual.stdoutText(), spec)
+            }
+        }
+    }
+
+    @Test
     fun pushDefaultModesMatchGitWhenRefspecIsOmitted() {
         requireGit()
         withTempDir { root ->

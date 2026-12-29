@@ -163,6 +163,117 @@ class RevisionParserTest {
     }
 
     @Test
+    fun resolvesPreviousCheckoutSelectorsFromHeadReflog() {
+        val fixture = Fixture()
+        fixture.repository.refDatabase.update("refs/heads/topic", fixture.second, ObjectId.ZERO)
+        val writer = ReflogWriter(fixture.gitStore, fixture.repository.config)
+        val ident = PersonIdent("A", "a@example.com", 900, 0)
+        writer.append("HEAD", ObjectId.ZERO, fixture.first, ident, "commit (initial): one")
+        writer.append(
+            "HEAD",
+            fixture.head,
+            fixture.second,
+            ident,
+            "checkout: moving from main to topic"
+        )
+        writer.append(
+            "HEAD",
+            fixture.second,
+            fixture.head,
+            ident,
+            "checkout: moving from topic to main"
+        )
+
+        assertEquals(fixture.second, runUnderTest { fixture.parser.resolve("@{-1}") })
+        assertEquals(fixture.head, runUnderTest { fixture.parser.resolve("@{-2}") })
+        assertEquals(fixture.first, runUnderTest { fixture.parser.resolve("@{-1}~1") })
+        assertEquals(
+            fixture.fileBlob,
+            runUnderTest { fixture.parser.resolve("@{-1}:file.txt") }
+        )
+        assertEquals(
+            fixture.annotated,
+            runUnderTest { fixture.parser.resolve("v1") }
+        )
+
+        for (invalid in listOf("@{-0}", "@{-3}", "@{-x}", "@{-}")) {
+            assertFailsWith<IllegalArgumentException> {
+                runUnderTest { fixture.parser.resolve(invalid) }
+            }
+        }
+
+        fixture.repository.refDatabase.update("refs/heads/gone", fixture.first, ObjectId.ZERO)
+        writer.append(
+            "HEAD",
+            fixture.head,
+            fixture.head,
+            ident,
+            "checkout: moving from gone to main"
+        )
+        fixture.repository.refDatabase.delete("refs/heads/gone", fixture.first)
+        assertFailsWith<IllegalArgumentException> {
+            runUnderTest { fixture.parser.resolve("@{-1}") }
+        }
+        assertEquals(fixture.second, runUnderTest { fixture.parser.resolve("@{-2}") })
+    }
+
+    @Test
+    fun expandsParentAndNotParentRevisionSets() {
+        val fixture = Fixture()
+        val left = fixture.commit(400, listOf(fixture.head), message = "left")
+        val right = fixture.commit(500, listOf(fixture.head), message = "right")
+        val merge = fixture.commit(600, listOf(left, right), message = "merge")
+        val annotatedMerge = fixture.tag(merge, "v2")
+        fixture.repository.refDatabase.update("refs/heads/merge", merge, ObjectId.ZERO)
+        fixture.repository.refDatabase.update("refs/tags/v2", annotatedMerge, ObjectId.ZERO)
+
+        assertEquals(
+            RevisionSet(includes = listOf(merge)),
+            runUnderTest { fixture.parser.resolveRevisionSet("merge") }
+        )
+        assertEquals(
+            RevisionSet(includes = listOf(left, right)),
+            runUnderTest { fixture.parser.resolveRevisionSet("merge^@") }
+        )
+        assertEquals(
+            RevisionSet(includes = listOf(merge), excludes = listOf(left, right)),
+            runUnderTest { fixture.parser.resolveRevisionSet("merge^!") }
+        )
+        assertEquals(
+            RevisionSet(includes = listOf(fixture.head)),
+            runUnderTest { fixture.parser.resolveRevisionSet("merge^2^@") }
+        )
+        assertEquals(
+            RevisionSet(includes = listOf(left, right)),
+            runUnderTest { fixture.parser.resolveRevisionSet("v2^@") }
+        )
+        assertEquals(
+            RevisionSet(includes = listOf(annotatedMerge), excludes = listOf(left, right)),
+            runUnderTest { fixture.parser.resolveRevisionSet("v2^!") }
+        )
+        assertEquals(
+            RevisionSet(includes = emptyList()),
+            runUnderTest {
+                fixture.parser.resolveRevisionSet("${fixture.first.name()}^@")
+            }
+        )
+        assertEquals(
+            RevisionSet(includes = listOf(fixture.first)),
+            runUnderTest {
+                fixture.parser.resolveRevisionSet("${fixture.first.name()}^!")
+            }
+        )
+        assertFailsWith<IllegalArgumentException> {
+            runUnderTest {
+                fixture.parser.resolveRevisionSet("${fixture.fileBlob.name()}^@")
+            }
+        }
+        assertFailsWith<IllegalArgumentException> {
+            runUnderTest { fixture.parser.resolveRevisionSet("merge^@^") }
+        }
+    }
+
+    @Test
     fun resolvesUpstreamThroughCustomFetchRefspec() {
         val fixture = Fixture()
         fixture.repository.config.setString("branch", "main", "remote", "origin")
