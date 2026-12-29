@@ -5809,6 +5809,7 @@ object Cli {
         var nameOnly = false
         var nameStatus = false
         var noPatch = false
+        var maxCount: Int? = null
         var pretty: LogPretty? = null
         var dateStyle: LogDateStyle? = null
         var contextLines = 3
@@ -5876,8 +5877,21 @@ object Cli {
                 }
                 argument.startsWith("--date=") ->
                     dateStyle = parseDateStyle(argument.substringAfter("--date="))
+                argument == "-n" -> {
+                    maxCount = parseCount(requiredOptionValue(args, index, argument))
+                    index++
+                }
+                argument.startsWith("-n") && argument.length > 2 ->
+                    maxCount = parseCount(argument.substring(2))
+                argument == "--max-count" -> {
+                    maxCount = parseCount(requiredOptionValue(args, index, argument))
+                    index++
+                }
+                argument.startsWith("--max-count=") ->
+                    maxCount = parseCount(argument.substringAfter('='))
                 argument.startsWith("-") && argument.length > 1 &&
-                    argument.substring(1).all { it.isDigit() } -> Unit
+                    argument.substring(1).all { it.isDigit() } ->
+                    maxCount = parseCount(argument.substring(1))
                 argument == "-h" || argument == "--help" ->
                     throw HelpRequested("show")
                 argument.startsWith("-") -> unknownOption("show", argument)
@@ -5914,6 +5928,152 @@ object Cli {
         val nowEpochSeconds = host.currentEpochSeconds()
         val localOffsetMinutes = host.currentOffsetMinutes()
 
+        fun printCommit(objectId: ObjectId, commit: Commit) {
+            val revCommit = RevCommit(objectId, commit)
+            val merge = commit.parents.size > 1
+            val entries = when {
+                diffDisplay == DiffDisplay.NONE -> emptyList()
+                merge && diffDisplay != DiffDisplay.STAT -> emptyList()
+                else -> service.commitToParent(objectId, pathspecs)
+            }
+            val diffOutput = if (diffDisplay == DiffDisplay.NONE) {
+                ByteArray(0)
+            } else {
+                formatter.format(entries)
+            }
+            when (prettySpec) {
+                is LogPretty.Oneline -> {
+                    val hash = if (prettySpec.fullHash) {
+                        objectId.name()
+                    } else {
+                        abbreviate(repository, objectId, 7)
+                    }
+                    out.line("$hash ${displaySubject(commit.message)}")
+                    if (diffDisplay != DiffDisplay.NONE) {
+                        if (diffOutput.isNotEmpty()) {
+                            if (merge) out.line()
+                            out.bytes(diffOutput)
+                        } else if (merge && diffDisplay != DiffDisplay.STAT) {
+                            out.line()
+                        }
+                    }
+                }
+                is LogPretty.Format -> {
+                    out.text(
+                        formatCommit(
+                            repository,
+                            revCommit,
+                            prettySpec.text,
+                            dateStyle,
+                            decorations,
+                            nowEpochSeconds,
+                            localOffsetMinutes
+                        )
+                    )
+                    if (prettySpec.terminator) out.text("\n")
+                    if (diffDisplay != DiffDisplay.NONE) {
+                        if (diffOutput.isNotEmpty()) {
+                            out.text("\n")
+                            out.bytes(diffOutput)
+                        } else if (merge) {
+                            out.text("\n")
+                        }
+                    }
+                }
+                is LogPretty.Preset -> {
+                    printPrettyCommit(
+                        out,
+                        repository,
+                        revCommit,
+                        prettySpec.name,
+                        dateStyle,
+                        decorations,
+                        nowEpochSeconds,
+                        localOffsetMinutes
+                    )
+                    if (diffDisplay != DiffDisplay.NONE) {
+                        if (diffOutput.isNotEmpty()) {
+                            if (prettySpec.blankBeforeDiff) out.line()
+                            out.bytes(diffOutput)
+                        } else if (merge) {
+                            out.line()
+                        }
+                    }
+                }
+            }
+        }
+
+        if (maxCount != null) {
+            val starts = LinkedHashSet<ObjectId>()
+            val exclusions = LinkedHashSet<ObjectId>()
+            for (spec in revisions) {
+                when {
+                    isRevisionRange(parser, spec) -> {
+                        val range = try {
+                            parser.resolveRange(spec)
+                        } catch (exception: IllegalArgumentException) {
+                            throw CliFailure("unknown revision: $spec (${exception.message})")
+                        }
+                        if (range.symmetric) {
+                            val left = resolveCommitRevision(
+                                parser,
+                                range.fromExclusive!!,
+                                spec
+                            )
+                            val right = resolveCommitRevision(
+                                parser,
+                                range.toInclusive,
+                                spec
+                            )
+                            starts.add(left)
+                            starts.add(right)
+                            exclusions.addAll(MergeBase.findBest(repository, left, right))
+                        } else {
+                            range.fromExclusive?.let {
+                                exclusions.add(resolveCommitRevision(parser, it, spec))
+                            }
+                            starts.add(resolveCommitRevision(parser, range.toInclusive, spec))
+                        }
+                    }
+                    spec.startsWith("^") -> {
+                        val id = try {
+                            parser.resolveExclusion(spec)
+                        } catch (exception: IllegalArgumentException) {
+                            throw CliFailure("unknown revision: $spec (${exception.message})")
+                        }
+                        exclusions.add(resolveCommitRevision(parser, id, spec))
+                    }
+                    else -> {
+                        val id = try {
+                            parser.resolve(spec)
+                        } catch (exception: IllegalArgumentException) {
+                            throw CliFailure("unknown revision: $spec (${exception.message})")
+                        }
+                        val commitId = try {
+                            parser.peelToCommit(id, spec)
+                        } catch (_: IllegalArgumentException) {
+                            continue
+                        }
+                        starts.add(commitId)
+                    }
+                }
+            }
+            if (starts.isEmpty()) return 0
+            val walk = RevWalk(repository)
+            for (start in starts) walk.markStart(start)
+            for (exclusion in exclusions) walk.markUninteresting(exclusion)
+            walk.sort(RevSort.COMMIT_TIME_DESC)
+            val limit = maxCount!!
+            var printed = 0
+            while (printed < limit) {
+                val next = walk.next() ?: break
+                if (printed > 0 && prettySpec is LogPretty.Preset) out.line()
+                printCommit(next.id, next.commit)
+                printed++
+            }
+            return 0
+        }
+
         for ((specIndex, spec) in revisions.withIndex()) {
             if (specIndex > 0) out.line()
             if (isRevisionRange(parser, spec)) {
@@ -5946,78 +6106,7 @@ object Cli {
             when (raw.type) {
                 ObjectType.COMMIT -> {
                     val commit = Commit.parse(raw.data)
-                    val revCommit = RevCommit(objectId, commit)
-                    val merge = commit.parents.size > 1
-                    val entries = when {
-                        diffDisplay == DiffDisplay.NONE -> emptyList()
-                        merge && diffDisplay != DiffDisplay.STAT -> emptyList()
-                        else -> service.commitToParent(objectId, pathspecs)
-                    }
-                    val diffOutput = if (diffDisplay == DiffDisplay.NONE) {
-                        ByteArray(0)
-                    } else {
-                        formatter.format(entries)
-                    }
-                    when (prettySpec) {
-                        is LogPretty.Oneline -> {
-                            val hash = if (prettySpec.fullHash) {
-                                objectId.name()
-                            } else {
-                                abbreviate(repository, objectId, 7)
-                            }
-                            out.line("$hash ${displaySubject(commit.message)}")
-                            if (diffDisplay != DiffDisplay.NONE) {
-                                if (diffOutput.isNotEmpty()) {
-                                    if (merge) out.line()
-                                    out.bytes(diffOutput)
-                                } else if (merge && diffDisplay != DiffDisplay.STAT) {
-                                    out.line()
-                                }
-                            }
-                        }
-                        is LogPretty.Format -> {
-                            out.text(
-                                formatCommit(
-                                    repository,
-                                    revCommit,
-                                    prettySpec.text,
-                                    dateStyle,
-                                    decorations,
-                                    nowEpochSeconds,
-                                    localOffsetMinutes
-                                )
-                            )
-                            if (prettySpec.terminator) out.text("\n")
-                            if (diffDisplay != DiffDisplay.NONE) {
-                                if (diffOutput.isNotEmpty()) {
-                                    out.text("\n")
-                                    out.bytes(diffOutput)
-                                } else if (merge) {
-                                    out.text("\n")
-                                }
-                            }
-                        }
-                        is LogPretty.Preset -> {
-                            printPrettyCommit(
-                                out,
-                                repository,
-                                revCommit,
-                                prettySpec.name,
-                                dateStyle,
-                                decorations,
-                                nowEpochSeconds,
-                                localOffsetMinutes
-                            )
-                            if (diffDisplay != DiffDisplay.NONE) {
-                                if (diffOutput.isNotEmpty()) {
-                                    if (prettySpec.blankBeforeDiff) out.line()
-                                    out.bytes(diffOutput)
-                                } else if (merge) {
-                                    out.line()
-                                }
-                            }
-                        }
-                    }
+                    printCommit(objectId, commit)
                 }
                 ObjectType.TREE -> printShowTree(out, raw, spec, quotePaths)
                 ObjectType.BLOB -> out.bytes(raw.data)

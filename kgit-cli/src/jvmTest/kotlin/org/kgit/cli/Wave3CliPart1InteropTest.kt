@@ -572,6 +572,59 @@ class Wave3CliPart1InteropTest {
     }
 
     @Test
+    fun showMaxCountOptionsPrintMultipleCommitsLikeGit() {
+        requireGit()
+        withTempDir { root ->
+            val home = Files.createDirectories(root.resolve("home"))
+            val xdg = Files.createDirectories(root.resolve("xdg"))
+            val env = isolatedEnv(home, xdg)
+            val repo = initRepo(root)
+            for (index in 1..2) {
+                Files.writeString(repo.resolve("c$index.txt"), "content $index\n")
+                git(repo, "add", "c$index.txt")
+                runGit(
+                    repo,
+                    "-c", "commit.gpgsign=false",
+                    "commit", "-q", "-m", "commit $index",
+                    environment = env + mapOf(
+                        "GIT_AUTHOR_DATE" to "${2001 + index}-01-01T00:00:00 +0000",
+                        "GIT_COMMITTER_DATE" to "${2001 + index}-01-01T00:00:00 +0000"
+                    )
+                ).also { assertEquals(0, it.exitCode, it.stderr) }
+            }
+
+            val cases = listOf(
+                arrayOf("show", "-2", "--no-patch", "--oneline"),
+                arrayOf("show", "-n", "2", "--no-patch", "--oneline"),
+                arrayOf("show", "-n2", "--no-patch", "--oneline"),
+                arrayOf("show", "--max-count=2", "--no-patch", "--oneline"),
+                arrayOf("show", "--max-count", "2", "--no-patch", "--oneline"),
+                arrayOf("show", "-2", "--no-color"),
+                arrayOf("show", "-2", "--stat", "--no-color"),
+                arrayOf("show", "-2", "--oneline", "--no-color"),
+                arrayOf("show", "-2", "--format=%s", "--no-color"),
+                arrayOf("show", "-2", "--no-patch", "HEAD~1"),
+                arrayOf("show", "-n", "0", "--no-patch", "--oneline"),
+                arrayOf("show", "-5", "--no-patch", "--oneline")
+            )
+            for (args in cases) {
+                val gitResult = runGit(repo, *args, environment = env)
+                val kgitResult = runKg(repo, *args, env = env)
+                assertEquals(
+                    gitResult.exitCode,
+                    kgitResult.exitCode,
+                    args.joinToString(" ") + ": " + kgitResult.stderr
+                )
+                assertEquals(
+                    gitResult.stdoutText(),
+                    kgitResult.stdoutText(),
+                    args.joinToString(" ")
+                )
+            }
+        }
+    }
+
+    @Test
     fun versionAndBareGlobalOptionsMatchGit() {
         requireGit()
         withTempDir { root ->
