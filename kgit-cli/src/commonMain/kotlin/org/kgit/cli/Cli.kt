@@ -10115,23 +10115,58 @@ object Cli {
                     sortSpecs.add(argument.substringAfter('='))
                 argument == "--shell" -> shell = true
                 argument == "--omit-empty" -> omitEmpty = true
-                argument == "--merged" -> mergedFilter = "HEAD"
+                argument == "--merged" -> {
+                    val next = args.getOrNull(index + 1)
+                    if (next != null) {
+                        mergedFilter = next
+                        index++
+                    } else {
+                        mergedFilter = "HEAD"
+                    }
+                }
                 argument.startsWith("--merged=") ->
                     mergedFilter = argument.substringAfter('=')
-                argument == "--no-merged" -> noMergedFilter = "HEAD"
+                argument == "--no-merged" -> {
+                    val next = args.getOrNull(index + 1)
+                    if (next != null) {
+                        noMergedFilter = next
+                        index++
+                    } else {
+                        noMergedFilter = "HEAD"
+                    }
+                }
                 argument.startsWith("--no-merged=") ->
                     noMergedFilter = argument.substringAfter('=')
-                argument == "--contains" -> containsFilter = "HEAD"
+                argument == "--contains" -> {
+                    val next = args.getOrNull(index + 1)
+                    if (next != null) {
+                        containsFilter = next
+                        index++
+                    } else {
+                        containsFilter = "HEAD"
+                    }
+                }
                 argument.startsWith("--contains=") ->
                     containsFilter = argument.substringAfter('=')
-                argument == "--no-contains" -> noContainsFilter = "HEAD"
+                argument == "--no-contains" -> {
+                    val next = args.getOrNull(index + 1)
+                    if (next != null) {
+                        noContainsFilter = next
+                        index++
+                    } else {
+                        noContainsFilter = "HEAD"
+                    }
+                }
                 argument.startsWith("--no-contains=") ->
                     noContainsFilter = argument.substringAfter('=')
-                argument == "--points-at" -> throw CliFailure(
-                    "option `points-at' requires a value",
-                    exitCode = 129,
-                    prefix = "error"
-                )
+                argument == "--points-at" -> {
+                    pointsAtFilter = args.getOrNull(index + 1) ?: throw CliFailure(
+                        "option `points-at' requires a value",
+                        exitCode = 129,
+                        prefix = "error"
+                    )
+                    index++
+                }
                 argument.startsWith("--points-at=") ->
                     pointsAtFilter = argument.substringAfter('=')
                 argument == "-h" || argument == "--help" ->

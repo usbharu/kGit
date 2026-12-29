@@ -349,6 +349,61 @@ class Wave3CliPart1InteropTest {
     }
 
     @Test
+    fun forEachRefFiltersAcceptSpaceAndEqualsForms() {
+        requireGit()
+        withTempDir { root ->
+            val home = Files.createDirectories(root.resolve("home"))
+            val xdg = Files.createDirectories(root.resolve("xdg"))
+            val env = isolatedEnv(home, xdg)
+            val repo = initRepo(root)
+            git(repo, "checkout", "-q", "-b", "side")
+            Files.writeString(repo.resolve("side.txt"), "side\n")
+            git(repo, "add", "side.txt")
+            git(repo, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "side")
+            git(repo, "checkout", "-q", "main")
+            git(repo, "branch", "merged", "HEAD")
+            git(repo, "tag", "v1", "HEAD")
+
+            val cases = listOf(
+                arrayOf("--format=%(refname)", "--merged", "HEAD"),
+                arrayOf("--format=%(refname)", "--merged=HEAD"),
+                arrayOf("--format=%(refname)", "--no-merged", "HEAD"),
+                arrayOf("--format=%(refname)", "--no-merged=HEAD"),
+                arrayOf("--format=%(refname)", "--contains", "HEAD"),
+                arrayOf("--format=%(refname)", "--contains=HEAD"),
+                arrayOf("--format=%(refname)", "--no-contains", "HEAD"),
+                arrayOf("--format=%(refname)", "--no-contains=HEAD"),
+                arrayOf("--format=%(refname)", "--points-at", "HEAD"),
+                arrayOf("--format=%(refname)", "--points-at=HEAD"),
+                arrayOf("--merged", "HEAD", "--format=%(refname)", "refs/heads/main"),
+                arrayOf("--format=%(refname)", "--merged", "HEAD", "--no-contains", "HEAD"),
+                arrayOf("--format=%(refname)", "--merged"),
+                arrayOf("--format=%(refname)", "--no-merged"),
+                arrayOf("--format=%(refname)", "--contains"),
+                arrayOf("--format=%(refname)", "--no-contains"),
+                arrayOf("--points-at"),
+                arrayOf("--format=%(refname)", "--merged", "--format=%(refname)"),
+                arrayOf("--format=%(refname)", "--contains", "nope"),
+                arrayOf("--format=%(refname)", "--merged", "nope")
+            )
+            for (args in cases) {
+                val gitResult = runGit(repo, "for-each-ref", *args, environment = env)
+                val kgitResult = runKg(repo, "for-each-ref", *args, env = env)
+                assertEquals(
+                    gitResult.exitCode,
+                    kgitResult.exitCode,
+                    args.joinToString(" ") + ": " + kgitResult.stderr
+                )
+                assertEquals(
+                    gitResult.stdoutText(),
+                    kgitResult.stdoutText(),
+                    args.joinToString(" ")
+                )
+            }
+        }
+    }
+
+    @Test
     fun versionAndBareGlobalOptionsMatchGit() {
         requireGit()
         withTempDir { root ->
