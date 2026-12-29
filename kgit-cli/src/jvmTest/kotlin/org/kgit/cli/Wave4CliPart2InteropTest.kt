@@ -953,4 +953,41 @@ class Wave4CliPart2InteropTest {
         }
     }
 
+    @Test
+    fun userHintsRecommendKgitCommandsNotGit() {
+        requireGit()
+        withTempDir { root ->
+            val repo = initRepo(root)
+            Files.writeString(repo.resolve("staged.txt"), "staged\n")
+            git(repo, "add", "staged.txt")
+            Files.writeString(repo.resolve("base.txt"), "changed\n")
+            Files.writeString(repo.resolve("untracked.txt"), "new\n")
+
+            val status = runKg(repo, "status")
+            assertEquals(0, status.exitCode, status.stderr)
+            val text = status.stdoutText()
+            assertTrue(text.contains("kgit reset HEAD -- <file>..."), text)
+            assertTrue(text.contains("kgit checkout -- <file>..."), text)
+            assertTrue(text.contains("kgit add <file>..."), text)
+            assertFalse(text.contains("git restore"), text)
+            assertFalse(text.contains("use \"git "), text)
+            assertFalse(text.contains("\"git config set"), text)
+
+            Files.writeString(repo.resolve(".gitignore"), "ignored.log\n")
+            Files.writeString(repo.resolve("ignored.log"), "x\n")
+            val ignored = runKg(repo, "add", "ignored.log")
+            assertEquals(1, ignored.exitCode)
+            assertTrue(
+                ignored.stderr.contains(
+                    "\"kgit config set advice.addIgnoredFile false\""
+                ),
+                ignored.stderr
+            )
+            assertFalse(
+                ignored.stderr.contains("\"git config set"),
+                ignored.stderr
+            )
+        }
+    }
+
 }

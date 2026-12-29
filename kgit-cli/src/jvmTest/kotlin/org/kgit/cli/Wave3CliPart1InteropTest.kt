@@ -282,7 +282,7 @@ class Wave3CliPart1InteropTest {
                     args.joinToString(" ") + ": " + actual.stderr
                 )
                 assertEquals(
-                    expected.stdoutText(),
+                    normalizeGitStatusHintsForKgit(expected.stdoutText()),
                     actual.stdoutText(),
                     args.joinToString(" ")
                 )
@@ -648,7 +648,11 @@ class Wave3CliPart1InteropTest {
                 val expected = runGit(repo, *args, environment = env)
                 val actual = runKg(repo, *args, env = env)
                 assertEquals(expected.exitCode, actual.exitCode, args.joinToString(" "))
-                assertEquals(expected.stdoutText(), actual.stdoutText(), args.joinToString(" "))
+                assertEquals(
+                    normalizeGitStatusHintsForKgit(expected.stdoutText()),
+                    actual.stdoutText(),
+                    args.joinToString(" ")
+                )
             }
         }
     }

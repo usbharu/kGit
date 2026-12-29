@@ -166,3 +166,46 @@ private val emptyGlobalConfig: Path = Files.createTempFile("kgit-empty-gitconfig
     Files.writeString(it, "")
     it.toFile().deleteOnExit()
 }
+
+/**
+ * Maps Git's long-status hints to kGit's own runnable equivalents so
+ * interoperability tests can keep comparing status bodies with Git.
+ */
+internal fun normalizeGitStatusHintsForKgit(text: String): String {
+    var upstream = "origin/main"
+    val lines = text.split("\n").map { line ->
+        Regex("^Your branch (?:is (?:ahead of|behind) |and )'([^']+)'").find(line)?.let {
+            upstream = it.groupValues[1]
+        }
+        line
+            .replace(
+                "(use \"git restore --staged <file>...\" to unstage)",
+                "(use \"kgit reset HEAD -- <file>...\" to unstage)"
+            )
+            .replace(
+                "(use \"git add <file>...\" to update what will be committed)",
+                "(use \"kgit add <file>...\" to update what will be committed)"
+            )
+            .replace(
+                "(use \"git restore <file>...\" to discard changes in working directory)",
+                "(use \"kgit checkout -- <file>...\" to discard changes in working directory)"
+            )
+            .replace("(use \"git add/rm <file>...\"", "(use \"kgit add/rm <file>...\"")
+            .replace("(use \"git add <file>...\" to mark resolution)", "(use \"kgit add <file>...\" to mark resolution)")
+            .replace("(use \"git add <file>...\" to include in what will be committed)", "(use \"kgit add <file>...\" to include in what will be committed)")
+            .replace("(use \"git add -f <file>...\" to include in what will be committed)", "(use \"kgit add -f <file>...\" to include in what will be committed)")
+            .replace("(use \"git add\" to track)", "(use \"kgit add\" to track)")
+            .replace("(use \"git add\" and/or \"git commit -a\")", "(use \"kgit add\" and/or \"kgit commit -a\")")
+            .replace("(use \"git branch --unset-upstream\" to fixup)", "(use \"kgit branch --unset-upstream\" to fixup)")
+            .replace("(use \"git push\" to publish your local commits)", "(use \"kgit push\" to publish your local commits)")
+            .replace("(use \"git pull\" to update your local branch)", "(use \"kgit merge $upstream\" to update your local branch)")
+            .replace(
+                "(use \"git pull\" if you want to integrate the remote branch with yours)",
+                "(use \"kgit merge $upstream\" if you want to integrate the remote branch with yours)"
+            )
+            .replace("(fix conflicts and run \"git commit\")", "(fix conflicts and run \"kgit commit\")")
+            .replace("(use \"git merge --abort\" to abort the merge)", "(use \"kgit merge --abort\" to abort the merge)")
+            .replace("(use \"git commit\" to conclude merge)", "(use \"kgit commit\" to conclude merge)")
+    }
+    return lines.joinToString("\n")
+}

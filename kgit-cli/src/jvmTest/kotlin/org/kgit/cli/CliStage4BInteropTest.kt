@@ -85,7 +85,8 @@ class CliStage4BInteropTest {
             )
 
             val gc = kgOk(repo, "gc", "--aggressive")
-            assertTrue(gc.stdoutText().contains("Packed"), gc.stdoutText())
+            assertTrue(gc.stderr.contains("Packed"), gc.stderr)
+            assertEquals("", gc.stdoutText())
             assertEquals(stagedList, gitOk(repo, "ls-files", "-s"))
             assertEquals(status, gitOk(repo, "status", "--porcelain"))
             assertTrue(Files.isRegularFile(unreachablePath))

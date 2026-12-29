@@ -177,7 +177,10 @@ class CliLogStatusShowInteropTest {
             val expectedLong = runGit(sub, "status")
             val actualLong = runKg(sub, "status")
             assertEquals(expectedLong.exitCode, actualLong.exitCode)
-            assertEquals(expectedLong.stdoutText(), actualLong.stdoutText())
+            assertEquals(
+                normalizeGitStatusHintsForKgit(expectedLong.stdoutText()),
+                actualLong.stdoutText()
+            )
             for (line in listOf(
                 "On branch main",
                 "Changes not staged for commit:",
@@ -197,7 +200,7 @@ class CliLogStatusShowInteropTest {
             Files.createDirectories(repo.resolve("untracked-dir"))
             Files.writeString(repo.resolve("untracked-dir/file.txt"), "new\n")
             assertEquals(
-                runGit(repo, "status").stdoutText(),
+                normalizeGitStatusHintsForKgit(runGit(repo, "status").stdoutText()),
                 runKg(repo, "status").stdoutText()
             )
 
@@ -451,7 +454,10 @@ class CliLogStatusShowInteropTest {
             val expected = runGit(repo, "-c", "commit.gpgsign=false", "commit", "-m", "x")
             val actual = runKg(repo, "commit", "-m", "x", env = identityEnv)
             assertEquals(expected.exitCode, actual.exitCode)
-            assertEquals(expected.stdoutText(), actual.stdoutText())
+            assertEquals(
+                normalizeGitStatusHintsForKgit(expected.stdoutText()),
+                actual.stdoutText()
+            )
             assertTrue(actual.stdoutText().contains("Changes not staged for commit:"))
             assertTrue(actual.stdoutText().contains("Untracked files:"))
             assertTrue(!actual.stdoutText().contains("working tree clean"))

@@ -19,7 +19,11 @@ class CliStatusPathspecV2InteropTest {
         val actual = runKg(cwd, *args)
         val command = args.joinToString(" ")
         assertEquals(expected.exitCode, actual.exitCode, "$command: ${actual.stderr}")
-        assertEquals(expected.stdoutText(), actual.stdoutText(), command)
+        assertEquals(
+            normalizeGitStatusHintsForKgit(expected.stdoutText()),
+            actual.stdoutText(),
+            command
+        )
     }
 
     private fun assertSameBytes(repo: Path, cwd: Path = repo, vararg args: String) {

@@ -46,7 +46,7 @@ class CliUnitTest {
             assertFalse(unknown.stderr.contains("\tat "))
             assertEquals("", unknown.stdoutText())
 
-            assertEquals(128, runKg(directory, "cat-file", "-t").exitCode)
+            assertEquals(129, runKg(directory, "cat-file", "-t").exitCode)
 
             val unknownOption = runKg(directory, "init", "--not-an-option")
             assertEquals(129, unknownOption.exitCode)

@@ -481,7 +481,9 @@ class CliFuzzRegressionInteropTest {
                 listOf("diff", "--cached")
             )) {
                 assertEquals(
-                    gitOk(reference, *args.toTypedArray()),
+                    normalizeGitStatusHintsForKgit(
+                        gitOk(reference, *args.toTypedArray())
+                    ),
                     kg(repo, *args.toTypedArray()).stdoutText(),
                     args.joinToString(" ")
                 )
@@ -603,7 +605,9 @@ class CliFuzzRegressionInteropTest {
                 listOf("status", "--ignored")
             )) {
                 assertEquals(
-                    gitOk(reference, *args.toTypedArray()),
+                    normalizeGitStatusHintsForKgit(
+                        gitOk(reference, *args.toTypedArray())
+                    ),
                     kg(repo, *args.toTypedArray()).stdoutText(),
                     args.joinToString(" ")
                 )
@@ -1231,8 +1235,13 @@ class CliFuzzRegressionInteropTest {
                 kgitBase.resolve("clone").toString()
             )
             assertEquals(gitClone.exitCode, kgitClone.exitCode)
+            // kGit always prints the completion line on success, including
+            // file:// clones where Git omits it.
+            val expectedCloneStderr = normalize(gitClone.stderr, gitBase).let {
+                if (it.endsWith("done.\n")) it else it + "done.\n"
+            }
             assertEquals(
-                normalize(gitClone.stderr, gitBase),
+                expectedCloneStderr,
                 normalize(kgitClone.stderr, kgitBase)
             )
             assertEquals(
@@ -1401,6 +1410,7 @@ class CliFuzzRegressionInteropTest {
             fun normalize(text: String, base: Path): String =
                 text.replace(base.toString(), "<root>")
                     .replace(root.toString(), "<root>")
+                    .replace("  git remote set-head ", "  kgit remote set-head ")
 
             fun state(work: Path, base: Path): String {
                 val refs = gitOk(
@@ -1800,6 +1810,7 @@ class CliFuzzRegressionInteropTest {
             fun normalize(text: String, base: Path): String =
                 text.replace(base.toString(), "<root>")
                     .replace(root.toString(), "<root>")
+                    .replace("  git remote set-head ", "  kgit remote set-head ")
 
             fun state(work: Path, base: Path): String {
                 val refs = gitOk(
@@ -2582,6 +2593,7 @@ class CliFuzzRegressionInteropTest {
             fun normalize(text: String, base: Path): String =
                 text.replace(base.toString(), "<root>")
                     .replace(root.toString(), "<root>")
+                    .replace("  git remote set-head ", "  kgit remote set-head ")
 
             fun state(work: Path, base: Path): String {
                 val refs = gitOk(
@@ -5376,7 +5388,11 @@ class CliFuzzRegressionInteropTest {
                         scenario.name
                     )
                 } else {
-                    assertEquals(gitResult.stdoutText(), kgResult.stdoutText(), scenario.name)
+                    assertEquals(
+                        normalizeGitStatusHintsForKgit(gitResult.stdoutText()),
+                        kgResult.stdoutText(),
+                        scenario.name
+                    )
                 }
                 assertEquals(
                     gitOk(reference, "rev-parse", "HEAD"),

@@ -4111,7 +4111,7 @@ object Cli {
             err.line("hint: Use -f if you really want to add them.")
             err.line(
                 "hint: Disable this message with " +
-                    "\"git config set advice.addIgnoredFile false\""
+                    "\"kgit config set advice.addIgnoredFile false\""
             )
             return 1
         }
@@ -4810,7 +4810,7 @@ object Cli {
             if (unmerged.isNotEmpty()) {
                 for (path in unmerged) out.line("U\t$path")
                 err.line("error: Committing is not possible because you have unmerged files.")
-                err.line("hint: Fix them up in the work tree, and then use 'git add/rm <file>'")
+                err.line("hint: Fix them up in the work tree, and then use 'kgit add/rm <file>'")
                 err.line("hint: as appropriate to mark resolution and make a commit.")
                 err.line("fatal: Exiting because of an unresolved conflict.")
                 return 128
@@ -4887,7 +4887,7 @@ object Cli {
                     // command failure (exit 1), not a fatal repository error.
                     err.line("You asked to amend the most recent commit, but doing so would make")
                     err.line("it empty. You can repeat your command with --allow-empty, or you can")
-                    err.line("remove the commit entirely with \"git reset HEAD^\".")
+                    err.line("remove the commit entirely with \"kgit reset HEAD^\".")
                     return 1
                 }
                 val status = StatusService(repository).compute()
@@ -7306,7 +7306,7 @@ object Cli {
         if (repository.gitDir.isFile("MERGE_HEAD")) {
             err.text(
                 "fatal: cannot switch branch while merging\n" +
-                    "Consider \"git merge --quit\" or \"git worktree add\".\n"
+                    "Consider \"kgit merge --quit\" or \"kgit worktree add\".\n"
             )
             return 128
         }
@@ -7571,11 +7571,11 @@ object Cli {
                     err.line("error: ${exception.message}")
                     err.line(
                         "hint: If you are sure you want to delete it, " +
-                            "run 'git branch -D ${exception.branchName}'"
+                            "run 'kgit branch -D ${exception.branchName}'"
                     )
                     err.line(
                         "hint: Disable this message with " +
-                            "\"git config set advice.forceDeleteBranch false\""
+                            "\"kgit config set advice.forceDeleteBranch false\""
                     )
                     failed = true
                 } catch (exception: BranchInUseException) {
@@ -7845,7 +7845,7 @@ object Cli {
             if (unmerged.isNotEmpty()) {
                 for (path in unmerged) out.line("U\t$path")
                 err.line("error: Committing is not possible because you have unmerged files.")
-                err.line("hint: Fix them up in the work tree, and then use 'git add/rm <file>'")
+                err.line("hint: Fix them up in the work tree, and then use 'kgit add/rm <file>'")
                 err.line("hint: as appropriate to mark resolution and make a commit.")
                 err.line("fatal: Exiting because of an unresolved conflict.")
                 return 128
@@ -9130,7 +9130,7 @@ object Cli {
                     if (!quiet) err.line("Preparing worktree (new branch '$name')")
                     err.line("fatal: '$name' is not a valid branch name")
                     err.line("hint: See 'kgit help check-ref-format'")
-                    err.line("hint: Disable this message with \"git config set " +
+                    err.line("hint: Disable this message with \"kgit config set " +
                         "advice.refSyntax false\"")
                     return 255
                 }
@@ -9218,7 +9218,7 @@ object Cli {
                         if (!quiet) err.line("Preparing worktree (new branch '$defaultName')")
                         err.line("fatal: '$defaultName' is not a valid branch name")
                         err.line("hint: See 'kgit help check-ref-format'")
-                        err.line("hint: Disable this message with \"git config set " +
+                        err.line("hint: Disable this message with \"kgit config set " +
                             "advice.refSyntax false\"")
                         return 255
                     }
@@ -11572,7 +11572,7 @@ object Cli {
                                             "Please choose one explicitly with:"
                                     )
                                     for (match in matches) {
-                                        err.line("  git remote set-head $name $match")
+                                        err.line("  kgit remote set-head $name $match")
                                     }
                                     return 1
                                 }
@@ -13515,7 +13515,7 @@ object Cli {
                             out.line(
                                 "Your branch is based on '$upstream', but the upstream is gone."
                             )
-                            out.line("  (use \"git branch --unset-upstream\" to fixup)")
+                            out.line("  (use \"kgit branch --unset-upstream\" to fixup)")
                             trackingPrinted = true
                         }
                         ahead != null && behind != null -> {
@@ -13530,7 +13530,7 @@ object Cli {
                                             "${commitCountWord(ahead)}."
                                     )
                                     out.line(
-                                        "  (use \"git push\" to publish your local commits)"
+                                        "  (use \"kgit push\" to publish your local commits)"
                                     )
                                     trackingPrinted = true
                                 }
@@ -13541,7 +13541,7 @@ object Cli {
                                             "fast-forwarded."
                                     )
                                     out.line(
-                                        "  (use \"git pull\" to update your local branch)"
+                                        "  (use \"kgit merge $upstream\" to update your local branch)"
                                     )
                                     trackingPrinted = true
                                 }
@@ -13554,7 +13554,7 @@ object Cli {
                                             "each, respectively."
                                     )
                                     out.line(
-                                        "  (use \"git pull\" if you want to integrate the " +
+                                        "  (use \"kgit merge $upstream\" if you want to integrate the " +
                                             "remote branch with yours)"
                                     )
                                     trackingPrinted = true
@@ -13581,11 +13581,11 @@ object Cli {
         val mergePending = mergeInProgress && unmerged.isEmpty()
         if (unmerged.isNotEmpty()) {
             out.line("You have unmerged paths.")
-            out.line("  (fix conflicts and run \"git commit\")")
-            out.line("  (use \"git merge --abort\" to abort the merge)")
+            out.line("  (fix conflicts and run \"kgit commit\")")
+            out.line("  (use \"kgit merge --abort\" to abort the merge)")
         } else if (mergePending) {
             out.line("All conflicts fixed but you are still merging.")
-            out.line("  (use \"git commit\" to conclude merge)")
+            out.line("  (use \"kgit commit\" to conclude merge)")
         }
 
         fun line(entry: StatusEntry, label: String?, includeOldPath: Boolean = false) {
@@ -13629,15 +13629,15 @@ object Cli {
         section(
             "Changes to be committed:",
             staged,
-            listOf("  (use \"git restore --staged <file>...\" to unstage)"),
+            listOf("  (use \"kgit reset HEAD -- <file>...\" to unstage)"),
             includeOldPath = true
         ) { stagedLabel(it.indexStatus) }
         section(
             "Changes not staged for commit:",
             unstaged,
             listOf(
-                "  (use \"git add <file>...\" to update what will be committed)",
-                "  (use \"git restore <file>...\" to discard changes in working directory)"
+                "  (use \"kgit add <file>...\" to update what will be committed)",
+                "  (use \"kgit checkout -- <file>...\" to discard changes in working directory)"
             ),
             includeOldPath = false
         ) { unstagedLabel(it.workTreeStatus) }
@@ -13646,9 +13646,9 @@ object Cli {
             firstContent = false
             out.line("Unmerged paths:")
             val hint = if (unmerged.any { 'D' in it.code }) {
-                "  (use \"git add/rm <file>...\" as appropriate to mark resolution)"
+                "  (use \"kgit add/rm <file>...\" as appropriate to mark resolution)"
             } else {
-                "  (use \"git add <file>...\" to mark resolution)"
+                "  (use \"kgit add <file>...\" to mark resolution)"
             }
             out.line(hint)
             for (entry in unmerged) {
@@ -13667,7 +13667,7 @@ object Cli {
             if (!firstContent || !branch.hasCommits) out.line()
             firstContent = false
             out.line("Untracked files:")
-            out.line("  (use \"git add <file>...\" to include in what will be committed)")
+            out.line("  (use \"kgit add <file>...\" to include in what will be committed)")
             for (entry in status.untracked) line(entry, null)
             printedSection = true
         }
@@ -13675,7 +13675,7 @@ object Cli {
             if (!firstContent || !branch.hasCommits) out.line()
             firstContent = false
             out.line("Ignored files:")
-            out.line("  (use \"git add -f <file>...\" to include in what will be committed)")
+            out.line("  (use \"kgit add -f <file>...\" to include in what will be committed)")
             for (entry in status.ignored) line(entry, null)
             printedSection = true
         }
@@ -13688,15 +13688,15 @@ object Cli {
                     out.line("nothing to commit, working tree clean")
                 } else {
                     out.line(
-                        "nothing to commit (create/copy files and use \"git add\" to track)"
+                        "nothing to commit (create/copy files and use \"kgit add\" to track)"
                     )
                 }
             }
         } else if (!mergePending && staged.isEmpty() && branch.hasCommits) {
             if (unstaged.isNotEmpty()) {
-                out.line("no changes added to commit (use \"git add\" and/or \"git commit -a\")")
+                out.line("no changes added to commit (use \"kgit add\" and/or \"kgit commit -a\")")
             } else if (status.untracked.isNotEmpty()) {
-                out.line("nothing added to commit but untracked files present (use \"git add\" to track)")
+                out.line("nothing added to commit but untracked files present (use \"kgit add\" to track)")
             }
         }
     }

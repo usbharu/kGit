@@ -134,7 +134,7 @@ class CliStage2BUnitTest {
             assertEquals(0, runKg(repo, "add", ".").exitCode)
 
             val noMessage = runKg(repo, "commit", env = identityEnv)
-            assertEquals(128, noMessage.exitCode)
+            assertEquals(1, noMessage.exitCode)
             assertTrue(noMessage.stderr.contains("message"))
 
             val first = runKg(repo, "commit", "-m", "initial subject", env = identityEnv)
