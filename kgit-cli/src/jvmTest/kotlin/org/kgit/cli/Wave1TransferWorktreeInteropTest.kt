@@ -3,6 +3,7 @@ package org.kgit.cli
 import java.nio.file.Files
 import java.nio.file.Path
 import kotlin.test.Test
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
@@ -59,8 +60,22 @@ class Wave1TransferWorktreeInteropTest {
         return gitRepo to kgitRepo
     }
 
-    private fun normalize(text: String, repo: Path, worktree: Path): String =
-        text.replace(repo.toString(), "<repo>").replace(worktree.toString(), "<wt>")
+    private fun normalize(text: String, repo: Path, worktree: Path): String {
+        val worktreePaths = setOf(worktree.toString(), worktree.toRealPath().toString())
+        val repoPaths = (setOf(repo.toString(), repo.toRealPath().toString()) - worktreePaths)
+        val replacements = worktreePaths.map { it to "<wt>" } + repoPaths.map { it to "<repo>" }
+        var result = text
+        for ((path, token) in replacements.sortedByDescending { it.first.length }) {
+            result = result.replace(path, token)
+        }
+        return result
+    }
+
+    private fun addCommit(directory: Path, file: String, contents: String, message: String) {
+        Files.writeString(directory.resolve(file), contents)
+        gitOk(directory, "add", "-A")
+        gitOk(directory, "-c", "commit.gpgsign=false", "commit", "-q", "-m", message)
+    }
 
     @Test
     fun linkedWorktreeBranchDeleteAndForceUpdateMatchGit() {
@@ -208,6 +223,213 @@ class Wave1TransferWorktreeInteropTest {
                 Files.readString(kgitRepo.resolve(".git/worktrees/${kgitWt.fileName}/HEAD"))
                     .contains("spare")
             )
+        }
+    }
+
+    @Test
+    fun fetchRefusesUpdatesToCheckedOutBranchesLikeGit() {
+        requireGit()
+        withTempDir { root ->
+            val remote = root.resolve("remote.git")
+            gitOk(root, "init", "-q", "--bare", "-b", "main", remote.toString())
+            val seed = root.resolve("seed")
+            gitOk(root, "clone", "-q", remote.toString(), seed.toString())
+            gitOk(seed, "config", "user.name", "Wave User")
+            gitOk(seed, "config", "user.email", "wave@example.com")
+            addCommit(seed, "a.txt", "one\n", "one")
+            gitOk(seed, "push", "-q", "origin", "main")
+            gitOk(seed, "checkout", "-q", "-b", "topic")
+            addCommit(seed, "t.txt", "topic\n", "topic")
+            gitOk(seed, "push", "-q", "origin", "topic")
+            gitOk(seed, "checkout", "-q", "main")
+
+            val gitLocal = root.resolve("local-git")
+            val kgitLocal = root.resolve("local-kgit")
+            for (local in listOf(gitLocal, kgitLocal)) {
+                gitOk(root, "clone", "-q", remote.toString(), local.toString())
+                gitOk(local, "config", "user.name", "Wave User")
+                gitOk(local, "config", "user.email", "wave@example.com")
+                gitOk(local, "branch", "topic", "origin/topic")
+                gitOk(
+                    local,
+                    "worktree",
+                    "add",
+                    "-q",
+                    worktreePath(local, "topic").toString(),
+                    "topic"
+                )
+            }
+            val gitWt = worktreePath(gitLocal, "topic")
+            val kgitWt = worktreePath(kgitLocal, "topic")
+
+            val upstream = root.resolve("upstream")
+            gitOk(root, "clone", "-q", remote.toString(), upstream.toString())
+            gitOk(upstream, "config", "user.name", "Wave User")
+            gitOk(upstream, "config", "user.email", "wave@example.com")
+            addCommit(upstream, "a.txt", "two\n", "two")
+            gitOk(upstream, "push", "-q", "origin", "main")
+            gitOk(upstream, "checkout", "-q", "-b", "topic", "origin/topic")
+            addCommit(upstream, "t.txt", "topic2\n", "topic2")
+            gitOk(upstream, "push", "-q", "origin", "topic")
+            gitOk(upstream, "checkout", "-q", "main")
+            gitOk(upstream, "branch", "newbranch")
+            gitOk(upstream, "push", "-q", "origin", "newbranch")
+
+            val mainBefore = gitOk(kgitLocal, "rev-parse", "refs/heads/main").trim()
+            val topicBefore = gitOk(kgitLocal, "rev-parse", "refs/heads/topic").trim()
+            val indexBefore = Files.readAllBytes(kgitLocal.resolve(".git/index"))
+            val worktreeFileBefore = Files.readString(kgitLocal.resolve("a.txt"))
+            val wtHeadPath = kgitLocal.resolve(".git/worktrees/${kgitWt.fileName}/HEAD")
+            val wtHeadBefore = Files.readString(wtHeadPath)
+            val wtIndexBefore = Files.readAllBytes(
+                kgitLocal.resolve(".git/worktrees/${kgitWt.fileName}/index")
+            )
+            val wtFileBefore = Files.readString(kgitWt.resolve("t.txt"))
+
+            fun assertUnchanged() {
+                assertEquals(mainBefore, gitOk(kgitLocal, "rev-parse", "refs/heads/main").trim())
+                assertEquals(topicBefore, gitOk(kgitLocal, "rev-parse", "refs/heads/topic").trim())
+                assertContentEquals(
+                    indexBefore,
+                    Files.readAllBytes(kgitLocal.resolve(".git/index"))
+                )
+                assertEquals(worktreeFileBefore, Files.readString(kgitLocal.resolve("a.txt")))
+                assertEquals(wtHeadBefore, Files.readString(wtHeadPath))
+                assertContentEquals(
+                    wtIndexBefore,
+                    Files.readAllBytes(
+                        kgitLocal.resolve(".git/worktrees/${kgitWt.fileName}/index")
+                    )
+                )
+                assertEquals(wtFileBefore, Files.readString(kgitWt.resolve("t.txt")))
+            }
+
+            for (args in listOf(
+                arrayOf("origin", "main:main"),
+                arrayOf("origin", "topic:topic"),
+                arrayOf("origin", "+topic:topic")
+            )) {
+                val expected = gitRun(gitLocal, "fetch", *args)
+                val actual = kg(kgitLocal, "fetch", *args)
+                val targetWt = if (args[1].contains("main")) gitLocal else gitWt
+                val kgitTargetWt = if (args[1].contains("main")) kgitLocal else kgitWt
+                assertEquals(128, expected.exitCode, args.joinToString(" "))
+                assertEquals(expected.exitCode, actual.exitCode, actual.stderr)
+                assertEquals(
+                    normalize(expected.stderr, gitLocal, targetWt),
+                    normalize(actual.stderr, kgitLocal, kgitTargetWt),
+                    args.joinToString(" ")
+                )
+                assertUnchanged()
+            }
+
+            val expectedWildcard = gitRun(
+                gitLocal,
+                "fetch",
+                "origin",
+                "+refs/heads/*:refs/heads/*"
+            )
+            val actualWildcard = kg(
+                kgitLocal,
+                "fetch",
+                "origin",
+                "+refs/heads/*:refs/heads/*"
+            )
+            assertEquals(128, expectedWildcard.exitCode)
+            assertEquals(expectedWildcard.exitCode, actualWildcard.exitCode, actualWildcard.stderr)
+            assertTrue(actualWildcard.stderr.contains("refusing to fetch into branch"))
+            assertEquals(
+                normalize(expectedWildcard.stderr, gitLocal, gitLocal),
+                normalize(actualWildcard.stderr, kgitLocal, kgitLocal)
+            )
+            assertEquals(
+                1,
+                gitRun(kgitLocal, "rev-parse", "--verify", "-q", "refs/heads/newbranch").exitCode
+            )
+            assertEquals(
+                1,
+                gitRun(gitLocal, "rev-parse", "--verify", "-q", "refs/heads/newbranch").exitCode
+            )
+            assertUnchanged()
+        }
+    }
+
+    @Test
+    fun fetchPruneRefusesToDeleteCheckedOutBranchAndKeepsRefs() {
+        requireGit()
+        withTempDir { root ->
+            val remote = root.resolve("remote.git")
+            gitOk(root, "init", "-q", "--bare", "-b", "main", remote.toString())
+            val seed = root.resolve("seed")
+            gitOk(root, "clone", "-q", remote.toString(), seed.toString())
+            gitOk(seed, "config", "user.name", "Wave User")
+            gitOk(seed, "config", "user.email", "wave@example.com")
+            addCommit(seed, "a.txt", "one\n", "one")
+            gitOk(seed, "push", "-q", "origin", "main")
+
+            val local = root.resolve("local")
+            gitOk(root, "clone", "-q", remote.toString(), local.toString())
+            gitOk(local, "config", "user.name", "Wave User")
+            gitOk(local, "config", "user.email", "wave@example.com")
+            gitOk(local, "checkout", "-q", "--detach")
+            gitOk(local, "branch", "stale", "HEAD")
+            gitOk(local, "branch", "orphanChecked", "HEAD")
+            val wt = worktreePath(local, "orphanChecked")
+            gitOk(local, "worktree", "add", "-q", wt.toString(), "orphanChecked")
+            val staleBefore = gitOk(local, "rev-parse", "refs/heads/stale").trim()
+            val orphanBefore = gitOk(local, "rev-parse", "refs/heads/orphanChecked").trim()
+            val wtHeadBefore = Files.readString(
+                local.resolve(".git/worktrees/${wt.fileName}/HEAD")
+            )
+            val wtIndexBefore = Files.readAllBytes(
+                local.resolve(".git/worktrees/${wt.fileName}/index")
+            )
+
+            val refused = kg(
+                local,
+                "fetch",
+                "--prune",
+                "origin",
+                "refs/heads/*:refs/heads/*"
+            )
+            assertEquals(128, refused.exitCode, refused.stderr)
+            assertTrue(
+                refused.stderr.contains(
+                    "fatal: refusing to fetch into branch 'refs/heads/orphanChecked' " +
+                        "checked out at"
+                ),
+                refused.stderr
+            )
+            assertEquals(staleBefore, gitOk(local, "rev-parse", "refs/heads/stale").trim())
+            assertEquals(
+                orphanBefore,
+                gitOk(local, "rev-parse", "refs/heads/orphanChecked").trim()
+            )
+            assertEquals(
+                wtHeadBefore,
+                Files.readString(local.resolve(".git/worktrees/${wt.fileName}/HEAD"))
+            )
+            assertContentEquals(
+                wtIndexBefore,
+                Files.readAllBytes(local.resolve(".git/worktrees/${wt.fileName}/index"))
+            )
+
+            // Once the branch is no longer checked out, prune still removes stale local heads.
+            gitOk(local, "worktree", "remove", wt.toString())
+            gitOk(local, "branch", "-D", "orphanChecked")
+            val pruned = kg(
+                local,
+                "fetch",
+                "--prune",
+                "origin",
+                "refs/heads/*:refs/heads/*"
+            )
+            assertEquals(0, pruned.exitCode, pruned.stderr)
+            assertEquals(
+                1,
+                gitRun(local, "rev-parse", "--verify", "-q", "refs/heads/stale").exitCode
+            )
+            assertTrue(gitOk(local, "rev-parse", "--verify", "refs/heads/main").isNotBlank())
         }
     }
 }

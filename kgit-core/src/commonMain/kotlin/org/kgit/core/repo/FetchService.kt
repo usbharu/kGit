@@ -435,6 +435,71 @@ class FetchService(
             }
         }
 
+        fun sourceForDestination(destination: String): String? {
+            for (spec in specs) {
+                val clean = spec.removePrefix("+")
+                val colon = clean.indexOf(':')
+                if (colon < 0) continue
+                val sourcePattern = clean.substring(0, colon)
+                val destinationPattern = clean.substring(colon + 1)
+                if (destinationPattern.isEmpty()) continue
+                mapDestination(destination, destinationPattern, sourcePattern)
+                    ?.let { return it }
+            }
+            return null
+        }
+
+        val pruneTargets = ArrayList<String>()
+        if (options.prune) {
+            val destinationPatterns = specs.mapNotNull { spec ->
+                val destination = spec.substringAfter(':', "")
+                if (destination.isEmpty() || '*' !in destination) null else destination
+            }.distinct()
+            for (destinationPattern in destinationPatterns) {
+                val prefix = destinationPattern.substringBefore('*')
+                val suffix = destinationPattern.substringAfter('*')
+                for (ref in local.refDatabase.list(prefix)) {
+                    if (ref is SymbolicRef) continue
+                    if (ref.name.length < prefix.length + suffix.length) continue
+                    if (!ref.name.startsWith(prefix) || !ref.name.endsWith(suffix)) continue
+                    if (ref.name in fetchedDestinations) continue
+                    val sourceName = sourceForDestination(ref.name)
+                    if (sourceName != null &&
+                        negativePatterns.any { refPatternMatches(it, sourceName) }
+                    ) {
+                        continue
+                    }
+                    pruneTargets.add(ref.name)
+                }
+            }
+        }
+
+        // Git refuses to update or prune a local branch that any worktree has
+        // checked out. Validate every destination and prune target before the
+        // first ref update so a wildcard fetch fails as one transaction.
+        if (!local.isBare) {
+            val destinations = ArrayList<String>()
+            for (mapping in mappings) {
+                mapping.destinationRef?.let { destinations.add(it) }
+                mapping.secondaryDestination?.let { destinations.add(it) }
+            }
+            for (mapping in tagMappings) {
+                mapping.destinationRef?.let { destinations.add(it) }
+            }
+            destinations.addAll(pruneTargets)
+            for (destination in destinations) {
+                if (!destination.startsWith("refs/heads/")) continue
+                val branch = destination.removePrefix("refs/heads/")
+                val inUse = LinkedWorktree.branchInUse(local, branch) ?: continue
+                val location = inUse.worktreePath?.let { " at '$it'" } ?: ""
+                stderr.add(
+                    "fatal: refusing to fetch into branch '$destination' " +
+                        "checked out$location"
+                )
+                return FetchResult(128, stderr, stdout)
+            }
+        }
+
         var rejected = false
         val fetchHead = ArrayList<Pair<Mapping, String>>()
         val summaryLines = ArrayList<SummaryLine>()
@@ -621,49 +686,15 @@ class FetchService(
             }
         }
 
-        if (options.prune) {
-            fun sourceForDestination(destination: String): String? {
-                for (spec in specs) {
-                    val clean = spec.removePrefix("+")
-                    val colon = clean.indexOf(':')
-                    if (colon < 0) continue
-                    val sourcePattern = clean.substring(0, colon)
-                    val destinationPattern = clean.substring(colon + 1)
-                    if (destinationPattern.isEmpty()) continue
-                    mapDestination(destination, destinationPattern, sourcePattern)
-                        ?.let { return it }
-                }
-                return null
-            }
-
-            val destinationPatterns = specs.mapNotNull { spec ->
-                val destination = spec.substringAfter(':', "")
-                if (destination.isEmpty() || '*' !in destination) null else destination
-            }.distinct()
-            val pruneTargets = ArrayList<String>()
-            for (destinationPattern in destinationPatterns) {
-                val prefix = destinationPattern.substringBefore('*')
-                val suffix = destinationPattern.substringAfter('*')
-                for (ref in local.refDatabase.list(prefix)) {
-                    if (ref is SymbolicRef) continue
-                    if (ref.name.length < prefix.length + suffix.length) continue
-                    if (!ref.name.startsWith(prefix) || !ref.name.endsWith(suffix)) continue
-                    if (ref.name in fetchedDestinations) continue
-                    val sourceName = sourceForDestination(ref.name)
-                    if (sourceName != null &&
-                        negativePatterns.any { refPatternMatches(it, sourceName) }
-                    ) {
-                        continue
-                    }
-                    pruneTargets.add(ref.name)
-                    if (!options.quiet) {
-                        summaryLines.add(
-                            SummaryLine('-', "[deleted]", "(none)", shortName(ref.name))
-                        )
-                    }
+        if (pruneTargets.isNotEmpty()) {
+            if (!options.quiet) {
+                for (target in pruneTargets) {
+                    summaryLines.add(
+                        SummaryLine('-', "[deleted]", "(none)", shortName(target))
+                    )
                 }
             }
-            if (!options.dryRun && pruneTargets.isNotEmpty()) {
+            if (!options.dryRun) {
                 local.refDatabase.deleteAll(pruneTargets)
             }
         }
