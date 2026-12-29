@@ -18,9 +18,19 @@ internal external object NodeFs {
     fun writeSync(fd: Int, buffer: NodeBuffer): Int
     fun mkdtempSync(prefix: String): String
     fun statSync(path: String): NodeStats
+    fun lstatSync(path: String): NodeStats
     fun chmodSync(path: String, mode: Int)
     fun readlinkSync(path: String, encoding: String): String
     fun symlinkSync(target: String, path: String)
+    fun readdirSync(path: String): Array<String>
+    fun openSync(path: String, flags: String): Int
+    fun readSync(fd: Int, buffer: NodeBuffer, offset: Int, length: Int, position: Double): Int
+    fun closeSync(fd: Int)
+    fun mkdirSync(path: String): Unit
+    fun renameSync(oldPath: String, newPath: String)
+    fun unlinkSync(path: String)
+    fun rmdirSync(path: String)
+    fun realpathSync(path: String): String
 }
 
 @JsModule("node:buffer")
@@ -30,14 +40,21 @@ internal external object NodeBufferModule {
 
 internal external interface NodeBufferStatic {
     fun from(data: String, encoding: String): NodeBuffer
+    fun alloc(size: Int): NodeBuffer
 }
 
 internal external interface NodeBuffer {
     fun toString(encoding: String): String
+    fun subarray(start: Int, end: Int): NodeBuffer
 }
 
 internal external interface NodeStats {
     val mode: Int
+    val size: Double
+    val mtimeMs: Double
+    fun isFile(): Boolean
+    fun isDirectory(): Boolean
+    fun isSymbolicLink(): Boolean
 }
 
 @JsFun("(name) => process.env[name]")

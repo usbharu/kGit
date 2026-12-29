@@ -34,6 +34,12 @@ class OkioFileStore(
 ) : RootedFileStore {
     private val windows: Boolean = HostPath.isWindowsPath(rootPath)
     private val displayRoot: String = HostPath.normalize(rootPath, windows)
+    private val hostFileSystem: Boolean = OkioPlatformOps.isHostFileSystem(fileSystem)
+    private val posixHost: Boolean = OkioPlatformOps.isPosixHost && hostFileSystem
+    private val forceRawRoot: Boolean = posixHost && displayRoot.contains('\\')
+    private val rawStore: RawPathFileStore by lazy(LazyThreadSafetyMode.NONE) {
+        RawPathFileStore(fileSystem, displayRoot)
+    }
     private val absoluteRoot: Path = displayRoot.toOkioPath()
     private val realRoot: Path
 
@@ -43,6 +49,14 @@ class OkioFileStore(
         // Canonicalize through the filesystem so `..` after a symbolic link is
         // resolved in filesystem order, not lexically.
         val candidate = if (windows) path.replace('\\', '/') else path
+        if (forceRawRoot || (posixHost && candidate.contains('\\'))) {
+            val canonical = OkioPlatformOps.realpath(candidate) ?: return null
+            return if (OkioPlatformOps.stat(canonical)?.isDirectory == true) {
+                OkioFileStore(fileSystem, canonical)
+            } else {
+                null
+            }
+        }
         val canonical = fileSystem.canonicalize(candidate.toOkioPath())
         if (fileSystem.metadataOrNull(canonical)?.isDirectory == true) {
             OkioFileStore(fileSystem, canonical.toString())
@@ -54,39 +68,57 @@ class OkioFileStore(
     }
 
     init {
-        if (!fileSystem.exists(absoluteRoot)) {
-            fileSystem.createDirectories(absoluteRoot)
-        }
-        if (fileSystem.metadataOrNull(absoluteRoot)?.isDirectory != true) {
-            throw IllegalArgumentException("file store root is not a directory: $rootPath")
-        }
-        realRoot = try {
-            fileSystem.canonicalize(absoluteRoot)
-        } catch (_: IOException) {
-            absoluteRoot
+        if (forceRawRoot) {
+            rawStore
+            realRoot = absoluteRoot
+        } else {
+            if (!fileSystem.exists(absoluteRoot)) {
+                fileSystem.createDirectories(absoluteRoot)
+            }
+            if (fileSystem.metadataOrNull(absoluteRoot)?.isDirectory != true) {
+                throw IllegalArgumentException("file store root is not a directory: $rootPath")
+            }
+            realRoot = try {
+                fileSystem.canonicalize(absoluteRoot)
+            } catch (_: IOException) {
+                absoluteRoot
+            }
         }
     }
 
+    private fun usesRaw(path: String): Boolean =
+        forceRawRoot || (posixHost && path.contains('\\'))
+
+    private fun usesRawTraversal(path: String): Boolean =
+        forceRawRoot || posixHost || usesRaw(path)
+
     override fun exists(path: String): Boolean =
-        fileSystem.metadataOrNull(resolve(path)) != null
+        if (usesRaw(path)) rawStore.exists(path) else fileSystem.metadataOrNull(resolve(path)) != null
 
     override fun isDirectory(path: String): Boolean {
+        if (usesRaw(path)) return rawStore.isDirectory(path)
         val metadata = fileSystem.metadataOrNull(resolve(path)) ?: return false
         return metadata.isDirectory && metadata.symlinkTarget == null
     }
 
     override fun isFile(path: String): Boolean {
+        if (usesRaw(path)) return rawStore.isFile(path)
         val metadata = fileSystem.metadataOrNull(resolve(path)) ?: return false
         return metadata.isRegularFile && metadata.symlinkTarget == null
     }
 
     override fun isRegularFile(path: String): Boolean {
+        if (usesRaw(path)) return rawStore.isRegularFile(path)
         val metadata = fileSystem.metadataOrNull(resolve(path)) ?: return false
         return metadata.isRegularFile && metadata.symlinkTarget == null
     }
 
     override fun isSymbolicLink(path: String): Boolean =
-        fileSystem.metadataOrNull(resolve(path))?.symlinkTarget != null
+        if (usesRaw(path)) {
+            rawStore.isSymbolicLink(path)
+        } else {
+            fileSystem.metadataOrNull(resolve(path))?.symlinkTarget != null
+        }
 
     /**
      * Okio models paths as strings on every backend, so a link target that is
@@ -95,6 +127,7 @@ class OkioFileStore(
      * `WasmNodeFileStore` (Node Buffer bindings) instead.
      */
     override fun readSymbolicLink(path: String): String {
+        if (usesRaw(path)) return rawStore.readSymbolicLink(path)
         val target = resolve(path)
         val metadata = fileSystem.metadataOrNull(target) ?: throw NoSuchFileException(path)
         val stored = metadata.symlinkTarget
@@ -106,6 +139,10 @@ class OkioFileStore(
     }
 
     override fun writeSymbolicLink(path: String, target: String) {
+        if (usesRaw(path)) {
+            rawStore.writeSymbolicLink(path, target)
+            return
+        }
         val link = resolve(path)
         if (link == absoluteRoot) {
             throw IllegalArgumentException("cannot create a symbolic link at the store root")
@@ -134,6 +171,7 @@ class OkioFileStore(
     }
 
     override fun isExecutable(path: String): Boolean {
+        if (usesRaw(path)) return rawStore.isExecutable(path)
         val target = resolve(path)
         val metadata = fileSystem.metadataOrNull(target) ?: return false
         if (!metadata.isRegularFile || metadata.symlinkTarget != null) return false
@@ -141,6 +179,7 @@ class OkioFileStore(
     }
 
     override fun read(path: String): ByteArray {
+        if (usesRaw(path)) return rawStore.read(path)
         val target = resolve(path)
         ensureReadableInsideRoot(target, path)
         return try {
@@ -151,6 +190,7 @@ class OkioFileStore(
     }
 
     override fun readRange(path: String, offset: Long, length: Int): ByteArray {
+        if (usesRaw(path)) return rawStore.readRange(path, offset, length)
         require(offset >= 0) { "offset must not be negative: $offset" }
         require(length >= 0) { "length must not be negative: $length" }
         require(offset <= Long.MAX_VALUE - length.toLong()) {
@@ -186,6 +226,7 @@ class OkioFileStore(
     }
 
     override fun readLimited(path: String, maxBytes: Long): ByteArray {
+        if (usesRaw(path)) return rawStore.readLimited(path, maxBytes)
         require(maxBytes >= 0) { "maxBytes must not be negative: $maxBytes" }
         val target = resolve(path)
         ensureReadableInsideRoot(target, path)
@@ -211,6 +252,10 @@ class OkioFileStore(
     }
 
     override fun write(path: String, data: ByteArray, executable: Boolean) {
+        if (usesRaw(path)) {
+            rawStore.write(path, data, executable)
+            return
+        }
         val target = resolve(path)
         if (target == absoluteRoot) throw IllegalArgumentException("cannot write to the store root")
         val metadata = fileSystem.metadataOrNull(target)
@@ -241,6 +286,7 @@ class OkioFileStore(
     }
 
     override fun createNew(path: String, data: ByteArray, executable: Boolean): Boolean {
+        if (usesRaw(path)) return rawStore.createNew(path, data, executable)
         val target = resolve(path)
         if (target == absoluteRoot) throw IllegalArgumentException("cannot create the store root")
         if (fileSystem.metadataOrNull(target) != null) return false
@@ -271,6 +317,10 @@ class OkioFileStore(
     }
 
     override fun mkdirs(path: String) {
+        if (usesRaw(path)) {
+            rawStore.mkdirs(path)
+            return
+        }
         val target = resolve(path)
         if (target == absoluteRoot) return
         if (fileSystem.metadataOrNull(target)?.symlinkTarget != null) {
@@ -285,6 +335,7 @@ class OkioFileStore(
     }
 
     override fun list(path: String): List<FileInfo> {
+        if (usesRawTraversal(path)) return rawStore.list(path)
         val directory = resolve(path)
         ensureReadableInsideRoot(directory, path)
         if (fileSystem.metadataOrNull(directory)?.isDirectory != true) {
@@ -313,6 +364,10 @@ class OkioFileStore(
     }
 
     override fun delete(path: String) {
+        if (usesRaw(path)) {
+            rawStore.delete(path)
+            return
+        }
         val target = resolve(path)
         if (target == absoluteRoot) throw IllegalArgumentException("cannot delete the store root")
         if (fileSystem.metadataOrNull(target) == null) throw NoSuchFileException(path)
@@ -325,6 +380,10 @@ class OkioFileStore(
     }
 
     override fun deleteRecursively(path: String) {
+        if (usesRawTraversal(path)) {
+            rawStore.deleteRecursively(path)
+            return
+        }
         val target = resolve(path)
         if (target == absoluteRoot) {
             for (child in list("")) deleteRecursively(child.name)
@@ -336,6 +395,10 @@ class OkioFileStore(
     }
 
     override fun move(from: String, to: String) {
+        if (usesRaw(from) || usesRaw(to)) {
+            rawStore.move(from, to)
+            return
+        }
         val source = resolve(from)
         val target = resolve(to)
         if (source == absoluteRoot || target == absoluteRoot) {
@@ -350,6 +413,7 @@ class OkioFileStore(
     }
 
     override fun size(path: String): Long {
+        if (usesRaw(path)) return rawStore.size(path)
         val target = resolve(path)
         val metadata = fileSystem.metadataOrNull(target) ?: throw NoSuchFileException(path)
         if (metadata.symlinkTarget != null) return metadata.size ?: 0L
@@ -359,6 +423,7 @@ class OkioFileStore(
     }
 
     override fun lastModified(path: String): Long {
+        if (usesRaw(path)) return rawStore.lastModified(path)
         val target = resolve(path)
         val metadata = fileSystem.metadataOrNull(target) ?: throw NoSuchFileException(path)
         if (metadata.symlinkTarget == null) ensureReadableInsideRoot(target, path)
@@ -366,6 +431,10 @@ class OkioFileStore(
     }
 
     override fun setExecutable(path: String, executable: Boolean) {
+        if (usesRaw(path)) {
+            rawStore.setExecutable(path, executable)
+            return
+        }
         val target = resolve(path)
         val metadata = fileSystem.metadataOrNull(target) ?: throw NoSuchFileException(path)
         if (metadata.symlinkTarget != null) {

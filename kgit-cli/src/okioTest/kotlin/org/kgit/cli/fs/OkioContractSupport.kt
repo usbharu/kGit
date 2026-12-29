@@ -23,7 +23,8 @@ internal fun exerciseOkioFileStore(
     fileSystem: FileSystem,
     scratch: Path,
     symlinksSupported: Boolean,
-    executableSupported: Boolean
+    executableSupported: Boolean,
+    posixPathsSupported: Boolean = symlinksSupported
 ) {
     val root = scratch / "store"
     val store = OkioFileStore(fileSystem, root.toString())
@@ -131,6 +132,60 @@ internal fun exerciseOkioFileStore(
             store.write("escape/escaped.txt", "nope".encodeToByteArray())
         }
         assertFalse(fileSystem.exists(outside / "escaped.txt"))
+    }
+
+    if (posixPathsSupported) {
+        // A backslash is an ordinary name character on POSIX. It must never be
+        // split into a directory separator by the Okio Path parser.
+        store.deleteRecursively("dir")
+        val backslashName = "dir\\file"
+        val payload = "backslash\\name\n".encodeToByteArray()
+        store.write(backslashName, payload)
+        assertTrue(store.exists(backslashName))
+        assertTrue(store.isFile(backslashName))
+        assertTrue(store.isRegularFile(backslashName))
+        assertFalse(store.isDirectory(backslashName))
+        assertFalse(store.exists("dir/file"))
+        assertFalse(store.exists("dir"))
+        assertEquals(payload.decodeToString(), store.read(backslashName).decodeToString())
+        assertEquals(payload.toList(), store.readRange(backslashName, 0, payload.size).toList())
+        assertEquals(payload.toList(), store.readLimited(backslashName, payload.size.toLong()).toList())
+        val rootNames = store.list("")
+        assertEquals(listOf(backslashName), rootNames.filter { it.name.contains('\\') }.map { it.name })
+        assertTrue(rootNames.none { it.name == "dir" })
+
+        assertTrue(store.createNew("lock\\a", "x".encodeToByteArray()))
+        assertFalse(store.createNew("lock\\a", "y".encodeToByteArray()))
+        assertEquals("x", store.read("lock\\a").decodeToString())
+        store.move("lock\\a", "moved\\b")
+        assertFalse(store.exists("lock\\a"))
+        assertEquals("x", store.read("moved\\b").decodeToString())
+        store.delete(backslashName)
+        assertFalse(store.exists(backslashName))
+        store.delete("moved\\b")
+        assertFalse(store.exists("moved\\b"))
+
+        // A normal directory can contain a child whose whole name has a backslash.
+        store.write("sub/dir\\file", payload)
+        assertTrue(store.isDirectory("sub"))
+        assertEquals(listOf("dir\\file"), store.list("sub").map { it.name })
+        assertEquals(payload.toList(), store.read("sub/dir\\file").toList())
+        store.deleteRecursively("sub")
+        assertFalse(store.exists("sub"))
+
+        if (symlinksSupported) {
+            store.writeSymbolicLink("link\\x", "dir/")
+            assertTrue(store.isSymbolicLink("link\\x"))
+            assertEquals("dir/", store.readSymbolicLink("link\\x"))
+            store.delete("link\\x")
+        }
+        if (executableSupported) {
+            store.write("script\\x", "#!/bin/sh\n".encodeToByteArray(), executable = true)
+            assertTrue(store.isExecutable("script\\x"))
+            store.setExecutable("script\\x", false)
+            assertFalse(store.isExecutable("script\\x"))
+            store.delete("script\\x")
+        }
     }
 }
 
