@@ -45,19 +45,23 @@ class MergeState(private val gitDir: FileStore) {
         if (gitDir.isFile(MERGE_MSG)) gitDir.read(MERGE_MSG) else null
 
     /**
-     * Returns `MERGE_MSG` as a commit message, or `null` when no merge is in
-     * progress.
+     * Returns `MERGE_MSG` verbatim, comments included, or `null` when no merge
+     * is in progress.
      *
-     * Git's `commit` cleans the file with the `strip` mode: the conflict
-     * comments it writes (`# Conflicts:` and `#\t<path>` lines) are not part
-     * of the resulting commit. The file itself keeps them for compatibility.
+     * Git's `commit --no-edit` reuses the file as-is: the comment block Git
+     * wrote (`# Conflicts:` and `#\t<path>` lines) stays in the recorded commit
+     * message. `merge --continue` instead strips comment lines first, so callers
+     * implementing it should use [strippedMergeMessage].
      */
     fun mergeMessage(): ByteArray? = rawMergeMessage()
 
     /**
-     * Returns `MERGE_MSG` with conflict comment lines removed. `merge
-     * --continue` uses Git's strip cleanup, while an explicit `commit` keeps
-     * the `# Conflicts:` block in the recorded message.
+     * Returns `MERGE_MSG` with comment lines removed (lines beginning with
+     * `#`), or `null` when no merge is in progress.
+     *
+     * Git's `merge --continue` cleans the message with strip semantics, so the
+     * `# Conflicts:` block is not recorded. An explicit `commit` keeps the
+     * block in the message; see [mergeMessage].
      */
     fun strippedMergeMessage(): ByteArray? {
         if (!gitDir.isFile(MERGE_MSG)) return null
