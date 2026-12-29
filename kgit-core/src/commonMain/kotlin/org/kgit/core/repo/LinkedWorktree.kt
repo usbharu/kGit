@@ -207,27 +207,48 @@ internal object LinkedWorktree {
         val absoluteValue = normalizedValue.startsWith("/") ||
             (normalizedValue.length >= 3 && normalizedValue[1] == ':' &&
                 normalizedValue[2] == '/')
-        val combined = if (absoluteValue) normalizedValue else "$root/$normalizedValue"
+        val combined = if (absoluteValue) {
+            normalizedValue
+        } else {
+            val separator = if (root.endsWith("/")) "" else "/"
+            "$root$separator$normalizedValue"
+        }
         val drive = when {
-            combined.length >= 2 && combined[1] == ':' -> combined.substring(0, 2)
+            combined.length >= 2 && combined[1] == ':' && combined[0].isLetter() ->
+                combined.substring(0, 2)
             else -> ""
         }
         val withoutDrive = if (drive.isEmpty()) combined else combined.substring(2)
-        val absolute = withoutDrive.startsWith("/")
+        val unc = withoutDrive.startsWith("//")
+        val absolute = !unc && withoutDrive.startsWith("/")
+        val rest = when {
+            unc -> withoutDrive.substring(2)
+            absolute -> withoutDrive.substring(1)
+            else -> withoutDrive
+        }
         val parts = ArrayList<String>()
-        for (part in withoutDrive.split('/')) {
+        for (part in rest.split('/')) {
             when (part) {
                 "", "." -> Unit
-                ".." -> if (parts.isNotEmpty() && parts.last() != "..") {
-                    parts.removeAt(parts.lastIndex)
-                } else if (!absolute) {
-                    parts.add(part)
+                ".." -> {
+                    // Keep the `//server/share` root intact when `..` climbs past it.
+                    val protectedCount = if (unc) minOf(parts.size, 2) else 0
+                    if (parts.size > protectedCount && parts.last() != "..") {
+                        parts.removeAt(parts.lastIndex)
+                    } else if (!absolute && !unc) {
+                        parts.add(part)
+                    }
                 }
                 else -> parts.add(part)
             }
         }
         val body = parts.joinToString("/")
-        return drive + if (absolute) "/$body" else body
+        return when {
+            unc -> if (body.isEmpty()) "//" else "//$body"
+            drive.isNotEmpty() -> drive + if (absolute) "/$body" else body
+            absolute -> "/$body"
+            else -> body
+        }
     }
 
     private fun removeLastComponent(path: String): String? {

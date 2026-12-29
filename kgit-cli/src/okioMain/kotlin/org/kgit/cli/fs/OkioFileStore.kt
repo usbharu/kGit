@@ -32,17 +32,18 @@ class OkioFileStore(
     private val fileSystem: FileSystem,
     rootPath: String
 ) : RootedFileStore {
-    private val windows: Boolean = HostPath.hasDrivePrefix(rootPath)
-    private val absoluteRoot: Path = HostPath.normalize(rootPath, windows).toPath()
+    private val windows: Boolean = HostPath.isWindowsPath(rootPath)
+    private val displayRoot: String = HostPath.normalize(rootPath, windows)
+    private val absoluteRoot: Path = displayRoot.toOkioPath()
     private val realRoot: Path
 
-    override val rootPath: String = absoluteRoot.toString()
+    override val rootPath: String = displayRoot
 
     override fun openFileStore(path: String): FileStore? = try {
         // Canonicalize through the filesystem so `..` after a symbolic link is
         // resolved in filesystem order, not lexically.
         val candidate = if (windows) path.replace('\\', '/') else path
-        val canonical = fileSystem.canonicalize(candidate.toPath())
+        val canonical = fileSystem.canonicalize(candidate.toOkioPath())
         if (fileSystem.metadataOrNull(canonical)?.isDirectory == true) {
             OkioFileStore(fileSystem, canonical.toString())
         } else {
@@ -445,3 +446,10 @@ class OkioFileStore(
     private fun isWithin(path: Path, root: Path): Boolean =
         HostPath.pathStartsWith(path.toString(), root.toString(), windows)
 }
+
+/**
+ * Converts a normalized host path string to an Okio [Path] without letting
+ * Okio collapse a UNC `//server/share` prefix into `/server/share`.
+ */
+internal fun String.toOkioPath(): Path =
+    if (startsWith("//")) replace('/', '\\').toPath() else toPath()

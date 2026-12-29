@@ -50,6 +50,36 @@ class LinkedWorktreeTest {
     }
 
     @Test
+    fun resolvesUncPathsWithoutCollapsingTheSharePrefix() {
+        assertEquals(
+            "//server/share/repo/.git",
+            runUnderTest {
+                LinkedWorktree.resolveHostPath(
+                    "//server/share/repo/.git/worktrees/linked",
+                    "../.."
+                )
+            }
+        )
+        assertEquals(
+            "//server/share/repo/.git",
+            runUnderTest {
+                LinkedWorktree.resolveHostPath(
+                    "\\\\server\\share\\repo\\.git\\worktrees\\linked",
+                    "..\\.."
+                )
+            }
+        )
+        assertEquals(
+            "//server/share",
+            runUnderTest { LinkedWorktree.resolveHostPath("//server/share", "../../..") }
+        )
+        assertEquals(
+            "//server/other/.git",
+            runUnderTest { LinkedWorktree.resolveHostPath(gitDir, "//server/other/.git") }
+        )
+    }
+
+    @Test
     fun listsBranchesCheckedOutAcrossMainAndLinkedWorktrees() {
         val common = MemoryFileStore()
         common.write("HEAD", "ref: refs/heads/main\n".encodeToByteArray())

@@ -2,7 +2,6 @@ package org.kgit.cli.fs
 
 import okio.FileSystem
 import okio.IOException
-import okio.Path.Companion.toPath
 import org.kgit.core.repo.RepositoryPath
 
 /**
@@ -15,8 +14,10 @@ import org.kgit.core.repo.RepositoryPath
 class OkioRepositoryPath(
     private val fileSystem: FileSystem,
     override val value: String,
-    private val windows: Boolean
+    windows: Boolean
 ) : RepositoryPath {
+    private val windows: Boolean = windows || HostPath.isWindowsPath(value)
+
     override fun resolve(path: String): RepositoryPath =
         OkioRepositoryPath(fileSystem, HostPath.resolve(value, path, windows), windows)
 
@@ -29,7 +30,7 @@ class OkioRepositoryPath(
     override fun fileName(): String? = HostPath.fileName(value, windows)
 
     override fun exists(): Boolean =
-        fileSystem.metadataOrNull(value.toPath()) != null
+        fileSystem.metadataOrNull(value.toOkioPath()) != null
 
     override fun isDirectory(): Boolean =
         followedMetadata()?.isDirectory == true
@@ -38,11 +39,11 @@ class OkioRepositoryPath(
         followedMetadata()?.isRegularFile == true
 
     override fun readText(): String =
-        fileSystem.read(value.toPath()) { readUtf8() }
+        fileSystem.read(value.toOkioPath()) { readUtf8() }
 
     private fun followedMetadata(): okio.FileMetadata? {
         val resolved = try {
-            fileSystem.canonicalize(value.toPath())
+            fileSystem.canonicalize(value.toOkioPath())
         } catch (_: IOException) {
             return null
         }

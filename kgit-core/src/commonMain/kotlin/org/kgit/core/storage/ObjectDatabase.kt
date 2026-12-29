@@ -213,7 +213,7 @@ internal object AlternateObjectDirectoryResolver {
     private fun isWindowsHostPath(path: String): Boolean =
         (path.length >= 3 && path[0].isLetter() && path[1] == ':' &&
             (path[2] == '/' || path[2] == '\\')) ||
-            path.startsWith("\\\\")
+            path.startsWith("\\\\") || path.startsWith("//")
 
     private fun visitKey(path: String, windows: Boolean): String =
         if (windows) path.lowercase() else path
@@ -249,7 +249,9 @@ internal object AlternateObjectDirectoryResolver {
             when (component) {
                 "", "." -> Unit
                 ".." -> {
-                    if (components.isNotEmpty()) {
+                    // Never let `..` pop `server` or `share` from a UNC root.
+                    val protectedCount = if (unc) minOf(components.size, 2) else 0
+                    if (components.size > protectedCount) {
                         components.removeAt(components.lastIndex)
                     } else if (rootPrefix.isEmpty()) {
                         return null

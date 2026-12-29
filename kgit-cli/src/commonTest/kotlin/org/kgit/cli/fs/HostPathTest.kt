@@ -70,4 +70,32 @@ class HostPathTest {
         assertEquals("../d", HostPath.relativePath("/a/b/c", "/a/b/d", false))
         assertEquals("", HostPath.relativePath("/a/b", "/a/b", false))
     }
+
+    @Test
+    fun uncPathsUseServerShareAsRoot() {
+        assertEquals("//server/share", HostPath.normalize("//server/share/..", windows = true))
+        assertEquals(
+            "//server/share",
+            HostPath.normalize("//server/share/a/../..", windows = true)
+        )
+        assertEquals(
+            "//server/share",
+            HostPath.normalize("\\\\server\\share\\..", windows = true)
+        )
+        assertTrue(HostPath.isRoot("//server/share", windows = true))
+        assertFalse(HostPath.isRoot("//server/share/dir", windows = true))
+        assertEquals(null, HostPath.parent("//server/share", windows = true))
+        assertEquals("//server/share", HostPath.parent("//server/share/dir", windows = true))
+        assertEquals(null, HostPath.fileName("//server/share", windows = true))
+        assertEquals("dir", HostPath.fileName("//server/share/dir", windows = true))
+        assertEquals("//server/share/x", HostPath.resolveSibling("//server/share", "x", windows = true))
+        assertEquals(
+            "//server/share/dir/x",
+            HostPath.resolveSibling("//server/share/dir/file", "x", windows = true)
+        )
+        assertEquals("//server/share/dir", HostPath.resolve("//server/share", "dir", windows = true))
+        assertTrue(HostPath.isWindowsPath("//server/share"))
+        assertTrue(HostPath.isWindowsPath("\\\\server\\share"))
+        assertTrue(HostPath.isWindowsPath("C:/repo"))
+    }
 }
