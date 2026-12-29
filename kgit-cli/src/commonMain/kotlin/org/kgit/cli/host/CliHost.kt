@@ -35,8 +35,9 @@ interface CliOutput {
  * creation/opening. A host is therefore the single platform boundary:
  *
  * - JVM: `JvmCliHost` over `java.nio.file` and `JvmRepository`;
- * - future JS / Native / Wasm hosts: their own path and filesystem bindings,
- *   with a `FileStore` implementation for repository storage.
+ * - JS: `JsCliHost`, Wasm: `WasmCliHost`, and Native: `NativeCliHost`
+ *   (macOS, Linux and Windows), each providing its own path and filesystem
+ *   bindings with a `FileStore` implementation for repository storage.
  *
  * Path values are opaque host strings. Command code may compare them only via
  * [isSamePath] and [pathStartsWith], and may inspect them only via the path
