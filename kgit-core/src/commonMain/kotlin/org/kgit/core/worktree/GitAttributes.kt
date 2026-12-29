@@ -133,21 +133,21 @@ class GitAttributes(
         val text = resolved.text
         val eol = resolved.eol
 
-        // An explicit eol attribute enables conversion on its own. -text still
-        // wins, matching Git.
+        // An explicit eol attribute enables conversion on its own, but
+        // text=auto still skips NUL-containing binary content first. -text
+        // wins over an eol attribute too, matching Git.
         if (text == TextState.BINARY) return EolAttributes(isText = false, eol = null)
-        if (eol != null) return EolAttributes(isText = true, eol = eol)
+        if (text == TextState.AUTO) {
+            return if (content == null || isBinary(content)) {
+                EolAttributes(isText = false, eol = null)
+            } else {
+                EolAttributes(true, eol ?: defaultEol())
+            }
+        }
+        if (eol != null) return EolAttributes(true, eol)
         return when (text) {
             TextState.TEXT -> EolAttributes(true, defaultEol())
-            TextState.AUTO -> {
-                if (content != null && isBinary(content)) {
-                    EolAttributes(false, null)
-                } else if (content == null) {
-                    EolAttributes(false, null)
-                } else {
-                    EolAttributes(true, defaultEol())
-                }
-            }
+            TextState.AUTO -> error("handled above")
             TextState.BINARY -> EolAttributes(false, null)
             TextState.UNSPECIFIED -> when (autoCrlf) {
                 AutoCrlf.TRUE -> configuredText(content, LineEnding.CRLF)

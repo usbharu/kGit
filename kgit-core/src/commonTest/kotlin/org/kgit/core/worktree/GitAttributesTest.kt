@@ -124,6 +124,56 @@ class GitAttributesTest {
     }
 
     @Test
+    fun textAutoWithExplicitEolSkipsBinaryDetectionBeforeEol() {
+        write(
+            ".gitattributes",
+            """
+            *.auto-crlf text=auto eol=crlf
+            *.auto-lf text=auto eol=lf
+            """.trimIndent()
+        )
+        val attributes = attributes()
+        val binary = byteArrayOf(
+            'a'.code.toByte(),
+            0,
+            'b'.code.toByte(),
+            '\r'.code.toByte(),
+            '\n'.code.toByte(),
+            'c'.code.toByte(),
+            '\n'.code.toByte()
+        )
+        val crlf = "one\r\ntwo\r\n".encodeToByteArray()
+        val lf = "one\ntwo\n".encodeToByteArray()
+
+        for (path in listOf("x.auto-crlf", "x.auto-lf")) {
+            val resolved = runUnderTest { attributes.attributesFor(path, binary) }
+            assertFalse(resolved.isText, "$path binary isText")
+            assertEquals(null, resolved.eol, "$path binary eol")
+            assertContentEquals(binary, runUnderTest { attributes.clean(path, binary) })
+            assertContentEquals(binary, runUnderTest { attributes.smudge(path, binary) })
+            assertContentEquals(lf, runUnderTest { attributes.clean(path, crlf) })
+        }
+        assertTrue(runUnderTest { attributes.attributesFor("x.auto-crlf", crlf) }.isText)
+        assertEquals(
+            LineEnding.CRLF,
+            runUnderTest { attributes.attributesFor("x.auto-crlf", crlf) }.eol
+        )
+        assertEquals(
+            LineEnding.LF,
+            runUnderTest { attributes.attributesFor("x.auto-lf", crlf) }.eol
+        )
+        assertFalse(runUnderTest { attributes.attributesFor("x.auto-crlf", null) }.isText)
+        assertContentEquals(
+            crlf,
+            runUnderTest { attributes.smudge("x.auto-crlf", lf) }
+        )
+        assertContentEquals(
+            lf,
+            runUnderTest { attributes.smudge("x.auto-lf", lf) }
+        )
+    }
+
+    @Test
     fun autocrlfAndCoreEolFollowGitPrecedence() {
         val crlf = "a\r\nb\r\n".encodeToByteArray()
         val lf = "a\nb\n".encodeToByteArray()
