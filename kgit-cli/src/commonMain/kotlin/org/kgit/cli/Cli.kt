@@ -7289,7 +7289,7 @@ object Cli {
             val result = service.rename(
                 oldName,
                 newName,
-                force = forceMove,
+                force = forceMove || force,
                 ident = reflogIdentity(host, repository)
             )
             for (warning in result.warnings) err.line("warning: $warning")
@@ -7323,7 +7323,11 @@ object Cli {
                     )
                     failed = true
                 } catch (exception: BranchInUseException) {
-                    val root = host.workTreePath(repository)
+                    val root = worktreeBranchInUse(
+                        host,
+                        repository,
+                        exception.branchName
+                    )?.first ?: host.workTreePath(repository)
                     val suffix = if (root != null) " at '$root'" else ""
                     err.line("error: ${exception.message}$suffix")
                     failed = true

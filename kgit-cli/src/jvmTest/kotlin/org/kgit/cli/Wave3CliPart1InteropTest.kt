@@ -736,6 +736,69 @@ class Wave3CliPart1InteropTest {
     }
 
     @Test
+    fun branchForceMoveAndWorktreeDeletionMatchGit() {
+        requireGit()
+        withTempDir { root ->
+            val home = Files.createDirectories(root.resolve("home"))
+            val xdg = Files.createDirectories(root.resolve("xdg"))
+            val env = isolatedEnv(home, xdg)
+            val gitRepo = initRepo(root, "git-repo")
+            val kgitRepo = initRepo(root, "kgit-repo")
+            for (repo in listOf(gitRepo, kgitRepo)) {
+                git(repo, "branch", "src")
+                git(repo, "branch", "target")
+            }
+
+            // Without force the existing destination makes the rename fail.
+            val gitNoForce = runGit(gitRepo, "branch", "-m", "src", "target", environment = env)
+            val kgitNoForce = runKg(kgitRepo, "branch", "-m", "src", "target", env = env)
+            assertEquals(128, gitNoForce.exitCode)
+            assertEquals(gitNoForce.exitCode, kgitNoForce.exitCode)
+
+            // Both orderings of -m and -f force-overwrite the destination.
+            val gitFirst = runGit(gitRepo, "branch", "-m", "-f", "src", "target", environment = env)
+            val kgitFirst = runKg(kgitRepo, "branch", "-m", "-f", "src", "target", env = env)
+            assertEquals(gitFirst.exitCode, kgitFirst.exitCode, kgitFirst.stderr)
+            assertEquals(0, kgitFirst.exitCode)
+            assertEquals(
+                git(gitRepo, "branch", "--list"),
+                runKg(kgitRepo, "branch", "--list", env = env).stdoutText()
+            )
+
+            for (repo in listOf(gitRepo, kgitRepo)) git(repo, "branch", "src")
+            val gitSecond = runGit(gitRepo, "branch", "-f", "-m", "src", "target", environment = env)
+            val kgitSecond = runKg(kgitRepo, "branch", "-f", "-m", "src", "target", env = env)
+            assertEquals(gitSecond.exitCode, kgitSecond.exitCode, kgitSecond.stderr)
+            assertEquals(0, kgitSecond.exitCode)
+            assertEquals(
+                git(gitRepo, "branch", "--list"),
+                runKg(kgitRepo, "branch", "--list", env = env).stdoutText()
+            )
+
+            // A branch checked out in another linked worktree reports that worktree.
+            val worktree = root.resolve("linked")
+            git(
+                kgitRepo,
+                "worktree", "add", "-q", worktree.toString(), "-b", "linked-branch"
+            )
+            for (flag in listOf("-d", "-D")) {
+                val gitResult = runGit(kgitRepo, "branch", flag, "linked-branch", environment = env)
+                val kgitResult = runKg(kgitRepo, "branch", flag, "linked-branch", env = env)
+                assertEquals(1, gitResult.exitCode)
+                assertEquals(gitResult.exitCode, kgitResult.exitCode)
+                assertEquals(gitResult.stdoutText(), kgitResult.stdoutText())
+                assertEquals(gitResult.stderr, kgitResult.stderr)
+                assertTrue(
+                    kgitResult.stderr.contains(
+                        "used by worktree at '${worktree.toRealPath()}'"
+                    ),
+                    kgitResult.stderr
+                )
+            }
+        }
+    }
+
+    @Test
     fun versionAndBareGlobalOptionsMatchGit() {
         requireGit()
         withTempDir { root ->
