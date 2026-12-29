@@ -114,12 +114,24 @@ object WorktreePathValidator {
 
     /**
      * Returns true for `.git` and the spellings that name the same file on
-     * case-insensitive, HFS+ or NTFS filesystems. `.gitignore` and similar
-     * names are deliberately allowed.
+     * case-insensitive, HFS+ or NTFS filesystems, including NTFS alternate
+     * data stream forms such as `.git:foo` and `.git::$INDEX_ALLOCATION`
+     * (`is_ntfs_dotgit`). `.gitignore` and similar names are deliberately
+     * allowed.
      */
     private fun isGitDirectoryComponent(component: String): Boolean {
-        val filtered = buildString(component.length) {
-            for (character in component) {
+        if (isGitBaseName(component)) return true
+        // On NTFS everything after the first colon is an alternate data stream
+        // of the name before it. Windows still resolves the base name, so
+        // `.git:stream` or `.git::$INDEX_ALLOCATION` would address `.git`.
+        val colon = component.indexOf(':')
+        if (colon >= 0) return isGitBaseName(component.substring(0, colon))
+        return false
+    }
+
+    private fun isGitBaseName(value: String): Boolean {
+        val filtered = buildString(value.length) {
+            for (character in value) {
                 if (!isHfsIgnorable(character)) append(character)
             }
         }
