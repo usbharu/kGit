@@ -474,6 +474,54 @@ class Wave3CliPart1InteropTest {
     }
 
     @Test
+    fun forEachRefSubjectJoinsFirstParagraphLikeGit() {
+        requireGit()
+        withTempDir { root ->
+            val home = Files.createDirectories(root.resolve("home"))
+            val xdg = Files.createDirectories(root.resolve("xdg"))
+            val env = isolatedEnv(home, xdg)
+            val repo = initRepo(root)
+
+            val message = root.resolve("message.txt")
+            Files.writeString(
+                message,
+                "first line  \nsecond line\n\nbody line\nthird paragraph\n"
+            )
+            Files.writeString(repo.resolve("multi.txt"), "multi\n")
+            git(repo, "add", "multi.txt")
+            val commit = runGit(
+                repo,
+                "-c", "commit.gpgsign=false",
+                "commit", "-q", "--cleanup=verbatim", "-F", message.toString(),
+                environment = env
+            )
+            assertEquals(0, commit.exitCode, commit.stderr)
+            val tag = runGit(
+                repo,
+                "-c", "tag.gpgSign=false",
+                "tag", "-a", "multi-tag", "--cleanup=verbatim",
+                "-F", message.toString(),
+                environment = env
+            )
+            assertEquals(0, tag.exitCode, tag.stderr)
+
+            val args = arrayOf(
+                "--format=%(refname) [%(subject)] %(body)",
+                "refs/heads/main",
+                "refs/tags/multi-tag"
+            )
+            val gitResult = runGit(repo, "for-each-ref", *args, environment = env)
+            val kgitResult = runKg(repo, "for-each-ref", *args, env = env)
+            assertEquals(gitResult.exitCode, kgitResult.exitCode, kgitResult.stderr)
+            assertEquals(gitResult.stdoutText(), kgitResult.stdoutText())
+            assertTrue(
+                kgitResult.stdoutText().contains("[first line   second line]"),
+                kgitResult.stdoutText()
+            )
+        }
+    }
+
+    @Test
     fun versionAndBareGlobalOptionsMatchGit() {
         requireGit()
         withTempDir { root ->

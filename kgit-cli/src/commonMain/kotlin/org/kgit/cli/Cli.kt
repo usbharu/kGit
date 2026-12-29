@@ -10346,8 +10346,10 @@ object Cli {
                 }
                 "objecttype" -> view.raw.type.label
                 "objectsize" -> view.raw.data.size.toString()
-                "subject" -> message(view).decodeToString().lineSequence()
-                    .firstOrNull().orEmpty()
+                "subject" -> displaySubject(
+                    message(view).decodeToString(),
+                    trimTrailingWhitespace = false
+                )
                 "body" -> {
                     val text = message(view).decodeToString()
                     val separator = text.indexOf("\n\n")
@@ -12491,11 +12493,18 @@ object Cli {
      * whitespace removed from each line. Leading whitespace is preserved, so a
      * message beginning with two spaces keeps them.
      */
-    private fun displaySubject(message: String): String {
+    private fun displaySubject(
+        message: String,
+        trimTrailingWhitespace: Boolean = true
+    ): String {
         val parts = ArrayList<String>()
         for (line in message.split('\n')) {
-            val trimmed = line.trimEnd(' ', '\t', '\r')
-            if (trimmed.isEmpty()) {
+            val trimmed = if (trimTrailingWhitespace) {
+                line.trimEnd(' ', '\t', '\r')
+            } else {
+                line.trimEnd('\r')
+            }
+            if (trimmed.isBlank()) {
                 if (parts.isNotEmpty()) break
                 continue
             }
