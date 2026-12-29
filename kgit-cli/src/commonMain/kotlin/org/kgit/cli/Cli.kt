@@ -8382,8 +8382,6 @@ object Cli {
         err: Output,
         host: CliHost
     ): Int {
-        val repository = openRepository(host, workDir, gitDirOption)
-        val writer = ReflogWriter(repository.gitDir, repository.config)
         var expire = false
         var delete = false
         var dryRun = false
@@ -8452,6 +8450,8 @@ object Cli {
             }
             index++
         }
+        val repository = openRepository(host, workDir, gitDirOption)
+        val writer = ReflogWriter(repository.gitDir, repository.config)
         if (delete) {
             if (all) throw CliFailure("--all cannot be combined with delete")
             if (positional.isEmpty()) {
@@ -9017,14 +9017,7 @@ object Cli {
             "lock" -> worktreeLock(rest, workDir, gitDirOption, err, host, lock = true)
             "unlock" -> worktreeLock(rest, workDir, gitDirOption, err, host, lock = false)
             else -> {
-                err.line("usage: kgit worktree add <path> [<commit-ish>]")
-                err.line("   or: kgit worktree list [--porcelain]")
-                err.line("   or: kgit worktree remove [-f] <path>")
-                err.line("   or: kgit worktree move [-f -f] <path> <new-path>")
-                err.line("   or: kgit worktree repair [<path>...]")
-                err.line("   or: kgit worktree prune")
-                err.line("   or: kgit worktree lock [--reason <string>] <path>")
-                err.line("   or: kgit worktree unlock <path>")
+                err.text(commandUsage("worktree") + "\n")
                 129
             }
         }
@@ -14054,7 +14047,10 @@ object Cli {
         "cat-file" to CommandSpec(
             "Object inspection",
             "Show the type, size or contents of an object",
-            "usage: kgit cat-file (-t|-s|-p|-e) <object>"
+            "usage: kgit cat-file (-t|-s|-p|-e) <object>\n" +
+                "   or: kgit cat-file <type> <object>\n" +
+                "   or: kgit cat-file (--batch|--batch-check|--batch-command) " +
+                "[--batch-all-objects] [-Z] [--buffer] [<format>]"
         ),
         "ls-tree" to CommandSpec(
             "Object inspection",
@@ -14071,13 +14067,15 @@ object Cli {
                 "[--git-dir] [--absolute-git-dir] [--git-common-dir] " +
                 "[--show-toplevel] [--show-prefix] [--show-cdup] " +
                 "[--is-inside-work-tree] [--is-inside-git-dir] " +
-                "[--is-bare-repository] [--abbrev-ref] [--] <args>"
+                "[--is-bare-repository] [--is-shallow-repository] " +
+                "[--abbrev-ref] [--] <args>"
         ),
         "update-ref" to CommandSpec(
             "Object inspection",
             "Create, update or delete a ref",
             "usage: kgit update-ref [-d] [--no-deref] [-m <reason>] [--] " +
-                "<ref> [<newvalue> [<oldvalue>]]"
+                "<ref> [<newvalue> [<oldvalue>]]\n" +
+                "   or: kgit update-ref --stdin [-z]"
         ),
         "symbolic-ref" to CommandSpec(
             "Object inspection",
@@ -14105,7 +14103,8 @@ object Cli {
         "add" to CommandSpec(
             "Working tree",
             "Add file contents to the index",
-            "usage: kgit add [-A|--all] [-u|--update] [-f|--force] [--] <pathspec>..."
+            "usage: kgit add [-A|--all] [-u|--update] [-f|--force] " +
+                "[-N|--intent-to-add] [--] <pathspec>..."
         ),
         "rm" to CommandSpec(
             "Working tree",
@@ -14131,15 +14130,17 @@ object Cli {
             "Commit history",
             "Record staged changes as a commit",
             "usage: kgit commit [-a|--all] [--allow-empty] [--amend] [--no-edit] " +
-                "[-q|--quiet] [-m <message>]... [-F <file>] [--author=<author>]"
+                "[-q|--quiet] [--reset-author] [-m <message>]... [-F <file>] " +
+                "[--author=<author>]"
         ),
         "log" to CommandSpec(
             "Commit history",
             "Show commit history",
             "usage: kgit log [--oneline] [-n <n>|--max-count=<n>] [--first-parent] " +
-                "[--format=<fmt>|--pretty=<fmt>] [--date=<fmt>] [--all] " +
+                "[--author-date-order] [--graph] [--format=<fmt>|--pretty=<fmt>] " +
+                "[--date=<fmt>] [--all] " +
                 "[-p|--patch|--stat|--name-only|--name-status] [--] " +
-                "[<rev>...|A..B|^A]"
+                "[<rev>...|A..B|^A|<rev>^@|<rev>^!]"
         ),
         "rev-list" to CommandSpec(
             "Commit history",
@@ -14169,8 +14170,9 @@ object Cli {
         "branch" to CommandSpec(
             "Branches & merging",
             "List, create or delete branches",
-            "usage: kgit branch [-a|--all] [-v|--verbose] [-q|--quiet] [-f|--force] " +
-                "[--list [<pattern>]] [<name> [<start-point>]]\n" +
+            "usage: kgit branch [-a|--all] [-r|--remotes] [-v|--verbose] " +
+                "[-q|--quiet] [-f|--force] [--list [<pattern>]] " +
+                "[<name> [<start-point>]]\n" +
                 "   or: kgit branch (-d|-D) <name>..."
         ),
         "checkout" to CommandSpec(
@@ -14196,8 +14198,9 @@ object Cli {
         "merge" to CommandSpec(
             "Branches & merging",
             "Join another branch into the current branch",
-            "usage: kgit merge [--ff|--no-ff|--ff-only] [--squash] [-m <message>] " +
-                "[--into-name <name>] [--no-commit] <commit>...\n" +
+            "usage: kgit merge [--ff|--no-ff|--ff-only] [--squash] " +
+                "[--no-edit] [-m <message>] [--into-name <name>] [--no-commit] " +
+                "<commit>...\n" +
                 "   or: kgit merge --abort|--quit|--continue"
         ),
         "tag" to CommandSpec(
@@ -14210,9 +14213,10 @@ object Cli {
         ),
         "reflog" to CommandSpec(
             "Maintenance",
-            "Show or expire reflog entries",
+            "Show, expire or delete reflog entries",
             "usage: kgit reflog [show] [--oneline] [-n <n>] [--format=<fmt>] " +
-                "[<ref>]\n" +
+                "[--] [<ref>]\n" +
+                "   or: kgit reflog delete [-n|--dry-run] [--updateref] <ref>@{<n>}...\n" +
                 "   or: kgit reflog expire [--expire=<time>] " +
                 "[--expire-unreachable=<time>] [--rewrite] [--updateref]\n" +
                 "                         [--dry-run] [--verbose] [--all [<ref>...]]"
@@ -14242,12 +14246,13 @@ object Cli {
             "Worktree",
             "Manage multiple working trees",
             "usage: kgit worktree add [<options>] <path> [<commit-ish>]\n" +
-                "   or: kgit worktree list [--porcelain]\n" +
+                "   or: kgit worktree list [--porcelain] [-v|--verbose]\n" +
                 "   or: kgit worktree remove [-f] <path>\n" +
                 "   or: kgit worktree move [-f -f] <path> <new-path>\n" +
                 "   or: kgit worktree repair [<path>...]\n" +
-                "   or: kgit worktree prune\n" +
-                "   or: kgit worktree lock [--reason <string>] <path>\n" +
+                "   or: kgit worktree prune [-n|--dry-run] [-v|--verbose] " +
+                "[--expire <time>]\n" +
+                "   or: kgit worktree lock [--reason=<string>] <path>\n" +
                 "   or: kgit worktree unlock <path>"
         ),
         "fetch" to CommandSpec(
@@ -14259,7 +14264,7 @@ object Cli {
         "push" to CommandSpec(
             "Remote",
             "Update remote refs along with associated objects",
-            "usage: kgit push [-q] [--dry-run] [-f|--force] [--all] [--tags] " +
+            "usage: kgit push [-q] [-n|--dry-run] [-f|--force] [--all] [--tags] " +
                 "[-d|--delete] [-u|--set-upstream] [<remote>] [<refspec>...]"
         ),
         "fsck" to CommandSpec(
