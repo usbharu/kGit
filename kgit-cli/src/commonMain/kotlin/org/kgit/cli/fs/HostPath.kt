@@ -41,7 +41,7 @@ object HostPath {
                 rest = unified.substring(2)
                 unc = true
             }
-            windows && hasDrivePrefix(unified) -> {
+            windows && hasDriveRoot(unified) -> {
                 absolute = true
                 prefix = unified.substring(0, 2)
                 rest = unified.substring(2)
@@ -92,7 +92,7 @@ object HostPath {
     }
 
     fun resolve(base: String, value: String, windows: Boolean): String {
-        if (isAbsolute(value, windows) || (windows && hasDrivePrefix(value))) {
+        if (isAbsolute(value, windows) || (windows && hasDriveRoot(value))) {
             return normalize(value, windows)
         }
         val normalizedBase = normalize(base, windows)
@@ -186,6 +186,14 @@ object HostPath {
     fun hasDrivePrefix(path: String): Boolean =
         path.length >= 2 && path[1] == ':' && path[0].isLetter()
 
+    /**
+     * Returns true for a drive root (`C:` or `C:/...`), but not for a
+     * drive-relative path such as `C:foo`.
+     */
+    private fun hasDriveRoot(path: String): Boolean =
+        hasDrivePrefix(path) &&
+            (path.length == 2 || path[2] == '/' || path[2] == '\\')
+
     /** Returns true when [path] is a Windows UNC path (`//server/share` or `\\server\share`). */
     fun isUncPath(path: String): Boolean =
         path.startsWith("//") || path.startsWith("\\\\")
@@ -206,7 +214,7 @@ object HostPath {
         return when {
             normalized == "/" -> "/"
             normalized.startsWith("//") -> normalized.split('/').take(4).joinToString("/")
-            windows && hasDrivePrefix(normalized) -> normalized.substring(0, 2).lowercase()
+            windows && hasDriveRoot(normalized) -> normalized.substring(0, 2).lowercase()
             else -> ""
         }
     }
@@ -216,7 +224,7 @@ object HostPath {
         val withoutRoot = when {
             normalized == "/" || normalized == "//" -> ""
             normalized.startsWith("//") -> normalized.substring(2)
-            windows && hasDrivePrefix(normalized) -> {
+            windows && hasDriveRoot(normalized) -> {
                 val rest = normalized.substring(2)
                 if (rest.startsWith("/")) rest.substring(1) else rest
             }

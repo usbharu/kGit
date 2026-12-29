@@ -72,6 +72,25 @@ class HostPathTest {
     }
 
     @Test
+    fun driveRelativePathsAreNotTreatedAsDriveRoots() {
+        assertFalse(HostPath.isAbsolute("C:foo", true))
+        assertEquals("C:foo", HostPath.normalize("C:foo", true))
+        assertEquals("C:/repo/C:foo", HostPath.resolve("C:/repo", "C:foo", true))
+
+        assertFalse(HostPath.isAbsolute("C:", true))
+        assertEquals("C:/", HostPath.normalize("C:", true))
+        assertEquals("C:/", HostPath.resolve("C:/repo", "C:", true))
+
+        assertTrue(HostPath.isAbsolute("C:/foo", true))
+        assertEquals("C:/foo", HostPath.normalize("C:/foo", true))
+        assertEquals("C:/foo", HostPath.resolve("C:/repo", "C:/foo", true))
+
+        assertTrue(HostPath.isAbsolute("C:\\foo", true))
+        assertEquals("C:/foo", HostPath.normalize("C:\\foo", true))
+        assertEquals("C:/foo", HostPath.resolve("C:/repo", "C:\\foo", true))
+    }
+
+    @Test
     fun uncPathsUseServerShareAsRoot() {
         assertEquals("//server/share", HostPath.normalize("//server/share/..", windows = true))
         assertEquals(
