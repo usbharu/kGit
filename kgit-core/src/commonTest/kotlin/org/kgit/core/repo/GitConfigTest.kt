@@ -757,6 +757,28 @@ class GitConfigTest {
     }
 
     @Test
+    fun bareVariablesReadAsTrueWhileEntriesKeepTheirImplicitForm() {
+        val config = runUnderTest { GitConfig.parse(
+            "[feature]\n\tenabled\n\tlegacy = true\n\tenabled = true\n"
+        ) }
+
+        assertEquals("true", runUnderTest { config.getString("feature", null, "enabled") })
+        assertEquals(true, runUnderTest { config.getBoolean("feature", null, "enabled") })
+        assertEquals(
+            listOf("true", "true"),
+            runUnderTest { config.getAll("feature", null, "enabled") }
+        )
+        val entries = runUnderTest { config.listEntries() }
+        assertEquals(listOf("enabled", "legacy", "enabled"), entries.map { it.key })
+        assertEquals(listOf("true", "true", "true"), entries.map { it.value })
+        assertEquals(listOf(false, true, true), entries.map { it.hasValue })
+        assertEquals(
+            "[feature]\n\tenabled\n\tlegacy = true\n\tenabled = true\n",
+            runUnderTest { config.render() }
+        )
+    }
+
+    @Test
     fun getAllReturnsFallbacksBeforeLocalValuesInFileOrder() {
         val system = GitConfig().apply { setString("user", null, "email", "system@example.com") }
         val global = GitConfig().apply {

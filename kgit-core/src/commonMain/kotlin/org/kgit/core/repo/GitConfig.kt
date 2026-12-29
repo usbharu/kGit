@@ -16,9 +16,9 @@ typealias GitConfigIncludeResolver = (section: String, subsection: String?, valu
  *
  * [section] and [key] keep the spelling from the file; matching is
  * case-insensitive. [subsection] is `null` for a section without a subsection
- * and is matched case-sensitively. [hasValue] is false when the entry was
- * written as a bare variable name, which Git treats as boolean true but prints
- * without `=value`.
+ * and is matched case-sensitively. [value] is `"true"` for a bare variable
+ * (`key` with no `=`) and [hasValue] is false for that form, which Git treats
+ * as boolean true but prints and renders without `=value`.
  */
 data class GitConfigEntry(
     val section: String,
@@ -124,6 +124,10 @@ class GitConfig(private var fallbacks: List<GitConfig> = emptyList()) {
      *
      * Git treats repeated sections as one logical section in file order, so all
      * matching sections are searched and the last matching entry wins.
+     *
+     * A bare variable (`key` with no `=`) resolves to `"true"`, matching Git's
+     * boolean-true value; [listEntries] preserves the distinction via
+     * [GitConfigEntry.hasValue].
      */
     fun getString(section: String, subsection: String? = null, key: String): String? {
         for (override in overrides.asReversed()) {
@@ -149,9 +153,9 @@ class GitConfig(private var fallbacks: List<GitConfig> = emptyList()) {
      *
      * Fallback configurations are lower priority, so their values come first
      * (in the order they were supplied), followed by this configuration's own
-     * values in file order. Duplicate keys are preserved. An empty result means
-     * the key is absent; it never distinguishes an absent key from an empty
-     * value.
+     * values in file order. Duplicate keys are preserved. A bare variable
+     * contributes `"true"`, matching [getString]. An empty result means the key
+     * is absent; it never distinguishes an absent key from an empty value.
      */
     fun getAll(section: String, subsection: String? = null, key: String): List<String> {
         val result = mutableListOf<String>()
@@ -172,7 +176,9 @@ class GitConfig(private var fallbacks: List<GitConfig> = emptyList()) {
 
     /**
      * Returns this configuration's own entries in file order, with duplicates
-     * and empty/implicit values. Fallback configurations are not included;
+     * and empty/implicit values. A bare variable is reported with value
+     * `"true"` and [GitConfigEntry.hasValue] false so callers can tell it from
+     * an explicit `key = true`. Fallback configurations are not included;
      * callers that layer files should walk the layers themselves.
      */
     fun listEntries(): List<GitConfigEntry> {
@@ -320,7 +326,8 @@ class GitConfig(private var fallbacks: List<GitConfig> = emptyList()) {
     /**
      * Returns a boolean value. Git's `true/yes/on/1` and `false/no/off/0` spellings
      * are accepted, case-insensitively, as are integers (zero is false and any
-     * other integer is true). An empty value means false.
+     * other integer is true). An empty value means false. A bare variable reads
+     * as `"true"` through [getString], so it evaluates to true.
      *
      * @throws IllegalArgumentException when a value is present but not a boolean.
      */
