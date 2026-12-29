@@ -75,8 +75,6 @@ object JvmRepository {
                     reinitialize,
                     limits,
                     externalConfigs = loadExternalConfigs(workTree, host),
-                    ignoreCase = if (host.isMac || host.isWindows) true else null,
-                    precomposeUnicode = if (host.isMac) true else null,
                     localConfigIncludeResolver = repositoryIncludeResolver(workTree, host)
                 ),
                 host
@@ -97,8 +95,6 @@ object JvmRepository {
                 reinitialize,
                 limits,
                 externalConfigs = loadExternalConfigs(gitDirPath, host),
-                ignoreCase = if (host.isMac || host.isWindows) true else null,
-                precomposeUnicode = if (host.isMac) true else null,
                 localConfigIncludeResolver = repositoryIncludeResolver(gitDirPath, host)
             ),
             host
@@ -129,8 +125,6 @@ object JvmRepository {
                 reinitialize,
                 limits,
                 externalConfigs = loadExternalConfigs(gitDir, host),
-                ignoreCase = if (host.isMac || host.isWindows) true else null,
-                precomposeUnicode = if (host.isMac) true else null,
                 localConfigIncludeResolver = repositoryIncludeResolver(gitDir, host)
             ),
             host

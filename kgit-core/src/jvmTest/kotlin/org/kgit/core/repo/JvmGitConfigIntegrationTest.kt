@@ -525,6 +525,49 @@ class JvmGitConfigIntegrationTest {
         }
     }
 
+    @Test
+    fun jvmInitMatchesFilesystemProbeAndGit() {
+        requireGit()
+        withTempDirectory { root ->
+            val emptyGlobal = root.resolve("empty.gitconfig")
+            Files.writeString(emptyGlobal, "")
+            val env = mapOf(
+                "GIT_CONFIG_NOSYSTEM" to "1",
+                "GIT_CONFIG_GLOBAL" to emptyGlobal.toString()
+            )
+            val host = JvmHostEnvironment(environment = env)
+
+            val repository = runUnderTest {
+                JvmRepository.init(Files.createDirectories(root.resolve("jvm-repo")), host = host)
+            }
+            val jvmConfig = GitConfig.load(repository.gitDir, "config")
+
+            val gitRepo = Files.createDirectories(root.resolve("git-repo"))
+            git(gitRepo, "init", "-q", environment = env)
+            val gitConfig = GitConfig.load(NioFileStore(gitRepo.resolve(".git")), "config")
+
+            val probeRepo = Files.createDirectories(root.resolve("probe-repo"))
+            runUnderTest {
+                Repository.init(NioFileStore(probeRepo.resolve(".git")), NioFileStore(probeRepo))
+            }
+            val probeConfig = GitConfig.load(NioFileStore(probeRepo.resolve(".git")), "config")
+
+            for (key in listOf("ignorecase", "precomposeunicode")) {
+                val gitValue = gitConfig.getBoolean("core", null, key) ?: false
+                assertEquals(
+                    gitValue,
+                    jvmConfig.getBoolean("core", null, key) ?: false,
+                    "JVM init disagreed with git for core.$key"
+                )
+                assertEquals(
+                    probeConfig.getBoolean("core", null, key) ?: false,
+                    jvmConfig.getBoolean("core", null, key) ?: false,
+                    "JVM init disagreed with the shared probe for core.$key"
+                )
+            }
+        }
+    }
+
     private data class GitBytesResult(
         val exitCode: Int,
         val stdout: ByteArray,
