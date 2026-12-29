@@ -111,6 +111,86 @@ class CloneServiceTest {
     }
 
     @Test
+    fun branchOptionFallsBackToLightweightAndAnnotatedTagsWithADetachedHead() {
+        val source = repositoryWithHistory()
+        source.fixture.repository.refDatabase.update(
+            "refs/tags/light",
+            source.first,
+            ObjectId.ZERO
+        )
+        for ((tagName, expected) in listOf("v1" to source.second, "light" to source.first)) {
+            val targetGit = MemoryFileStore()
+            val targetWork = MemoryFileStore()
+            val result = runUnderTest { CloneService.clone(
+                source = source.fixture.repository,
+                targetGitDir = targetGit,
+                targetWorkTree = targetWork,
+                bare = false,
+                sourceUrl = "/source/repo",
+                branch = tagName
+            ) }
+
+            assertNull(result.headBranch)
+            assertEquals(expected, result.headCommitId)
+            assertTrue(result.repository.refDatabase.head() is DirectRef)
+            assertEquals(expected, result.repository.refDatabase.resolve("HEAD"))
+            assertTrue(result.repository.refDatabase.list("refs/heads/").isEmpty())
+            assertEquals(
+                "refs/remotes/origin/main",
+                (result.repository.refDatabase.get("refs/remotes/origin/HEAD") as SymbolicRef).target
+            )
+            assertEquals(
+                if (tagName == "v1") "second\n" else "first\n",
+                targetWork.read("file.txt").decodeToString()
+            )
+        }
+    }
+
+    @Test
+    fun branchOptionPrefersABranchOverATagOfTheSameName() {
+        val source = repositoryWithHistory()
+        source.fixture.repository.refDatabase.update(
+            "refs/heads/v1",
+            source.first,
+            ObjectId.ZERO
+        )
+        val result = runUnderTest { CloneService.clone(
+            source = source.fixture.repository,
+            targetGitDir = MemoryFileStore(),
+            targetWorkTree = MemoryFileStore(),
+            bare = false,
+            sourceUrl = "/source/repo",
+            branch = "v1"
+        ) }
+
+        assertEquals("v1", result.headBranch)
+        assertEquals(source.first, result.headCommitId)
+    }
+
+    @Test
+    fun branchOptionRejectsATagThatDoesNotPeelToACommit() {
+        val source = repositoryWithHistory()
+        val blob = source.fixture.objects.insert(
+            ObjectType.BLOB,
+            "not a commit\n".encodeToByteArray()
+        )
+        source.fixture.repository.refDatabase.update("refs/tags/blob-tag", blob, ObjectId.ZERO)
+
+        val failure = assertFailsWith<IllegalArgumentException> {
+            runUnderTest { CloneService.clone(
+                source = source.fixture.repository,
+                targetGitDir = MemoryFileStore(),
+                targetWorkTree = MemoryFileStore(),
+                bare = false,
+                sourceUrl = "/source/repo",
+                branch = "blob-tag",
+                ownsDestination = true
+            ) }
+        }
+        assertTrue("not a commit" in failure.message!!, failure.message)
+    }
+
+    @Test
     fun createsEmptyDirectoriesForGitlinkEntriesWithoutInitialisingSubmodules() {
         val source = repositoryWithHistory()
         val gitlinkTree = TreeBuilder(source.fixture.objects).writeTree(

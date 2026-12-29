@@ -6,6 +6,7 @@ import org.kgit.core.errors.CorruptObjectException
 import org.kgit.core.fs.FileStore
 import org.kgit.core.objects.Commit
 import org.kgit.core.objects.PersonIdent
+import org.kgit.core.objects.Tag
 import org.kgit.core.worktree.WorktreeUpdatePolicy
 import org.kgit.core.worktree.WorktreeUpdater
 
@@ -128,20 +129,31 @@ class CloneService(
             } else {
                 null
             }
-            val finalHeadBranch = if (requestedBranch != null) {
-                if (!sourceRefs.heads.containsKey(requestedBranch)) {
-                    throw IllegalArgumentException(
-                        "Remote branch '$requestedBranch' not found in upstream origin"
-                    )
-                }
-                requestedBranch
-            } else {
-                when (sourceHead) {
-                    is SymbolicRef -> sourceHeadBranch
-                    is DirectRef -> matchingBranch
-                    null -> sourceHeadBranch
+            val sourceDefaultBranch = when (sourceHead) {
+                is SymbolicRef -> sourceHeadBranch
+                is DirectRef -> matchingBranch
+                null -> sourceHeadBranch
+            }
+            var finalHeadBranch: String? = sourceDefaultBranch
+            var detachedHeadTarget: ObjectId? = null
+            if (requestedBranch != null) {
+                if (sourceRefs.heads.containsKey(requestedBranch)) {
+                    finalHeadBranch = requestedBranch
+                } else {
+                    val tagId = sourceRefs.tags[requestedBranch]
+                    if (tagId == null) {
+                        throw IllegalArgumentException(
+                            "Remote branch '$requestedBranch' not found in upstream origin"
+                        )
+                    }
+                    // `clone -b <tag>` detaches HEAD at the tag's peeled commit.
+                    finalHeadBranch = null
+                    detachedHeadTarget = peelTagToCommit(tagId, requestedBranch)
                 }
             }
+            // `origin/HEAD` follows the source's HEAD branch even when `-b`
+            // checks out another branch or a tag, as Git does.
+            val trackingHeadBranch = sourceDefaultBranch
             val initialBranch = finalHeadBranch
                 ?: sourceHeadBranch
                 ?: defaultBranch
@@ -182,7 +194,7 @@ class CloneService(
                 copiedRefs += createOriginTrackingRefs(
                     target,
                     sourceRefs.heads,
-                    finalHeadBranch
+                    trackingHeadBranch
                 )
             } else {
                 for ((branch, id) in sourceRefs.heads.entries.sortedBy { it.key }) {
@@ -195,7 +207,7 @@ class CloneService(
                 copiedRefs++
             }
 
-            configureHead(target, sourceHead, sourceHeadId, finalHeadBranch)
+            configureHead(target, finalHeadBranch, detachedHeadTarget ?: sourceHeadId)
 
             val headCommit = target.refDatabase.resolve("HEAD")
             var checkoutUpdated = 0
@@ -215,7 +227,12 @@ class CloneService(
             }
 
             configureRemotes(target, finalHeadBranch)
-            writeInitialReflogs(target, headCommit, finalHeadBranch)
+            writeInitialReflogs(
+                target,
+                headCommit,
+                finalHeadBranch,
+                trackingHeadBranch?.let { sourceRefs.heads[it] }
+            )
 
             // Return a repository backed by the caller's stores.
             val finalRepository = Repository.open(
@@ -378,26 +395,35 @@ class CloneService(
     /** Points target `HEAD` at the selected branch, or detaches it. */
     private fun configureHead(
         target: Repository,
-        sourceHead: Ref?,
-        sourceHeadId: ObjectId?,
-        headBranch: String?
+        headBranch: String?,
+        detachedCommit: ObjectId?
     ) {
-        when (sourceHead) {
-            is SymbolicRef -> {
-                if (headBranch != null) {
-                    target.refDatabase.link("HEAD", "refs/heads/$headBranch")
-                } else if (sourceHeadId != null) {
-                    target.refDatabase.setHeadDetached(sourceHeadId)
+        if (headBranch != null) {
+            target.refDatabase.link("HEAD", "refs/heads/$headBranch")
+        } else if (detachedCommit != null) {
+            target.refDatabase.setHeadDetached(detachedCommit)
+        }
+    }
+
+    /** Peels lightweight or annotated tag targets down to a commit. */
+    private fun peelTagToCommit(id: ObjectId, tagName: String): ObjectId {
+        var current = id
+        var depth = 0
+        while (true) {
+            val raw = source.objectDatabase.readRaw(current)
+            when (raw.type) {
+                ObjectType.COMMIT -> return current
+                ObjectType.TAG -> {
+                    if (depth++ >= MAX_TAG_DEPTH) {
+                        throw IllegalArgumentException("tag chain is too deep for '$tagName'")
+                    }
+                    current = Tag.parse(raw.data).objectId
                 }
+                else -> throw IllegalArgumentException(
+                    "object ${current.name()} is a ${raw.type.label}, not a commit; " +
+                        "cannot checkout refs/tags/$tagName"
+                )
             }
-            is DirectRef -> {
-                if (headBranch != null) {
-                    target.refDatabase.link("HEAD", "refs/heads/$headBranch")
-                } else {
-                    target.refDatabase.setHeadDetached(sourceHead.objectId)
-                }
-            }
-            null -> Unit
         }
     }
 
@@ -446,7 +472,8 @@ class CloneService(
     private fun writeInitialReflogs(
         target: Repository,
         headCommit: ObjectId?,
-        headBranch: String?
+        headBranch: String?,
+        originHeadCommit: ObjectId?
     ) {
         // Git leaves bare repositories without reflogs because their config does
         // not enable logallrefupdates.
@@ -462,10 +489,12 @@ class CloneService(
                     ident,
                     message
                 )
+            }
+            if (originHeadCommit != null) {
                 target.writeReflog(
                     "refs/remotes/origin/HEAD",
                     ObjectId.ZERO,
-                    headCommit,
+                    originHeadCommit,
                     ident,
                     message
                 )
@@ -485,6 +514,7 @@ class CloneService(
         /** Git's built-in `init.defaultBranch` used when none is configured. */
         private const val LEGACY_DEFAULT_BRANCH = "master"
         private const val SHALLOW_FILE = "shallow"
+        private const val MAX_TAG_DEPTH = 64
 
         /** Convenience wrapper matching the service-style call shape. */
         fun clone(
