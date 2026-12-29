@@ -303,7 +303,8 @@ class PackIndex private constructor(
             val ids = ArrayList<ObjectId>(count)
             val offsets = LongArray(count)
             val crcs = IntArray(count)
-            var maxLargeIndex = -1
+            val seenLarge = BooleanArray(largeCount)
+            var referencedLargeCount = 0
             var index = 0
             while (index < count) {
                 val idOffset = (idsStart + index * 20L).toInt()
@@ -318,6 +319,14 @@ class PackIndex private constructor(
                                 "$largeIndex, but the table has $largeCount entries"
                         )
                     }
+                    if (seenLarge[largeIndex]) {
+                        throw CorruptPackException(
+                            "pack index large offset table entry $largeIndex is " +
+                                "referenced by more than one offset entry"
+                        )
+                    }
+                    seenLarge[largeIndex] = true
+                    referencedLargeCount++
                     val value = readU64(data, (largeStart + largeIndex * 8L).toInt())
                     if (value < 0) {
                         throw CorruptPackException(
@@ -325,15 +334,15 @@ class PackIndex private constructor(
                         )
                     }
                     offsets[index] = value
-                    if (largeIndex > maxLargeIndex) maxLargeIndex = largeIndex
                 } else {
                     offsets[index] = rawOffset
                 }
                 index++
             }
-            if (largeCount > 0 && maxLargeIndex != largeCount - 1) {
+            if (referencedLargeCount != largeCount) {
                 throw CorruptPackException(
-                    "pack index has ${largeCount - maxLargeIndex - 1} unreferenced large offset(s)"
+                    "pack index has ${largeCount - referencedLargeCount} " +
+                        "unreferenced large offset(s)"
                 )
             }
             validateIdsAndFanout(ids, fanout)
