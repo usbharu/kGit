@@ -432,4 +432,123 @@ class Wave1TransferWorktreeInteropTest {
             assertTrue(gitOk(local, "rev-parse", "--verify", "refs/heads/main").isNotBlank())
         }
     }
+
+    private data class PushWorld(
+        val remote: Path,
+        val local: Path,
+        val remoteWt: Path
+    )
+
+    @Test
+    fun pushRejectsCheckedOutBranchDeleteAndUpdateInNonBareRemote() {
+        requireGit()
+        withTempDir { root ->
+            fun setupWorld(name: String): PushWorld {
+                val base = root.resolve(name)
+                val remote = base.resolve("remote")
+                initGitRepository(remote)
+                addCommit(remote, "r.txt", "remote\n", "remote")
+                gitOk(remote, "branch", "linked")
+                gitOk(remote, "branch", "free")
+                val remoteWt = worktreePath(remote, "linked")
+                gitOk(remote, "worktree", "add", "-q", remoteWt.toString(), "linked")
+
+                val local = base.resolve("local")
+                gitOk(root, "clone", "-q", remote.toString(), local.toString())
+                gitOk(local, "config", "user.name", "Wave User")
+                gitOk(local, "config", "user.email", "wave@example.com")
+                gitOk(local, "checkout", "-q", "-b", "other")
+                addCommit(local, "l.txt", "local\n", "local")
+                return PushWorld(remote, local, remoteWt)
+            }
+
+            val gitWorld = setupWorld("git")
+            val kgitWorld = setupWorld("kgit")
+
+            fun snapshot(world: PushWorld): List<Any> = listOf(
+                gitOk(world.remote, "for-each-ref", "--format=%(refname) %(objectname)"),
+                Files.readAllBytes(world.remote.resolve(".git/index")).toList(),
+                Files.readAllBytes(
+                    world.remote.resolve(".git/worktrees/${world.remoteWt.fileName}/index")
+                ).toList(),
+                Files.readString(
+                    world.remote.resolve(".git/worktrees/${world.remoteWt.fileName}/HEAD")
+                ),
+                Files.readString(world.remote.resolve("r.txt")),
+                Files.readString(world.remoteWt.resolve("r.txt"))
+            )
+
+            val gitBefore = snapshot(gitWorld)
+            val kgitBefore = snapshot(kgitWorld)
+
+            data class Rejected(val args: List<String>, val summary: String)
+            val rejectedOps = listOf(
+                Rejected(
+                    listOf("origin", "other:main"),
+                    " ! [remote rejected] other -> main (branch is currently checked out)"
+                ),
+                Rejected(
+                    listOf("origin", "other:linked"),
+                    " ! [remote rejected] other -> linked (branch is currently checked out)"
+                ),
+                Rejected(
+                    listOf("origin", "+other:linked"),
+                    " ! [remote rejected] other -> linked (branch is currently checked out)"
+                ),
+                Rejected(
+                    listOf("origin", ":main"),
+                    " ! [remote rejected] main (branch is currently checked out)"
+                ),
+                Rejected(
+                    listOf("origin", "--delete", "main"),
+                    " ! [remote rejected] main (branch is currently checked out)"
+                ),
+                Rejected(
+                    listOf("origin", "--delete", "--force", "main"),
+                    " ! [remote rejected] main (branch is currently checked out)"
+                ),
+                Rejected(
+                    listOf("origin", ":linked"),
+                    " ! [remote rejected] linked (branch is currently checked out)"
+                ),
+                Rejected(
+                    listOf("origin", "--delete", "--force", "linked"),
+                    " ! [remote rejected] linked (branch is currently checked out)"
+                )
+            )
+            for (op in rejectedOps) {
+                val expected = gitRun(gitWorld.local, "push", *op.args.toTypedArray())
+                val actual = kg(kgitWorld.local, "push", *op.args.toTypedArray())
+                val label = op.args.joinToString(" ")
+                assertEquals(1, expected.exitCode, label)
+                assertEquals(expected.exitCode, actual.exitCode, actual.stderr)
+                assertTrue(expected.stderr.contains(op.summary), expected.stderr)
+                assertTrue(actual.stderr.contains(op.summary), actual.stderr)
+                val errorLine = "error: failed to push some refs to '${kgitWorld.remote}'"
+                assertEquals(1, actual.stderr.lines().count { it == errorLine }, actual.stderr)
+            }
+            assertEquals(gitBefore, snapshot(gitWorld))
+            assertEquals(kgitBefore, snapshot(kgitWorld))
+
+            // Branches that are not checked out can still be updated and deleted.
+            val allowed = listOf(
+                listOf("origin", "other:free"),
+                listOf("origin", ":free")
+            )
+            for (args in allowed) {
+                val expected = gitRun(gitWorld.local, "push", *args.toTypedArray())
+                val actual = kg(kgitWorld.local, "push", *args.toTypedArray())
+                assertEquals(0, expected.exitCode, args.joinToString(" "))
+                assertEquals(expected.exitCode, actual.exitCode, actual.stderr)
+            }
+            assertEquals(
+                1,
+                gitRun(kgitWorld.remote, "rev-parse", "--verify", "-q", "refs/heads/free").exitCode
+            )
+            assertEquals(
+                1,
+                gitRun(gitWorld.remote, "rev-parse", "--verify", "-q", "refs/heads/free").exitCode
+            )
+        }
+    }
 }

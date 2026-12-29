@@ -177,6 +177,15 @@ class PushService(
                     rejected = true
                     continue
                 }
+                if (isCheckedOutTargetBranch(update.destinationRef)) {
+                    stderr.add(
+                        " ! [remote rejected] ${update.destinationDisplay} " +
+                            "(branch is currently checked out)"
+                    )
+                    attempted = true
+                    rejected = true
+                    continue
+                }
                 attempted = true
                 if (!options.dryRun) {
                     target.refDatabase.delete(update.destinationRef)
@@ -191,15 +200,12 @@ class PushService(
 
             val raw = local.objectDatabase.readRaw(sourceId)
             val isTagRef = update.destinationRef.startsWith("refs/tags/")
-            val targetBranch = target.headBranchName()
-            if (!isTagRef && target.workTree != null && targetBranch != null &&
-                update.destinationRef == "refs/heads/$targetBranch"
-            ) {
+            if (!isTagRef && isCheckedOutTargetBranch(update.destinationRef)) {
                 stderr.add(
                     " ! [remote rejected] ${update.sourceDisplay} -> " +
                         "${update.destinationDisplay} (branch is currently checked out)"
                 )
-                stderr.add("error: failed to push some refs to '$remoteUrl'")
+                attempted = true
                 rejected = true
                 continue
             }
@@ -314,6 +320,13 @@ class PushService(
             stderr.add(0, "To $remoteUrl")
         }
         return PushResult(0, stdout, stderr)
+    }
+
+    /** True when [ref] is a branch checked out in any worktree of the non-bare target. */
+    private fun isCheckedOutTargetBranch(ref: String): Boolean {
+        if (target.isBare || !ref.startsWith("refs/heads/")) return false
+        val branch = ref.removePrefix("refs/heads/")
+        return LinkedWorktree.branchInUse(target, branch) != null
     }
 
     private fun peelToCommit(id: ObjectId): ObjectId? {
