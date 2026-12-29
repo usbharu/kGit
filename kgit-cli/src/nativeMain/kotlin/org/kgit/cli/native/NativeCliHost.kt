@@ -139,9 +139,27 @@ class NativeCliHost(
 
     override fun atomicMove(source: String, target: String, replaceExisting: Boolean) {
         val from = source.toPath()
-        val to = target.toPath()
+        var to = target.toPath()
+
+        // Writing through an existing symlink to a directory keeps the link,
+        // matching `git clone <src> <symlink-to-dir>` and the JVM host.
+        if (fileSystem.metadataOrNull(to)?.symlinkTarget != null) {
+            try {
+                val resolved = fileSystem.canonicalize(to)
+                if (fileSystem.metadataOrNull(resolved) != null) {
+                    to = resolved
+                }
+            } catch (_: Throwable) {
+                // Dangling or unreadable link: keep the lexical target.
+            }
+        }
         if (!replaceExisting && fileSystem.metadataOrNull(to) != null) {
             throw IOException("target already exists: $target")
+        }
+        if (replaceExisting) {
+            nativeHostPermissionBits(to.toString())?.let {
+                nativeHostSetPermissionBits(from.toString(), it)
+            }
         }
         try {
             fileSystem.atomicMove(from, to)
@@ -306,3 +324,13 @@ class NativeCliHost(
         override fun isEmpty(): Boolean = overrides.isEmpty()
     }
 }
+
+/**
+ * POSIX permission bits (0..0x1ff) for [path], or `null` on Windows and
+ * platforms without mode bits. Implemented in `posixNativeMain` because
+ * `nativeMain` is compiled as commonized metadata without C interop.
+ */
+internal expect fun nativeHostPermissionBits(path: String): Int?
+
+/** Applies POSIX permission bits; a no-op on Windows and non-POSIX hosts. */
+internal expect fun nativeHostSetPermissionBits(path: String, bits: Int)

@@ -201,3 +201,107 @@ internal fun exerciseIgnoreHostParity(
         )
     }
 }
+
+internal fun exerciseHostFilesystemContractParity(
+    root: String,
+    windows: Boolean,
+    hostFactory: (cwd: String, env: Map<String, String>, stdout: CliOutput, stderr: CliOutput) -> CliHost,
+    modeOf: (String) -> Int?,
+    setMode: (String, Int) -> Unit
+) {
+    val stdout = RecordingOutput()
+    val stderr = RecordingOutput()
+    val host = hostFactory(
+        root,
+        mapOf("HOME" to root, "GIT_CONFIG_NOSYSTEM" to "1"),
+        stdout,
+        stderr
+    )
+    host.createDirectories(root)
+
+    // Clone staging directories follow the process umask like `git clone`
+    // instead of inheriting Node's 0700 mkdtemp mode.
+    val reference = HostPath.resolve(root, "reference-dir", windows)
+    host.createDirectories(reference)
+    val temporary = host.createTempDirectory(root, "kgit-contract-")
+    assertTrue(host.isDirectory(temporary))
+    assertTrue(host.fileName(temporary)!!.startsWith("kgit-contract-"))
+    if (!windows) {
+        val referenceMode = modeOf(reference)
+        val temporaryMode = modeOf(temporary)
+        assertNotNull(referenceMode, "could not read reference directory mode")
+        assertNotNull(temporaryMode, "could not read temporary directory mode")
+        assertEquals(
+            referenceMode and 0x1FF,
+            temporaryMode and 0x1FF,
+            "createTempDirectory must respect the process umask"
+        )
+    }
+    host.deleteRecursively(temporary)
+    assertFalse(host.isDirectory(temporary))
+
+    if (!windows) {
+        // Replacing an existing empty directory carries its permissions over.
+        val existing = HostPath.resolve(root, "clone-existing", windows)
+        host.createDirectories(existing)
+        val expectedMode = 0x1E9 // 0751
+        setMode(existing, expectedMode)
+        val staging = host.createTempDirectory(root, "kgit-stage-")
+        host.writeText(HostPath.resolve(staging, "moved.txt", windows), "moved\n")
+        host.atomicMove(staging, existing, replaceExisting = true)
+        val afterMode = modeOf(existing)
+        assertNotNull(afterMode, "could not read replaced directory mode")
+        assertEquals(
+            expectedMode,
+            afterMode and 0x1FF,
+            "atomicMove did not preserve the existing directory permissions"
+        )
+        assertEquals(
+            "moved\n",
+            host.readText(HostPath.resolve(existing, "moved.txt", windows))
+        )
+
+        // A symlink to an existing directory is written through, not replaced.
+        val realDirectory = HostPath.resolve(root, "real-dir", windows)
+        host.createDirectories(realDirectory)
+        val link = HostPath.resolve(root, "dir-link", windows)
+        host.fileStore(root).writeSymbolicLink("dir-link", "real-dir")
+        val linkedStaging = host.createTempDirectory(root, "kgit-stage-link-")
+        host.writeText(
+            HostPath.resolve(linkedStaging, "through-link.txt", windows),
+            "via link\n"
+        )
+        host.atomicMove(linkedStaging, link, replaceExisting = true)
+        assertTrue(
+            host.fileStore(root).isSymbolicLink("dir-link"),
+            "atomicMove replaced the directory symlink itself"
+        )
+        assertEquals(
+            "via link\n",
+            host.readText(HostPath.resolve(link, "through-link.txt", windows))
+        )
+        assertTrue(host.isRegularFile(HostPath.resolve(realDirectory, "through-link.txt", windows)))
+        assertFalse(host.isDirectory(linkedStaging))
+
+        // writeFile follows an existing symlink instead of rejecting it.
+        host.writeText(HostPath.resolve(root, "write-target.txt", windows), "old\n")
+        host.fileStore(root).writeSymbolicLink("write-link.txt", "write-target.txt")
+        val writeLink = HostPath.resolve(root, "write-link.txt", windows)
+        host.writeFile(writeLink, "new\n".encodeToByteArray())
+        assertEquals(
+            "new\n",
+            host.readText(HostPath.resolve(root, "write-target.txt", windows))
+        )
+        assertTrue(host.fileStore(root).isSymbolicLink("write-link.txt"))
+
+        // A dangling symlink is deleted as a link, not skipped as missing.
+        val dangling = HostPath.resolve(root, "dangling-link", windows)
+        host.fileStore(root).writeSymbolicLink("dangling-link", "missing-target")
+        assertTrue(host.fileStore(root).isSymbolicLink("dangling-link"))
+        host.deleteRecursively(dangling)
+        assertFalse(
+            host.fileStore(root).isSymbolicLink("dangling-link"),
+            "deleteRecursively left a dangling symbolic link behind"
+        )
+    }
+}

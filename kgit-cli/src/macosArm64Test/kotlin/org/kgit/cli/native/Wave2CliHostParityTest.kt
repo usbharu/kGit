@@ -2,6 +2,7 @@ package org.kgit.cli.native
 
 import okio.FileSystem
 import org.kgit.cli.exerciseGlobalConfigAndIncludeParity
+import org.kgit.cli.exerciseHostFilesystemContractParity
 import org.kgit.cli.exerciseIgnoreHostParity
 import org.kgit.cli.fs.okioTestTempDirectory
 import kotlin.test.Test
@@ -45,6 +46,29 @@ class Wave2CliHostParityTest {
                     stderr = stderr
                 )
             }
+        } finally {
+            FileSystem.SYSTEM.deleteRecursively(root, mustExist = false)
+        }
+    }
+
+    @Test
+    fun hostFilesystemContractMatchesTheJvmHost() {
+        val root = okioTestTempDirectory(FileSystem.SYSTEM, "kgit-native-contract-")
+        try {
+            exerciseHostFilesystemContractParity(
+                root = root.toString(),
+                windows = false,
+                hostFactory = { cwd, env, stdout, stderr ->
+                    NativeCliHost(
+                        cwd = cwd,
+                        envOverrides = env,
+                        stdout = stdout,
+                        stderr = stderr
+                    )
+                },
+                modeOf = { path -> nativeHostPermissionBits(path) },
+                setMode = { path, mode -> nativeHostSetPermissionBits(path, mode) }
+            )
         } finally {
             FileSystem.SYSTEM.deleteRecursively(root, mustExist = false)
         }

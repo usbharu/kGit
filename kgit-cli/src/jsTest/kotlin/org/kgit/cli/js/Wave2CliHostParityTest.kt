@@ -3,6 +3,7 @@ package org.kgit.cli.js
 import okio.NodeJsFileSystem
 import okio.Path.Companion.toPath
 import org.kgit.cli.exerciseGlobalConfigAndIncludeParity
+import org.kgit.cli.exerciseHostFilesystemContractParity
 import org.kgit.cli.exerciseIgnoreHostParity
 import kotlin.test.Test
 
@@ -39,6 +40,29 @@ class Wave2CliHostParityTest {
                     stderr = stderr
                 )
             }
+        } finally {
+            NodeJsFileSystem.deleteRecursively(root.toPath(), mustExist = false)
+        }
+    }
+
+    @Test
+    fun hostFilesystemContractMatchesTheJvmHost() {
+        val root = NodeFs.mkdtempSync(HostPathTestSupport.join(NodeOs.tmpdir(), "kgit-js-contract-"))
+        try {
+            exerciseHostFilesystemContractParity(
+                root = root,
+                windows = windows,
+                hostFactory = { cwd, env, stdout, stderr ->
+                    JsCliHost(
+                        cwd = cwd,
+                        envOverrides = env,
+                        stdout = stdout,
+                        stderr = stderr
+                    )
+                },
+                modeOf = { path -> NodeFs.statSync(path).mode and 0x1FF },
+                setMode = { path, mode -> NodeFs.chmodSync(path, mode) }
+            )
         } finally {
             NodeJsFileSystem.deleteRecursively(root.toPath(), mustExist = false)
         }

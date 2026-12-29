@@ -1,3 +1,5 @@
+@file:OptIn(kotlin.js.ExperimentalWasmJsInterop::class)
+
 package org.kgit.cli.wasm
 
 import org.kgit.cli.fs.HostPath
@@ -12,6 +14,7 @@ import org.kgit.core.repo.Repository
 import org.kgit.core.repo.RepositoryLocation
 import org.kgit.core.repo.RepositoryLocator
 import org.kgit.core.repo.RepositoryPath
+import kotlin.random.Random
 
 /**
  * Node.js implementation of the common [CliHost] for Kotlin/Wasm.
@@ -96,10 +99,9 @@ class WasmCliHost(
     }
 
     override fun writeFile(path: String, data: ByteArray) {
-        decodeNodeUnit(
-            path,
-            nodeWriteFileAtomic(path, encodeNodeBase64(data), executable = false)
-        )
+        // Match the JVM/JS/Native hosts: write directly, following an existing
+        // (or dangling) symbolic link and leaving parent creation to callers.
+        decodeNodeUnit(path, nodeWriteFileDirect(path, encodeNodeBase64(data)))
     }
 
     override fun readText(path: String): String = readFile(path).decodeToString()
@@ -114,25 +116,66 @@ class WasmCliHost(
 
     override fun createTempDirectory(parent: String, prefix: String): String {
         createDirectories(parent)
-        val seed = HostPath.resolve(parent, prefix, windows)
-        val encoded = nodeMkdtemp(seed)
-        if (encoded.startsWith(NODE_FS_ERROR_PREFIX)) throwNodeError(seed, encoded)
-        if (!encoded.startsWith("P|")) {
-            throw NodeFileSystemException("unexpected Node mkdtemp result: $encoded")
+        // `mkdtemp` creates 0700, which would leak into a clone destination
+        // renamed into place. Create a regular directory with the process
+        // umask instead, matching `git clone`, the JVM and the other hosts.
+        repeat(1000) {
+            val candidate = HostPath.resolve(
+                parent,
+                prefix + Random.nextLong().toULong().toString(16),
+                windows
+            )
+            val encoded = nodeMkdirOnce(candidate)
+            if (encoded == "K") return candidate
+            val error = nodeError(encoded)
+            if (error?.code == "EEXIST") return@repeat
+            throwNodeError(candidate, encoded)
         }
-        return HostPath.normalize(encoded.substring(2), windows)
+        throw NodeFileSystemException("unable to create a temporary directory under $parent")
     }
 
     override fun atomicMove(source: String, target: String, replaceExisting: Boolean) {
+        var effectiveTarget = target
+        if (decodeNodeMetadataOrNull(target, nodeLstat(target))?.isSymbolicLink == true) {
+            // Resolve a symlink that points at an existing destination so the
+            // move writes through the link like the JVM host does.
+            val encoded = nodeRealpath(target)
+            if (encoded.startsWith("P|")) {
+                val resolved = HostPath.normalize(encoded.substring(2), windows)
+                if (nodeFollowedMetadata(resolved) != null) {
+                    effectiveTarget = resolved
+                }
+            }
+        }
+        if (replaceExisting && nodeFollowedMetadata(effectiveTarget) != null) {
+            permissionBitsOf(effectiveTarget)?.let { setPermissionBits(source, it) }
+        }
         decodeNodeUnit(
             target,
-            nodeMove(source, target, replaceExisting)
+            nodeMove(source, effectiveTarget, replaceExisting)
         )
     }
 
     override fun deleteRecursively(path: String) {
-        if (nodeFollowedMetadata(path) == null) return
+        // Use lstat semantics so a dangling symbolic link is deleted instead
+        // of being mistaken for a missing path.
+        if (decodeNodeMetadataOrNull(path, nodeLstat(path)) == null) return
         decodeNodeUnit(path, nodeDeleteRecursively(path))
+    }
+
+    private fun permissionBitsOf(path: String): Int? = try {
+        if (windows) null else decodeNodeMetadata(path, nodeStat(path)).mode and 0x1FF
+    } catch (_: Throwable) {
+        null
+    }
+
+    private fun setPermissionBits(path: String, bits: Int) {
+        if (windows) return
+        try {
+            decodeNodeUnit(path, nodeChmod(path, bits and 0x1FF))
+        } catch (_: Throwable) {
+            // Best effort; a non-POSIX filesystem has no mode to preserve.
+        }
     }
 
     override fun fileStore(path: String): FileStore = WasmNodeFileStore(path)
@@ -325,3 +368,43 @@ internal class WasmRepositoryPath(
 @OptIn(kotlin.io.encoding.ExperimentalEncodingApi::class)
 private fun encodeNodeBase64(data: ByteArray): String =
     kotlin.io.encoding.Base64.encode(data)
+
+@JsFun(
+    """(path, dataBase64) => {
+        try {
+            const fs = process.getBuiltinModule('fs');
+            const { Buffer } = process.getBuiltinModule('buffer');
+            fs.writeFileSync(path, Buffer.from(dataBase64, 'base64'));
+            return 'K';
+        } catch (e) {
+            return 'E|' + ((e && e.code) || 'EIO') + '|' + String((e && e.message) || e);
+        }
+    }"""
+)
+internal external fun nodeWriteFileDirect(path: String, dataBase64: String): String
+
+@JsFun(
+    """(path) => {
+        try {
+            const fs = process.getBuiltinModule('fs');
+            fs.mkdirSync(path);
+            return 'K';
+        } catch (e) {
+            return 'E|' + ((e && e.code) || 'EIO') + '|' + String((e && e.message) || e);
+        }
+    }"""
+)
+internal external fun nodeMkdirOnce(path: String): String
+
+@JsFun(
+    """(path, mode) => {
+        try {
+            const fs = process.getBuiltinModule('fs');
+            fs.chmodSync(path, mode);
+            return 'K';
+        } catch (e) {
+            return 'E|' + ((e && e.code) || 'EIO') + '|' + String((e && e.message) || e);
+        }
+    }"""
+)
+internal external fun nodeChmod(path: String, mode: Int): String

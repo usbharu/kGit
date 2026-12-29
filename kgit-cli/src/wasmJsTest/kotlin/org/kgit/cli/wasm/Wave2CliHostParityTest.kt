@@ -1,6 +1,9 @@
+@file:OptIn(kotlin.js.ExperimentalWasmJsInterop::class)
+
 package org.kgit.cli.wasm
 
 import org.kgit.cli.exerciseGlobalConfigAndIncludeParity
+import org.kgit.cli.exerciseHostFilesystemContractParity
 import org.kgit.cli.exerciseIgnoreHostParity
 import kotlin.test.Test
 
@@ -41,4 +44,38 @@ class Wave2CliHostParityTest {
             wasmTestCleanup(root)
         }
     }
+
+    @Test
+    fun hostFilesystemContractMatchesTheJvmHost() {
+        val root = wasmTestTempRoot("kgit-wasm-contract-")
+        try {
+            exerciseHostFilesystemContractParity(
+                root = root,
+                windows = windows,
+                hostFactory = { cwd, env, stdout, stderr ->
+                    WasmCliHost(
+                        cwd = cwd,
+                        envOverrides = env,
+                        stdout = stdout,
+                        stderr = stderr
+                    )
+                },
+                modeOf = { path ->
+                    decodeNodeMetadata(path, nodeStat(path)).mode and 0x1FF
+                },
+                setMode = { path, mode -> wasmTestSetMode(path, mode) }
+            )
+        } finally {
+            wasmTestCleanup(root)
+        }
+    }
 }
+
+@JsFun(
+    """(path, mode) => {
+        const fs = process.getBuiltinModule('fs');
+        fs.chmodSync(path, mode);
+        return 'K';
+    }"""
+)
+private external fun wasmTestSetMode(path: String, mode: Int): String

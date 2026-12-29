@@ -14,6 +14,7 @@ import java.io.OutputStream
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.FileAlreadyExistsException
 import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
 import java.util.Comparator
@@ -217,7 +218,9 @@ class JvmCliHost(
 
     override fun deleteRecursively(path: String) {
         val target = Path.of(path)
-        if (!Files.exists(target)) return
+        // NOFOLLOW_LINKS makes a dangling symbolic link itself deletable
+        // instead of being mistaken for a missing path.
+        if (!Files.exists(target, LinkOption.NOFOLLOW_LINKS)) return
         Files.walk(target).use { stream ->
             stream.sorted(Comparator.reverseOrder()).forEach { Files.deleteIfExists(it) }
         }

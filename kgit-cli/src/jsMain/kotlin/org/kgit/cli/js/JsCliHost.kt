@@ -16,6 +16,7 @@ import org.kgit.core.repo.Repository
 import org.kgit.core.repo.RepositoryLocation
 import org.kgit.core.repo.RepositoryLocator
 import org.kgit.core.repo.RepositoryPath
+import kotlin.random.Random
 
 /**
  * Node.js implementation of the common [CliHost].
@@ -107,15 +108,46 @@ class JsCliHost(
     }
 
     override fun createTempDirectory(parent: String, prefix: String): String {
-        val seed = HostPath.resolve(parent, prefix, windows)
-        return HostPath.normalize(NodeFs.mkdtempSync(seed), windows)
+        // Node's `mkdtemp` creates a 0700 directory. A clone staging directory
+        // is renamed into place unchanged, so create a regular directory with
+        // the process umask instead, matching `git clone` and the JVM host.
+        repeat(1000) {
+            val candidate = HostPath.resolve(
+                parent,
+                prefix + Random.nextLong().toULong().toString(16),
+                windows
+            )
+            try {
+                fileSystem.createDirectory(candidate.toPath(), mustCreate = true)
+                return candidate
+            } catch (error: okio.IOException) {
+                if (fileSystem.metadataOrNull(candidate.toPath()) == null) throw error
+            }
+        }
+        throw okio.IOException("unable to create a unique temporary directory in $parent")
     }
 
     override fun atomicMove(source: String, target: String, replaceExisting: Boolean) {
         val from = source.toPath()
-        val to = target.toPath()
+        var to = target.toPath()
+
+        // Writing through an existing symlink to a directory keeps the link,
+        // exactly like `git clone <src> <symlink-to-dir>` and the JVM host.
+        if (fileSystem.metadataOrNull(to)?.symlinkTarget != null) {
+            try {
+                val resolved = fileSystem.canonicalize(to)
+                if (fileSystem.metadataOrNull(resolved) != null) {
+                    to = resolved
+                }
+            } catch (_: Throwable) {
+                // Dangling or unreadable link: keep the lexical target.
+            }
+        }
         if (!replaceExisting && fileSystem.metadataOrNull(to) != null) {
             throw okio.IOException("target already exists: $target")
+        }
+        if (replaceExisting) {
+            permissionBits(to.toString())?.let { setPermissionBits(from.toString(), it) }
         }
         try {
             fileSystem.atomicMove(from, to)
@@ -127,6 +159,21 @@ class JsCliHost(
             } catch (_: okio.IOException) {
                 throw first
             }
+        }
+    }
+
+    private fun permissionBits(path: String): Int? = try {
+        if (windows) null else NodeFs.statSync(path).mode and 0x1FF
+    } catch (_: Throwable) {
+        null
+    }
+
+    private fun setPermissionBits(path: String, bits: Int) {
+        if (windows) return
+        try {
+            NodeFs.chmodSync(path, bits and 0x1FF)
+        } catch (_: Throwable) {
+            // Best effort; a non-POSIX filesystem has no mode to preserve.
         }
     }
 
