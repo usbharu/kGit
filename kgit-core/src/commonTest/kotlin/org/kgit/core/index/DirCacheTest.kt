@@ -264,6 +264,106 @@ class DirCacheTest {
     }
 
     @Test
+    fun versionFourPrefixStripUsesGitVarintEncoding() {
+        val vectors = listOf(
+            0 to byteArrayOf(0x00),
+            1 to byteArrayOf(0x01),
+            127 to byteArrayOf(0x7F),
+            128 to byteArrayOf(0x80.toByte(), 0x00),
+            200 to byteArrayOf(0x80.toByte(), 0x48),
+            16383 to byteArrayOf(0xFE.toByte(), 0x7F),
+            16384 to byteArrayOf(0xFF.toByte(), 0x00)
+        )
+        for ((strip, expectedVarint) in vectors) {
+            val firstPath = if (strip == 0) "a" else "a".repeat(strip)
+            val secondPath = if (strip == 0) "a0" else "b"
+            val cache = DirCache(
+                listOf(entry(firstPath, value = 1), entry(secondPath, value = 2)),
+                version = 4
+            )
+            val encoded = runUnderTest { cache.encode() }
+            val firstLength = firstPath.encodeToByteArray().size
+            val firstVarintOffset = 12 + 62
+            assertContentEquals(
+                byteArrayOf(0x00),
+                encoded.copyOfRange(firstVarintOffset, firstVarintOffset + 1),
+                "first version-4 entry must start with strip 0"
+            )
+            val secondVarintOffset = 12 + (62 + 1 + firstLength + 1) + 62
+            assertContentEquals(
+                expectedVarint,
+                encoded.copyOfRange(secondVarintOffset, secondVarintOffset + expectedVarint.size),
+                "Git varint for strip $strip"
+            )
+            assertEquals(cache, runUnderTest { DirCache.read(encoded) })
+        }
+    }
+
+    @Test
+    fun versionFourDecodesGitVarintPrefixStrips() {
+        val vectors = listOf(
+            0 to byteArrayOf(0x00),
+            1 to byteArrayOf(0x01),
+            127 to byteArrayOf(0x7F),
+            128 to byteArrayOf(0x80.toByte(), 0x00),
+            200 to byteArrayOf(0x80.toByte(), 0x48),
+            16383 to byteArrayOf(0xFE.toByte(), 0x7F),
+            16384 to byteArrayOf(0xFF.toByte(), 0x00)
+        )
+        for ((strip, encodedVarint) in vectors) {
+            val firstPath = if (strip == 0) "a" else "a".repeat(strip)
+            val suffix = if (strip == 0) "0" else "b"
+            val expectedSecondPath = if (strip == 0) "a0" else "b"
+            val raw = rawVersion4Index(
+                listOf(
+                    byteArrayOf(0x00) to firstPath.encodeToByteArray(),
+                    encodedVarint to suffix.encodeToByteArray()
+                )
+            )
+            val decoded = runUnderTest { DirCache.read(raw) }
+            assertEquals(
+                listOf(firstPath, expectedSecondPath),
+                decoded.entries.map { it.path },
+                "Git varint for strip $strip"
+            )
+        }
+    }
+
+    @Test
+    fun versionFourRejectsTruncatedAndOverflowingPrefixVarints() {
+        val truncated = rawVersion4Index(
+            listOf(
+                byteArrayOf(0x00) to "a".encodeToByteArray(),
+                byteArrayOf(0x80.toByte()) to ByteArray(0)
+            ),
+            terminateLastEntry = false
+        )
+        assertFailsWith<CorruptIndexException> {
+            runUnderTest { DirCache.read(truncated) }
+        }.also { assertTrue(it.message!!.contains("truncated version-4 index path")) }
+
+        val overflowing = rawVersion4Index(
+            listOf(
+                byteArrayOf(0x00) to "a".encodeToByteArray(),
+                ByteArray(16) { 0xFF.toByte() } to "b".encodeToByteArray()
+            )
+        )
+        assertFailsWith<CorruptIndexException> {
+            runUnderTest { DirCache.read(overflowing) }
+        }.also { assertTrue(it.message!!.contains("too large")) }
+
+        val removesTooMuch = rawVersion4Index(
+            listOf(
+                byteArrayOf(0x00) to "a".encodeToByteArray(),
+                byteArrayOf(0x80.toByte(), 0x48) to "b".encodeToByteArray()
+            )
+        )
+        assertFailsWith<CorruptIndexException> {
+            runUnderTest { DirCache.read(removesTooMuch) }
+        }.also { assertTrue(it.message!!.contains("removes 200 bytes")) }
+    }
+
+    @Test
     fun serializedEntriesMustAlreadyBeInCanonicalOrder() {
         val a = entry("a.txt")
         val b = entry("b.txt")
@@ -456,6 +556,33 @@ class DirCacheTest {
         writer.writeInt32Be(version)
         writer.writeInt32Be(entries.size)
         for (entry in entries) writeEntry(writer, entry)
+        val payload = writer.toByteArray()
+        return payload + Sha1.digest(payload)
+    }
+
+    /**
+     * Serializes version-4 entries from raw varint/suffix pairs so tests can
+     * verify decoding against externally known Git encodings.
+     */
+    private fun rawVersion4Index(
+        entries: List<Pair<ByteArray, ByteArray>>,
+        terminateLastEntry: Boolean = true
+    ): ByteArray {
+        val writer = ByteArrayBuilder()
+        writer.writeAscii("DIRC")
+        writer.writeInt32Be(4)
+        writer.writeInt32Be(entries.size)
+        for ((index, item) in entries.withIndex()) {
+            repeat(6) { writer.writeInt32Be(0) }
+            writer.writeInt32Be(FileMode.REGULAR_FILE.bits)
+            repeat(3) { writer.writeInt32Be(0) }
+            writer.write(ByteArray(20))
+            writer.writeByte(0)
+            writer.writeByte(0)
+            writer.write(item.first)
+            writer.write(item.second)
+            if (terminateLastEntry || index != entries.lastIndex) writer.writeByte(0)
+        }
         val payload = writer.toByteArray()
         return payload + Sha1.digest(payload)
     }

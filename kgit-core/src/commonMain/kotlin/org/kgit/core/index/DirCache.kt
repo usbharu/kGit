@@ -175,13 +175,31 @@ class DirCache(
         return index
     }
 
+    /**
+     * Writes Git's `encode_varint` representation. Git stores the most
+     * significant 7-bit group first and subtracts one from every group that is
+     * followed by another group. For example 200 encodes as `80 48`, not as
+     * LEB128's `C8 01`.
+     */
     private fun writeVarint(writer: ByteArrayBuilder, input: Int) {
+        require(input >= 0) { "varint value must be non-negative, was $input" }
+        if (input < 0x80) {
+            writer.writeByte(input)
+            return
+        }
+        val encoded = IntArray(VARINT_MAX_BYTES)
+        var position = encoded.size - 1
         var value = input
-        while (value >= 0x80) { // mutflow:ignore flipping the bound makes varint encoding loop forever
-            writer.writeByte((value and 0x7F) or 0x80)
+        encoded[position] = value and 0x7F
+        value = value ushr 7
+        while (value != 0) { // mutflow:ignore mutating this bound can make varint encoding loop forever
+            value -= 1
+            encoded[--position] = 0x80 or (value and 0x7F)
             value = value ushr 7
         }
-        writer.writeByte(value)
+        for (index in position until encoded.size) {
+            writer.writeByte(encoded[index])
+        }
     }
 
     private fun writeUInt16(writer: ByteArrayBuilder, value: Int) {
@@ -201,6 +219,10 @@ class DirCache(
         private const val EXTENDED_INTENT_TO_ADD = 0x2000
         private const val EXTENDED_SKIP_WORKTREE = 0x4000
         private const val EXTENDED_RESERVED_MASK = 0x9FFF
+
+        /** Maximum encoded length of an [Int] in Git's varint (5 groups). */
+        private const val VARINT_MAX_BYTES = 8
+        private const val VARINT_OVERFLOW_MASK = 0xFE00_0000_0000_0000uL
 
         private const val SPLIT_INDEX_EXTENSION = "link"
 
@@ -402,31 +424,39 @@ class DirCache(
             val entryEnd: Int
             if (version == 4) {
                 var cursor = nameStart
-                var remove = 0
-                var shift = 0
-                while (true) {
+                if (cursor >= checksumOffset) {
+                    throw CorruptIndexException(
+                        "truncated version-4 index path at offset $offset"
+                    )
+                }
+                var byte = bytes[cursor++].toInt() and 0xFF
+                var removeValue = (byte and 0x7F).toULong()
+                // Git's decode_varint: each continuation byte adds one to the
+                // accumulated value before shifting it left by seven bits.
+                while (byte and 0x80 != 0) { // mutflow:ignore mutating this test can make varint decoding loop forever
+                    removeValue += 1uL
+                    if (removeValue == 0uL ||
+                        (removeValue and VARINT_OVERFLOW_MASK) != 0uL
+                    ) {
+                        throw CorruptIndexException(
+                            "version-4 index path prefix at offset $offset is too large"
+                        )
+                    }
                     if (cursor >= checksumOffset) {
                         throw CorruptIndexException(
                             "truncated version-4 index path at offset $offset"
                         )
                     }
-                    val byte = bytes[cursor].toInt() and 0xFF
-                    remove = remove or ((byte and 0x7F) shl shift)
-                    cursor++
-                    if (byte and 0x80 == 0) break
-                    shift += 7
-                    if (shift > 28) {
-                        throw CorruptIndexException(
-                            "version-4 index path prefix at offset $offset is too large"
-                        )
-                    }
+                    byte = bytes[cursor++].toInt() and 0xFF
+                    removeValue = (removeValue shl 7) + (byte and 0x7F).toULong()
                 }
-                if (remove > previousPath.size) {
+                if (removeValue > previousPath.size.toULong()) {
                     throw CorruptIndexException(
-                        "version-4 index entry at offset $offset removes $remove bytes " +
+                        "version-4 index entry at offset $offset removes $removeValue bytes " +
                             "from a ${previousPath.size}-byte previous path"
                     )
                 }
+                val remove = removeValue.toInt()
                 var nul = cursor
                 while (nul < checksumOffset && bytes[nul] != 0.toByte()) nul++
                 if (nul >= checksumOffset) {
