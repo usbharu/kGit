@@ -19,6 +19,8 @@ internal external object NodeFs {
     fun mkdtempSync(prefix: String): String
     fun statSync(path: String): NodeStats
     fun chmodSync(path: String, mode: Int)
+    fun readlinkSync(path: String, encoding: String): String
+    fun symlinkSync(target: String, path: String)
 }
 
 @JsModule("node:buffer")
@@ -46,6 +48,9 @@ internal external fun nodeCommandLineArgs(): Array<String>
 
 @JsFun("() => -new Date().getTimezoneOffset()")
 internal external fun nodeOffsetMinutes(): Int
+
+@JsFun("(e) => { try { return e && typeof e.code === 'string' ? e.code : ''; } catch (_) { return ''; } }")
+internal external fun nodeErrorCode(error: Any?): String
 
 @OptIn(ExperimentalEncodingApi::class)
 internal fun ByteArray.toNodeBase64(): String = Base64.encode(this)

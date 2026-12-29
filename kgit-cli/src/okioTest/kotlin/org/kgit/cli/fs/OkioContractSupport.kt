@@ -112,6 +112,17 @@ internal fun exerciseOkioFileStore(
         assertTrue(listed.getValue("link.txt").isSymbolicLink)
         assertFalse(listed.getValue("link.txt").isDirectory)
 
+        // Okio's Path parser normalizes these targets; the raw platform path
+        // must round-trip them byte-for-byte as Git stores them.
+        val exactTargets = listOf("dir/", "./a", "a//b", "../d")
+        for ((index, exact) in exactTargets.withIndex()) {
+            val name = "exact-$index"
+            store.writeSymbolicLink(name, exact)
+            assertTrue(store.isSymbolicLink(name))
+            assertEquals(exact, store.readSymbolicLink(name))
+            assertEquals(exact.encodeToByteArray().toList(), store.readSymbolicLinkBytes(name).toList())
+        }
+
         // Writes may not escape the root through a symlink.
         val outside = scratch / "outside"
         fileSystem.createDirectories(outside)

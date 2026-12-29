@@ -97,8 +97,12 @@ class OkioFileStore(
     override fun readSymbolicLink(path: String): String {
         val target = resolve(path)
         val metadata = fileSystem.metadataOrNull(target) ?: throw NoSuchFileException(path)
-        return metadata.symlinkTarget?.toString()
+        val stored = metadata.symlinkTarget
             ?: throw IllegalArgumentException("not a symbolic link: $path")
+        if (OkioPlatformOps.isPosixHost) {
+            return OkioPlatformOps.readSymbolicLink(target.toString())
+        }
+        return stored.toString()
     }
 
     override fun writeSymbolicLink(path: String, target: String) {
@@ -116,7 +120,11 @@ class OkioFileStore(
             fileSystem.delete(link, mustExist = false)
         }
         try {
-            fileSystem.createSymlink(link, target.toPath())
+            if (OkioPlatformOps.isPosixHost) {
+                OkioPlatformOps.createSymbolicLink(link.toString(), target)
+            } else {
+                fileSystem.createSymlink(link, target.toPath())
+            }
         } catch (exception: UnsupportedOperationException) {
             throw UnsupportedOperationException(
                 "symbolic links are not supported on this filesystem: ${exception.message}",
