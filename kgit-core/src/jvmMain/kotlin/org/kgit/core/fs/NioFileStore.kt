@@ -680,19 +680,14 @@ class NioFileStore(val root: Path) : RootedFileStore {
         try {
             val view = Files.getFileAttributeView(path, PosixFileAttributeView::class.java)
             if (view != null) {
+                // Keep the permissions the filesystem and umask produced. Git
+                // only tracks the owner execute bit, so changing that bit must
+                // not add group/other read or execute access.
                 val permissions = view.readAttributes().permissions().toMutableSet()
-                val executeBits = setOf(
-                    PosixFilePermission.OWNER_EXECUTE,
-                    PosixFilePermission.GROUP_EXECUTE,
-                    PosixFilePermission.OTHERS_EXECUTE
-                )
-                permissions.add(PosixFilePermission.OWNER_READ)
-                permissions.add(PosixFilePermission.GROUP_READ)
-                permissions.add(PosixFilePermission.OTHERS_READ)
                 if (executable) {
-                    permissions.addAll(executeBits)
+                    permissions.add(PosixFilePermission.OWNER_EXECUTE)
                 } else {
-                    permissions.removeAll(executeBits)
+                    permissions.remove(PosixFilePermission.OWNER_EXECUTE)
                 }
                 view.setPermissions(permissions)
                 return
@@ -702,7 +697,7 @@ class NioFileStore(val root: Path) : RootedFileStore {
         }
 
         try {
-            path.toFile().setExecutable(executable, false)
+            path.toFile().setExecutable(executable, true)
         } catch (_: Exception) {
             // Executable bits are best effort on filesystems that lack them.
         }

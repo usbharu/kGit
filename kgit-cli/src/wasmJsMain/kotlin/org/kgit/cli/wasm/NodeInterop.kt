@@ -382,9 +382,13 @@ internal external fun nodeReadRange(path: String, offsetText: String, length: In
                     Math.random().toString(36).slice(2) + '.tmp'
             );
             const data = Buffer.from(dataBase64, 'base64');
-            const mode = executable ? 0o755 : 0o644;
-            fs.writeFileSync(temporary, data, { mode: mode, flag: 'wx' });
-            if (executable) fs.chmodSync(temporary, mode);
+            // Let the umask decide the base mode, then add the owner execute
+            // bit without widening group/other permissions.
+            fs.writeFileSync(temporary, data, { mode: 0o644, flag: 'wx' });
+            if (executable) {
+                const current = fs.statSync(temporary).mode & 0o7777;
+                fs.chmodSync(temporary, current | 0o100);
+            }
             try {
                 fs.renameSync(temporary, path);
                 temporary = null;
@@ -413,17 +417,19 @@ internal external fun nodeWriteFileAtomic(path: String, dataBase64: String, exec
             const pathModule = process.getBuiltinModule('path');
             const { Buffer } = process.getBuiltinModule('buffer');
             fs.mkdirSync(pathModule.dirname(path), { recursive: true });
-            const mode = executable ? 0o755 : 0o644;
             try {
                 fs.writeFileSync(path, Buffer.from(dataBase64, 'base64'), {
                     flag: 'wx',
-                    mode: mode
+                    mode: 0o644
                 });
             } catch (e) {
                 if (e && e.code === 'EEXIST') return 'X';
                 throw e;
             }
-            if (executable) fs.chmodSync(path, mode);
+            if (executable) {
+                const current = fs.statSync(path).mode & 0o7777;
+                fs.chmodSync(path, current | 0o100);
+            }
             return 'K';
         } catch (e) {
             return 'E|' + ((e && e.code) || 'EIO') + '|' + String((e && e.message) || e);
@@ -618,7 +624,7 @@ internal external fun nodeWriteSymbolicLinkBytes(path: String, targetBase64: Str
             const fs = process.getBuiltinModule('fs');
             const st = fs.statSync(path);
             const current = st.mode & 0o7777;
-            const updated = executable ? (current | 0o111) : (current & ~0o111);
+            const updated = executable ? (current | 0o100) : (current & ~0o100);
             fs.chmodSync(path, updated);
             return 'K';
         } catch (e) {

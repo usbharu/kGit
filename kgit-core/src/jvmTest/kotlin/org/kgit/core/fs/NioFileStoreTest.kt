@@ -9,6 +9,8 @@ import java.io.IOException
 import java.nio.file.FileSystems
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.attribute.PosixFilePermission
+import java.nio.file.attribute.PosixFilePermissions
 import java.util.Comparator
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
@@ -56,6 +58,54 @@ class NioFileStoreTest : FileStoreContractTest() {
         assertFalse(Files.isExecutable(root.resolve("run.sh")))
         runUnderTest { store.setExecutable("run.sh", true) }
         assertTrue(Files.isExecutable(root.resolve("run.sh")))
+    }
+
+    @Test
+    fun executableWritesDoNotWidenGroupOrOtherPermissions() {
+        assumeTrue(
+            "posix" in FileSystems.getDefault().supportedFileAttributeViews(),
+            "POSIX permissions are not supported"
+        )
+        val root = Files.createTempDirectory("kgit-nio-exec-mode-")
+        temporaryDirectories.add(root)
+        val store = NioFileStore(root)
+
+        runUnderTest {
+            store.write("run.sh", "#!/bin/sh\n".encodeToByteArray(), executable = true)
+        }
+        val written = Files.getPosixFilePermissions(root.resolve("run.sh"))
+        assertTrue(PosixFilePermission.OWNER_EXECUTE in written)
+        assertFalse(PosixFilePermission.GROUP_READ in written)
+        assertFalse(PosixFilePermission.GROUP_EXECUTE in written)
+        assertFalse(PosixFilePermission.OTHERS_READ in written)
+        assertFalse(PosixFilePermission.OTHERS_EXECUTE in written)
+    }
+
+    @Test
+    fun setExecutablePreservesExistingGroupAndOtherPermissions() {
+        assumeTrue(
+            "posix" in FileSystems.getDefault().supportedFileAttributeViews(),
+            "POSIX permissions are not supported"
+        )
+        val root = Files.createTempDirectory("kgit-nio-exec-preserve-")
+        temporaryDirectories.add(root)
+        val store = NioFileStore(root)
+        runUnderTest {
+            store.write("run.sh", "#!/bin/sh\n".encodeToByteArray(), executable = false)
+        }
+        val path = root.resolve("run.sh")
+        Files.setPosixFilePermissions(path, PosixFilePermissions.fromString("rw-r-----"))
+
+        runUnderTest { store.setExecutable("run.sh", true) }
+        assertEquals(
+            "rwxr-----",
+            PosixFilePermissions.toString(Files.getPosixFilePermissions(path))
+        )
+        runUnderTest { store.setExecutable("run.sh", false) }
+        assertEquals(
+            "rw-r-----",
+            PosixFilePermissions.toString(Files.getPosixFilePermissions(path))
+        )
     }
 
     @Test

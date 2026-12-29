@@ -4,6 +4,7 @@ package org.kgit.cli.wasm
 
 import org.kgit.cli.fs.HostPath
 import org.kgit.cli.fs.platformIsExecutable
+import org.kgit.cli.fs.platformSetExecutable
 import org.kgit.core.errors.FileTooLargeException
 import org.kgit.core.errors.NoSuchFileException
 import kotlin.test.Test
@@ -179,6 +180,37 @@ class WasmNodeFileStoreTest {
     }
 
     @Test
+    fun executableWritesRespectUmaskAndPreserveExistingBits() {
+        if (windows) return
+        val scratch = wasmTestTempRoot("kgit-wasm-exec-mode-")
+        try {
+            val root = HostPath.resolve(scratch, "store", windows)
+            val store = WasmNodeFileStore(root)
+            val expectedWritten = (0x1A4 and wasmTestUmask().inv()) or 0x40 // 0o644 & ~umask | 0o100
+
+            store.write("new.sh", "#!/bin/sh\n".encodeToByteArray(), executable = true)
+            val writtenPath = HostPath.resolve(root, "new.sh", windows)
+            assertEquals(expectedWritten, wasmTestStatMode(writtenPath))
+
+            assertTrue(
+                store.createNew("created.sh", "#!/bin/sh\n".encodeToByteArray(), executable = true)
+            )
+            val createdPath = HostPath.resolve(root, "created.sh", windows)
+            assertEquals(expectedWritten, wasmTestStatMode(createdPath))
+
+            store.write("existing.sh", "#!/bin/sh\n".encodeToByteArray())
+            val existingPath = HostPath.resolve(root, "existing.sh", windows)
+            wasmTestChmod(existingPath, 0x180) // 0o600: no group/other bits
+            store.setExecutable("existing.sh", true)
+            assertEquals(0x1C0, wasmTestStatMode(existingPath)) // 0o700
+            platformSetExecutable(existingPath, false)
+            assertEquals(0x180, wasmTestStatMode(existingPath))
+        } finally {
+            wasmTestCleanup(scratch)
+        }
+    }
+
+    @Test
     fun executableCheckUsesOwnerExecuteBitOnly() {
         if (windows) return
         val scratch = wasmTestTempRoot("kgit-wasm-exec-")
@@ -215,3 +247,26 @@ class WasmNodeFileStoreTest {
     }"""
 )
 private external fun wasmTestChmod(path: String, mode: Int): String
+
+@JsFun(
+    """(path) => {
+        try {
+            const fs = process.getBuiltinModule('fs');
+            return 'M|' + (fs.statSync(path).mode & 0o7777);
+        } catch (e) {
+            return 'E|' + ((e && e.code) || 'EIO') + '|' + String((e && e.message) || e);
+        }
+    }"""
+)
+private external fun wasmTestStatModeEncoded(path: String): String
+
+private fun wasmTestStatMode(path: String): Int {
+    val encoded = wasmTestStatModeEncoded(path)
+    require(encoded.startsWith("M|")) { "could not stat $path: $encoded" }
+    return encoded.substringAfter("M|").toInt()
+}
+
+@JsFun(
+    "() => process.umask()"
+)
+private external fun wasmTestUmask(): Int
