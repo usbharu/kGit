@@ -16,27 +16,31 @@ import org.kgit.core.storage.ObjectReader
  * `reset --mixed`) leave Git to refresh it on the next status invocation.
  *
  * When [fromTree] is given a previous index, `skip-worktree` and
- * `assume-unchanged` flags for paths that remain in the tree are carried over,
- * matching Git's `reset --mixed`.
+ * `assume-unchanged` flags for paths that remain in the tree are carried over
+ * (matching Git's `reset --mixed`), and optional trailing extensions are kept.
  */
 object IndexBuilder {
     /**
      * Returns a complete stage-0 index for [treeId].
      *
-     * When [preserveFlagsFrom] is supplied, index-only flags
+     * When [previousIndex] is supplied, index-only flags
      * (`skip-worktree` and `assume-unchanged`) are inherited for paths that
-     * exist at stage 0 in both the old index and the new tree.
+     * exist at stage 0 in both the old index and the new tree, and optional
+     * trailing extensions are preserved.
      */
     fun fromTree(
         objectReader: ObjectReader,
         treeId: ObjectId,
-        preserveFlagsFrom: DirCache? = null
+        previousIndex: DirCache? = null
     ): DirCache {
         // The canonical empty tree is often absent from a fresh repository's
         // object database, yet an empty index is the correct representation.
-        val version = preserveFlagsFrom?.version ?: 2
-        if (treeId == TreeBuilder.EMPTY_TREE_ID) return DirCache(emptyList(), version = version)
-        val previous = preserveFlagsFrom?.entries
+        val version = previousIndex?.version ?: 2
+        val extensions = previousIndex?.extensions.orEmpty()
+        if (treeId == TreeBuilder.EMPTY_TREE_ID) {
+            return DirCache(emptyList(), version = version, extensions = extensions)
+        }
+        val previous = previousIndex?.entries
             ?.filter { it.stage == 0 }
             ?.associateBy { it.path }
             .orEmpty()
@@ -50,7 +54,7 @@ object IndexBuilder {
                 skipWorktree = old?.skipWorktree ?: false
             )
         }
-        return DirCache(entries, version = version)
+        return DirCache(entries, version = version, extensions = extensions)
     }
 
     /** Alias for [fromTree]. */

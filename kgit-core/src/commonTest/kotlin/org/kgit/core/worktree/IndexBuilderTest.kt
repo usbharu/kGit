@@ -69,7 +69,8 @@ class IndexBuilderTest {
                     assumeValid = true
                 )
             ),
-            version = 3
+            version = 3,
+            extensions = listOf(org.kgit.core.index.IndexExtension("ZZZZ", byteArrayOf(1)))
         )
 
         val index = runUnderTest { IndexBuilder.fromTree(fixture.objects, tree, previous) }
@@ -77,6 +78,7 @@ class IndexBuilderTest {
         assertTrue(index.getEntry("a.txt")!!.skipWorktree)
         assertTrue(index.getEntry("b.txt")!!.let { !it.skipWorktree && !it.assumeValid })
         assertEquals(null, index.getEntry("gone.txt"))
+        assertEquals(listOf(org.kgit.core.index.IndexExtension("ZZZZ", byteArrayOf(1))), index.extensions)
     }
 
     @Test

@@ -10,6 +10,7 @@ import org.kgit.core.ObjectId
 import org.kgit.core.ObjectType
 import org.kgit.core.index.DirCache
 import org.kgit.core.index.DirCacheEntry
+import org.kgit.core.index.IndexExtension
 import org.kgit.core.objects.FileMode
 import org.kgit.core.testing.MutationTest
 import org.kgit.core.testing.runUnderTest
@@ -144,6 +145,26 @@ class ResetServiceTest {
 
         assertNull(fixture.base.repository.indexFile.read().getEntry("c.txt"))
         assertFalse(fixture.base.repository.indexFile.read().getEntry("a.txt")!!.skipWorktree)
+    }
+
+    @Test
+    fun mixedAndPathspecResetPreserveUnknownOptionalIndexExtensions() {
+        val fixture = Fixture()
+        val extension = IndexExtension("ZZZZ", byteArrayOf(7, 8))
+        fixture.base.repository.indexFile.update { index ->
+            DirCache(index.entries, index.version, listOf(extension))
+        }
+
+        runUnderTest { fixture.service().reset(
+            ResetMode.MIXED,
+            fixture.commitA,
+            "HEAD~1",
+            fixture.base.ident
+        ) }
+        assertEquals(listOf(extension), fixture.base.repository.indexFile.read().extensions)
+
+        runUnderTest { fixture.service().resetPaths("HEAD", listOf("a.txt")) }
+        assertEquals(listOf(extension), fixture.base.repository.indexFile.read().extensions)
     }
 
     @Test

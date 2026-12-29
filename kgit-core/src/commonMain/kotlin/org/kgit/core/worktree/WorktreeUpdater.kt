@@ -533,7 +533,7 @@ class WorktreeUpdater(private val repository: Repository) {
         return DirCache(
             newEntries,
             plan.currentIndex.version,
-            emptyList()
+            plan.currentIndex.extensions
         )
     }
 
@@ -817,7 +817,7 @@ class WorktreeUpdater(private val repository: Repository) {
             if (entry.path !in plan.actions) newEntries.add(entry)
         }
         newEntries.addAll(replacement.values)
-        return DirCache(newEntries, currentIndex.version, emptyList())
+        return DirCache(newEntries, currentIndex.version, currentIndex.extensions)
     }
 
     private fun stageZero(index: DirCache): Map<String, DirCacheEntry> {

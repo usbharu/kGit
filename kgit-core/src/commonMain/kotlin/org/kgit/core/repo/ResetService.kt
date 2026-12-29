@@ -168,7 +168,7 @@ class ResetService(private val repository: Repository) {
                 return false
             }
 
-            val builder = DirCacheBuilder(index.version)
+            val builder = DirCacheBuilder(index.version, index.extensions)
             val removedPaths = LinkedHashSet<String>()
             for (entry in index.entries) {
                 if (conflictsWithSelection(entry.path)) {

@@ -2,7 +2,9 @@ package org.kgit.cli
 
 import java.nio.file.Files
 import java.nio.file.Path
+import java.security.MessageDigest
 import kotlin.test.Test
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
@@ -39,6 +41,42 @@ class Wave3WorktreeMergeInteropTest {
         return gitOk(repo, "rev-parse", "HEAD").trim()
     }
 
+
+    private fun appendIndexExtension(repo: Path, signature: String, payload: ByteArray) {
+        val index = repo.resolve(".git").resolve("index")
+        val bytes = Files.readAllBytes(index)
+        val body = bytes.copyOfRange(0, bytes.size - 20)
+        val withExtension = body +
+            signature.toByteArray(Charsets.US_ASCII) +
+            byteArrayOf(
+                (payload.size ushr 24).toByte(),
+                (payload.size ushr 16).toByte(),
+                (payload.size ushr 8).toByte(),
+                payload.size.toByte()
+            ) +
+            payload
+        val checksum = MessageDigest.getInstance("SHA-1").digest(withExtension)
+        Files.write(index, withExtension + checksum)
+    }
+
+    private fun assertIndexHasExtension(repo: Path, signature: String, payload: ByteArray) {
+        val bytes = Files.readAllBytes(repo.resolve(".git").resolve("index"))
+        val expected = signature.toByteArray(Charsets.US_ASCII) +
+            byteArrayOf(
+                (payload.size ushr 24).toByte(),
+                (payload.size ushr 16).toByte(),
+                (payload.size ushr 8).toByte(),
+                payload.size.toByte()
+            ) +
+            payload
+        assertTrue(
+            bytes.asList().windowed(expected.size).any { window ->
+                window.toByteArray().contentEquals(expected)
+            },
+            "index must retain optional extension $signature"
+        )
+    }
+
     @Test
     fun mixedResetPreservesSkipWorktreeAndAssumeUnchangedFlags() {
         requireGit()
@@ -63,6 +101,53 @@ class Wave3WorktreeMergeInteropTest {
             assertTrue("S a.txt" in listed.lineSequence(), listed)
             assertTrue(listed.lineSequence().any { it == "h b.txt" }, listed)
             assertEquals("", gitOk(repo, "status", "--porcelain").trim())
+        }
+    }
+
+    @Test
+    fun checkoutResetMergeConflictAndAbortPreserveUnknownOptionalIndexExtensions() {
+        requireGit()
+        withTempDir { root ->
+            val repo = root.resolve("repo")
+            initRepo(repo)
+            write(repo, "f.txt", "base\n")
+            commit(repo, "base")
+            gitOk(repo, "checkout", "-q", "-b", "other")
+            write(repo, "f.txt", "other\n")
+            commit(repo, "other")
+            gitOk(repo, "checkout", "-q", "main")
+            val extension = byteArrayOf(1, 2, 3, 4)
+            appendIndexExtension(repo, "ZZZZ", extension)
+
+            val checkout = runKg(repo, "checkout", "other")
+            assertEquals(0, checkout.exitCode, checkout.stderr)
+            assertIndexHasExtension(repo, "ZZZZ", extension)
+            assertEquals("other\n", Files.readString(repo.resolve("f.txt")))
+
+            val reset = runKg(repo, "reset", "--mixed", "main")
+            assertEquals(0, reset.exitCode, reset.stderr)
+            assertIndexHasExtension(repo, "ZZZZ", extension)
+
+            val conflictRepo = root.resolve("conflict")
+            initRepo(conflictRepo)
+            write(conflictRepo, "f.txt", "a\nb\nc\n")
+            commit(conflictRepo, "base")
+            gitOk(conflictRepo, "checkout", "-q", "-b", "side")
+            write(conflictRepo, "f.txt", "a\nTHEIRS\nc\n")
+            commit(conflictRepo, "theirs")
+            gitOk(conflictRepo, "checkout", "-q", "main")
+            write(conflictRepo, "f.txt", "a\nOURS\nc\n")
+            commit(conflictRepo, "ours")
+            appendIndexExtension(conflictRepo, "ZZZZ", extension)
+
+            val merge = runKg(conflictRepo, "merge", "side")
+            assertEquals(1, merge.exitCode, merge.stderr)
+            assertIndexHasExtension(conflictRepo, "ZZZZ", extension)
+
+            val abort = runKg(conflictRepo, "merge", "--abort")
+            assertEquals(0, abort.exitCode, abort.stderr)
+            assertIndexHasExtension(conflictRepo, "ZZZZ", extension)
+            assertEquals("a\nOURS\nc\n", Files.readString(conflictRepo.resolve("f.txt")))
         }
     }
 }

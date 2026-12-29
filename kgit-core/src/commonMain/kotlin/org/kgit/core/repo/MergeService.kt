@@ -1231,8 +1231,8 @@ class MergeService(private val repository: Repository) {
         try {
             if (storedOrig == null) stateTransaction.writeOrigHead(currentHead)
             stateTransaction.clearMergeFiles()
-            val newIndex = IndexBuilder.fromTree(objects, origCommit.tree)
-            repository.indexFile.updateTransaction { _, publish ->
+            repository.indexFile.updateTransaction { currentIndex, publish ->
+                val newIndex = IndexBuilder.fromTree(objects, origCommit.tree, currentIndex)
                 val snapshots = WorktreeTransactions.capture(workTree, mutationRoots, repository.isWindows)
                 try {
                     // Delete deepest paths first, then restore every involved path
@@ -2591,7 +2591,7 @@ class MergeService(private val repository: Repository) {
         // Keep the index in path/stage order after adding conflict stages.
         entries.addAll(stageZero.values)
         entries.addAll(plan.conflictEntries)
-        return DirCache(entries, currentIndex.version)
+        return DirCache(entries, currentIndex.version, currentIndex.extensions)
     }
 
     private fun addStage(entries: MutableList<DirCacheEntry>, item: TreeItem?, stage: Int) {

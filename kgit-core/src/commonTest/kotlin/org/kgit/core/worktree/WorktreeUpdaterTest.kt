@@ -9,6 +9,7 @@ import kotlin.test.assertTrue
 import org.kgit.core.ObjectType
 import org.kgit.core.index.DirCache
 import org.kgit.core.index.DirCacheEntry
+import org.kgit.core.index.IndexExtension
 import org.kgit.core.objects.FileMode
 import org.kgit.core.testing.MutationTest
 import org.kgit.core.testing.runUnderTest
@@ -62,6 +63,43 @@ class WorktreeUpdaterTest {
             assertEquals(entry.mtimeSeconds, entry.ctimeSeconds)
             assertEquals(entry.size, fixture.workTree.size(entry.path))
         }
+    }
+
+    @Test
+    fun preservesUnknownOptionalIndexExtensionsOnCheckout() {
+        val fixture = WorktreeFixture()
+        val base = fixture.tree(listOf(TestFile.text("a.txt", "one\n")))
+        val baseCommit = fixture.commit(base, message = "base")
+        fixture.initialise(baseCommit, base)
+        val extension = IndexExtension("ZZZZ", byteArrayOf(1, 2, 3))
+        fixture.repository.indexFile.update { index ->
+            DirCache(index.entries, index.version, listOf(extension))
+        }
+        val target = fixture.tree(listOf(TestFile.text("a.txt", "two\n")))
+
+        runUnderTest { WorktreeUpdater(fixture.repository).updateToTree(target) }
+
+        assertEquals(listOf(extension), fixture.repository.indexFile.read().extensions)
+    }
+
+    @Test
+    fun preservesUnknownOptionalIndexExtensionsOnPathCheckout() {
+        val fixture = WorktreeFixture()
+        val base = fixture.tree(
+            listOf(TestFile.text("a.txt", "one\n"), TestFile.text("b.txt", "bee\n"))
+        )
+        val baseCommit = fixture.commit(base, message = "base")
+        fixture.initialise(baseCommit, base)
+        val extension = IndexExtension("ZZZZ", byteArrayOf(4, 5))
+        fixture.repository.indexFile.update { index ->
+            DirCache(index.entries, index.version, listOf(extension))
+        }
+
+        runUnderTest {
+            WorktreeUpdater(fixture.repository).restorePaths(listOf("a.txt"))
+        }
+
+        assertEquals(listOf(extension), fixture.repository.indexFile.read().extensions)
     }
 
     @Test

@@ -13,6 +13,7 @@ import org.kgit.core.diff.ConflictStyle
 import org.kgit.core.diff.ThreeWayMerge
 import org.kgit.core.index.DirCache
 import org.kgit.core.index.DirCacheEntry
+import org.kgit.core.index.IndexExtension
 import org.kgit.core.objects.Blob
 import org.kgit.core.objects.Commit
 import org.kgit.core.objects.TreeFlattener
@@ -401,6 +402,27 @@ class MergeServiceTest {
             fixture.gitStore.read("MERGE_HEAD").decodeToString()
         )
         runUnderTest { service(fixture).abort(fixture.ident) }
+    }
+
+    @Test
+    fun conflictAndAbortPreserveUnknownOptionalIndexExtensions() {
+        val fixture = fixture()
+        val (_, _, sideCommit) = diverged(
+            fixture,
+            listOf(TestFile.text("f.txt", "a\nb\nc\n")),
+            listOf(TestFile.text("f.txt", "a\nOURS\nc\n")),
+            listOf(TestFile.text("f.txt", "a\nTHEIRS\nc\n"))
+        )
+        val extension = IndexExtension("ZZZZ", byteArrayOf(9, 10))
+        fixture.repository.indexFile.update { index ->
+            DirCache(index.entries, index.version, listOf(extension))
+        }
+
+        runUnderTest { merge(fixture, sideCommit) }
+        assertEquals(listOf(extension), fixture.repository.indexFile.read().extensions)
+
+        runUnderTest { service(fixture).abort(fixture.ident) }
+        assertEquals(listOf(extension), fixture.repository.indexFile.read().extensions)
     }
 
     @Test
