@@ -335,7 +335,6 @@ class WasmNodeFileStore(rootPath: String) : RootedFileStore {
     }
 
     override fun setExecutable(path: String, executable: Boolean) {
-        if (windows) return
         val target = resolve(path)
         val metadata = decodeNodeMetadataOrNull(path, nodeLstat(target))
             ?: throw NoSuchFileException(path)
@@ -343,6 +342,9 @@ class WasmNodeFileStore(rootPath: String) : RootedFileStore {
             throw IllegalArgumentException("not a regular file: $path")
         }
         ensureReadableInsideRoot(target, path)
+        // Windows has no executable mode bits, but the target must still be
+        // validated like any other platform before this becomes a no-op.
+        if (windows) return
         decodeNodeUnit(path, nodeSetExecutable(target, executable))
     }
 

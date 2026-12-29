@@ -180,6 +180,32 @@ class WasmNodeFileStoreTest {
     }
 
     @Test
+    fun setExecutableValidatesTheTargetBeforePlatformHandling() {
+        val scratch = wasmTestTempRoot("kgit-wasm-exec-contract-")
+        try {
+            val root = HostPath.resolve(scratch, "store", windows)
+            val store = WasmNodeFileStore(root)
+
+            assertFailsWith<NoSuchFileException> {
+                store.setExecutable("missing.sh", true)
+            }
+            store.mkdirs("dir")
+            assertFailsWith<IllegalArgumentException> {
+                store.setExecutable("dir", true)
+            }
+            if (!windows) {
+                store.write("target.txt", "target".encodeToByteArray())
+                store.writeSymbolicLink("link.txt", "target.txt")
+                assertFailsWith<IllegalArgumentException> {
+                    store.setExecutable("link.txt", true)
+                }
+            }
+        } finally {
+            wasmTestCleanup(scratch)
+        }
+    }
+
+    @Test
     fun executableWritesRespectUmaskAndPreserveExistingBits() {
         if (windows) return
         val scratch = wasmTestTempRoot("kgit-wasm-exec-mode-")
