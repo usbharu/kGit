@@ -677,12 +677,15 @@ class Repository private constructor(
                 throw IllegalArgumentException("invalid initial branch name: $initialBranch")
             }
 
-            val existed = gitDir.isFile("HEAD")
-            if (!existed || reinitialize) {
+            val headExisted = gitDir.isFile("HEAD")
+            val configExisted = gitDir.exists(CONFIG)
+            if (!configExisted) {
                 writeInitialConfig(gitDir, bare, ignoreCase, precomposeUnicode)
+            } else if (reinitialize) {
+                fillMissingInitialConfig(gitDir, bare, ignoreCase, precomposeUnicode)
+            }
+            if (!headExisted) {
                 gitDir.write("HEAD", "ref: refs/heads/$initialBranch\n".encodeToByteArray())
-            } else if (!gitDir.exists(CONFIG)) {
-                writeInitialConfig(gitDir, bare, ignoreCase, precomposeUnicode)
             }
 
             ensureLayout(gitDir)
@@ -868,6 +871,40 @@ class Repository private constructor(
                 )
             }
             config.save(gitDir, CONFIG)
+        }
+
+        /**
+         * Re-initializing an existing repository must not discard user
+         * configuration or HEAD. Like Git's re-init, only missing default keys
+         * are added, leaving existing values, comments and formatting intact.
+         */
+        private fun fillMissingInitialConfig(
+            gitDir: FileStore,
+            bare: Boolean,
+            ignoreCase: Boolean?,
+            precomposeUnicode: Boolean?
+        ) {
+            val config = GitConfig.load(gitDir, CONFIG, missingOk = true)
+            var changed = false
+            fun ensureDefault(key: String, value: String) {
+                if (config.getString("core", null, key) == null) {
+                    config.setString("core", null, key, value)
+                    changed = true
+                }
+            }
+            ensureDefault("repositoryformatversion", "0")
+            ensureDefault("filemode", "true")
+            ensureDefault("bare", if (bare) "true" else "false")
+            if (!bare) {
+                ensureDefault("logallrefupdates", "true")
+            }
+            if (ignoreCase != null) {
+                ensureDefault("ignorecase", ignoreCase.toString())
+            }
+            if (precomposeUnicode != null) {
+                ensureDefault("precomposeunicode", precomposeUnicode.toString())
+            }
+            if (changed) config.save(gitDir, CONFIG)
         }
 
         /**

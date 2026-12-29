@@ -87,20 +87,33 @@ class RepositoryTest {
     }
 
     @Test
-    fun explicitReinitializeResetsHeadAndConfig() {
+    fun explicitReinitializePreservesHeadAndConfigAndFillsMissingKeys() {
         val gitDir = MemoryFileStore()
         val workTree = MemoryFileStore()
         val first = Repository.init(gitDir, workTree)
         first.refDatabase.setHeadSymbolic("refs/heads/topic")
-        first.config.setString("user", null, "name", "Alice")
         first.saveConfig()
+        gitDir.write(
+            "config",
+            (
+                "# keep this comment\n" +
+                    "[core]\n\trepositoryformatversion = 0\n" +
+                    "[user]\n\tname = Alice\n"
+                ).encodeToByteArray()
+        )
 
         val second = runUnderTest {
             Repository.init(gitDir, workTree, initialBranch = "main", reinitialize = true)
         }
-        assertEquals("ref: refs/heads/main\n", gitDir.read("HEAD").decodeToString())
-        assertNull(second.config.getString("user", null, "name"))
+        assertEquals("ref: refs/heads/topic\n", gitDir.read("HEAD").decodeToString())
+        assertEquals("Alice", second.config.getString("user", null, "name"))
         assertEquals(0, second.config.getInt("core", null, "repositoryformatversion"))
+        assertEquals(true, second.config.getBoolean("core", null, "filemode"))
+        assertEquals(false, second.config.getBoolean("core", null, "bare"))
+        assertEquals(true, second.config.getBoolean("core", null, "logallrefupdates"))
+        val saved = gitDir.read("config").decodeToString()
+        assertTrue("# keep this comment" in saved, saved)
+        assertTrue("name = Alice" in saved, saved)
     }
 
     @Test
