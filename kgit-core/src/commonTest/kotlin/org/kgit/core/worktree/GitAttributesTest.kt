@@ -99,6 +99,41 @@ class GitAttributesTest {
     }
 
     @Test
+    fun attributePatternsSupportPosixCharacterClasses() {
+        write(
+            ".gitattributes",
+            """
+            data[[:digit:]].txt text eol=crlf
+            data[[:alpha:]].log -text
+            """.trimIndent()
+        )
+        val attributes = attributes()
+
+        assertConverted(attributes, "data1.txt", LineEnding.CRLF)
+        assertConverted(attributes, "sub/data9.txt", LineEnding.CRLF)
+        assertConverted(attributes, "datax.txt", LineEnding.LF, text = false)
+        assertConverted(attributes, "datax.log", LineEnding.LF, text = false)
+        assertConverted(attributes, "data1.log", LineEnding.LF, text = false)
+    }
+
+    @Test
+    fun cQuotedAttributePatternsAcceptSpacesAndEscapes() {
+        write(
+            ".gitattributes",
+            """
+            "a b.txt" text eol=crlf
+            "tab\tname.txt" text eol=crlf
+            """.trimIndent()
+        )
+        val attributes = attributes()
+
+        assertConverted(attributes, "a b.txt", LineEnding.CRLF)
+        assertConverted(attributes, "tab\tname.txt", LineEnding.CRLF)
+        assertConverted(attributes, "a", LineEnding.LF, text = false)
+        assertConverted(attributes, "b.txt", LineEnding.LF, text = false)
+    }
+
+    @Test
     fun binaryMinusTextAndAutoDetectionSkipConversion() {
         write(
             ".gitattributes",

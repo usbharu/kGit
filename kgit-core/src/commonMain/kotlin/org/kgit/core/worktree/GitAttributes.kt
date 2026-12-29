@@ -4,6 +4,7 @@ import org.kgit.core.errors.NoSuchFileException
 import org.kgit.core.fs.FileStore
 import org.kgit.core.fs.FileStorePaths
 import org.kgit.core.repo.GitConfig
+import org.kgit.core.util.WildMatch
 
 /**
  * Thrown when a path selects a Git feature kGit cannot implement.
@@ -547,8 +548,12 @@ class GitAttributes(
     }
 
     /**
-     * Splits a pattern and its attributes on unescaped whitespace. Backslash
-     * escapes are preserved so the pattern compiler can interpret them.
+     * Splits a pattern and its attributes on unescaped whitespace.
+     *
+     * A C-quoted token such as `"a b.txt"` is unquoted like Git's
+     * `unquote_c_style`, so spaces and escape sequences can be part of a
+     * pattern. Unquoted backslash escapes are preserved for the wildcard
+     * matcher to interpret.
      */
     private fun splitFields(line: String): List<String> {
         val result = ArrayList<String>()
@@ -557,6 +562,16 @@ class GitAttributes(
         while (index < line.length) {
             val character = line[index]
             when {
+                character == '"' && field.isEmpty() -> {
+                    val quoted = readQuotedField(line, index)
+                    if (quoted != null) {
+                        if (quoted.first.isNotEmpty()) result.add(quoted.first)
+                        index = quoted.second
+                    } else {
+                        field.append(character)
+                        index++
+                    }
+                }
                 character == '\\' && index + 1 < line.length -> {
                     field.append(character).append(line[index + 1])
                     index += 2
@@ -576,6 +591,62 @@ class GitAttributes(
         }
         if (field.isNotEmpty()) result.add(field.toString())
         return result
+    }
+
+    /** Decodes a C-quoted token starting at [start]; returns text and next index. */
+    private fun readQuotedField(line: String, start: Int): Pair<String, Int>? {
+        val bytes = ArrayList<Byte>()
+        var index = start + 1
+        while (index < line.length) {
+            val character = line[index]
+            when {
+                character == '"' -> {
+                    val decoded = try {
+                        bytes.toByteArray().decodeToString(throwOnInvalidSequence = true)
+                    } catch (_: Exception) {
+                        return null
+                    }
+                    return decoded to (index + 1)
+                }
+                character == '\\' -> {
+                    if (index + 1 >= line.length) return null
+                    val escaped = line[index + 1]
+                    when (escaped) {
+                        'a' -> { bytes.add(7); index += 2 }
+                        'b' -> { bytes.add(8); index += 2 }
+                        't' -> { bytes.add(9); index += 2 }
+                        'n' -> { bytes.add(10); index += 2 }
+                        'v' -> { bytes.add(11); index += 2 }
+                        'f' -> { bytes.add(12); index += 2 }
+                        'r' -> { bytes.add(13); index += 2 }
+                        '\\' -> { bytes.add('\\'.code.toByte()); index += 2 }
+                        '"' -> { bytes.add('"'.code.toByte()); index += 2 }
+                        in '0'..'7' -> {
+                            var value = 0
+                            var digits = 0
+                            var cursor = index + 1
+                            while (cursor < line.length && digits < 3 &&
+                                line[cursor] in '0'..'7'
+                            ) {
+                                value = value * 8 + (line[cursor] - '0')
+                                cursor++
+                                digits++
+                            }
+                            if (value > 0xFF) return null
+                            bytes.add(value.toByte())
+                            index = cursor
+                        }
+                        else -> return null
+                    }
+                }
+                else -> {
+                    val encoded = character.toString().encodeToByteArray()
+                    for (byte in encoded) bytes.add(byte)
+                    index++
+                }
+            }
+        }
+        return null
     }
 
     private enum class TextState {
@@ -679,16 +750,19 @@ class GitAttributes(
 }
 
 /**
- * One gitattributes pattern compiled to an anchored regular expression.
+ * One gitattributes pattern backed by [WildMatch].
  *
  * Matching is done against the path relative to the directory that contains
  * the attributes file. Patterns without a slash are matched against the file
  * name at any depth; patterns with a slash are anchored at that directory.
+ * WildMatch supplies Git's byte-based wildcards and POSIX character classes
+ * such as `[[:digit:]]`.
  */
 internal class AttributePattern private constructor(
-    private val regex: Regex?
+    private val pattern: String
 ) {
-    fun matches(path: String): Boolean = regex?.matches(path) == true
+    fun matches(path: String): Boolean =
+        WildMatch.matches(pattern, path, pathname = true)
 
     companion object {
         /** Returns `null` for a pattern that can never match a file. */
@@ -701,114 +775,11 @@ internal class AttributePattern private constructor(
             }
 
             val leadingSlash = raw.startsWith("/")
-            var index = if (leadingSlash) 1 else 0
-            val body = raw.substring(index)
+            val body = raw.substring(if (leadingSlash) 1 else 0)
             if (body.isEmpty()) return null
             val anchored = leadingSlash || body.contains('/')
-
-            val regex = StringBuilder("^")
-            if (!anchored) regex.append("(?:.*/)?")
-            while (index < raw.length) {
-                when (val character = raw[index]) {
-                    '\\' -> {
-                        if (index + 1 < raw.length) {
-                            appendLiteral(regex, raw[index + 1])
-                            index += 2
-                        } else {
-                            appendLiteral(regex, '\\')
-                            index++
-                        }
-                    }
-                    '*' -> {
-                        var end = index
-                        while (end < raw.length && raw[end] == '*') end++
-                        val componentStart = index == 0 || raw[index - 1] == '/'
-                        if (end - index >= 2 && componentStart &&
-                            end < raw.length && raw[end] == '/'
-                        ) {
-                            // `**/` matches zero or more leading directories.
-                            regex.append("(?:.*/)?")
-                            end++
-                        } else if (end - index >= 2 && componentStart && end == raw.length) {
-                            // A trailing `/**` matches everything below.
-                            regex.append(".*")
-                        } else {
-                            // Other consecutive asterisks behave like one `*`.
-                            regex.append("[^/]*")
-                        }
-                        index = end
-                    }
-                    '?' -> {
-                        regex.append("[^/]")
-                        index++
-                    }
-                    '[' -> {
-                        val translated = translateClass(raw, index)
-                        if (translated == null) {
-                            appendLiteral(regex, '[')
-                            index++
-                        } else {
-                            regex.append('[').append(translated.first).append(']')
-                            index = translated.second
-                        }
-                    }
-                    else -> {
-                        appendLiteral(regex, character)
-                        index++
-                    }
-                }
-            }
-            regex.append('$')
-            return try {
-                AttributePattern(Regex(regex.toString()))
-            } catch (_: IllegalArgumentException) {
-                null
-            }
+            val wildcardPattern = if (anchored) body else "**/$body"
+            return AttributePattern(wildcardPattern)
         }
-
-        /** Returns the class body and the index after the closing `]`. */
-        private fun translateClass(pattern: String, start: Int): Pair<String, Int>? {
-            var index = start + 1
-            if (index >= pattern.length) return null
-            val result = StringBuilder()
-            if (pattern[index] == '!' || pattern[index] == '^') {
-                result.append('^')
-                index++
-            }
-            var first = true
-            while (index < pattern.length) {
-                val character = pattern[index]
-                if (character == ']' && !first) {
-                    return result.toString() to (index + 1)
-                }
-                if (character == '\\' && index + 1 < pattern.length) {
-                    appendClassCharacter(result, pattern[index + 1])
-                    index += 2
-                } else {
-                    if (character == ']' && first) result.append('\\')
-                    if (character == '\\' || character == '[' || character == '^') {
-                        result.append('\\')
-                    }
-                    result.append(character)
-                    index++
-                }
-                first = false
-            }
-            return null
-        }
-
-        private fun appendClassCharacter(result: StringBuilder, character: Char) {
-            if (character in "\\]^[") result.append('\\')
-            result.append(character)
-        }
-
-        private fun appendLiteral(result: StringBuilder, character: Char) {
-            if (character in REGEX_SPECIAL) result.append('\\')
-            result.append(character)
-        }
-
-        private val REGEX_SPECIAL = setOf(
-            '\\', '.', '+', '*', '?', '(', ')', '[', ']', '{', '}', '^', '$', '|'
-        )
     }
 }

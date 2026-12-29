@@ -295,4 +295,31 @@ class Wave3WorktreeMergeInteropTest {
             assertEquals(" M sub\n", runKg(repo, "status", "--porcelain").stdoutText())
         }
     }
+
+    @Test
+    fun gitattributesPosixClassesAndQuotedPatternsMatchGit() {
+        requireGit()
+        withTempDir { root ->
+            val repo = root.resolve("repo")
+            initRepo(repo)
+            write(repo, ".gitattributes", "data[[:digit:]].txt text eol=crlf\n\"a b.txt\" text eol=crlf\n")
+            Files.writeString(repo.resolve("data1.txt"), "one\r\ntwo\r\n")
+            Files.writeString(repo.resolve("a b.txt"), "one\r\ntwo\r\n")
+            Files.writeString(repo.resolve("datax.txt"), "one\ntwo\n")
+            commit(repo, "base")
+
+            assertEquals("", gitOk(repo, "status", "--porcelain").trim())
+            val status = runKg(repo, "status", "--porcelain")
+            assertEquals(0, status.exitCode, status.stderr)
+            assertEquals("", status.stdoutText())
+            val modified = runKg(repo, "ls-files", "-m")
+            assertEquals(0, modified.exitCode, modified.stderr)
+            assertEquals("", modified.stdoutText())
+
+            Files.writeString(repo.resolve("data1.txt"), "one\r\nchanged\r\n")
+            val changed = runKg(repo, "ls-files", "-m")
+            assertEquals("data1.txt\n", changed.stdoutText())
+            assertEquals("data1.txt\n", gitOk(repo, "ls-files", "-m"))
+        }
+    }
 }
