@@ -92,17 +92,24 @@ class GcService(private val repository: Repository) {
         }
 
         val warnings = ArrayList<String>()
-        val reflogExpiry = nowEpochSeconds?.let {
-            ReflogExpiry(repository).expire(it)
-        }
-        reflogExpiry?.warnings?.let(warnings::addAll)
-        val expiredReflogEntries = reflogExpiry?.expiredEntries ?: 0
-        val rewrittenReflogs = reflogExpiry?.rewrittenReflogs ?: 0
         if (repository.alternateObjectDirectories.isNotEmpty()) {
             warnings.add(
                 "alternate object directories are read-only: kGit reads them but never " +
                     "deletes or rewrites their objects; reachable objects are packed into " +
                     "this repository"
+            )
+        }
+        // Reflog expiry is only performed after every fallible packing and
+        // verification step has succeeded, so a failed gc leaves reflogs intact.
+        fun finish(result: GcResult): GcResult {
+            val reflogExpiry = nowEpochSeconds?.let {
+                ReflogExpiry(repository).expire(it)
+            }
+            val allWarnings = warnings + (reflogExpiry?.warnings ?: emptyList())
+            return result.copy(
+                warnings = allWarnings,
+                expiredReflogEntries = reflogExpiry?.expiredEntries ?: 0,
+                rewrittenReflogs = reflogExpiry?.rewrittenReflogs ?: 0
             )
         }
         val before = ObjectStorageScan.scan(
@@ -115,20 +122,20 @@ class GcService(private val repository: Repository) {
                 repository.gitDir,
                 repository.limits.maxIndexSizeBytes
             )
-            return GcResult(
-                reachableObjects = 0,
-                packedObjects = 0,
-                removedLoose = 0,
-                looseBefore = before.loose.size,
-                looseAfter = after.loose.size,
-                packPath = null,
-                packChecksum = null,
-                packSize = 0L,
-                indexSize = 0L,
-                aggressive = aggressive,
-                warnings = warnings,
-                expiredReflogEntries = expiredReflogEntries,
-                rewrittenReflogs = rewrittenReflogs
+            return finish(
+                GcResult(
+                    reachableObjects = 0,
+                    packedObjects = 0,
+                    removedLoose = 0,
+                    looseBefore = before.loose.size,
+                    looseAfter = after.loose.size,
+                    packPath = null,
+                    packChecksum = null,
+                    packSize = 0L,
+                    indexSize = 0L,
+                    aggressive = aggressive,
+                    warnings = warnings
+                )
             )
         }
 
@@ -147,20 +154,20 @@ class GcService(private val repository: Repository) {
                 repository.gitDir,
                 repository.limits.maxIndexSizeBytes
             )
-            return GcResult(
-                reachableObjects = reachable.size,
-                packedObjects = 0,
-                removedLoose = 0,
-                looseBefore = before.loose.size,
-                looseAfter = after.loose.size,
-                packPath = null,
-                packChecksum = null,
-                packSize = 0L,
-                indexSize = 0L,
-                aggressive = aggressive,
-                warnings = warnings,
-                expiredReflogEntries = expiredReflogEntries,
-                rewrittenReflogs = rewrittenReflogs
+            return finish(
+                GcResult(
+                    reachableObjects = reachable.size,
+                    packedObjects = 0,
+                    removedLoose = 0,
+                    looseBefore = before.loose.size,
+                    looseAfter = after.loose.size,
+                    packPath = null,
+                    packChecksum = null,
+                    packSize = 0L,
+                    indexSize = 0L,
+                    aggressive = aggressive,
+                    warnings = warnings
+                )
             )
         }
 
@@ -217,20 +224,20 @@ class GcService(private val repository: Repository) {
             repository.gitDir,
             repository.limits.maxIndexSizeBytes
         )
-        return GcResult(
-            reachableObjects = reachable.size,
-            packedObjects = packed.objectCount,
-            removedLoose = removed,
-            looseBefore = before.loose.size,
-            looseAfter = after.loose.size,
-            packPath = packed.packPath,
-            packChecksum = packed.packChecksum,
-            packSize = packed.packSize,
-            indexSize = packed.indexSize,
-            aggressive = aggressive,
-            warnings = warnings,
-            expiredReflogEntries = expiredReflogEntries,
-            rewrittenReflogs = rewrittenReflogs
+        return finish(
+            GcResult(
+                reachableObjects = reachable.size,
+                packedObjects = packed.objectCount,
+                removedLoose = removed,
+                looseBefore = before.loose.size,
+                looseAfter = after.loose.size,
+                packPath = packed.packPath,
+                packChecksum = packed.packChecksum,
+                packSize = packed.packSize,
+                indexSize = packed.indexSize,
+                aggressive = aggressive,
+                warnings = warnings
+            )
         )
     }
 

@@ -1,6 +1,7 @@
 package org.kgit.core.repo
 
 import org.kgit.core.ObjectId
+import org.kgit.core.errors.RefUpdateException
 import org.kgit.core.fs.FileStore
 import org.kgit.core.revwalk.MergeBase
 
@@ -96,6 +97,7 @@ class ReflogExpiry(private val repository: Repository) {
                 }
             }
             val topId = kept.lastOrNull()?.let { ReflogEntryLine.parse(it)?.newId }
+            var rewriteSucceeded = true
             if (kept.size != lines.size && !dryRun) {
                 val bytes = if (kept.isEmpty()) {
                     ByteArray(0)
@@ -103,14 +105,15 @@ class ReflogExpiry(private val repository: Repository) {
                     (kept.joinToString("\n") + "\n").encodeToByteArray()
                 }
                 try {
-                    gitDir.write(path, bytes)
+                    writeReflog(path, bytes)
                     rewritten++
                 } catch (failure: Throwable) {
+                    rewriteSucceeded = false
                     warnings.add("unable to rewrite reflog $path: ${failure.message ?: "unknown error"}")
                 }
             }
-            if (updateRef && !dryRun && refName != "HEAD" && topId != null &&
-                topId != ObjectId.ZERO
+            if (updateRef && !dryRun && rewriteSucceeded && refName != "HEAD" &&
+                topId != null && topId != ObjectId.ZERO
             ) {
                 val current = repository.refDatabase.get(refName)
                 if (current is DirectRef && current.objectId != topId) {
@@ -123,6 +126,26 @@ class ReflogExpiry(private val repository: Repository) {
             }
         }
         return ReflogExpiryResult(expired, rewritten, warnings, prunedMessages)
+    }
+
+    private fun writeReflog(path: String, bytes: ByteArray) {
+        val lockPath = "$path.lock"
+        if (!gitDir.createNew(lockPath, ByteArray(0))) {
+            throw RefUpdateException(
+                "cannot lock reflog '$path': lock file already exists"
+            )
+        }
+        try {
+            gitDir.write(lockPath, bytes)
+            gitDir.move(lockPath, path)
+        } catch (failure: Throwable) {
+            try {
+                if (gitDir.isFile(lockPath)) gitDir.delete(lockPath)
+            } catch (_: Throwable) {
+                // Preserve the original failure.
+            }
+            throw failure
+        }
     }
 
     private fun reflogFiles(): List<String> {

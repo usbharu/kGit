@@ -1,6 +1,7 @@
 package org.kgit.core.repo
 
 import kotlin.test.Test
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
@@ -416,6 +417,97 @@ class GcServiceTest {
         assertEquals(rescue, fixture.objects.readRaw(rescue).id)
         assertTrue(fixture.gitStore.isFile(ObjectStorageScan.loosePath(rescueTree)))
         assertTrue(fixture.gitStore.isFile(ObjectStorageScan.loosePath(rescue)))
+    }
+
+    @Test
+    fun reflogExpiryPreservesReflogWhenItsLockIsHeld() {
+        val fixture = WorktreeFixture()
+        val tree = fixture.tree(listOf(TestFile.text("a.txt", "a\n")))
+        val commit = fixture.commit(tree)
+        fixture.setMain(commit)
+        fixture.repository.writeReflog(
+            "refs/heads/main",
+            ObjectId.ZERO,
+            commit,
+            fixture.ident,
+            "initial"
+        )
+        val logPath = "logs/refs/heads/main"
+        val lockPath = "$logPath.lock"
+        val before = fixture.gitStore.read(logPath)
+        assertTrue(fixture.gitStore.createNew(lockPath, "other-owner\n".encodeToByteArray()))
+
+        val result = runUnderTest {
+            ReflogExpiry(fixture.repository).expire(
+                fixture.ident.whenSeconds + 365L * 24 * 60 * 60,
+                reachableExpire = "now",
+                unreachableExpire = "now",
+                refs = listOf("refs/heads/main")
+            )
+        }
+
+        assertEquals(1, result.expiredEntries)
+        assertEquals(0, result.rewrittenReflogs)
+        assertTrue(
+            result.warnings.any { "lock" in it },
+            "expected lock warning, got ${result.warnings}"
+        )
+        assertContentEquals(before, fixture.gitStore.read(logPath))
+        assertEquals(
+            "other-owner\n",
+            fixture.gitStore.read(lockPath).decodeToString()
+        )
+    }
+
+    @Test
+    fun gcPackFailureLeavesReflogsUnexpired() {
+        val fixture = WorktreeFixture()
+        val tree = fixture.tree(
+            listOf(TestFile.text("large.bin", "x".repeat(2_000) + "\n"))
+        )
+        val commit = fixture.commit(tree)
+        fixture.setMain(commit)
+        fixture.repository.writeReflog(
+            "refs/heads/main",
+            ObjectId.ZERO,
+            commit,
+            fixture.ident,
+            "initial"
+        )
+        fixture.repository.writeReflog(
+            "HEAD",
+            ObjectId.ZERO,
+            commit,
+            fixture.ident,
+            "initial"
+        )
+        val mainLog = fixture.gitStore.read("logs/refs/heads/main")
+        val headLog = fixture.gitStore.read("logs/HEAD")
+        val limited = Repository.open(
+            fixture.gitStore,
+            fixture.workTree,
+            limits = RepositoryLimits(maxPackSizeBytes = 200)
+        )
+        val future = fixture.ident.whenSeconds + 365L * 24 * 60 * 60
+
+        assertFailsWith<IllegalStateException> {
+            runUnderTest { GcService(limited).gc(nowEpochSeconds = future) }
+        }
+
+        assertContentEquals(mainLog, fixture.gitStore.read("logs/refs/heads/main"))
+        assertContentEquals(headLog, fixture.gitStore.read("logs/HEAD"))
+
+        // The same repository expires its reflogs when packing succeeds, so
+        // the preserved logs above are due to the failure ordering.
+        val result = runUnderTest {
+            GcService(fixture.repository).gc(nowEpochSeconds = future)
+        }
+        assertTrue(result.expiredReflogEntries > 0)
+        assertTrue(result.rewrittenReflogs > 0)
+        assertContentEquals(
+            ByteArray(0),
+            fixture.gitStore.read("logs/refs/heads/main")
+        )
     }
 
     private class HookStore(
