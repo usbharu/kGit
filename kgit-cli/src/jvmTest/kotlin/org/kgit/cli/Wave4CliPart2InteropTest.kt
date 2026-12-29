@@ -688,4 +688,141 @@ class Wave4CliPart2InteropTest {
         }
     }
 
+    @Test
+    fun shortOptionFormsAndDoubleDashTerminatorsMatchGit() {
+        requireGit()
+        withTempDir { root ->
+            // merge -mmsg
+            fun prepareMerge(name: String): Path {
+                val repo = initRepo(root, name)
+                git(repo, "checkout", "-q", "-b", "feature")
+                Files.writeString(repo.resolve("feature.txt"), "feature\n")
+                git(repo, "add", "feature.txt")
+                git(repo, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "feature work")
+                git(repo, "checkout", "-q", "main")
+                Files.writeString(repo.resolve("main.txt"), "main\n")
+                git(repo, "add", "main.txt")
+                git(repo, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "main work")
+                return repo
+            }
+            val gitMergeRepo = prepareMerge("git-mmsg")
+            val kgitMergeRepo = prepareMerge("kgit-mmsg")
+            val gitMerge = runGit(gitMergeRepo, "merge", "-mattached message", "feature")
+            val kgitMerge = runKg(kgitMergeRepo, "merge", "-mattached message", "feature")
+            assertEquals(0, gitMerge.exitCode, gitMerge.stderr)
+            assertEquals(0, kgitMerge.exitCode, kgitMerge.stderr)
+            assertEquals(
+                "attached message\n",
+                git(kgitMergeRepo, "log", "-1", "--format=%s")
+            )
+
+            // update-ref -mreason
+            val refRepo = initRepo(root, "ref-repo")
+            val head = git(refRepo, "rev-parse", "HEAD").trim()
+            val updateRef = runKg(
+                refRepo, "update-ref", "-mreflog reason",
+                "refs/heads/new-ref", head
+            )
+            assertEquals(0, updateRef.exitCode, updateRef.stderr)
+            assertTrue(
+                Files.readString(refRepo.resolve(".git/logs/refs/heads/new-ref"))
+                    .endsWith("\treflog reason\n")
+            )
+
+            // clone -bmain
+            val source = initRepo(root, "clone-source")
+            git(source, "branch", "main-backup")
+            git(source, "checkout", "-q", "-b", "topic")
+            Files.writeString(source.resolve("topic.txt"), "topic\n")
+            git(source, "add", "topic.txt")
+            git(source, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "topic")
+            val gitClone = runGit(root, "clone", "-q", "-bmain", source.toString(), "git-bmain")
+            val kgitClone = runKg(root, "clone", "-q", "-bmain", source.toString(), "kgit-bmain")
+            assertEquals(0, gitClone.exitCode, gitClone.stderr)
+            assertEquals(0, kgitClone.exitCode, kgitClone.stderr)
+            assertEquals("main\n", git(root.resolve("kgit-bmain"), "branch", "--show-current"))
+
+            // Combined short options for fetch and push.
+            val remote = initBare(root, "combined-remote.git")
+            val repo = initRepo(root, "combined-repo")
+            git(repo, "remote", "add", "origin", remote.toString())
+            git(repo, "push", "-q", "origin", "main")
+            Files.writeString(repo.resolve("base.txt"), "updated\n")
+            git(repo, "-c", "commit.gpgsign=false", "commit", "-q", "-am", "updated")
+            val push = runKg(repo, "push", "-qf", "origin", "main")
+            assertEquals(0, push.exitCode, push.stderr)
+            assertEquals("", push.stdoutText())
+            assertEquals("", push.stderr)
+            assertEquals(
+                git(repo, "rev-parse", "HEAD").trim(),
+                git(remote, "rev-parse", "refs/heads/main").trim()
+            )
+
+            val other = root.resolve("other-clone")
+            git(root, "clone", "-q", remote.toString(), other.toString())
+            Files.writeString(other.resolve("base.txt"), "remote update\n")
+            git(other, "-c", "commit.gpgsign=false", "commit", "-q", "-am", "remote update")
+            git(other, "push", "-q", "origin", "main")
+            val remoteHead = git(remote, "rev-parse", "refs/heads/main").trim()
+            val fetch = runKg(repo, "fetch", "-qf", "origin")
+            assertEquals(0, fetch.exitCode, fetch.stderr)
+            assertEquals("", fetch.stderr)
+            assertEquals(
+                remoteHead,
+                git(repo, "rev-parse", "refs/remotes/origin/main").trim()
+            )
+
+            // worktree terminator handling and --reason=<text>.
+            val wtRepo = initRepo(root, "wt-repo")
+            val add = runKg(wtRepo, "worktree", "add", "--", "wt-one")
+            assertEquals(0, add.exitCode, add.stderr)
+            assertTrue(Files.isDirectory(wtRepo.resolve("wt-one")))
+            val move = runKg(wtRepo, "worktree", "move", "--", "wt-one", "wt-two")
+            assertEquals(0, move.exitCode, move.stderr)
+            assertTrue(Files.isDirectory(wtRepo.resolve("wt-two")))
+            val metadataPath = java.nio.file.Paths.get(
+                Files.readString(wtRepo.resolve("wt-two/.git"))
+                    .removePrefix("gitdir: ").trim()
+            )
+            val lock = runKg(
+                wtRepo, "worktree", "lock", "--reason=locked reason", "--", "wt-two"
+            )
+            assertEquals(0, lock.exitCode, lock.stderr)
+            assertEquals(
+                "locked reason\n",
+                Files.readString(metadataPath.resolve("locked"))
+            )
+            val unlock = runKg(wtRepo, "worktree", "unlock", "--", "wt-two")
+            assertEquals(0, unlock.exitCode, unlock.stderr)
+            assertFalse(Files.exists(metadataPath.resolve("locked")))
+            val remove = runKg(wtRepo, "worktree", "remove", "--", "wt-two")
+            assertEquals(0, remove.exitCode, remove.stderr)
+            assertFalse(Files.exists(wtRepo.resolve("wt-two")))
+
+            // reflog show -- HEAD
+            val reflogRepo = initRepo(root, "reflog-repo")
+            val gitReflog = runGit(reflogRepo, "reflog", "show", "--", "HEAD")
+            val kgitReflog = runKg(reflogRepo, "reflog", "show", "--", "HEAD")
+            assertEquals(0, gitReflog.exitCode, gitReflog.stderr)
+            assertEquals(0, kgitReflog.exitCode, kgitReflog.stderr)
+            assertEquals(gitReflog.stdoutText(), kgitReflog.stdoutText())
+
+            // log / rev-list -n -1 means unlimited.
+            val countRepo = initRepo(root, "count-repo")
+            commitFile(countRepo, "base.txt", "second\n", "second")
+            for (args in listOf(
+                arrayOf("log", "-n", "-1", "--format=%s"),
+                arrayOf("log", "--max-count", "-1", "--format=%s"),
+                arrayOf("rev-list", "-n", "-1", "HEAD"),
+                arrayOf("rev-list", "--max-count", "-1", "HEAD")
+            )) {
+                val gitResult = runGit(countRepo, *args)
+                val kgitResult = runKg(countRepo, *args)
+                assertEquals(0, gitResult.exitCode, gitResult.stderr)
+                assertEquals(0, kgitResult.exitCode, kgitResult.stderr)
+                assertEquals(gitResult.stdoutText(), kgitResult.stdoutText(), args.joinToString(" "))
+            }
+        }
+    }
+
 }

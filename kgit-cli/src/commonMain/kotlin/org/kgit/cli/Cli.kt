@@ -3226,6 +3226,8 @@ object Cli {
                     reason = requiredOptionValue(args, index, argument)
                     index++
                 }
+                argument.startsWith("-m") && argument.length > 2 ->
+                    reason = argument.substring(2)
                 argument == "-h" || argument == "--help" ->
                     throw HelpRequested("update-ref")
                 argument.startsWith("-") -> unknownOption("update-ref", argument)
@@ -7754,6 +7756,8 @@ object Cli {
                     )
                     index++
                 }
+                argument.startsWith("-m") && argument.length > 2 ->
+                    messageParts.add(CommitMessage.message(argument.substring(2)))
                 argument.startsWith("--message=") ->
                     messageParts.add(CommitMessage.message(argument.substringAfter('=')))
                 argument == "-h" || argument == "--help" ->
@@ -8344,10 +8348,18 @@ object Cli {
         var expireValue: String? = null
         var expireUnreachable: String? = null
         val positional = mutableListOf<String>()
+        val rawPathspecs = mutableListOf<String>()
+        var afterTerminator = false
         var index = 0
         while (index < args.size) {
             val argument = args[index]
+            if (afterTerminator) {
+                rawPathspecs.add(argument)
+                index++
+                continue
+            }
             when {
+                argument == "--" -> afterTerminator = true
                 argument == "expire" && positional.isEmpty() && !expire && !delete ->
                     expire = true
                 argument == "delete" && positional.isEmpty() && !expire && !delete ->
@@ -8503,6 +8515,8 @@ object Cli {
             listOf(resolveReflogName(repository, positional.firstOrNull() ?: "HEAD"))
         }
         val limit = maxCount ?: Int.MAX_VALUE
+        val reflogPathspecs = compilePathspecs(rawPathspecs)
+        val diffService = if (reflogPathspecs.isEmpty()) null else DiffService(repository)
         for (ref in refs) {
             val text = writer.read(ref) ?: continue
             val entries = text.lineSequence().filter { it.isNotBlank() }.toList()
@@ -8515,6 +8529,14 @@ object Cli {
                 // Git's reflog walk does not print entries that delete the ref
                 // (new id is all zero), but keeps their original selector index.
                 if (entry.newId == ObjectId.ZERO) continue
+                if (diffService != null) {
+                    val touched = try {
+                        diffService.commitToParent(entry.newId, reflogPathspecs).isNotEmpty()
+                    } catch (_: Exception) {
+                        false
+                    }
+                    if (!touched) continue
+                }
                 val originalIndex = reverseIndex
                 val selector = "$display@{$originalIndex}"
                 val rendered = if (format != null) {
@@ -8693,6 +8715,22 @@ object Cli {
                 argument == "--no-progress" || argument == "--progress" -> Unit
                 argument == "-h" || argument == "--help" ->
                     throw HelpRequested("fetch")
+                argument.startsWith("-") && !argument.startsWith("--") &&
+                    argument.length > 2 -> {
+                    for (flag in argument.substring(1)) {
+                        when (flag) {
+                            'q' -> quiet = true
+                            'p' -> prune = true
+                            't' -> {
+                                tags = true
+                                noTags = false
+                            }
+                            'f' -> force = true
+                            'h' -> throw HelpRequested("fetch")
+                            else -> unknownOption("fetch", "-$flag")
+                        }
+                    }
+                }
                 argument.startsWith("-") -> unknownOption("fetch", argument)
                 else -> positional.add(argument)
             }
@@ -8959,10 +8997,17 @@ object Cli {
         var quiet = false
         var noCheckout = false
         val positional = mutableListOf<String>()
+        var afterTerminator = false
         var index = 0
         while (index < args.size) {
             val argument = args[index]
+            if (afterTerminator) {
+                positional.add(argument)
+                index++
+                continue
+            }
             when {
+                argument == "--" -> afterTerminator = true
                 argument == "--detach" -> detach = true
                 argument == "-f" || argument == "--force" -> force = true
                 argument == "-q" || argument == "--quiet" -> quiet = true
@@ -9421,8 +9466,14 @@ object Cli {
     ): Int {
         var force = 0
         val positional = mutableListOf<String>()
+        var afterTerminator = false
         for (argument in args) {
+            if (afterTerminator) {
+                positional.add(argument)
+                continue
+            }
             when {
+                argument == "--" -> afterTerminator = true
                 argument == "-f" || argument == "--force" -> force++
                 argument == "-h" || argument == "--help" ->
                     throw HelpRequested("worktree")
@@ -9649,8 +9700,14 @@ object Cli {
     ): Int {
         var force = 0
         val positional = mutableListOf<String>()
+        var afterTerminator = false
         for (argument in args) {
+            if (afterTerminator) {
+                positional.add(argument)
+                continue
+            }
             when {
+                argument == "--" -> afterTerminator = true
                 argument == "-f" || argument == "--force" -> force++
                 argument == "-h" || argument == "--help" ->
                     throw HelpRequested("worktree")
@@ -9855,15 +9912,24 @@ object Cli {
     ): Int {
         var reason: String? = null
         val positional = mutableListOf<String>()
+        var afterTerminator = false
         var index = 0
         while (index < args.size) {
             val argument = args[index]
+            if (afterTerminator) {
+                positional.add(argument)
+                index++
+                continue
+            }
             when {
+                argument == "--" -> afterTerminator = true
                 argument == "--reason" && lock -> {
                     reason = args.getOrNull(index + 1)
                         ?: throw CliFailure("option '--reason' requires a value")
                     index++
                 }
+                argument.startsWith("--reason=") && lock ->
+                    reason = argument.substringAfter('=')
                 argument == "-h" || argument == "--help" ->
                     throw HelpRequested("worktree")
                 argument.startsWith("-") -> unknownOption("worktree lock", argument)
@@ -9932,6 +9998,20 @@ object Cli {
                 argument == "--no-verify" -> Unit
                 argument == "-h" || argument == "--help" ->
                     throw HelpRequested("push")
+                argument.startsWith("-") && !argument.startsWith("--") &&
+                    argument.length > 2 -> {
+                    for (flag in argument.substring(1)) {
+                        when (flag) {
+                            'q' -> quiet = true
+                            'n' -> dryRun = true
+                            'f' -> force = true
+                            'd' -> delete = true
+                            'u' -> setUpstream = true
+                            'h' -> throw HelpRequested("push")
+                            else -> unknownOption("push", "-$flag")
+                        }
+                    }
+                }
                 argument.startsWith("-") -> unknownOption("push", argument)
                 else -> positional.add(argument)
             }
@@ -11941,6 +12021,8 @@ object Cli {
                     branch = requiredOptionValue(args, index, argument)
                     index++
                 }
+                argument.startsWith("-b") && argument.length > 2 ->
+                    branch = argument.substring(2)
                 argument.startsWith("--branch=") -> branch = argument.substringAfter('=')
                 argument == "-h" || argument == "--help" ->
                     throw HelpRequested("clone")
@@ -12373,7 +12455,8 @@ object Cli {
     private fun parseCount(value: String): Int {
         val count = value.toIntOrNull()
             ?: throw CliFailure("invalid count: $value")
-        if (count < 0) throw CliFailure("count must not be negative: $value")
+        // Git treats a negative -n/--max-count value as "no limit".
+        if (count < 0) return Int.MAX_VALUE
         return count
     }
 
