@@ -67,6 +67,45 @@ class WorktreePathSafetyTest {
     }
 
     @Test
+    fun checkoutAndPathCheckoutTreatBackslashAsSeparatorOnWindows() {
+        val fixture = WorktreeFixture()
+        fixture.repository.isWindows = true
+        val base = fixture.tree(listOf(TestFile.text("keep.txt", "keep\n")))
+        val baseCommit = fixture.commit(base, message = "base")
+        fixture.initialise(baseCommit, base)
+        val malicious = fixture.tree(
+            listOf(
+                TestFile.text("keep.txt", "keep\n"),
+                TestFile.text(".git\\config", "[core]\n")
+            )
+        )
+
+        assertFailsWith<UnrepresentablePathException> {
+            runUnderTest { WorktreeUpdater(fixture.repository).updateToTree(malicious) }
+        }
+        assertEquals("keep\n", fixture.read("keep.txt"))
+
+        val blob = fixture.objects.insert(
+            ObjectType.BLOB,
+            "evil\n".encodeToByteArray()
+        )
+        val entry = org.kgit.core.index.DirCacheEntry(
+            path = ".git\\hooks\\pre-commit",
+            objectId = blob,
+            mode = org.kgit.core.objects.FileMode.REGULAR_FILE
+        )
+        fixture.repository.indexFile.update { index ->
+            org.kgit.core.index.DirCache(index.entries + entry)
+        }
+        assertFailsWith<UnrepresentablePathException> {
+            runUnderTest {
+                WorktreeUpdater(fixture.repository).restorePaths(listOf("."))
+            }
+        }
+        assertTrue(!fixture.workTree.exists(".git/hooks/pre-commit"))
+    }
+
+    @Test
     fun checkoutRejectsTreeEntriesThatWouldWriteIntoTheGitDirectory() {
         val fixture = WorktreeFixture()
         val base = fixture.tree(listOf(TestFile.text("keep.txt", "keep\n")))

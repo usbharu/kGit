@@ -260,7 +260,8 @@ class WorktreeUpdater(private val repository: Repository) {
             targetItems.map { it.pathBytes } +
                 currentIndex.entries.map { it.pathBytes } +
                 baseline.values.map { it.pathBytes },
-            "checkout target"
+            "checkout target",
+            repository.isWindows
         )
         val target = targetItems.associateBy { it.path }
         // Checkout applies the target tree's attributes to the files it writes.
@@ -646,7 +647,8 @@ class WorktreeUpdater(private val repository: Repository) {
         WorktreePathValidator.validate(
             currentIndex.entries.map { it.pathBytes } +
                 sourceItems?.values?.map { it.pathBytes }.orEmpty(),
-            "path checkout"
+            "path checkout",
+            repository.isWindows
         )
 
         // When a source tree is given, only its paths are candidates. The index
