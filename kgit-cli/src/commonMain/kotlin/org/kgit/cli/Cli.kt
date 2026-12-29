@@ -6219,6 +6219,7 @@ object Cli {
                     }
                 }
                 argument == "-s" || argument == "--short" -> format = StatusFormat.SHORT
+                argument == "--long" -> format = StatusFormat.LONG
                 argument == "-z" -> zeroTerminated = true
                 argument == "-b" || argument == "--branch" -> showBranch = true
                 // The argument is optional and this spelling (without '=')
@@ -6276,7 +6277,7 @@ object Cli {
         val status = StatusService(repository).compute(
             untrackedMode,
             pathspecs,
-            trackUpstream = showBranch && format == StatusFormat.PORCELAIN_V2,
+            trackUpstream = format == StatusFormat.LONG || showBranch,
             ignoredFiles = ignoredMode
         )
         val quotePaths = repository.config.getBoolean("core", null, "quotepath") ?: true
@@ -6297,7 +6298,7 @@ object Cli {
             if (showBranch) {
                 writeStatusRecord(
                     out,
-                    "## ${porcelainBranchHeader(status)}".encodeToByteArray(),
+                    "## ${porcelainBranchHeader(status, repository)}".encodeToByteArray(),
                     null,
                     zeroTerminated,
                     quotePaths,
@@ -12659,13 +12660,121 @@ object Cli {
         return result.toString()
     }
 
-    private fun porcelainBranchHeader(status: Status): String {
+    private fun statusUpstreamRefExists(repository: Repository, upstream: String): Boolean {
+        val database = repository.refDatabase
+        fun exists(name: String): Boolean = try {
+            database.resolve(name) != null
+        } catch (_: Exception) {
+            false
+        }
+        return if (upstream.startsWith("refs/")) {
+            exists(upstream)
+        } else {
+            exists("refs/remotes/$upstream") || exists("refs/heads/$upstream")
+        }
+    }
+
+    private fun porcelainBranchHeader(status: Status, repository: Repository): String {
         val branch = status.branch
         return when {
             branch.detached -> "HEAD (no branch)"
             !branch.hasCommits -> "No commits yet on ${branch.name ?: "HEAD"}"
-            else -> branch.name ?: "HEAD"
+            else -> buildString {
+                append(branch.name ?: "HEAD")
+                val upstream = branch.upstream ?: return@buildString
+                append("...")
+                append(upstream)
+                when {
+                    !statusUpstreamRefExists(repository, upstream) -> append(" [gone]")
+                    branch.ahead != null && branch.behind != null -> {
+                        val ahead = branch.ahead ?: 0
+                        val behind = branch.behind ?: 0
+                        when {
+                            ahead > 0 && behind > 0 ->
+                                append(" [ahead $ahead, behind $behind]")
+                            ahead > 0 -> append(" [ahead $ahead]")
+                            behind > 0 -> append(" [behind $behind]")
+                        }
+                    }
+                }
+            }
         }
+    }
+
+    private fun commitCountWord(count: Int): String =
+        if (count == 1) "commit" else "commits"
+
+    /**
+     * Mirrors Git's detached HEAD description in `status`: the last checkout
+     * reflog entry supplies both the detach point and its display name.
+     */
+    private fun detachedHeadDescription(
+        repository: Repository,
+        headId: ObjectId?
+    ): String? {
+        if (headId == null) return null
+        val reflog = ReflogWriter(repository.gitDir, repository.config).read("HEAD")
+            ?: return null
+        val checkoutLine = reflog.lineSequence()
+            .filter { it.isNotBlank() }
+            .toList()
+            .asReversed()
+            .firstOrNull {
+                it.substringAfter('\t', "").startsWith("checkout: moving from ")
+            } ?: return null
+        val message = checkoutLine.substringAfter('\t', "")
+        val rest = message.removePrefix("checkout: moving from ")
+        val marker = rest.indexOf(" to ")
+        if (marker < 0) return null
+        val target = rest.substring(marker + 4)
+        if (target.isEmpty()) return null
+        val detachedAt = checkoutLine.split(' ').getOrNull(1)
+            ?.let(ObjectId::fromHexOrNull) ?: return null
+        val described = describeDetachedTarget(repository, detachedAt, target)
+        return if (detachedAt == headId) {
+            "HEAD detached at $described"
+        } else {
+            "HEAD detached from $described"
+        }
+    }
+
+    private fun describeDetachedTarget(
+        repository: Repository,
+        id: ObjectId,
+        target: String
+    ): String {
+        val refs = repository.refDatabase
+        val tagName = target.removePrefix("refs/tags/")
+        if (tagName.isNotEmpty() &&
+            tagName.none { it == '^' || it == '~' || it == '@' || it == ':' }
+        ) {
+            val tagId = refs.resolve("refs/tags/$tagName")
+            if (tagId != null) {
+                val peeled = try {
+                    RevisionParser(repository).peelToCommit(tagId)
+                } catch (_: Exception) {
+                    null
+                }
+                if (peeled == id) return tagName
+            }
+        }
+        val plain = target.isNotEmpty() &&
+            target.none { it == '^' || it == '~' || it == '@' || it == ':' }
+        val branchName = target.removePrefix("refs/heads/")
+        if ((target.startsWith("refs/heads/") || plain) &&
+            refs.resolve("refs/heads/$branchName") == id
+        ) {
+            return "refs/heads/$branchName"
+        }
+        if (target.startsWith("refs/") && refs.resolve(target) == id) {
+            return target
+        }
+        if (plain) {
+            for (candidate in listOf("refs/remotes/$target", "refs/$target")) {
+                if (refs.resolve(candidate) == id) return target
+            }
+        }
+        return abbreviate(repository, id, 7)
     }
 
     private fun writeStatusRecord(
@@ -12736,16 +12845,82 @@ object Cli {
         prefixBytes: ByteArray = ByteArray(0)
     ) {
         val branch = status.branch
+        var trackingPrinted = false
         if (branch.detached) {
-            val id = branch.headId?.let { abbreviate(repository, it, 7) } ?: "unknown"
-            out.line("HEAD detached at $id")
+            val description = detachedHeadDescription(repository, branch.headId)
+            if (description == null) {
+                out.line("Not currently on any branch.")
+            } else {
+                out.line(description)
+            }
         } else {
             out.line("On branch ${branch.name ?: "HEAD"}")
+            if (branch.hasCommits) {
+                val upstream = branch.upstream
+                if (upstream != null) {
+                    val gone = !statusUpstreamRefExists(repository, upstream)
+                    val ahead = branch.ahead
+                    val behind = branch.behind
+                    when {
+                        gone -> {
+                            out.line(
+                                "Your branch is based on '$upstream', but the upstream is gone."
+                            )
+                            out.line("  (use \"git branch --unset-upstream\" to fixup)")
+                            trackingPrinted = true
+                        }
+                        ahead != null && behind != null -> {
+                            when {
+                                ahead == 0 && behind == 0 -> {
+                                    out.line("Your branch is up to date with '$upstream'.")
+                                    trackingPrinted = true
+                                }
+                                ahead > 0 && behind == 0 -> {
+                                    out.line(
+                                        "Your branch is ahead of '$upstream' by $ahead " +
+                                            "${commitCountWord(ahead)}."
+                                    )
+                                    out.line(
+                                        "  (use \"git push\" to publish your local commits)"
+                                    )
+                                    trackingPrinted = true
+                                }
+                                ahead == 0 && behind > 0 -> {
+                                    out.line(
+                                        "Your branch is behind '$upstream' by $behind " +
+                                            "${commitCountWord(behind)}, and can be " +
+                                            "fast-forwarded."
+                                    )
+                                    out.line(
+                                        "  (use \"git pull\" to update your local branch)"
+                                    )
+                                    trackingPrinted = true
+                                }
+                                else -> {
+                                    out.line(
+                                        "Your branch and '$upstream' have diverged,"
+                                    )
+                                    out.line(
+                                        "and have $ahead and $behind different commits " +
+                                            "each, respectively."
+                                    )
+                                    out.line(
+                                        "  (use \"git pull\" if you want to integrate the " +
+                                            "remote branch with yours)"
+                                    )
+                                    trackingPrinted = true
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
         if (!branch.hasCommits) {
             out.line()
             out.line("No commits yet")
         }
+        if (trackingPrinted) out.line()
 
         val unmerged = status.changed.filter { it.isUnmerged }
         val staged = status.changed.filter { !it.isUnmerged && it.indexStatus != ' ' }

@@ -252,6 +252,103 @@ class Wave3CliPart1InteropTest {
     }
 
     @Test
+    fun statusBranchHeadersUpstreamAndDetachedMatchGit() {
+        requireGit()
+        withTempDir { root ->
+            val home = Files.createDirectories(root.resolve("home"))
+            val xdg = Files.createDirectories(root.resolve("xdg"))
+            val env = isolatedEnv(home, xdg)
+            val origin = Files.createDirectories(root.resolve("origin"))
+            initGitRepository(origin)
+            for (index in 1..3) {
+                Files.writeString(origin.resolve("file$index.txt"), "content $index\n")
+                git(origin, "add", ".")
+                git(origin, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "commit $index")
+            }
+            val work = root.resolve("work")
+            git(root, "clone", "-q", origin.toString(), work.toString())
+            git(work, "config", "user.name", "Alice Ünïcode")
+            git(work, "config", "user.email", "alice@example.com")
+
+            fun assertStatusMatches(vararg args: String) {
+                val expected = runGit(work, *args)
+                val actual = runKg(work, *args, env = env)
+                assertEquals(
+                    expected.exitCode,
+                    actual.exitCode,
+                    args.joinToString(" ") + ": " + actual.stderr
+                )
+                assertEquals(
+                    expected.stdoutText(),
+                    actual.stdoutText(),
+                    args.joinToString(" ")
+                )
+            }
+
+            fun checkAllFormats() {
+                assertStatusMatches("status", "--short", "--branch")
+                assertStatusMatches("status", "--porcelain", "--branch")
+                assertStatusMatches("status", "--porcelain=v1", "-b")
+                assertStatusMatches("status", "--long")
+                assertStatusMatches("status")
+                assertStatusMatches("status", "--short", "--long")
+                assertStatusMatches("status", "--long", "--short")
+            }
+
+            // Up to date with the upstream.
+            checkAllFormats()
+
+            // Ahead by one and by two commits (singular and plural).
+            Files.writeString(work.resolve("local.txt"), "one\n")
+            git(work, "add", "local.txt")
+            git(work, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "local one")
+            checkAllFormats()
+            Files.writeString(work.resolve("local.txt"), "two\n")
+            git(work, "add", "local.txt")
+            git(work, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "local two")
+            checkAllFormats()
+
+            // Behind by one commit.
+            git(work, "reset", "-q", "--hard", "origin/main~1")
+            checkAllFormats()
+
+            // Diverged (ahead and behind).
+            git(work, "reset", "-q", "--hard", "origin/main")
+            git(work, "reset", "-q", "--hard", "HEAD~1")
+            Files.writeString(work.resolve("diverge.txt"), "diverge\n")
+            git(work, "add", "diverge.txt")
+            git(work, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "diverge")
+            checkAllFormats()
+
+            // No upstream configured.
+            git(work, "checkout", "-q", "-b", "topic")
+            checkAllFormats()
+
+            // Configured upstream that no longer exists.
+            git(work, "config", "branch.topic.remote", "origin")
+            git(work, "config", "branch.topic.merge", "refs/heads/gone")
+            checkAllFormats()
+
+            // Detached at a tag and detached from a moving branch.
+            git(work, "config", "--unset", "branch.topic.remote")
+            git(work, "config", "--unset", "branch.topic.merge")
+            git(work, "tag", "v1", "origin/main~1")
+            git(work, "checkout", "-q", "v1")
+            checkAllFormats()
+            git(work, "checkout", "-q", "origin/main")
+            checkAllFormats()
+            Files.writeString(work.resolve("detached.txt"), "detached\n")
+            git(work, "add", "detached.txt")
+            git(work, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "detached later")
+            checkAllFormats()
+
+            // Detached without a checkout reflog entry has no display name.
+            Files.deleteIfExists(work.resolve(".git/logs/HEAD"))
+            checkAllFormats()
+        }
+    }
+
+    @Test
     fun versionAndBareGlobalOptionsMatchGit() {
         requireGit()
         withTempDir { root ->
