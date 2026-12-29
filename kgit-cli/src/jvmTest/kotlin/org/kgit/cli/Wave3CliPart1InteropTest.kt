@@ -404,6 +404,76 @@ class Wave3CliPart1InteropTest {
     }
 
     @Test
+    fun forEachRefDateSortUsesNumericEpochs() {
+        requireGit()
+        withTempDir { root ->
+            val home = Files.createDirectories(root.resolve("home"))
+            val xdg = Files.createDirectories(root.resolve("xdg"))
+            val env = isolatedEnv(home, xdg)
+            val repo = Files.createDirectories(root.resolve("repo"))
+            git(repo, "init", "-q", "-b", "main")
+            git(repo, "config", "user.name", "Sort Tester")
+            git(repo, "config", "user.email", "sort@example.com")
+
+            fun commit(date: String, message: String) {
+                val file = repo.resolve("$message.txt")
+                Files.writeString(file, "$message\n")
+                git(repo, "add", file.fileName.toString())
+                runGit(
+                    repo,
+                    "-c", "commit.gpgsign=false",
+                    "commit", "-q", "-m", message,
+                    environment = env + mapOf(
+                        "GIT_AUTHOR_DATE" to date,
+                        "GIT_COMMITTER_DATE" to date
+                    )
+                ).also { assertEquals(0, it.exitCode, it.stderr) }
+            }
+
+            // Years and weekdays are ordered so formatted dates sort differently
+            // from their epoch timestamps.
+            commit("2001-01-01T00:00:00 +0000", "first")
+            commit("2003-01-01T00:00:00 +0000", "third")
+            commit("2002-01-01T00:00:00 +0000", "second")
+            val tagResult = runGit(
+                repo,
+                "-c", "tag.gpgSign=false",
+                "tag", "-a", "tag2002", "-m", "tag", "HEAD~1",
+                environment = env + mapOf(
+                    "GIT_AUTHOR_DATE" to "2004-01-01T00:00:00 +0000",
+                    "GIT_COMMITTER_DATE" to "2004-01-01T00:00:00 +0000"
+                )
+            )
+            assertEquals(0, tagResult.exitCode, tagResult.stderr)
+
+            val cases = listOf(
+                arrayOf("--sort=committerdate", "--format=%(refname)"),
+                arrayOf("--sort=-committerdate", "--format=%(refname)"),
+                arrayOf("--sort=authordate", "--format=%(refname)"),
+                arrayOf("--sort=-authordate", "--format=%(refname)"),
+                arrayOf("--sort=taggerdate", "--format=%(refname)"),
+                arrayOf("--sort=-taggerdate", "--format=%(refname)"),
+                arrayOf("--sort=creatordate", "--format=%(refname)"),
+                arrayOf("--sort=-creatordate", "--format=%(refname)"),
+                arrayOf(
+                    "--sort=creatordate", "--sort=-refname",
+                    "--format=%(refname) %(creatordate:unix)"
+                )
+            )
+            for (args in cases) {
+                val gitResult = runGit(repo, "for-each-ref", *args, environment = env)
+                val kgitResult = runKg(repo, "for-each-ref", *args, env = env)
+                assertEquals(gitResult.exitCode, kgitResult.exitCode, kgitResult.stderr)
+                assertEquals(
+                    gitResult.stdoutText(),
+                    kgitResult.stdoutText(),
+                    args.joinToString(" ")
+                )
+            }
+        }
+    }
+
+    @Test
     fun versionAndBareGlobalOptionsMatchGit() {
         requireGit()
         withTempDir { root ->

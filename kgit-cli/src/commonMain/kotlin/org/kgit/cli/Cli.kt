@@ -10307,16 +10307,21 @@ object Cli {
             else -> ByteArray(0)
         }
 
-        fun dateValue(view: View, atom: String): String {
+        fun dateIdent(view: View, atom: String): PersonIdent? {
             val commit = commit(view)
             val tag = tag(view)
-            val ident = when (atom) {
+            return when (atom) {
                 "authordate" -> commit?.author
                 "committerdate" -> commit?.committer
                 "taggerdate" -> tag?.tagger
                 "creatordate" -> tag?.tagger ?: commit?.committer
                 else -> null
-            } ?: return ""
+            }
+        }
+
+        fun dateValue(view: View, atom: String, modifier: String = ""): String {
+            val ident = dateIdent(view, atom) ?: return ""
+            if (modifier == "unix") return ident.whenSeconds.toString()
             return GitDate.formatDefault(ident.whenSeconds, ident.tzOffsetMinutes)
         }
 
@@ -10351,15 +10356,15 @@ object Cli {
                 "contents" -> message(view).decodeToString()
                 "authorname" -> commit(view)?.author?.name.orEmpty()
                 "authoremail" -> commit(view)?.author?.let { "<${it.email}>" }.orEmpty()
-                "authordate" -> dateValue(view, "authordate")
+                "authordate" -> dateValue(view, "authordate", modifier)
                 "committername" -> commit(view)?.committer?.name.orEmpty()
                 "committeremail" ->
                     commit(view)?.committer?.let { "<${it.email}>" }.orEmpty()
-                "committerdate" -> dateValue(view, "committerdate")
+                "committerdate" -> dateValue(view, "committerdate", modifier)
                 "taggername" -> tag(view)?.tagger?.name.orEmpty()
                 "taggeremail" -> tag(view)?.tagger?.let { "<${it.email}>" }.orEmpty()
-                "taggerdate" -> dateValue(view, "taggerdate")
-                "creatordate" -> dateValue(view, "creatordate")
+                "taggerdate" -> dateValue(view, "taggerdate", modifier)
+                "creatordate" -> dateValue(view, "creatordate", modifier)
                 "creator" -> {
                     val ident = tag(view)?.tagger ?: commit(view)?.committer
                     if (ident == null) {
@@ -10411,24 +10416,25 @@ object Cli {
         val comparators = keys.map { key ->
             val descending = key.startsWith("-")
             val atom = key.removePrefix("-")
-            val value: (View) -> String = when (atom) {
-                "refname" -> { view -> view.name }
-                "objectname" -> { view -> view.id.name() }
-                "objecttype" -> { view -> view.raw.type.label }
-                "objectsize" -> { view -> view.raw.data.size.toString().padStart(20, '0') }
-                "authordate" -> { view -> dateValue(view, "authordate") }
-                "committerdate" -> { view -> dateValue(view, "committerdate") }
-                "taggerdate" -> { view -> dateValue(view, "taggerdate") }
-                "creatordate" -> { view -> dateValue(view, "creatordate") }
+            val base: Comparator<View> = when (atom) {
+                "refname" -> compareBy { it.name }
+                "objectname" -> compareBy { it.id.name() }
+                "objecttype" -> compareBy { it.raw.type.label }
+                "objectsize" -> compareBy { it.raw.data.size.toLong() }
+                "authordate" -> compareBy { dateIdent(it, "authordate")?.whenSeconds ?: 0L }
+                "committerdate" -> compareBy {
+                    dateIdent(it, "committerdate")?.whenSeconds ?: 0L
+                }
+                "taggerdate" -> compareBy { dateIdent(it, "taggerdate")?.whenSeconds ?: 0L }
+                "creatordate" -> compareBy { dateIdent(it, "creatordate")?.whenSeconds ?: 0L }
                 else -> throw CliFailure("unknown field name: $atom")
             }
-            if (descending) {
-                compareByDescending<View> { value(it) }.thenBy { it.index }
-            } else {
-                compareBy<View> { value(it) }.thenBy { it.index }
-            }
+            if (descending) base.reversed() else base
         }
-        val comparator = comparators.reduceOrNull { left, right -> left.then(right) }
+        // Git makes the last --sort key the primary key and earlier keys
+        // tie-breakers, then preserves ref order for equal entries.
+        val comparator = comparators.reduceOrNull { left, right -> right.then(left) }
+            ?.thenBy { it.index }
             ?: compareBy { it.index }
         val selected = views.sortedWith(comparator).let { sorted ->
             if (count == null) sorted else sorted.take(count!!)
