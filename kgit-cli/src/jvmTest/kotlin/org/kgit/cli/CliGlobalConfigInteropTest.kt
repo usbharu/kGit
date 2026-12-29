@@ -1,13 +1,105 @@
 package org.kgit.cli
 
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.nio.file.Files
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import org.kgit.cli.testing.MutationTest
+import org.kgit.core.repo.JvmHostEnvironment
+import org.kgit.core.repo.JvmRepository
 
 @MutationTest
 class CliGlobalConfigInteropTest {
+    @Test
+    fun homeAndXdgResolutionMatchBetweenCliHostAndJvmRepository() {
+        withTempDir { root ->
+            val home = Files.createDirectories(root.resolve("home"))
+            val environments = listOf(
+                mapOf("HOME" to home.toString()),
+                mapOf("USERPROFILE" to home.toString()),
+                emptyMap()
+            )
+            for ((index, environment) in environments.withIndex()) {
+                val jvmHost = JvmHostEnvironment(environment = environment)
+                val cliHost = JvmCliHost(cwd = root.toString(), env = environment)
+                assertEquals(jvmHost.homeDirectory, cliHost.homeDirectory())
+                assertEquals(jvmHost.xdgConfigHome, cliHost.xdgConfigHome())
+                assertTrue(cliHost.homeDirectory() != null, "expected a JVM home fallback")
+
+                val repository = JvmRepository.init(
+                    Files.createDirectories(root.resolve("repo-$index")),
+                    host = jvmHost
+                )
+                assertEquals(cliHost.homeDirectory(), repository.homeDirectory)
+                assertEquals(cliHost.xdgConfigHome(), repository.xdgConfigHome)
+            }
+        }
+    }
+
+    @Test
+    fun windowsSystemConfigPathMatchesBetweenCliHostAndJvmRepository() {
+        withTempDir { root ->
+            val home = Files.createDirectories(root.resolve("home"))
+            val programFiles = Files.createDirectories(root.resolve("ProgramFiles"))
+            val systemConfig = programFiles.resolve("Git/etc/gitconfig")
+            Files.createDirectories(systemConfig.parent)
+            Files.writeString(systemConfig, "[layer]\n\tkey = windows-system\n")
+            val repo = Files.createDirectories(root.resolve("repo"))
+            val environment = mapOf(
+                "HOME" to home.toString(),
+                "PROGRAMFILES" to programFiles.toString(),
+                "GIT_CONFIG_NOSYSTEM" to ""
+            )
+            val windowsHost = JvmHostEnvironment(environment = environment, osName = "Windows 10")
+            val stdout = ByteArrayOutputStream()
+            val stderr = ByteArrayOutputStream()
+            val cliHost = JvmCliHost(
+                cwd = repo.toString(),
+                env = environment,
+                stdin = ByteArrayInputStream(ByteArray(0)),
+                stdout = stdout,
+                stderr = stderr,
+                hostEnvironment = windowsHost
+            )
+            assertEquals(
+                systemConfig.normalize().toString(),
+                cliHost.systemConfigPath(repo.toString())
+            )
+
+            val repository = JvmRepository.init(repo, host = windowsHost)
+            assertEquals(
+                "windows-system",
+                repository.config.getString("layer", null, "key")
+            )
+            val exitCode = runCli(listOf("config", "--system", "--get", "layer.key"), cliHost)
+            assertEquals(0, exitCode, stderr.toString())
+            assertEquals("windows-system\n", stdout.toString())
+
+            // Both layers suppress the platform default when NOSYSTEM is set,
+            // while an explicit --system read still addresses that file.
+            val noSystemHost = JvmHostEnvironment(
+                environment = environment + ("GIT_CONFIG_NOSYSTEM" to "1"),
+                osName = "Windows 10"
+            )
+            assertNull(JvmRepository.open(repo, host = noSystemHost).config.getString("layer", null, "key"))
+            val noSystemCli = JvmCliHost(
+                cwd = repo.toString(),
+                env = environment + ("GIT_CONFIG_NOSYSTEM" to "1"),
+                stdin = ByteArrayInputStream(ByteArray(0)),
+                stdout = stdout,
+                stderr = stderr,
+                hostEnvironment = noSystemHost
+            )
+            assertEquals(1, runCli(listOf("config", "--get", "layer.key"), noSystemCli))
+            stdout.reset()
+            assertEquals(0, runCli(listOf("config", "--system", "--get", "layer.key"), noSystemCli))
+            assertEquals("windows-system\n", stdout.toString())
+        }
+    }
+
     @Test
     fun commitUsesGlobalConfigIncludesWithoutRepositoryIdentity() {
         requireGit()

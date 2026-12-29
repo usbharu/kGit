@@ -124,6 +124,38 @@ interface CliHost {
     /** True when the host operating system is Windows. */
     val isWindows: Boolean
 
+    /**
+     * The user's home directory, or `null` when the platform does not expose
+     * one. JVM hosts include the `user.home` fallback used by Git config
+     * loading when `HOME` is unset.
+     */
+    fun homeDirectory(): String? = HostGitConfigDefaults.homeDirectory(env)
+
+    /**
+     * `$XDG_CONFIG_HOME`, or `~/.config` when it is unset, or `null` without a
+     * home directory. Shared by configuration layers and repository loading.
+     */
+    fun xdgConfigHome(): String? =
+        HostGitConfigDefaults.xdgConfigHome(env, homeDirectory())
+
+    /**
+     * Resolves Git's system configuration file, honoring `GIT_CONFIG_SYSTEM`
+     * and the platform default (for example
+     * `%PROGRAMFILES%/Git/etc/gitconfig` on Windows and `/etc/gitconfig`
+     * elsewhere). Returns `null` when the platform has no default path.
+     * `GIT_CONFIG_NOSYSTEM` is applied by callers so `--system` can still
+     * address the default file explicitly.
+     */
+    fun systemConfigPath(baseDir: String = cwd): String? =
+        HostGitConfigDefaults.systemConfigPath(
+            environment = env,
+            isWindows = isWindows,
+            basePath = baseDir,
+            resolvePath = { base, value -> resolvePath(base, value) },
+            normalizePath = { path -> normalizePath(path) },
+            isAbsolutePath = { path -> isAbsolutePath(path) }
+        )
+
     fun writeFile(path: String, data: ByteArray)
 
     fun readText(path: String): String
@@ -203,12 +235,10 @@ fun CliHost.gitConfigHost(
     canonicalizePath: (String) -> String = { normalizePath(it) },
     readAbsoluteFile: (String) -> ByteArray? = { path -> readHostFile(path) }
 ): GitConfigHostContext {
-    val home = HostGitConfigDefaults.homeDirectory(env)
-    val xdg = HostGitConfigDefaults.xdgConfigHome(env, home)
     return GitConfigHostContext(
         environment = env,
-        homeDirectory = home,
-        xdgConfigHome = xdg,
+        homeDirectory = homeDirectory(),
+        xdgConfigHome = xdgConfigHome(),
         isWindows = isWindows,
         basePath = basePath,
         resolvePath = { base, value -> resolvePath(base, value) },
@@ -226,8 +256,8 @@ fun CliHost.gitConfigHost(
  * initializing a repository.
  */
 fun CliHost.attachHostConfiguration(repository: Repository) {
-    val home = HostGitConfigDefaults.homeDirectory(env)
-    val xdg = HostGitConfigDefaults.xdgConfigHome(env, home)
+    val home = homeDirectory()
+    val xdg = xdgConfigHome()
     repository.externalFileReader = { path -> readHostFile(path) }
     repository.homeDirectory = home
     repository.xdgConfigHome = xdg

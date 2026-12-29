@@ -33,20 +33,26 @@ class JvmCliHost(
     override val env: Map<String, String> = System.getenv(),
     private val stdin: InputStream = System.`in`,
     stdout: OutputStream = System.out,
-    stderr: OutputStream = System.err
+    stderr: OutputStream = System.err,
+    hostEnvironment: JvmHostEnvironment? = null
 ) : CliHost {
     override val cwd: String = Path.of(cwd).toAbsolutePath().normalize().toString()
     override val stdout: CliOutput = StreamCliOutput(stdout)
     override val stderr: CliOutput = StreamCliOutput(stderr)
     override val isWindows: Boolean
-        get() = hostEnvironment.isWindows
+        get() = configHostEnvironment.isWindows
 
     /**
      * The injected environment also drives Git config discovery, so tests and
      * embedders can point HOME/XDG_CONFIG_HOME/GIT_CONFIG_* at a temporary
      * directory instead of the process environment.
      */
-    private val hostEnvironment = JvmHostEnvironment(environment = env)
+    private val configHostEnvironment: JvmHostEnvironment =
+        hostEnvironment ?: JvmHostEnvironment(environment = env)
+
+    override fun homeDirectory(): String? = configHostEnvironment.homeDirectory
+
+    override fun xdgConfigHome(): String? = configHostEnvironment.xdgConfigHome
 
     override fun readStdin(): ByteArray = stdin.readBytes()
 
@@ -226,16 +232,16 @@ class JvmCliHost(
 
     override fun openRepository(workDir: String, gitDirOption: String?): Repository {
         val repository = if (gitDirOption != null) {
-            JvmRepository.openGitDir(Path.of(gitDirOption), host = hostEnvironment)
+            JvmRepository.openGitDir(Path.of(gitDirOption), host = configHostEnvironment)
         } else {
-            JvmRepository.discover(Path.of(workDir), host = hostEnvironment)
+            JvmRepository.discover(Path.of(workDir), host = configHostEnvironment)
         }
         attachRepositoryHooks(repository)
         return repository
     }
 
     override fun openRepositoryAt(path: String): Repository {
-        val repository = JvmRepository.open(Path.of(path), host = hostEnvironment)
+        val repository = JvmRepository.open(Path.of(path), host = configHostEnvironment)
         attachRepositoryHooks(repository)
         return repository
     }
@@ -249,7 +255,7 @@ class JvmCliHost(
             Path.of(path),
             bare,
             initialBranch,
-            host = hostEnvironment
+            host = configHostEnvironment
         )
         attachRepositoryHooks(repository)
         return repository
@@ -266,14 +272,14 @@ class JvmCliHost(
             workTree?.let(Path::of),
             bare,
             initialBranch,
-            host = hostEnvironment
+            host = configHostEnvironment
         )
         attachRepositoryHooks(repository)
         return repository
     }
 
     override fun attachRepositoryHooks(repository: Repository) {
-        JvmRepository.withHostFileReader(repository, hostEnvironment)
+        JvmRepository.withHostFileReader(repository, configHostEnvironment)
     }
 
     override fun gitDirPath(repository: Repository): String =

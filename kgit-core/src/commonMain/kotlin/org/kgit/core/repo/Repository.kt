@@ -31,6 +31,39 @@ object HostGitConfigDefaults {
         val home = homeDirectory?.takeIf { it.isNotEmpty() } ?: return null
         return home.trimEnd('/', '\\') + "/.config"
     }
+
+    /**
+     * Resolves Git's system configuration path for [environment] and
+     * [isWindows], without applying `GIT_CONFIG_NOSYSTEM` (callers decide
+     * whether the disabled default applies to their operation).
+     */
+    fun systemConfigPath(
+        environment: Map<String, String>,
+        isWindows: Boolean,
+        basePath: String,
+        resolvePath: (base: String, value: String) -> String,
+        normalizePath: (path: String) -> String,
+        isAbsolutePath: (path: String) -> Boolean
+    ): String? {
+        environment["GIT_CONFIG_SYSTEM"]?.takeIf { it.isNotEmpty() }?.let { value ->
+            return try {
+                if (isAbsolutePath(value)) normalizePath(value) else resolvePath(basePath, value)
+            } catch (_: Exception) {
+                null
+            }
+        }
+        if (isWindows) {
+            val programFiles = environment["PROGRAMFILES"]
+                ?: environment["ProgramFiles"]
+                ?: return null
+            return try {
+                resolvePath(programFiles, "Git/etc/gitconfig")
+            } catch (_: Exception) {
+                null
+            }
+        }
+        return "/etc/gitconfig"
+    }
 }
 
 /**
@@ -82,16 +115,14 @@ class GitConfigHostContext(
      */
     fun systemConfigPath(): String? {
         if (isGitBooleanTrue(environment["GIT_CONFIG_NOSYSTEM"])) return null
-        environment["GIT_CONFIG_SYSTEM"]?.takeIf { it.isNotEmpty() }?.let { value ->
-            return resolveEnvironmentPath(value)
-        }
-        if (isWindows) {
-            val programFiles = environment["PROGRAMFILES"]
-                ?: environment["ProgramFiles"]
-                ?: return null
-            return safeResolve(programFiles, "Git/etc/gitconfig")
-        }
-        return "/etc/gitconfig"
+        return HostGitConfigDefaults.systemConfigPath(
+            environment = environment,
+            isWindows = isWindows,
+            basePath = basePath,
+            resolvePath = { base, value -> resolvePath(base, value) },
+            normalizePath = { path -> normalizePath(path) },
+            isAbsolutePath = { path -> isAbsolutePath(path) }
+        )
     }
 
     /** Global configuration files in Git's precedence order (low to high). */

@@ -726,9 +726,7 @@ object Cli {
             null
         }
 
-        fun homeDirectory(): String? =
-            host.env["HOME"]?.takeIf { it.isNotEmpty() }
-                ?: host.env["USERPROFILE"]?.takeIf { it.isNotEmpty() }
+        fun homeDirectory(): String? = host.homeDirectory()
 
         fun makeLayer(scopeLabel: String, display: String, absolute: String): ConfigLayer {
             val parent = host.parentPath(absolute)
@@ -754,8 +752,7 @@ object Cli {
                 return listOf(makeLayer("global", path, path))
             }
             val layers = mutableListOf<ConfigLayer>()
-            val xdg = host.env["XDG_CONFIG_HOME"]?.takeIf { it.isNotEmpty() }
-                ?: homeDirectory()?.let { host.resolvePath(it, ".config") }
+            val xdg = host.xdgConfigHome()
             if (xdg != null) {
                 val path = host.resolvePath(xdg, "git/config")
                 layers.add(makeLayer("global", path, path))
@@ -784,12 +781,9 @@ object Cli {
             // An explicit GIT_CONFIG_SYSTEM always wins. GIT_CONFIG_NOSYSTEM
             // only suppresses the platform default, so tests and embedders can
             // isolate the normal read path without losing an explicit file.
-            if (configured != null) {
-                val path = host.resolvePath(workDir, configured)
-                return makeLayer("system", path, path)
-            }
-            if (noSystem && !includeWhenDisabled) return null
-            return makeLayer("system", "/etc/gitconfig", "/etc/gitconfig")
+            if (configured == null && noSystem && !includeWhenDisabled) return null
+            val path = host.systemConfigPath(workDir) ?: return null
+            return makeLayer("system", path, path)
         }
 
         var repositoryResolved = false
