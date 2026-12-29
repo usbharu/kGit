@@ -7662,6 +7662,7 @@ object Cli {
         var delete = false
         var dryRun = false
         var updateRef = false
+        var verbose = false
         var all = false
         var oneline = false
         var maxCount: Int? = null
@@ -7678,8 +7679,10 @@ object Cli {
                 argument == "delete" && positional.isEmpty() && !expire && !delete ->
                     delete = true
                 argument == "show" && positional.isEmpty() && !expire && !delete -> Unit
-                delete && (argument == "-n" || argument == "--dry-run") -> dryRun = true
-                delete && argument == "--updateref" -> updateRef = true
+                (delete || expire) && (argument == "-n" || argument == "--dry-run") ->
+                    dryRun = true
+                (delete || expire) && argument == "--updateref" -> updateRef = true
+                (delete || expire) && argument == "--verbose" -> verbose = true
                 delete && argument == "--rewrite" -> throw CliFailure(
                     "--rewrite is not supported"
                 )
@@ -7697,6 +7700,14 @@ object Cli {
                     maxCount = argument.substringAfter('=').toIntOrNull()
                         ?: throw CliFailure("invalid max count")
                 argument.startsWith("--format=") -> format = argument.substringAfter('=')
+                argument == "--expire" -> {
+                    expireValue = requiredOptionValue(args, index, argument)
+                    index++
+                }
+                argument == "--expire-unreachable" -> {
+                    expireUnreachable = requiredOptionValue(args, index, argument)
+                    index++
+                }
                 argument.startsWith("--expire=") -> expireValue = argument.substringAfter('=')
                 argument.startsWith("--expire-unreachable=") ->
                     expireUnreachable = argument.substringAfter('=')
@@ -7765,12 +7776,46 @@ object Cli {
             return 0
         }
         if (expire) {
-            val result = ReflogExpiry(repository).expire(
-                host.currentEpochSeconds(),
-                reachableExpire = expireValue,
-                unreachableExpire = expireUnreachable
-            )
-            for (warning in result.warnings) err.line("warning: $warning")
+            if (expireValue != null && !ReflogExpiry.isValidExpiryTime(expireValue)) {
+                throw CliFailure("invalid timestamp '$expireValue' given to '--expire'")
+            }
+            if (expireUnreachable != null &&
+                !ReflogExpiry.isValidExpiryTime(expireUnreachable)
+            ) {
+                throw CliFailure(
+                    "invalid timestamp '$expireUnreachable' given to '--expire-unreachable'"
+                )
+            }
+            val now = host.currentEpochSeconds()
+            fun runExpire(targets: List<String>?) {
+                val result = ReflogExpiry(repository).expire(
+                    now,
+                    reachableExpire = expireValue,
+                    unreachableExpire = expireUnreachable ?: expireValue,
+                    refs = targets,
+                    dryRun = dryRun,
+                    updateRef = updateRef,
+                    verbose = verbose
+                )
+                for (warning in result.warnings) err.line("warning: $warning")
+                if (verbose) {
+                    val prefix = if (dryRun) "would prune " else "prune "
+                    for (message in result.prunedMessages) out.line(prefix + message)
+                }
+            }
+            if (all) runExpire(null)
+            for (spec in positional) {
+                val ref = resolveReflogExpireTarget(repository, spec)
+                if (ref == null) {
+                    if (spec == "HEAD") continue
+                    throw CliFailure(
+                        "reflog could not be found: '$spec'",
+                        exitCode = 255,
+                        prefix = "error"
+                    )
+                }
+                runExpire(listOf(ref))
+            }
             return 0
         }
         if (all && positional.isNotEmpty()) {
@@ -7897,6 +7942,33 @@ object Cli {
         }
         return candidates.firstOrNull { repository.refDatabase.resolve(it) != null }
             ?: throw CliFailure("unknown ref: $value")
+    }
+
+    /**
+     * Resolves a `reflog expire` ref argument the way Git does: among the
+     * dwim candidates (`refs/<name>`, `refs/tags/...`, `refs/heads/...`,
+     * `refs/remotes/...`), the first one that both exists as a ref and has a
+     * reflog file wins. `HEAD` is special: a missing HEAD reflog is silently
+     * ignored by Git, while other missing reflogs are errors.
+     */
+    private fun resolveReflogExpireTarget(repository: Repository, value: String): String? {
+        if (value == "HEAD") {
+            return if (repository.gitDir.isFile("logs/HEAD")) "HEAD" else null
+        }
+        val candidates = if (value.startsWith("refs/")) {
+            listOf(value)
+        } else {
+            listOf(
+                "refs/$value",
+                "refs/tags/$value",
+                "refs/heads/$value",
+                "refs/remotes/$value"
+            )
+        }
+        return candidates.firstOrNull { candidate ->
+            repository.refDatabase.get(candidate) != null &&
+                repository.gitDir.isFile("logs/$candidate")
+        }
     }
 
     private fun reflogDisplayName(ref: String): String = when {
@@ -13038,7 +13110,8 @@ object Cli {
             "usage: kgit reflog [show] [--oneline] [-n <n>] [--format=<fmt>] " +
                 "[<ref>]\n" +
                 "   or: kgit reflog expire [--expire=<time>] " +
-                "[--expire-unreachable=<time>] [--all]"
+                "[--expire-unreachable=<time>] [--rewrite] [--updateref]\n" +
+                "                         [--dry-run] [--verbose] [--all [<ref>...]]"
         ),
         "gc" to CommandSpec(
             "Maintenance",

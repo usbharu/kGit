@@ -8,7 +8,8 @@ import org.kgit.core.revwalk.MergeBase
 data class ReflogExpiryResult(
     val expiredEntries: Int,
     val rewrittenReflogs: Int,
-    val warnings: List<String> = emptyList()
+    val warnings: List<String> = emptyList(),
+    val prunedMessages: List<String> = emptyList()
 )
 
 /**
@@ -22,12 +23,26 @@ data class ReflogExpiryResult(
 class ReflogExpiry(private val repository: Repository) {
     private val gitDir: FileStore = repository.gitDir
 
+    /**
+     * Expires reflog entries matching Git's `reflog expire` / `gc` rules.
+     *
+     * When [refs] is `null` every reflog under `logs/` is processed (`--all`).
+     * Otherwise only the named refs (`HEAD` or full `refs/...` names) are
+     * visited. [dryRun] computes the result without rewriting logs or refs, and
+     * [updateRef] resets each non-symbolic ref to the newest retained reflog
+     * entry, matching Git's `--updateref`.
+     */
     fun expire(
         nowEpochSeconds: Long,
         reachableExpire: String? = null,
-        unreachableExpire: String? = null
+        unreachableExpire: String? = null,
+        refs: List<String>? = null,
+        dryRun: Boolean = false,
+        updateRef: Boolean = false,
+        verbose: Boolean = false
     ): ReflogExpiryResult {
         val warnings = ArrayList<String>()
+        val prunedMessages = ArrayList<String>()
         val reachableCutoff = expiryCutoff(
             "reflogExpire",
             reachableExpire ?: DEFAULT_REACHABLE,
@@ -42,7 +57,12 @@ class ReflogExpiry(private val repository: Repository) {
         )
         var expired = 0
         var rewritten = 0
-        for (path in reflogFiles()) {
+        val paths = if (refs == null) {
+            reflogFiles()
+        } else {
+            refs.map { pathFor(it) }.filter { gitDir.isFile(it) }
+        }
+        for (path in paths) {
             val refName = refNameFor(path)
             val tip = resolveTip(refName)
             val text = try {
@@ -66,22 +86,43 @@ class ReflogExpiry(private val repository: Repository) {
                 val cutoff = if (reachable) reachableCutoff else unreachableCutoff
                 val drop = cutoff != null &&
                     (cutoff == 0L || entry.timestamp < nowEpochSeconds - cutoff)
-                if (drop) expired++ else kept.add(line)
+                if (drop) {
+                    expired++
+                    if (verbose) {
+                        prunedMessages.add(line.substringAfter('\t', ""))
+                    }
+                } else {
+                    kept.add(line)
+                }
             }
-            if (kept.size == lines.size) continue
-            val bytes = if (kept.isEmpty()) {
-                ByteArray(0)
-            } else {
-                (kept.joinToString("\n") + "\n").encodeToByteArray()
+            val topId = kept.lastOrNull()?.let { ReflogEntryLine.parse(it)?.newId }
+            if (kept.size != lines.size && !dryRun) {
+                val bytes = if (kept.isEmpty()) {
+                    ByteArray(0)
+                } else {
+                    (kept.joinToString("\n") + "\n").encodeToByteArray()
+                }
+                try {
+                    gitDir.write(path, bytes)
+                    rewritten++
+                } catch (failure: Throwable) {
+                    warnings.add("unable to rewrite reflog $path: ${failure.message ?: "unknown error"}")
+                }
             }
-            try {
-                gitDir.write(path, bytes)
-                rewritten++
-            } catch (failure: Throwable) {
-                warnings.add("unable to rewrite reflog $path: ${failure.message ?: "unknown error"}")
+            if (updateRef && !dryRun && refName != "HEAD" && topId != null &&
+                topId != ObjectId.ZERO
+            ) {
+                val current = repository.refDatabase.get(refName)
+                if (current is DirectRef && current.objectId != topId) {
+                    try {
+                        repository.refDatabase.update(refName, topId)
+                    } catch (failure: Throwable) {
+                        warnings.add("unable to update ref $refName: ${failure.message ?: "unknown error"}")
+                    }
+                }
             }
         }
-        return ReflogExpiryResult(expired, rewritten, warnings)
+        return ReflogExpiryResult(expired, rewritten, warnings, prunedMessages)
     }
 
     private fun reflogFiles(): List<String> {
@@ -119,33 +160,17 @@ class ReflogExpiry(private val repository: Repository) {
         warnings: MutableList<String>
     ): Long? {
         val value = override ?: repository.config.getString("gc", key = key) ?: default
-        return parseExpiry(value) ?: run {
+        val parsed = parseExpiry(value)
+        if (parsed == null && !isValidExpiryTime(value)) {
             warnings.add("ignoring invalid gc.$key value '$value'")
-            null
         }
+        return parsed
     }
 
-    private fun parseExpiry(value: String): Long? {
-        val normalized = value.trim().lowercase().replace('.', ' ')
-        if (normalized == "never") return null
-        if (normalized == "now" || normalized == "all") return 0
-        val tokens = normalized.split(Regex("\\s+"))
-            .filter { it.isNotEmpty() && it != "ago" }
-        if (tokens.isEmpty()) return null
-        val amount = tokens[0].toLongOrNull() ?: return null
-        val unit = tokens.getOrNull(1) ?: "days"
-        val seconds = when (unit.removeSuffix("s")) {
-            "second" -> 1L
-            "minute" -> 60L
-            "hour" -> 60L * 60
-            "day" -> 24L * 60 * 60
-            "week" -> 7L * 24 * 60 * 60
-            "month" -> 30L * 24 * 60 * 60
-            "year" -> 365L * 24 * 60 * 60
-            else -> return null
-        }
-        return amount * seconds
-    }
+    private fun parseExpiry(value: String): Long? = parseExpiryTime(value)
+
+    private fun pathFor(refName: String): String =
+        if (refName == "HEAD") "$LOGS/HEAD" else "$LOGS/$refName"
 
     private data class ReflogEntryLine(val newId: ObjectId, val timestamp: Long) {
         companion object {
@@ -162,9 +187,40 @@ class ReflogExpiry(private val repository: Repository) {
         }
     }
 
-    private companion object {
-        const val LOGS = "logs"
-        const val DEFAULT_REACHABLE = "90 days"
-        const val DEFAULT_UNREACHABLE = "30 days"
+    companion object {
+        private const val LOGS = "logs"
+        private const val DEFAULT_REACHABLE = "90 days"
+        private const val DEFAULT_UNREACHABLE = "30 days"
+
+        /** Returns whether [value] is a timestamp accepted by [parseExpiryTime]. */
+        fun isValidExpiryTime(value: String): Boolean =
+            value.trim().lowercase() == "never" || parseExpiryTime(value) != null
+
+        /**
+         * Parses a reflog expiry timestamp such as `now`, `never` or `2 weeks`.
+         * Returns `null` for `never` as well as for invalid values; use
+         * [isValidExpiryTime] to distinguish the two.
+         */
+        fun parseExpiryTime(value: String): Long? {
+            val normalized = value.trim().lowercase().replace('.', ' ')
+            if (normalized == "never") return null
+            if (normalized == "now" || normalized == "all") return 0
+            val tokens = normalized.split(Regex("\\s+"))
+                .filter { it.isNotEmpty() && it != "ago" }
+            if (tokens.isEmpty()) return null
+            val amount = tokens[0].toLongOrNull() ?: return null
+            val unit = tokens.getOrNull(1) ?: "days"
+            val seconds = when (unit.removeSuffix("s")) {
+                "second" -> 1L
+                "minute" -> 60L
+                "hour" -> 60L * 60
+                "day" -> 24L * 60 * 60
+                "week" -> 7L * 24 * 60 * 60
+                "month" -> 30L * 24 * 60 * 60
+                "year" -> 365L * 24 * 60 * 60
+                else -> return null
+            }
+            return amount * seconds
+        }
     }
 }
