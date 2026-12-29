@@ -51,43 +51,55 @@ UNC server/share root は `HostPath` / linked worktree / alternates / Okio 解�
 | `init` | 対応 | はい | `git fsck --strict` が受理。`--bare` / `--initial-branch`、`init.defaultBranch`、reinit 判定。`init.defaultBranch` 未設定時の既定ブランチは git と異なり **意図的に `main`**（kGit の仕様）。macOS / Windows では `core.ignorecase`、macOS では `core.precomposeunicode` を書く |
 | `hash-object` | 対応 | はい | `-t` / `-w` / `--stdin` / `--stdin-paths` / `--literally` / `--path` / `--no-filters` / `--filters`。clean filter と `core.autocrlf` を適用し、git と同じ ID。`filter` / `working-tree-encoding` は fail-closed |
 | `cat-file` | 対応 | はい | `-t` / `-s` / `-p` / `-e` / `<type> <object>` / `--batch` / `--batch-check` / `--batch-all-objects` / `--batch-command` / `-Z`。tree の表示形式も比較 |
-| `rev-list` | 対応 | はい | `--count` / `--all` / `--branches` / `--tags` / `--remotes` / `--parents` / `--objects` / `--reverse` / `--topo-order` / `--first-parent` / `--no-merges` / `--merges` / `-n` / range / `^A` / `--not` / `--abbrev-commit`。`--objects` は lightweight tag の tree/blob と annotated tag の peeled 非 commit object も git と同じ順序で列挙する |
+| `rev-list` | 対応 | はい | `--count` / `--all` / `--branches` / `--tags` / `--remotes` / `--parents` / `--objects` / `--objects-edge` / `--boundary` / `--reverse` / `--topo-order` / `--date-order` / `--author-date-order` / `--first-parent` / `--no-merges` / `--merges` / `-n` / `--max-count` / range / `^A` / `^@` / `^!` / `--not` / `--abbrev-commit` / `--no-abbrev-commit`。`-n -1` / `--max-count -1` は無制限。`--objects` は lightweight tag の tree/blob と annotated tag の peeled 非 commit object も git と同じ順序で列挙する。rev 名と既存 path 名が衝突する引数は `--` なしでは拒否して exit 128、`--` 以降は pathspec として扱う |
 | `ls-tree` | 対応 | はい | `-r` / `-t` / `-d` / `-l` / `-z` / `--name-only` / `--name-status` / `--object-only` / `--full-tree` / `--abbrev` / `--format` / path / subdir / tag・tree・commit |
 | `config` | 対応 | はい | get / set / `--get` / `--get-all` / `--get-regexp` / `--add` / `--unset` / `--unset-all` / `--list` / `--local` / `--worktree` / `--global` / `--system` / `--file` / `--bool` / `--int` / `--path` / `--rename-section` / `--remove-section` / `--show-origin` / `--show-scope` / `-z` と subcommand 形式（`config get` / `set` / `unset` / `list` / `rename-section` / `remove-section` 等）。`include.path` / `includeIf` は読み取り時にファイル位置で inline 展開し、repository config のほか system / global config の include も JVM / JS / Native / Wasm で解決する。`GIT_CONFIG_GLOBAL`、`XDG_CONFIG_HOME`、`GIT_CONFIG_SYSTEM` を尊重し、`GIT_CONFIG_NOSYSTEM` は明示 system ファイル指定より優先して system layer を無効化する（明示 `--system` 読み取りのみ例外）。`--worktree` は `extensions.worktreeConfig` 有効時に per-worktree の `config.worktree` を読み書きし、linked worktree が無い場合は local にフォールバック。worktree 値は common config より優先 |
-| `rev-parse` | 対応 | はい | `^` / `~n` / `^{}` / `^{commit}` / `^{tree}` / `^{blob}` / range、`HEAD@{n}` / `@{u}`、`--show-prefix` / `--show-cdup` / `--is-inside-git-dir` / `--is-bare-repository` / `--git-common-dir` / `--absolute-git-dir`。index の `:path` と `^{/regex}` は未対応 |
-| `update-ref` | 対応 | はい | expected-old 付き更新、`--no-deref`、削除、`-m`、reflog 追記。`--stdin` / `-z` の update / create / delete / verify / option / start / prepare / commit / abort に対応し、入力全体を 1 トランザクションとして検証してから適用する。`start` したトランザクションは `commit` まで適用されず、未 commit のまま EOF に到達すると破棄する。`prepare` は検証のみ、`commit` で再検証して適用、`abort` で破棄する。zero new-oid は削除。削除時は reflog も削除。存在しない object と branch への非 commit 書き込みを拒否 |
+| `rev-parse` | 対応 | はい | `^` / `~n` / `^{}` / `^{commit}` / `^{tree}` / `^{blob}` / range、`HEAD@{n}` / `@{u}`、`--verify` / `-q` / `--quiet` / `--short[=<n>]` / `--abbrev-ref` / `--show-toplevel` / `--is-inside-work-tree` / `--show-prefix` / `--show-cdup` / `--is-inside-git-dir` / `--is-bare-repository` / `--is-shallow-repository` / `--git-common-dir` / `--absolute-git-dir`。無引数は何も出力せず exit 0。`--short` と `--verify` は stdout 出力前に単一 revision を検証し、range や複数 revision は stdout を空のまま exit 128（`Needed a single revision`）にする。未対応の主なオプション（`--symbolic` など）と index の `:path` / `^{/regex}` は「既知の差分・制限」を参照 |
+| `update-ref` | 対応 | はい | expected-old 付き更新、`--no-deref`、削除、`-m` / `-m<reason>`、`--` 終端、reflog 追記。`--stdin` / `-z` の update / create / delete / verify / option / start / prepare / commit / abort に対応し、入力全体を 1 トランザクションとして検証してから適用する。`start` したトランザクションは `commit` まで適用されず、未 commit のまま EOF に到達すると破棄する。`prepare` は検証のみ、`commit` で再検証して適用、`abort` で破棄する。zero new-oid は削除。削除時は reflog も削除。存在しない object と branch への非 commit 書き込みを拒否 |
 | `symbolic-ref` | 対応 | はい | 読み書き、`--short`、`-d`。`HEAD` の削除は拒否 |
 | `show-ref` | 対応 | はい | `--head` / `--heads` / `--tags` / `--branches` / `--verify` / `--hash` / `--exists` / `-d`。pattern は git の exact / `/` suffix 規則 |
 | `clean` | 部分対応 | はい | `-n` / `-f` / `-d` / `-x` / `-X` / `-q` / `-e`、pathspec、`clean.requireForce`、nested repository の `-ff`、subdirectory からの実行。`-i` interactive と `-e` の高度な negation は未対応 |
 | `describe` | 部分対応 | はい | annotated tag（`--tags` で lightweight も）、`--long` / `--always` / `--abbrev` / `--match` / `--exclude` / `--all` / `--first-parent` / `--exact-match` / `--dirty`。`--candidates` の探索打ち切りと `--contains` は未対応 |
 | `for-each-ref` | 部分対応 | はい | 既定形式、`--format`（`refname` / `objectname` / `objecttype` / `objectsize` / `subject` / `body` / `contents` / author・committer・tagger の name/email/date / `creatordate` / `creator` / `HEAD` / `symref`、`:short`）、`--sort`（refname / objectname / objecttype / objectsize / 各 date）、`--count`、`--shell`、`--omit-empty`、pathname wildcard pattern、`--merged` / `--no-merged` / `--contains` / `--no-contains` / `--points-at`。`align` / `if` / `color` atom、`version:refname`、`--python` / `--perl` / `--tcl` は未対応 |
-| `add` | 対応 | はい | 実行ビット、symlink、`.gitignore`、pathspec、`-A` / `-u`。空 pathspec・末尾 `/` の誤マッチを拒否。FIFO/socket は無視、tracked FIFO への add は拒否。明示 pathspec が ignored directory を指す場合は、同じ pathspec で selected された tracked file を index に反映したうえで exit 1 と git 形式の警告を出す |
+| `add` | 対応 | はい | 実行ビット、symlink、`.gitignore`、pathspec、`-A` / `--all` / `-u` / `--update` / `-f` / `--force` / `-N` / `--intent-to-add`。空 pathspec・末尾 `/` の誤マッチを拒否し、pathspec なしでは exit 0 のまま stdout を空にして stderr に `Nothing specified, nothing added.` と kGit のヒント（`advice.addEmptyPathspec` で抑止可能）を出す。FIFO/socket は無視、tracked FIFO への add は拒否。明示 pathspec が ignored directory を指す場合は、同じ pathspec で selected された tracked file を index に反映したうえで exit 1 と git 形式の警告を出す。`-N` は空 blob と intent-to-add flag で index に登録し、commit には含めない。skip-worktree 対象を明示 pathspec で指定した場合は index を変更せず警告と exit 1 で拒否する |
 | `rm` | 対応 | はい | `--cached`、`-r`、`-f`、安全判定を git と比較。worktree 削除に失敗した場合は index を変更しない |
 | `ls-files` | 対応 | はい | `--stage` / `-o` / `-d` / `-m` / `-z` / `--exclude-standard` |
 | `write-tree` | 対応 | はい | tree ID が git と一致 |
 | `commit-tree` | 対応 | はい | tree / parent / message から同一の commit ID |
-| `commit` | 対応 | はい | `-a` / `--allow-empty` / `--amend` / `--no-edit` / `-q` / `-m` / `-F` / `--author`。`-m` と `-F` の併用は拒否。グローバル config と `EMAIL` fallback。`--amend` で空になる場合は `--allow-empty` なしで拒否。`-a` は失敗時に index を byte 単位で変更しない。pathspec 付き commit は HEAD tree を土台に worktree の内容を選び、未選択の staged 変更を保持する。`-a` との併用・merge 中の partial commit は拒否。エディタは未対応 |
-| `log` | 対応 | はい | 既定、`--oneline`、`--pretty` の主要プリセット、`--format` / `format:` / `tformat:`、`-<n>`、`-n`、`--first-parent`、`--date`、`-p` / `--stat` / `--name-only` / `--name-status`、`%t/%p/%ad/%ai/%aI/%cd/%cI/%b/%B/%D/%d`、`--graph`、`-- <path>`。graph は linear / branch / 2-parent merge に対応。disconnected root の visual-root indent、octopus merge、pathspec 併用時の history simplification は未対応 |
-| `diff` | 対応 | はい | xdiff 互換の change compaction。`--cached` / `--stat` / `--name-only` / `--name-status` / `--exit-code` / `--quiet`、`-M[<n>]` / `--find-renames[=<n>]` / `--no-renames`。exact rename と Git の chunk 類似度による similarity rename（既定 50%、`R<score>`）に対応。tracked FIFO / socket / device は読み取りでブロックせず `unsupported file type` で失敗する。binary patch は未対応 |
+| `commit` | 対応 | はい | `-a` / `--allow-empty` / `--amend` / `--no-edit` / `-q` / `-m` / `-F` / `--author` / `--reset-author`。`-m` と `-F` の併用は拒否。グローバル config と `EMAIL` fallback。`--amend` で空になる場合は `--allow-empty` なしで拒否。`--reset-author` は `--amend` と併用で author の識別子と時刻を現在の値に置き換え、`--amend` なしや `--author` との併用は exit 128 で拒否する。`-a` は失敗時に index を byte 単位で変更しない。pathspec 付き commit は HEAD tree を土台に worktree の内容を選び、未選択の staged 変更を保持する。`-a` との併用・merge 中の partial commit は拒否。成功時は branch 行に続けて diffstat と `create mode` / `delete mode` / `rename ... (N%)` / `mode change` のサマリ行を git と同形式で出力する。メッセージなしの commit は exit 1。コミットメッセージの対話的エディタは未対応。未対応の主なオプションは「既知の差分・制限」を参照 |
+| `log` | 対応 | はい | 既定、`--oneline`、`--pretty` の主要プリセット、`--format` / `format:` / `tformat:`、`-<n>`、`-n` / `--max-count`（`-n -1` は無制限）、`--all`、`--first-parent`、`--author-date-order`、`--date`、`-p` / `--patch` / `--stat` / `--name-only` / `--name-status` / `-s` / `--no-patch`、`%t/%p/%ad/%ai/%aI/%cd/%cI/%b/%B/%D/%d`、`--graph`、`-- <path>`、`A..B` / `^A` / `<rev>^@` / `<rev>^!`。graph は linear / branch / 2-parent merge に対応し、`--graph -p` の diff 出力は raw `ByteArray` のパスを保持する。rev 名と既存 path 名が衝突する引数は `--` なしでは拒否して exit 128、`--` 以降は pathspec として扱う。`--reverse` / `--topo-order` などは `rev-list` と異なり未対応（詳細は「既知の差分・制限」参照）。disconnected root の visual-root indent、octopus merge、pathspec 併用時の history simplification は未対応 |
+| `diff` | 対応 | はい | xdiff 互換の change compaction。`--cached` / `--staged` / `--stat` / `--name-only` / `--name-status` / `--exit-code` / `--quiet` / `-U<n>` / `--unified[=<n>]` / `--no-color`、`-M[<n>]` / `--find-renames[=<n>]` / `--no-renames`。exact rename と Git の chunk 類似度による similarity rename（既定 50%、`R<score>`）に対応。`index <old>..<new>` の短縮長は `core.abbrev` に従い、衝突時は `ObjectReader` で一意になるまで伸長する。tracked FIFO / socket / device は読み取りでブロックせず `unsupported file type` で失敗する。binary patch は未対応。未対応の主なオプションは「既知の差分・制限」を参照 |
 | `show` | 対応 | はい | commit / annotated tag / tree / blob。`--stat` / `--name-only` / `--format` / `-s` / `--no-patch` / `--oneline`。binary の mode-only change は `Bin`、worktree 比較は `Bin N -> M bytes` |
-| `status` | 対応 | はい | porcelain v1 / v2 / short / long。`-z`、`-b`、`-u` / `--untracked-files`、`--ignored[=no|traditional|matching]`、pathspec、サブディレクトリ相対の short/long、空白パスの quote、staged rename（exact / similarity、v2 は `R<score>`） |
+| `status` | 対応 | はい | porcelain v1 / v2 / short / long。`-z`、`-b`、`-u` / `--untracked-files`、`--ignored[=no|traditional|matching]`、pathspec、サブディレクトリ相対の short/long、空白パスの quote、staged rename（exact / similarity、v2 は `R<score>`）。`--porcelain=v2` と v1 rename の oldPath は tracked の非 UTF-8 パスを raw `ByteArray` のまま保持する。未追跡ファイルの非 UTF-8 作業ツリーパスは引き続き未対応（「既知の差分・制限」参照）。ユーザー向けヒントは `git ...` ではなく `kgit add` / `kgit reset` / `kgit checkout` / `kgit config set` などを案内する |
 | `checkout` | 部分対応 | はい | branch / commit / path / `--detach` / `-b` / `-B` / `--ours` / `--theirs` / `-2` / `-3`（競合 stage は保持）。`.git` パスを拒否。非 commit（tree/blob）への branch checkout は git と同じ fatal 128。path checkout は source に無い index パスを削除しない。staged deletion 後に worktree へ残った untracked file は削除せず拒否。checkout 成功時に merge state を削除。skip-worktree を保持。ref 公開失敗時は index bytes / 作業ツリーを正確に復元 |
 | `switch` | 部分対応 | はい | `-c` / `-C` / `--detach`。checkout と同じ公開順序 |
-| `branch` | 対応 | はい | 一覧、作成、削除、`-d` / `-D`、`-a` / `-v`、`-m` / `-M`、`--show-current`。detached HEAD は `(HEAD detached at/from ...)`、reflog に checkout entry が無い場合は `(no branch)` を表示する。現在ブランチを rename 先に指定した `-M` は拒否。同じ branch を別の linked worktree で checkout・rename・削除する操作は worktree 所有権を検査して拒否し、rename 時は全 worktree の HEAD を追従する。upstream ref 消失時は HEAD への merge 判定にフォールバック |
+| `branch` | 対応 | はい | 一覧、作成、削除、`-d` / `-D`、`-a` / `--all` / `-r` / `--remotes` / `-l` / `--list` / `-v` / `--verbose` / `-q` / `--quiet` / `-f` / `--force`、`-m` / `-M`、`--show-current`。`-r` / `--remotes` は remote-tracking branch だけを表示する。detached HEAD は `(HEAD detached at/from ...)`、reflog に checkout entry が無い場合は `(no branch)` を表示する。現在ブランチを rename 先に指定した `-M` は拒否。同じ branch を別の linked worktree で checkout・rename・削除する操作は worktree 所有権を検査して拒否し、rename 時は全 worktree の HEAD を追従する。upstream ref 消失時は HEAD への merge 判定にフォールバック。未対応の主なオプションは「既知の差分・制限」を参照 |
 | `reset` | 部分対応 | はい | `--soft` / `--mixed` / `--hard`、pathspec reset（ファイル/ディレクトリ置換を含む）。skip-worktree を materialize しない。dirty な assume-unchanged / skip-worktree は拒否。ref 公開失敗時は index bytes / 作業ツリーを操作前の状態へ復元 |
-| `merge` | 部分対応 | はい (単一 merge base) | ff / 3-way / conflict / `--abort` / `--quit` / `--continue` / `--squash` / `--no-commit`。非冗長な 3 個以上の head の clean octopus merge（`--no-ff` / `--no-commit` / `--squash` / 既定メッセージ / 親の縮約）に対応。2 head の conflict は MERGE_HEAD / MERGE_MSG / 3-stage index / worktree marker を公開し、`commit` / `merge --continue` / `merge --abort` に対応。effective head が 3 頭以上で conflict した場合は git 同様に state を残さず exit 2。`merge.ff` の true/false/only を通常 merge・`--no-commit`・octopus に適用し、false の場合は `MERGE_MODE=no-ff` と HEAD を第一親にした親順を記録する。` into <branch>` 既定メッセージ、skip-worktree / assume-unchanged のローカル変更保護、`merge.conflictStyle`、`AUTO_MERGE`、`MERGE_MSG` の conflict 一覧、rename の基本検出に対応。ORIG_HEAD は target 解決後、unmerged index 以外の失敗でも git 同様に残す。fast-forward は未変更 path の staged/unstaged 変更を保持し、touched path のみ検査する。ローカル変更の exit code は 3-way 2 / ff 1。`--squash` は HEAD を動かさず、fast-forward では `SQUASH_MSG` のみ、非 fast-forward の clean な結果では `SQUASH_MSG` と `AUTO_MERGE`、conflict では `SQUASH_MSG`・`MERGE_MSG`・`AUTO_MERGE` を書く。`commit` は `SQUASH_MSG`（conflict 時は `MERGE_MSG` も連結）を再利用し、`MERGE_MSG` は `# Conflicts:` 行も含めてそのまま使う。`merge --continue` は `MERGE_MSG` から先頭 `#` の行を strip して使う（いずれも git 2.56.1 と比較）。`--quit` は `SQUASH_MSG` を残す |
+| `merge` | 部分対応 | はい (単一 merge base) | ff / 3-way / conflict / `--ff` / `--no-ff` / `--ff-only` / `--abort` / `--quit` / `--continue` / `--squash` / `--no-commit` / `--no-edit` / `-m` / `-m<message>` / `--message=<message>` / `--into-name <name>` / `--` 終端。`--no-edit` は既定のマージメッセージをそのまま使う。非冗長な 3 個以上の head の clean octopus merge（`--no-ff` / `--no-commit` / `--squash` / 既定メッセージ / 親の縮約）に対応。2 head の conflict は MERGE_HEAD / MERGE_MSG / 3-stage index / worktree marker を公開し、`commit` / `merge --continue` / `merge --abort` に対応。effective head が 3 頭以上で conflict した場合は git 同様に state を残さず exit 2。`merge.ff` の true/false/only を通常 merge・`--no-commit`・octopus に適用し、false の場合は `MERGE_MODE=no-ff` と HEAD を第一親にした親順を記録する。` into <branch>` 既定メッセージ、skip-worktree / assume-unchanged のローカル変更保護、`merge.conflictStyle`、`AUTO_MERGE`、`MERGE_MSG` の conflict 一覧、rename の基本検出に対応。ORIG_HEAD は target 解決後、unmerged index 以外の失敗でも git 同様に残す。fast-forward は未変更 path の staged/unstaged 変更を保持し、touched path のみ検査する。ローカル変更の exit code は 3-way 2 / ff 1。`--squash` は HEAD を動かさず、fast-forward では `SQUASH_MSG` のみ、非 fast-forward の clean な結果では `SQUASH_MSG` と `AUTO_MERGE`、conflict では `SQUASH_MSG`・`MERGE_MSG`・`AUTO_MERGE` を書く。`commit` は `SQUASH_MSG`（conflict 時は `MERGE_MSG` も連結）を再利用し、`MERGE_MSG` は `# Conflicts:` 行も含めてそのまま使う。`merge --continue` は `MERGE_MSG` から先頭 `#` の行を strip して使う（いずれも git 2.56.1 と比較）。`--quit` は `SQUASH_MSG` を残す。未対応の主なオプションは「既知の差分・制限」を参照 |
 | `tag` | 対応 | はい | lightweight / annotated、一覧、削除、`-f`。`show` は tag header を表示 |
-| `reflog` | 部分対応 | はい | `show`（既定）/ `--oneline` / `-n` / `--format` / `--all`、`expire --expire=<time> --expire-unreachable=<time> [--all] [<ref>...]`（位置引数の ref 指定、`-n` dry-run、`--updateref`、`--verbose`）、`delete <ref>@{n}`（`-n` dry-run、`--updateref`）。`--all` と ref 引数の併用は拒否する。`--rewrite` と絶対日付/approxidate は未対応 |
+| `reflog` | 部分対応 | はい | `show`（既定）/ `show -- <ref>` の `--` 終端 / `--oneline` / `-n` / `--format` / `--all`、`expire --expire=<time> --expire-unreachable=<time> [--all] [<ref>...]`（位置引数の ref 指定、`-n` dry-run、`--updateref`、`--verbose`）、`delete <ref>@{n}`（`-n` dry-run、`--updateref`）。`--all` と ref 引数の併用は拒否する。`--rewrite` と絶対日付/approxidate は未対応 |
 | `remote` | 部分対応 | はい | 引数なし / `-v` の一覧、`add`、`remove` / `rm`、`rename`（fetch refspec・`refs/remotes/<name>/*`・`branch.<b>.remote` を追従）、`get-url [--push]`、`set-url [--push]`、`prune [-n]`（negative refspec・symbolic ref・source-only refspec・object id 固定の宛先・invalid refspec・全 symref の dangling 警告・一括削除）、`set-head (-a|-d|<branch>)`（unborn / detached HEAD・reflog `remote set-head`）、`set-branches [--add]`（mirror・source-only refspec）。`show` / `update` と複数 URL は未対応 |
-| `fetch` | 部分対応 | はい (ローカル) | ローカルパス / `file://` URL の bare / non-bare 取得元。既定 fetch、refspec（wildcard・宛先・`:dst`・negative）、`--prune` / `--tags` / `--no-tags` / `--force` / `--dry-run` / `-q` / `--all`、FETCH_HEAD、remote-tracking ref / reflog / `refs/remotes/<remote>/HEAD` 更新、fetch refspec が空の場合は同一 remote の `branch.<name>.merge` を優先し、なければ remote HEAD を FETCH_HEAD のみへ取得（object もコピー）、source-only refspec、non-fast-forward と tag 上書きの拒否。local branch を any worktree が checked out している場合、最初の ref 更新前に更新・prune を拒否して exit 128 にする。HTTP/HTTPS/SSH/git:// の network transport、`--depth`、`--set-upstream`、`--prune-tags` は未対応 |
-| `push` | 部分対応 | はい (ローカル) | ローカルパス / `file://` URL の bare / non-bare 宛先。branch / tag の作成・更新・削除、`--all` / `--tags` / `-u` / `--force` / `--dry-run` / `-q`、wildcard refspec、tag の DWIM 削除、`push.default`（simple / current / upstream / nothing）、fast-forward と tag 上書きの拒否、remote-tracking ref と reflog 更新。宛先で checked out な branch の更新・削除は `receive.denyCurrentBranch`（既定 refuse、ignore / warn / updateInstead を含む）に従って拒否・警告・作業ツリー更新する。HTTP/HTTPS/SSH/git:// の network transport、hooks、`--mirror` は未対応 |
-| `worktree` | 部分対応 | はい | `add`（new / existing branch / detached / `-b` / `-B` / `--no-checkout` / `-f` / `-q`）、`list` / `--porcelain` / `-v|--verbose`、`remove`（`-f` / `-f -f`）、`move`（`-f -f` で lock 解除移動）、`repair`（移動した linked worktree / common repo、欠損・破損 `.git`）、`prune`（`-n|--dry-run` / `-v|--verbose` / `--expire <time>`）、`lock` / `unlock`（`--reason`）。per-worktree の HEAD / index / logs / ORIG_HEAD / COMMIT_EDITMSG と `.lock` ファイル、common の objects / refs / config。bare / unborn common repo にも対応。`--track` / `--orphan` は未対応。`extensions.worktreeConfig` 有効時は新規 worktree に `config.worktree` を引き継ぐ。branch は複数 worktree で同時に checkout できず、`rev-parse --git-common-dir` が common directory を返す |
+| `fetch` | 部分対応 | はい (ローカル) | ローカルパス / `file://` URL の bare / non-bare 取得元。既定 fetch、refspec（wildcard・宛先・`:dst`・negative）、`--prune` / `--tags` / `--no-tags` / `--force` / `--dry-run` / `-q` / `--all`、FETCH_HEAD、remote-tracking ref / reflog / `refs/remotes/<remote>/HEAD` 更新、fetch refspec が空の場合は同一 remote の `branch.<name>.merge` を優先し、なければ remote HEAD を FETCH_HEAD のみへ取得（object もコピー）、source-only refspec、non-fast-forward と tag 上書きの拒否。短オプション結合（`-qf` など）と `--` 終端に対応。local branch を any worktree が checked out している場合、最初の ref 更新前に更新・prune を拒否して exit 128 にする。HTTP/HTTPS/SSH/git:// の network transport、`--depth`、`--set-upstream`、`--prune-tags` は未対応 |
+| `push` | 部分対応 | はい (ローカル) | ローカルパス / `file://` URL の bare / non-bare 宛先。branch / tag の作成・更新・削除、`--all` / `--tags` / `-u` / `--force` / `-n` / `--dry-run` / `-q`、wildcard refspec、tag の DWIM 削除、`push.default`（simple / current / upstream / nothing）、fast-forward と tag 上書きの拒否、remote-tracking ref と reflog 更新。`-n` / `--dry-run` は更新予定を stderr に出し remote を変更しない。`--all` と `--tags` の併用は exit 128 で拒否する。短オプション結合（`-qf` など）と `--` 終端に対応。宛先で checked out な branch の更新・削除は `receive.denyCurrentBranch`（既定 refuse、ignore / warn / updateInstead を含む）に従って拒否・警告・作業ツリー更新する。HTTP/HTTPS/SSH/git:// の network transport、hooks、`--mirror` は未対応 |
+| `worktree` | 部分対応 | はい | `add`（new / existing branch / detached / `-b` / `-B` / `--no-checkout` / `-f` / `-q`）、`list` / `--porcelain` / `-v|--verbose`、`remove`（`-f` / `-f -f`）、`move`（`-f -f` で lock 解除移動）、`repair`（移動した linked worktree / common repo、欠損・破損 `.git`）、`prune`（`-n|--dry-run` / `-v|--verbose` / `--expire <time>`）、`lock` / `unlock`（`--reason` / `--reason=<string>`）。`add` / `remove` / `move` / `lock` は `--` 終端を受け付け、`prune` は余分な位置引数（`--` の後を含む）を usage 129 で拒否する（`--` のみは受理）。per-worktree の HEAD / index / logs / ORIG_HEAD / COMMIT_EDITMSG と `.lock` ファイル、common の objects / refs / config。bare / unborn common repo にも対応。`--track` / `--orphan` は未対応。`extensions.worktreeConfig` 有効時は新規 worktree に `config.worktree` を引き継ぐ。branch は複数 worktree で同時に checkout できず、`rev-parse --git-common-dir` が common directory を返す |
 | `fsck` | 部分対応 | はい | object の strict 読み込み、commit / tree / tag のリンク、ref / reflog / index の参照、missing / broken link / dangling / unreachable / root / tags、exit code の bit mask。`--verbose` の詳細出力、cache-tree 検証、strict 警告、pack index 単体の破損検出は未対応 |
-| `gc` | 部分対応 | はい | `git verify-pack` / `git fsck` が受理。既存 pack に含まれる object を新しい pack に重複させない。非 delta、古い pack は削除しない。到達不能オブジェクトは削除しない。pack の検証完了後に `gc.reflogExpire` / `gc.reflogExpireUnreachable` に従って reflog をロック付きで書き換える。`--prune=now` は exit 128 で拒否 |
+| `gc` | 部分対応 | はい | `git verify-pack` / `git fsck` が受理。既存 pack に含まれる object を新しい pack に重複させない。非 delta、古い pack は削除しない。到達不能オブジェクトは削除しない。pack の検証完了後に `gc.reflogExpire` / `gc.reflogExpireUnreachable` に従って reflog をロック付きで書き換える。stdout は常に空で、進捗（`Packed ...` / `Removed ...`）と警告は stderr に出す（`-q` / `--quiet` は抑止）。`--prune` / `--prune=<value>` は指定値（`now` や `2.weeks.ago` など）をメッセージに含めて exit 128 で拒否する |
 | `count-objects` | 対応 | はい | `-v` / `-H` / `--human-readable`。loose `size` は割り当てブロックではなく論理サイズ |
 | `verify-pack` | 部分対応 | はい | delta chain の depth / base は一致。`kgit.*` の上限を使用。delta entry の `size` 列は解決後サイズで git と異なる |
-| `clone` | 部分対応 | はい (ローカル) | ローカルパス / `file://` URL。通常 / bare、`-b` / `--branch`（tag 指定は detached）、`--no-checkout`、ref 配置と worktree を git と比較。detached source は `init.defaultBranch`（未設定時は Git の組み込み既定 `master`）と一致する branch を選び、なければ同一 commit の branch 名順で選ぶ。kGit 自身の `init` 既定は `main` だが、detached clone の候補優先は git clone と同じく `init.defaultBranch` 未設定時に `master` を使う。bare の既定ディレクトリ名、symlink 宛先、権限、reflog を git に合わせる。`--depth` / `--shared` / `--mirror` は未対応。CLI は一時ディレクトリを排他的に所有 |
+| `clone` | 部分対応 | はい (ローカル) | ローカルパス / `file://` URL。通常 / bare、`-b` / `--branch`（`-bmain` のような連結も可、tag 指定は detached）、`--no-checkout`、`--` 終端、ref 配置と worktree を git と比較。detached source は caller の `init.defaultBranch`（コマンドライン `-c` と global / system config。source の local config は参照しない。未設定時は Git の組み込み既定 `master`）と一致する branch を選び、なければ同一 commit の branch 名順で選ぶ。kGit 自身の `init` 既定は `main` だが、detached clone の候補優先は git clone と同じく caller の `init.defaultBranch` 未設定時に `master` を使う。quiet でなければ stderr に `Cloning into '<dir>'...` と `done.` を出力する。宛先なしや 3 引数以上は usage 129。bare の既定ディレクトリ名、symlink 宛先、権限、reflog を git に合わせる。`--depth` / `--shared` / `--mirror` / `-o` は未対応。CLI は一時ディレクトリを排他的に所有 |
 | `help` | 対応 | 対象外 | `-h` / `--help` / `help <command>`。git のコマンドではない |
+
+CLI パーサは git と同様に短オプションの結合と値の連結（`merge -mmsg`、`update-ref -mreason`、
+`clone -bmain`、`fetch` / `push` の `-qf` など）と `--` 終端（`merge`、`log`、`rev-list`、
+`update-ref`、`clone`、`fetch`、`push`、`reflog show -- HEAD`、
+`worktree add` / `remove` / `move` / `lock --`）を受け付けます。`log` / `rev-list` の
+`-n -1` / `--max-count -1` は git と同じく無制限を意味します。
+
+usage エラーと終了コードは、`cat-file` / `symbolic-ref` / `clone` / `verify-pack` と
+`worktree prune` の余分な位置引数が 129 です。`rev-parse` は無引数で stdout / stderr とも空の
+まま exit 0、`write-tree` は余分な位置引数を無視して exit 0、メッセージのない `commit` は
+exit 1 で終了します。ユーザー向けヒントは `git ...` ではなく `kgit add` / `kgit reset` /
+`kgit checkout` / `kgit config set` などの kGit 側のコマンドと設定を案内します。
 
 ## オブジェクト・refs・index・pack
 
@@ -158,7 +170,7 @@ UNC server/share root は `HostPath` / linked worktree / alternates / Okio 解�
 | diff / status の rename detection | 対応 | はい | exact rename と similarity rename（Git の chunk 類似度、既定 50%）を `R<score>` で表示。`-M<n>` の閾値も比較 |
 | gitattributes merge driver | 未対応 | 対象外 | `merge=...` / custom driver を無視 |
 | octopus merge | 部分対応 | はい | 非衝突の 2 個以上の head、redundant head の縮約、`--no-ff` / `--no-commit` / `--squash`、parent 順、MERGE_HEAD / MERGE_MODE、SQUASH_MSG、commit 後の parent を比較。2 head conflict の MERGE_HEAD / MERGE_MSG / conflict index / abort / continue / commit と、3 head 以上の abort も比較 |
-| `reflog` | 部分対応 | はい | `show`（既定）/ `--oneline` / `-n` / `--format` / `--all`、`expire --expire=<time> --expire-unreachable=<time> [--all] [<ref>...]`（位置引数の ref 指定、`-n` dry-run、`--updateref`、`--verbose`）、`delete <ref>@{n}`（`-n` dry-run、`--updateref`）。`--all` と ref 引数の併用は拒否する。`--rewrite` と絶対日付/approxidate は未対応 |
+| `reflog` | 部分対応 | はい | `show`（既定）/ `show -- <ref>` の `--` 終端 / `--oneline` / `-n` / `--format` / `--all`、`expire --expire=<time> --expire-unreachable=<time> [--all] [<ref>...]`（位置引数の ref 指定、`-n` dry-run、`--updateref`、`--verbose`）、`delete <ref>@{n}`（`-n` dry-run、`--updateref`）。`--all` と ref 引数の併用は拒否する。`--rewrite` と絶対日付/approxidate は未対応 |
 | `remote` | 部分対応 | はい | 一覧 / `-v` / add / remove / rename / get-url / set-url / prune（negative refspec・symbolic alias・invalid refspec・dangling HEAD）/ set-head（dangling・unborn・detached）/ set-branches（mirror）の config・tracking ref・出力を git と比較 |
 | `for-each-ref` | 部分対応 | はい | 既定形式、主要 format atom、sort、count、shell、pattern を git と比較 |
 | `fsck` | 部分対応 | はい | object / ref / reflog / index の検証、missing / dangling / unreachable / root を git と比較 |
@@ -208,9 +220,11 @@ state 公開後に conflict の index / 作業ツリー公開が失敗した場�
 `CHERRY_PICK_HEAD` / `REVERT_HEAD` / `REBASE_HEAD` を到達可能性の根として扱い、
 到達可能な loose object を pack します。shallow 境界と alternates 先も考慮します。
 削除するのは、新しい pack の検証後に pack 済みになった loose object だけです。
-到達不能な loose object は削除しません。`gc --prune=now` は、ref 作成と削除を排他する
+到達不能な loose object は削除しません。`gc` の stdout は空で、進捗と警告は stderr に
+出力します。`gc --prune` / `gc --prune=<value>` は、ref 作成と削除を排他する
 共通ロックがなく、再検証後に作られた ref が削除対象の object を指し得るため、
-リポジトリを変更せず exit 128 で拒否します。
+リポジトリを変更せず、指定値（`now` や `2.weeks.ago` など）をメッセージに含める
+エラーで exit 128 を返して拒否します。
 reflog の期限切れは、pack の書き出し・全 entry の検証・loose object の削除がすべて
 成功した後に実行します。書き換える reflog ごとに `<log>.lock` を `createNew` で排他
 取得してから置換するため、ロック競合や書き込み失敗では元の reflog を残して警告にし、
@@ -385,7 +399,10 @@ KGIT_FUZZ_SEED=17 KGIT_FUZZ_STEPS=40 \
 - **pathspec**: 末尾 `/` はリテラルなディレクトリ prefix として扱い、wildcard を展開しません。バックスラッシュは wildcard のエスケープとして処理し、通常文字の前ではリテラルなファイル名文字として扱います。`:(top)` / `:(glob)` / `:!` などの magic は未対応です。
 - **パス**: 非 UTF-8 の作業ツリーパスは制限付きです。index / tree 内の raw bytes は
   保持し、`ls-files` は raw bytes のまま出力して `-z`・クォート表示・相対化もバイト単位で
-  行いますが、作業ツリー操作は `FileStore` の String パスを経由するため invalid UTF-8 の
+  行います。`status --porcelain=v2`、v1 rename の oldPath、`diff`、`log --graph -p` の
+  diff 出力も tracked の raw `ByteArray` パスを保持しますが、未追跡ファイルの非 UTF-8
+  作業ツリーパスは core の `StatusEntry` / `WorkingTree` が String 経由のため引き続き
+  未対応で、作業ツリー操作は `FileStore` の String パスも経由するため invalid UTF-8 の
   ファイル名を `status` / untracked の `ls-files` で忠実に区別できません。
   checkout / reset / merge は UTF-8 往復できない名前やデコード後の衝突を変更前に拒否します。
   symlink target は JVM / Wasm では raw bytes を保持しますが、Okio (JS / Native) は
@@ -433,8 +450,9 @@ KGIT_FUZZ_SEED=17 KGIT_FUZZ_STEPS=40 \
   保証です。ref 公開失敗から rollback 完了までの間に別プロセスが index / 作業ツリーを
   変更した場合、その変更はスナップショット復元で上書きされます。プロセス crash 時の
   復旧は上記の crash window の範囲に限られます。
-- **`gc --prune=now`**: 未対応です。安全な並行 prune を保証できないため、リポジトリを
-  変更せず exit 128 で拒否します。通常の `gc` も到達不能な loose object を削除しません。
+- **`gc --prune` / `--prune=<value>`**: 未対応です。安全な並行 prune を保証できないため、
+  リポジトリを変更せず、指定値（`now` など）を含むエラーで exit 128 を返して拒否します。
+  通常の `gc` も到達不能な loose object を削除しません。
 - **clone**: ローカルパスのみです。`--depth`、`--single-branch`、
   `--shared`、`--mirror`、`-o` は未対応です。CLI は一時ディレクトリを排他的に所有し、失敗時は
   そのディレクトリだけを削除します。コア `CloneService` は既定で宛先を所有せず、
@@ -492,27 +510,54 @@ KGIT_FUZZ_SEED=17 KGIT_FUZZ_STEPS=40 \
   （`process.getBuiltinModule` を使用）。ブラウザ / WASI では動作せず、Node の
   `fs` / `os` / `process` が必要です。Windows では実行ビットが常に false、symlink は
   Node の権限・設定に依存します。
+- **未対応の主なオプション**: 現行 CLI のパーサは次のオプションを拒否します。
+  - `branch`: `--contains` / `--merged` / `--no-merged` / `--points-at` / `--sort` /
+    `--track` / `-t` / `--set-upstream-to` / `--unset-upstream` / `--copy` /
+    `--edit-description` / `--ignore-case`
+  - `merge`: `-s` / `-X` / `--strategy`、`--edit` / `--log` / `--stat` / `--summary` /
+    `--quiet` / `--verbose` / `--autostash` / `--allow-unrelated-histories` / `--file`
+  - `commit`: `-c` / `-C` / `--squash` / `--fixup` / `--dry-run` / `--short` /
+    `--branch` / `--porcelain` / `--status` / `--cleanup` / `--signoff` / `-S` /
+    `--gpg-sign` / `--pathspec-from-file`（`--reset-author` のエラーメッセージには
+    git 同様に `-C` / `-c` の文言が含まれますが、これらのオプション自体は未対応です）
+  - `rev-parse`: `--symbolic` / `--symbolic-full-name` / `--revs-only` / `--default` /
+    `--prefix` / `--path-format`、index の `:path`、`^{/regex}`
+  - `log`: `--follow` / `--reverse` / `--topo-order` / `--author` / `--committer` /
+    `--grep` / `--since` / `--until` / `--merges` / `--no-merges` / `--decorate` /
+    `--boundary` / `--left-right` / `--color`（`--reverse` / `--topo-order` /
+    `--merges` / `--no-merges` / `--boundary` は `rev-list` では対応します）
+  - `diff`: `--check` / `--numstat` / `--shortstat` / `--summary` / `--word-diff` /
+    `--ignore-space-*` / `--relative` / `--no-index` / `--submodule` / `--find-copies` /
+    `--binary` / `--raw` / `--output`
+- **ヒントの残差**: ユーザー向けヒントは kGit 側のコマンドを示しますが、upstream が
+  消失したときの `status` ヒント `kgit branch --unset-upstream` は未実装のオプションを
+  案内し、`worktree add` の不正な branch 名ヒント `kgit help check-ref-format` は
+  未実装のコマンドを案内しています。
 - **ライセンス**: 本プロジェクトは Apache License 2.0（`LICENSE`）の下で公開されて
   います。README の記載と一致しています。
 
 ## テスト数 (参考)
 
-最終計測日: 2026-12-04（参考値）。以下のテスト数は 2026-12-04 時点の実測値であり、
-現在のテスト数ではありません。Batch 4 の統合検証後に最新の実測値へ更新します。
+最終計測日: 2026-12-30（JST）。Batch 4 統合後のフル検証で、以下の各ターゲットは
+failures=0 / errors=0 / skipped=0 でした。
 
 | ターゲット | テスト数 |
 | --- | ---: |
-| core JVM | 975 |
-| core JS | 830 |
-| core WasmJs | 830 |
-| core macOS Arm64 | 830 |
-| CLI JVM | 371 |
-| CLI JS (Node.js) | 10 |
-| CLI macOS Arm64 | 10 |
-| CLI WasmJs (Node.js) | 10 |
+| core JVM | 1056 |
+| core JS (Node.js) | 897 |
+| core WasmJs (Node.js) | 897 |
+| core macOS Arm64 | 900 |
+| CLI JVM | 443 |
+| CLI JS (Node.js) | 24 |
+| CLI WasmJs (Node.js) | 30 |
+| CLI macOS Arm64 | 20 |
 
-2026-11-12 の実行では、上記に加えて `scripts/interop-smoke.sh`、JS 実行ファイル、
-Wasm 実行ファイル、macOS Native 実行ファイル (`.kexe`) の init → add → commit →
-log → status がすべて成功し、生成したリポジトリを `git fsck --strict` が受理しました。
-JS / Native / Wasm のテストには、FileStore の契約、`.git` ファイル探索、パス正規化、
-CLI スモーク、Wasm の executable / symlink staging とバイナリ入出力が含まれます。
+2026-12-30 の検証では、`scripts/interop-smoke.sh` と
+`scripts/interop-smoke-multiplatform.sh`（JVM、macOS Arm64、JS/Node、Wasm/Node）が
+全項目通過しました。Linux / MinGW 向けには `kgit-core:compileKotlinLinuxX64` /
+`kgit-core:compileKotlinMingwX64` / `kgit-cli:compileTestKotlinLinuxX64` /
+`kgit-cli:compileTestKotlinMingwX64` / `kgit-cli:linkDebugExecutableMingwX64` が成功しましたが、
+Linux / MinGW のランタイム実行はこの環境では未実施です（実行テストは CI の ubuntu-latest /
+windows-latest で行う構成です）。JS / Native / Wasm のテストには、FileStore の契約、
+`.git` ファイル探索、パス正規化、CLI スモーク、Wasm の executable / symlink staging と
+バイナリ入出力が含まれます。
