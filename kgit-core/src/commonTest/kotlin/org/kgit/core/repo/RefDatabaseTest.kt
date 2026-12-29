@@ -98,21 +98,27 @@ class RefDatabaseTest {
     }
 
     @Test
-    fun symbolicChainsDeeperThanTheLimitAreRejected() {
+    fun symbolicChainsAtGitsDepthLimitResolveAsDangling() {
+        assertEquals(5, RefDatabase.MAX_SYMBOLIC_DEPTH)
         val store = MemoryFileStore()
         val database = RefDatabase(store)
-        for (index in 0 until RefDatabase.MAX_SYMBOLIC_DEPTH) {
+        // Four symbolic hops followed by a direct ref resolve, matching Git.
+        for (index in 0 until RefDatabase.MAX_SYMBOLIC_DEPTH - 1) {
             runUnderTest { database.link("refs/heads/r$index", "refs/heads/r${index + 1}") }
         }
-        runUnderTest { database.update("refs/heads/r${RefDatabase.MAX_SYMBOLIC_DEPTH}", id(1)) }
+        runUnderTest { database.update("refs/heads/r${RefDatabase.MAX_SYMBOLIC_DEPTH - 1}", id(1)) }
         assertEquals(id(1), runUnderTest { database.resolve("refs/heads/r0") })
 
-        runUnderTest { database.link(
-            "refs/heads/r${RefDatabase.MAX_SYMBOLIC_DEPTH}",
-            "refs/heads/r${RefDatabase.MAX_SYMBOLIC_DEPTH + 1}"
-        ) }
-        runUnderTest { database.update("refs/heads/r${RefDatabase.MAX_SYMBOLIC_DEPTH + 1}", id(2)) }
-        assertFailsWith<IllegalStateException> { runUnderTest { database.resolve("refs/heads/r0") } }
+        // A fifth symbolic ref exceeds Git's SYMREF_MAXDEPTH and is dangling.
+        runUnderTest {
+            database.link(
+                "refs/heads/r${RefDatabase.MAX_SYMBOLIC_DEPTH - 1}",
+                "refs/heads/r${RefDatabase.MAX_SYMBOLIC_DEPTH}"
+            )
+        }
+        runUnderTest { database.update("refs/heads/r${RefDatabase.MAX_SYMBOLIC_DEPTH}", id(2)) }
+        assertNull(runUnderTest { database.resolve("refs/heads/r0") })
+        assertEquals(id(2), runUnderTest { database.resolve("refs/heads/r1") })
     }
 
     @Test

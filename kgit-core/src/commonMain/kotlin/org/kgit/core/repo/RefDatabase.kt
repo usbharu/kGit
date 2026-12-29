@@ -83,16 +83,17 @@ class RefDatabase(
     /**
      * Resolves [name] to an object id, following symbolic refs.
      *
-     * Returns `null` when the ref or one of its symbolic targets is missing.
+     * Returns `null` when the ref or one of its symbolic targets is missing, or
+     * when following the chain reaches Git's [MAX_SYMBOLIC_DEPTH] limit (Git
+     * treats such a ref as dangling rather than raising an error).
      *
-     * @throws IllegalStateException when a symbolic ref cycle or a chain longer
-     * than [MAX_SYMBOLIC_DEPTH] is detected.
+     * @throws IllegalStateException when a symbolic ref cycle is detected.
      */
     fun resolve(name: String): ObjectId? {
         var current = name
         val visited = HashSet<String>()
-        var symbolicHops = 0
-        while (symbolicHops <= MAX_SYMBOLIC_DEPTH) {
+        var depth = 0
+        while (depth < MAX_SYMBOLIC_DEPTH) {
             if (!visited.add(current)) {
                 throw IllegalStateException("symbolic ref cycle detected at $current")
             }
@@ -101,11 +102,11 @@ class RefDatabase(
                 is DirectRef -> return ref.objectId
                 is SymbolicRef -> {
                     current = ref.target
-                    symbolicHops++
+                    depth++
                 }
             }
         }
-        throw IllegalStateException("symbolic ref chain is too deep at $current")
+        return null
     }
 
     /**
@@ -1005,8 +1006,12 @@ class RefDatabase(
     }
 
     companion object {
-        /** Maximum number of symbolic refs followed by [resolve]. */
-        const val MAX_SYMBOLIC_DEPTH: Int = 10
+        /**
+         * Git's `SYMREF_MAXDEPTH`: [resolve] reads at most this many refs, so
+         * a chain of five symbolic refs is treated as dangling (only four
+         * symbolic hops followed by a direct ref resolve).
+         */
+        const val MAX_SYMBOLIC_DEPTH: Int = 5
 
         private const val PACKED_REFS: String = "packed-refs"
         private const val PACKED_REFS_LOCK: String = "packed-refs.lock"

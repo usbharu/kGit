@@ -2,6 +2,7 @@ package org.kgit.core.repo
 
 import org.junit.jupiter.api.Assumptions.assumeTrue
 import org.kgit.core.ObjectId
+import org.kgit.core.ObjectType
 import org.kgit.core.testing.MutationTest
 import org.kgit.core.testing.runUnderTest
 import java.nio.file.Files
@@ -47,6 +48,67 @@ class FsckRefInteropTest {
                 result.stderr.none { it.startsWith("error: HEAD:") },
                 "unborn HEAD must stay allowed: ${result.stderr.joinToString("\n")}"
             )
+        }
+    }
+
+    @Test
+    fun fsckTreatsSymbolicChainsPastGitsDepthAsDanglingLikeGit() {
+        requireGit()
+        withTempDirectory { workTree ->
+            val repository = runUnderTest { JvmRepository.init(workTree) }
+            val objects = repository.objectDatabase
+            val commitId = runUnderTest {
+                val blob = objects.insert(ObjectType.BLOB, "x\n".encodeToByteArray())
+                val tree = objects.insert(
+                    ObjectType.TREE,
+                    "100644 a.txt".encodeToByteArray() +
+                        byteArrayOf(0) +
+                        blob.toByteArray()
+                )
+                val identity = "Alice <alice@example.com> 1700000000 +0000"
+                objects.insert(
+                    ObjectType.COMMIT,
+                    (
+                        "tree ${tree.name()}\n" +
+                            "author $identity\n" +
+                            "committer $identity\n\nmessage\n"
+                        ).encodeToByteArray()
+                )
+            }
+            // Five symbolic refs r0 -> r1 -> r2 -> r3 -> r4 -> r5 (direct).
+            for (index in 0 until 4) {
+                runUnderTest {
+                    repository.refDatabase.link(
+                        "refs/heads/r$index",
+                        "refs/heads/r${index + 1}"
+                    )
+                }
+            }
+            runUnderTest {
+                repository.refDatabase.link("refs/heads/r4", "refs/heads/r5")
+                repository.refDatabase.update("refs/heads/r5", commitId)
+            }
+
+            val result = runUnderTest { FsckService(repository).check(FsckOptions()) }
+            val zero = ObjectId.ZERO.name()
+            val expected = "error: refs/heads/r0: invalid sha1 pointer $zero"
+            assertTrue(
+                expected in result.stderr,
+                "kGit stderr:\n${result.stderr.joinToString("\n")}"
+            )
+            val gitRun = runGit(workTree, "fsck", "--strict", "--no-progress")
+            val gitOutput = gitRun.stdout + gitRun.stderr
+            assertTrue(
+                gitOutput.lineSequence().any { it == expected },
+                "git output:\n$gitOutput"
+            )
+            assertTrue(
+                result.stderr.none { it.startsWith("error: refs/heads/r1:") },
+                "r1 is four hops from a direct ref and must resolve: " +
+                    result.stderr.joinToString("\n")
+            )
+            assertEquals(2, gitRun.exitCode, gitOutput)
+            assertEquals(gitRun.exitCode, result.exitCode)
         }
     }
 
