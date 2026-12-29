@@ -60,8 +60,10 @@ data class ReflogEntry(
  *
  * Other all-uppercase one-level refs such as `ORIG_HEAD`, `MERGE_HEAD` and
  * `FETCH_HEAD` are pseudo-refs too. They may be read, written and deleted
- * directly. `HEAD` is only deletable while it is symbolic, which keeps
- * `symbolic-ref -d HEAD` working; deleting a detached `HEAD` is rejected.
+ * directly. Symbolic refs below `refs/` may point at these root/pseudo-refs,
+ * matching Git's `refs/heads/alias -> HEAD` support. `HEAD` is only deletable
+ * while it is symbolic, which keeps `symbolic-ref -d HEAD` working; deleting a
+ * detached `HEAD` is rejected.
  */
 class RefDatabase(
     private val gitDir: FileStore,
@@ -179,7 +181,7 @@ class RefDatabase(
     /** Writes `ref: <target>` to [name] atomically. */
     fun link(name: String, target: String) {
         if (!isStorageRefName(name)) throw RefUpdateException("invalid ref name: $name")
-        if (!target.startsWith("refs/") || !isValidRefName(target)) {
+        if (!isStorageRefName(target)) {
             throw RefUpdateException("invalid symbolic ref target: $target")
         }
         if (name == target) throw RefUpdateException("symbolic ref $name cannot point to itself")
@@ -274,9 +276,7 @@ class RefDatabase(
                         if (!isStorageRefName(change.name)) {
                             throw RefUpdateException("invalid ref name: ${change.name}")
                         }
-                        if (!change.target.startsWith("refs/") ||
-                            !isValidRefName(change.target)
-                        ) {
+                        if (!isStorageRefName(change.target)) {
                             throw RefUpdateException(
                                 "invalid symbolic ref target: ${change.target}"
                             )
@@ -657,7 +657,7 @@ class RefDatabase(
         if (firstLine.isEmpty()) return null
         if (firstLine.startsWith("ref:")) {
             val target = firstLine.substring("ref:".length).trim()
-            if (target.isEmpty() || !isValidRefName(target)) {
+            if (target.isEmpty() || !isStorageRefName(target)) {
                 throw IllegalStateException("ref $name points to an invalid symbolic target: $firstLine")
             }
             return SymbolicRef(name, target)

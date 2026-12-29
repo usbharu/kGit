@@ -56,6 +56,48 @@ class RefDatabaseTest {
     }
 
     @Test
+    fun symbolicRefsUnderRefsCanTargetRootAndPseudoRefs() {
+        val store = MemoryFileStore()
+        val database = RefDatabase(store)
+        runUnderTest { database.setHeadSymbolic("refs/heads/main") }
+        runUnderTest { database.update("refs/heads/main", id(1)) }
+        runUnderTest { database.update("ORIG_HEAD", id(2)) }
+
+        runUnderTest { database.link("refs/heads/alias", "HEAD") }
+        assertEquals(
+            SymbolicRef("refs/heads/alias", "HEAD"),
+            runUnderTest { database.get("refs/heads/alias") }
+        )
+        assertEquals(id(1), runUnderTest { database.resolve("refs/heads/alias") })
+
+        runUnderTest { database.link("refs/heads/from-orig", "ORIG_HEAD") }
+        assertEquals(id(2), runUnderTest { database.resolve("refs/heads/from-orig") })
+
+        // Git-written refs under refs/ may point at HEAD as well.
+        store.write("refs/heads/manual", "ref: HEAD\n".encodeToByteArray())
+        assertEquals(
+            SymbolicRef("refs/heads/manual", "HEAD"),
+            runUnderTest { database.get("refs/heads/manual") }
+        )
+        assertEquals(id(1), runUnderTest { database.resolve("refs/heads/manual") })
+
+        val transaction = runUnderTest {
+            database.beginTransaction(
+                listOf(RefChange.Symbolic("refs/heads/tx-alias", "HEAD"))
+            )
+        }
+        runUnderTest { transaction.publish() }
+        assertEquals(id(1), runUnderTest { database.resolve("refs/heads/tx-alias") })
+
+        assertFailsWith<RefUpdateException> {
+            runUnderTest { database.link("refs/heads/self", "refs/heads/self") }
+        }
+        assertFailsWith<RefUpdateException> {
+            runUnderTest { database.link("refs/heads/bad", "config") }
+        }
+    }
+
+    @Test
     fun symbolicChainsDeeperThanTheLimitAreRejected() {
         val store = MemoryFileStore()
         val database = RefDatabase(store)
