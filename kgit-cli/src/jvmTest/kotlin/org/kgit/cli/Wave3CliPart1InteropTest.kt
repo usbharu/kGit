@@ -522,6 +522,56 @@ class Wave3CliPart1InteropTest {
     }
 
     @Test
+    fun showNoPatchCombinesWithDiffFormattingLikeGit() {
+        requireGit()
+        withTempDir { root ->
+            val home = Files.createDirectories(root.resolve("home"))
+            val xdg = Files.createDirectories(root.resolve("xdg"))
+            val env = isolatedEnv(home, xdg)
+            val repo = initRepo(root)
+            Files.writeString(repo.resolve("changed.txt"), "changed\n")
+            git(repo, "add", "changed.txt")
+            git(repo, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "second")
+
+            val cases = listOf(
+                arrayOf("show", "-s", "--stat", "--no-color"),
+                arrayOf("show", "--no-patch", "--stat", "--no-color"),
+                arrayOf("show", "-s", "--stat", "--oneline", "--no-color"),
+                arrayOf("show", "-s", "--format=%s", "--stat", "--no-color"),
+                arrayOf("show", "--stat", "-s", "--no-color"),
+                arrayOf("show", "--name-only", "-s", "--no-color"),
+                arrayOf("show", "--name-status", "-s", "--no-color"),
+                arrayOf("show", "-s", "--name-only", "--no-color"),
+                arrayOf("show", "-s", "--name-status", "--no-color"),
+                arrayOf("show", "--stat", "-s", "--name-only", "--no-color"),
+                arrayOf("show", "--stat", "--name-only", "--no-color"),
+                arrayOf("show", "--name-only", "--stat", "--no-color"),
+                arrayOf("show", "--stat", "--name-status", "--no-color"),
+                arrayOf("show", "--name-status", "--stat", "--no-color")
+            )
+            for (args in cases) {
+                val gitResult = runGit(repo, *args, environment = env)
+                val kgitResult = runKg(repo, *args, env = env)
+                assertEquals(
+                    gitResult.exitCode,
+                    kgitResult.exitCode,
+                    args.joinToString(" ") + ": " + kgitResult.stderr
+                )
+                assertEquals(
+                    gitResult.stdoutText(),
+                    kgitResult.stdoutText(),
+                    args.joinToString(" ")
+                )
+                assertEquals(
+                    gitResult.stderr,
+                    kgitResult.stderr,
+                    args.joinToString(" ")
+                )
+            }
+        }
+    }
+
+    @Test
     fun versionAndBareGlobalOptionsMatchGit() {
         requireGit()
         withTempDir { root ->

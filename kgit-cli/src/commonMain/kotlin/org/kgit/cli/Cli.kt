@@ -5826,10 +5826,23 @@ object Cli {
             when {
                 argument == "--" -> after = true
                 argument == "--stat" -> stat = true
-                argument == "--name-only" -> nameOnly = true
-                argument == "--name-status" -> nameStatus = true
+                argument == "--name-only" -> {
+                    if (noPatch) throw showDiffOptionConflict()
+                    nameOnly = true
+                    nameStatus = false
+                }
+                argument == "--name-status" -> {
+                    if (noPatch) throw showDiffOptionConflict()
+                    nameStatus = true
+                    nameOnly = false
+                }
                 argument == "--no-color" -> Unit
-                argument == "-s" || argument == "--no-patch" -> noPatch = true
+                argument == "-s" || argument == "--no-patch" -> {
+                    noPatch = true
+                    stat = false
+                    nameOnly = false
+                    nameStatus = false
+                }
                 argument == "-p" || argument == "--patch" || argument == "-u" ->
                     noPatch = false
                 argument == "--oneline" -> pretty = LogPretty.Oneline(fullHash = false)
@@ -5879,13 +5892,20 @@ object Cli {
         val prefix = invocationPrefix(host, workDir, repository)
         val pathspecs = compilePathspecs(resolvePathspecs(pathSpecs, prefix))
         val quotePaths = repository.config.getBoolean("core", null, "quotepath") ?: true
+        val diffDisplay = when {
+            nameStatus -> DiffDisplay.NAME_STATUS
+            nameOnly -> DiffDisplay.NAME_ONLY
+            stat -> DiffDisplay.STAT
+            noPatch -> DiffDisplay.NONE
+            else -> DiffDisplay.PATCH
+        }
         val service = DiffService(repository)
         val formatter = UnifiedDiffFormatter(
             UnifiedDiffOptions(
                 contextLines = contextLines,
-                nameOnly = nameOnly,
-                nameStatus = nameStatus,
-                stat = stat,
+                nameOnly = diffDisplay == DiffDisplay.NAME_ONLY,
+                nameStatus = diffDisplay == DiffDisplay.NAME_STATUS,
+                stat = diffDisplay == DiffDisplay.STAT,
                 quotePaths = quotePaths
             )
         )
@@ -5929,11 +5949,11 @@ object Cli {
                     val revCommit = RevCommit(objectId, commit)
                     val merge = commit.parents.size > 1
                     val entries = when {
-                        noPatch -> emptyList()
-                        merge && !stat -> emptyList()
+                        diffDisplay == DiffDisplay.NONE -> emptyList()
+                        merge && diffDisplay != DiffDisplay.STAT -> emptyList()
                         else -> service.commitToParent(objectId, pathspecs)
                     }
-                    val diffOutput = if (noPatch) {
+                    val diffOutput = if (diffDisplay == DiffDisplay.NONE) {
                         ByteArray(0)
                     } else {
                         formatter.format(entries)
@@ -5946,11 +5966,11 @@ object Cli {
                                 abbreviate(repository, objectId, 7)
                             }
                             out.line("$hash ${displaySubject(commit.message)}")
-                            if (!noPatch) {
+                            if (diffDisplay != DiffDisplay.NONE) {
                                 if (diffOutput.isNotEmpty()) {
                                     if (merge) out.line()
                                     out.bytes(diffOutput)
-                                } else if (merge && !stat) {
+                                } else if (merge && diffDisplay != DiffDisplay.STAT) {
                                     out.line()
                                 }
                             }
@@ -5968,7 +5988,7 @@ object Cli {
                                 )
                             )
                             if (prettySpec.terminator) out.text("\n")
-                            if (!noPatch) {
+                            if (diffDisplay != DiffDisplay.NONE) {
                                 if (diffOutput.isNotEmpty()) {
                                     out.text("\n")
                                     out.bytes(diffOutput)
@@ -5988,7 +6008,7 @@ object Cli {
                                 nowEpochSeconds,
                                 localOffsetMinutes
                             )
-                            if (!noPatch) {
+                            if (diffDisplay != DiffDisplay.NONE) {
                                 if (diffOutput.isNotEmpty()) {
                                     if (prettySpec.blankBeforeDiff) out.line()
                                     out.bytes(diffOutput)
@@ -6045,6 +6065,10 @@ object Cli {
             out.line()
         }
     }
+
+    private fun showDiffOptionConflict(): CliFailure = CliFailure(
+        "options '--name-only', '--name-status', '--check', and '-s' cannot be used together"
+    )
 
     private fun parseContextLines(value: String): Int {
         val count = value.toIntOrNull()
