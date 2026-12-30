@@ -75,11 +75,13 @@ class HostPathTest {
     fun driveRelativePathsAreNotTreatedAsDriveRoots() {
         assertFalse(HostPath.isAbsolute("C:foo", true))
         assertEquals("C:foo", HostPath.normalize("C:foo", true))
-        assertEquals("C:/repo/C:foo", HostPath.resolve("C:/repo", "C:foo", true))
+        assertEquals("C:/repo/foo", HostPath.resolve("C:/repo", "C:foo", true))
 
         assertFalse(HostPath.isAbsolute("C:", true))
-        assertEquals("C:/", HostPath.normalize("C:", true))
-        assertEquals("C:/", HostPath.resolve("C:/repo", "C:", true))
+        assertEquals("C:", HostPath.normalize("C:", true))
+        assertEquals("C:/repo", HostPath.resolve("C:/repo", "C:", true))
+        assertEquals("C:/repo", HostPath.resolve("C:/repo", "c:", true))
+        assertEquals("C:/repo/sub", HostPath.resolve("C:/repo", "C:sub", true))
 
         assertTrue(HostPath.isAbsolute("C:/foo", true))
         assertEquals("C:/foo", HostPath.normalize("C:/foo", true))
@@ -88,6 +90,28 @@ class HostPathTest {
         assertTrue(HostPath.isAbsolute("C:\\foo", true))
         assertEquals("C:/foo", HostPath.normalize("C:\\foo", true))
         assertEquals("C:/foo", HostPath.resolve("C:/repo", "C:\\foo", true))
+    }
+
+    @Test
+    fun windowsRootRelativePathsInheritTheBaseRoot() {
+        assertEquals("C:/foo", HostPath.resolve("C:/repo", "\\foo", true))
+        assertEquals("C:/foo", HostPath.resolve("C:/repo", "/foo", true))
+        assertEquals("C:/foo", HostPath.resolve("C:/repo/sub", "\\foo", true))
+        assertEquals("//server/share/foo", HostPath.resolve("//server/share/dir", "\\foo", true))
+        assertEquals("D:/other", HostPath.resolve("C:/repo", "D:/other", true))
+        assertTrue(HostPath.isAbsolute("\\foo", true))
+        assertFalse(HostPath.isAbsolute("\\foo", false))
+    }
+
+    @Test
+    fun posixDuplicateLeadingSlashesCollapse() {
+        assertEquals("/a/b", HostPath.normalize("//a/b", windows = false))
+        assertEquals("/a", HostPath.normalize("//a/b/..", windows = false))
+        assertEquals("/", HostPath.normalize("//", windows = false))
+        assertFalse(HostPath.isRoot("//a/b", windows = false))
+        assertEquals("/a/b", HostPath.resolve("/base", "//a/b", windows = false))
+        assertEquals("//a/b", HostPath.normalize("//a/b", windows = true))
+        assertTrue(HostPath.isRoot("//server/share", windows = true))
     }
 
     @Test

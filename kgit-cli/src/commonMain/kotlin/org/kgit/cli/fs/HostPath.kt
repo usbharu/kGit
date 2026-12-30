@@ -35,7 +35,7 @@ object HostPath {
         var rest: String
         val unc: Boolean
         when {
-            unified.startsWith("//") -> {
+            windows && unified.startsWith("//") -> {
                 absolute = true
                 prefix = "//"
                 rest = unified.substring(2)
@@ -92,10 +92,32 @@ object HostPath {
     }
 
     fun resolve(base: String, value: String, windows: Boolean): String {
+        val normalizedBase = normalize(base, windows)
+        if (windows && isWindowsRootRelative(value)) {
+            // `\foo` and `/foo` are rooted on the current drive (or UNC share).
+            val root = windowsRoot(normalizedBase)
+            return if (root != null) normalize(root + value, windows) else normalize(value, windows)
+        }
         if (isAbsolute(value, windows) || (windows && hasDriveRoot(value))) {
             return normalize(value, windows)
         }
-        val normalizedBase = normalize(base, windows)
+        if (windows && hasDrivePrefix(value)) {
+            // Drive-relative paths such as `C:` or `C:foo` refer to the current
+            // directory on that drive. When the base is on the same drive,
+            // resolve against the normalized base.
+            val baseHasDrive = normalizedBase.length >= 3 &&
+                hasDriveRoot(normalizedBase) &&
+                normalizedBase[0].equals(value[0], ignoreCase = true)
+            if (baseHasDrive) {
+                val tail = value.substring(2)
+                return if (tail.isEmpty()) {
+                    normalizedBase
+                } else {
+                    normalize("$normalizedBase/$tail", windows)
+                }
+            }
+            return normalize(value, windows)
+        }
         val separator = if (normalizedBase.endsWith("/")) "" else "/"
         return normalize("$normalizedBase$separator$value", windows)
     }
@@ -187,12 +209,33 @@ object HostPath {
         path.length >= 2 && path[1] == ':' && path[0].isLetter()
 
     /**
-     * Returns true for a drive root (`C:` or `C:/...`), but not for a
-     * drive-relative path such as `C:foo`.
+     * Returns true for a drive root (`C:/...`), but not for a drive-relative
+     * path such as `C:` or `C:foo`.
      */
     private fun hasDriveRoot(path: String): Boolean =
-        hasDrivePrefix(path) &&
-            (path.length == 2 || path[2] == '/' || path[2] == '\\')
+        hasDrivePrefix(path) && path.length >= 3 && (path[2] == '/' || path[2] == '\\')
+
+    /** Returns true for a single-separator Windows path such as `\foo` or `/foo`. */
+    private fun isWindowsRootRelative(path: String): Boolean =
+        !isUncPath(path) && (path.startsWith("/") || path.startsWith("\\"))
+
+    /** Returns the drive or UNC share root of a normalized Windows path. */
+    private fun windowsRoot(normalized: String): String? = when {
+        normalized.length >= 3 && hasDriveRoot(normalized) && normalized[2] == '/' ->
+            normalized.substring(0, 2)
+        windowsUncPrefix(normalized) != null -> windowsUncPrefix(normalized)
+        else -> null
+    }
+
+    private fun windowsUncPrefix(normalized: String): String? {
+        if (!normalized.startsWith("//")) return null
+        val parts = normalized.substring(2).split('/').filter { it.isNotEmpty() }
+        return when {
+            parts.isEmpty() -> null
+            parts.size == 1 -> "//${parts[0]}"
+            else -> "//${parts[0]}/${parts[1]}"
+        }
+    }
 
     /** Returns true when [path] is a Windows UNC path (`//server/share` or `\\server\share`). */
     fun isUncPath(path: String): Boolean =
@@ -213,7 +256,7 @@ object HostPath {
         val normalized = normalize(path, windows)
         return when {
             normalized == "/" -> "/"
-            normalized.startsWith("//") -> normalized.split('/').take(4).joinToString("/")
+            windows && normalized.startsWith("//") -> normalized.split('/').take(4).joinToString("/")
             windows && hasDriveRoot(normalized) -> normalized.substring(0, 2).lowercase()
             else -> ""
         }
@@ -222,8 +265,8 @@ object HostPath {
     private fun segments(path: String, windows: Boolean): List<String> {
         val normalized = normalize(path, windows)
         val withoutRoot = when {
-            normalized == "/" || normalized == "//" -> ""
-            normalized.startsWith("//") -> normalized.substring(2)
+            normalized == "/" || (windows && normalized == "//") -> ""
+            windows && normalized.startsWith("//") -> normalized.substring(2)
             windows && hasDriveRoot(normalized) -> {
                 val rest = normalized.substring(2)
                 if (rest.startsWith("/")) rest.substring(1) else rest
