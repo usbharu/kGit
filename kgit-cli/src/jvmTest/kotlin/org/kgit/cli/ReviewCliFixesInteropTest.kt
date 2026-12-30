@@ -1,6 +1,7 @@
 package org.kgit.cli
 
 import java.nio.file.Files
+import java.nio.file.Path
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
@@ -62,6 +63,78 @@ class ReviewCliFixesInteropTest {
             assertMatchesGit("config", "--global", "user.email", "blocked@example.com")
             assertEquals(homeBefore, Files.readString(home.resolve(".gitconfig")))
             assertEquals(xdgBefore, Files.readString(xdg.resolve("git/config")))
+        }
+    }
+
+    private fun initCommittedRepo(repo: Path, files: Map<String, String>) {
+        Files.createDirectories(repo)
+        git(repo, "init", "-q", "-b", "main")
+        for ((name, content) in files) {
+            val path = repo.resolve(name)
+            Files.createDirectories(path.parent)
+            Files.writeString(path, content)
+        }
+        git(repo, "add", *files.keys.toTypedArray())
+        git(
+            repo,
+            "-c", "user.name=kGit Test",
+            "-c", "user.email=kgit-test@example.com",
+            "-c", "commit.gpgsign=false",
+            "commit", "-q", "-m", "initial"
+        )
+    }
+
+    @Test
+    fun addIntentToAddWithUpdateIgnoresUntrackedFiles() {
+        requireGit()
+        withTempDir { root ->
+            val gitRepo = root.resolve("git-repo")
+            val kgitRepo = root.resolve("kgit-repo")
+            for (repo in listOf(gitRepo, kgitRepo)) {
+                initCommittedRepo(repo, mapOf("tracked.txt" to "base\n"))
+                Files.writeString(repo.resolve("tracked.txt"), "base\nmodified\n")
+                Files.writeString(repo.resolve("untracked.txt"), "new\n")
+            }
+
+            val expected = runGit(gitRepo, "add", "-N", "-u")
+            val actual = runKg(kgitRepo, "add", "-N", "-u")
+            assertEquals(0, expected.exitCode, expected.stderr)
+            assertEquals(expected.exitCode, actual.exitCode, actual.stderr)
+            assertEquals("", actual.stdoutText())
+            assertEquals(expected.stderr, actual.stderr)
+            assertEquals(
+                runGit(gitRepo, "status", "--porcelain").stdoutText(),
+                runGit(kgitRepo, "status", "--porcelain").stdoutText()
+            )
+            assertEquals("tracked.txt\n", git(kgitRepo, "ls-files"))
+        }
+    }
+
+    @Test
+    fun addIntentToAddRejectsExplicitSkipWorktreePathsLikeGit() {
+        requireGit()
+        withTempDir { root ->
+            val gitRepo = root.resolve("git-repo")
+            val kgitRepo = root.resolve("kgit-repo")
+            for (repo in listOf(gitRepo, kgitRepo)) {
+                initCommittedRepo(repo, mapOf("tracked.txt" to "base\n"))
+                Files.writeString(repo.resolve("tracked.txt"), "base\nmodified\n")
+                git(repo, "update-index", "--skip-worktree", "tracked.txt")
+            }
+
+            for (args in listOf(
+                arrayOf("add", "-N", "tracked.txt"),
+                arrayOf("add", "-N", "-u", "tracked.txt")
+            )) {
+                val expected = runGit(gitRepo, *args)
+                val actual = runKg(kgitRepo, *args)
+                assertEquals(1, expected.exitCode, args.joinToString(" "))
+                assertEquals(expected.exitCode, actual.exitCode, args.joinToString(" "))
+                assertEquals(expected.stdoutText(), actual.stdoutText())
+                assertEquals(expected.stderr, actual.stderr)
+                assertEquals("S tracked.txt\n", git(kgitRepo, "ls-files", "-v"))
+                assertEquals("base\n", git(kgitRepo, "show", ":tracked.txt"))
+            }
         }
     }
 }

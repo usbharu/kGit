@@ -96,6 +96,7 @@ import org.kgit.core.util.GitPathQuote
 import org.kgit.core.util.WildMatch
 import org.kgit.core.worktree.CleanOptions
 import org.kgit.core.worktree.CleanService
+import org.kgit.core.worktree.AddResult
 import org.kgit.core.worktree.CheckoutResult
 import org.kgit.core.worktree.CheckoutService
 import org.kgit.core.worktree.CheckoutUnmergedIndexException
@@ -4110,7 +4111,6 @@ object Cli {
         }
         val result = if (intentToAdd) {
             intentToAddPaths(repository, resolvedPathspecs, all, update, force)
-            org.kgit.core.worktree.AddResult(0)
         } else {
             operations.addWithResult(
                 pathspecs = resolvedPathspecs,
@@ -4149,7 +4149,7 @@ object Cli {
         all: Boolean,
         update: Boolean,
         force: Boolean
-    ) {
+    ): AddResult {
         val workTree = repository.workTree
             ?: throw IllegalStateException("this operation must be run in a work tree")
         val ignoreRules = IgnoreRules(
@@ -4174,16 +4174,28 @@ object Cli {
             attributes = attributes,
             repository = repository
         )
+        val updateOnly = update && !all
+        val requestedSpecs = resolvedPathspecs.map { Pathspec.normalize(it) }.distinct()
+        val implicitAll = requestedSpecs.isEmpty()
+        val specs = if (implicitAll) listOf(".") else requestedSpecs
+        val compiledSpecs = specs.map { Pathspec.compile(it) }
         val walkSpecs = if (all || update || resolvedPathspecs.isEmpty()) {
             listOf(".")
         } else {
             resolvedPathspecs
         }
-        val walked = workingTree.walk(walkSpecs, includeIgnored = force)
-        val existingWorktree = if (force) {
-            walked
+        // `-N -u` only considers paths already known to the index. Since
+        // intent-to-add only registers untracked files, there is nothing new
+        // to add in update-only mode.
+        val walked = if (updateOnly) {
+            emptyList()
         } else {
-            workingTree.walk(walkSpecs, includeIgnored = true)
+            workingTree.walk(walkSpecs, includeIgnored = force)
+        }
+        val existingWorktree = when {
+            updateOnly -> emptyList()
+            force -> walked
+            else -> workingTree.walk(walkSpecs, includeIgnored = true)
         }
         val index = repository.indexFile.read()
         if (resolvedPathspecs.isNotEmpty()) {
@@ -4199,6 +4211,22 @@ object Cli {
                 }
             }
         }
+        val sparseSkipped = LinkedHashSet<String>()
+        if (!implicitAll) {
+            for (entry in index.entries) {
+                if (entry.stage != 0 || !entry.skipWorktree) continue
+                val explicit = compiledSpecs.any { spec ->
+                    !spec.matchesEverything && !spec.hasWildcard &&
+                        Pathspec.matchesAny(entry.path, listOf(spec))
+                }
+                if (explicit) sparseSkipped.add(entry.path)
+            }
+        }
+        val warnings = if (sparseSkipped.isEmpty()) {
+            emptyList()
+        } else {
+            listOf(intentToAddSparseReport(sparseSkipped.toList()))
+        }
         val tracked = index.entries
             .filter { it.stage == 0 }
             .map { it.path }
@@ -4209,7 +4237,13 @@ object Cli {
                     file.path.isNotEmpty() && !file.path.endsWith("/")
             }
             .distinctBy { it.path }
-        if (additions.isEmpty()) return
+        if (additions.isEmpty()) {
+            return AddResult(
+                0,
+                sparseSkipped = sparseSkipped.toList(),
+                warnings = warnings
+            )
+        }
         val emptyBlob = ObjectId.fromString(
             "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
         )
@@ -4231,6 +4265,22 @@ object Cli {
             }
             builder.build()
         }
+        return AddResult(
+            additions.size,
+            sparseSkipped = sparseSkipped.toList(),
+            warnings = warnings
+        )
+    }
+
+    private fun intentToAddSparseReport(paths: List<String>): String = buildString {
+        append("The following paths and/or pathspecs matched paths that exist\n")
+        append("outside of your sparse-checkout definition, so will not be\n")
+        append("updated in the index:\n")
+        for (path in paths) append(path).append('\n')
+        append("hint: If you intend to update such entries, try one of the following:\n")
+        append("hint: * Use the --sparse option.\n")
+        append("hint: * Disable or modify the sparsity rules.\n")
+        append("hint: Disable this message with \"git config set advice.updateSparsePath false\"")
     }
 
     private fun commandRemove(
