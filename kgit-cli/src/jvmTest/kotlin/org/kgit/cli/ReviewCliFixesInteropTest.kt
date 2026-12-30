@@ -61,11 +61,39 @@ class ReviewCliFixesInteropTest {
             assertMatchesGit("config", "--list")
             assertMatchesGit("config", "--global", "--list")
             assertMatchesGit("config", "--global", "--get", "user.name")
-            assertMatchesGit("config", "--global", "user.email", "blocked@example.com")
+
+            // The write attempt fails with the same exit code and a message
+            // naming the config file, but the OS strerror differs across
+            // platforms (for example "Is a directory" vs "No such file or
+            // directory"), so only the stable parts are compared.
+            val writeArgs = arrayOf(
+                "config",
+                "--global",
+                "user.email",
+                "blocked@example.com"
+            )
+            val expectedWrite = runGit(repo, *writeArgs, environment = env)
+            val actualWrite = runKg(repo, *writeArgs, env = env)
+            assertEquals(4, expectedWrite.exitCode, expectedWrite.stderr)
+            assertEquals(expectedWrite.exitCode, actualWrite.exitCode)
+            assertEquals(0, actualWrite.stdout.size)
+            assertEquals(0, expectedWrite.stdout.size)
+            for (stderr in listOf(expectedWrite.stderr, actualWrite.stderr)) {
+                assertTrue(stderr.startsWith("error: "), stderr)
+                assertTrue(stderr.contains("config file"), stderr)
+            }
             assertEquals(homeBefore, Files.readString(home.resolve(".gitconfig")))
             assertEquals(xdgBefore, Files.readString(xdg.resolve("git/config")))
         }
     }
+
+    private fun gitCommit(repo: Path, vararg args: String): String = git(
+        repo,
+        "-c", "user.name=kGit Test",
+        "-c", "user.email=kgit-test@example.com",
+        "-c", "commit.gpgsign=false",
+        *args
+    )
 
     private fun initCommittedRepo(repo: Path, files: Map<String, String>) {
         Files.createDirectories(repo)
@@ -76,13 +104,7 @@ class ReviewCliFixesInteropTest {
             Files.writeString(path, content)
         }
         git(repo, "add", *files.keys.toTypedArray())
-        git(
-            repo,
-            "-c", "user.name=kGit Test",
-            "-c", "user.email=kgit-test@example.com",
-            "-c", "commit.gpgsign=false",
-            "commit", "-q", "-m", "initial"
-        )
+        gitCommit(repo, "commit", "-q", "-m", "initial")
     }
 
     @Test
@@ -142,11 +164,11 @@ class ReviewCliFixesInteropTest {
     private fun initReflogRepo(repo: Path) {
         initCommittedRepo(repo, mapOf("f.txt" to "one\n"))
         Files.writeString(repo.resolve("f.txt"), "one\ntwo\n")
-        git(repo, "commit", "-q", "-am", "two")
+        gitCommit(repo, "commit", "-q", "-am", "two")
         git(repo, "branch", "side")
         git(repo, "checkout", "-q", "side")
         Files.writeString(repo.resolve("f.txt"), "one\ntwo\nthree\n")
-        git(repo, "commit", "-q", "-am", "three")
+        gitCommit(repo, "commit", "-q", "-am", "three")
         git(repo, "checkout", "-q", "main")
     }
 
@@ -339,7 +361,7 @@ class ReviewCliFixesInteropTest {
                 git(repo, "branch", "update-target", first)
                 git(repo, "branch", "delete-target", first)
                 Files.writeString(repo.resolve("f.txt"), "two\n")
-                git(repo, "commit", "-q", "-am", "two")
+                gitCommit(repo, "commit", "-q", "-am", "two")
                 secondByRepo[repo] = git(repo, "rev-parse", "HEAD").trim()
             }
             fun inputFor(repo: Path): ByteArray =
