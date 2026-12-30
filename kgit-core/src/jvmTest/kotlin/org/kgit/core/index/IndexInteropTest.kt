@@ -117,6 +117,56 @@ class IndexInteropTest {
     }
 
     @Test
+    fun versionFourVarintPrefixStripsWithLongPathsRoundTripWithGit() {
+        requireGit()
+        withTempDir { directory ->
+            git(directory, "init", "-q", "-b", "main")
+            git(directory, "config", "user.name", "Alice")
+            git(directory, "config", "user.email", "alice@example.com")
+            val longName = "a".repeat(200)
+            Files.writeString(directory.resolve(longName), "long\n")
+            Files.writeString(directory.resolve("z.txt"), "z\n")
+            git(directory, "add", "-A")
+            git(directory, "update-index", "--index-version", "4")
+            git(directory, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "baseline")
+
+            val repository = JvmRepository.open(directory)
+            val before = repository.indexFile.read()
+            assertEquals(4, before.version)
+            assertEquals(listOf(longName, "z.txt"), before.entries.map { it.path })
+
+            // Git encodes a 200-byte prefix strip as `80 48`, not LEB128.
+            val raw = Files.readAllBytes(directory.resolve(".git/index"))
+            val stripOffset = 12 + (62 + 1 + longName.length + 1) + 62
+            assertEquals(
+                listOf(0x80, 0x48),
+                raw.copyOfRange(stripOffset, stripOffset + 2).map { it.toInt() and 0xFF }
+            )
+
+            Files.writeString(directory.resolve("m.txt"), "m\n")
+            assertEquals(1, IndexOperations(repository).add(listOf("m.txt")))
+            val after = repository.indexFile.read()
+            assertEquals(4, after.version)
+            assertEquals(listOf(longName, "m.txt", "z.txt"), after.entries.map { it.path })
+            assertEquals(after, DirCache.read(NioFileStore(directory.resolve(".git")), "index"))
+
+            val listed = git(directory, "ls-files", "--stage").lineSequence()
+                .filter { it.isNotEmpty() }
+                .toList()
+            assertEquals(3, listed.size, listed.toString())
+            assertTrue(listed.any { it.endsWith("\t$longName") }, listed.toString())
+            assertTrue(listed.any { it.endsWith("\tm.txt") }, listed.toString())
+            assertTrue(listed.any { it.endsWith("\tz.txt") }, listed.toString())
+            assertEquals(
+                listOf("A  m.txt"),
+                git(directory, "status", "--porcelain").lineSequence()
+                    .filter { it.isNotEmpty() }
+                    .toList()
+            )
+        }
+    }
+
+    @Test
     fun readsGitIndexWithChecksumAndDropsStaleCacheTreeOnWrite() {
         requireGit()
         withTempDir { directory ->

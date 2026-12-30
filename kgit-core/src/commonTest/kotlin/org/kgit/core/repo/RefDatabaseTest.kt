@@ -56,21 +56,69 @@ class RefDatabaseTest {
     }
 
     @Test
-    fun symbolicChainsDeeperThanTheLimitAreRejected() {
+    fun symbolicRefsUnderRefsCanTargetRootAndPseudoRefs() {
         val store = MemoryFileStore()
         val database = RefDatabase(store)
-        for (index in 0 until RefDatabase.MAX_SYMBOLIC_DEPTH) {
+        runUnderTest { database.setHeadSymbolic("refs/heads/main") }
+        runUnderTest { database.update("refs/heads/main", id(1)) }
+        runUnderTest { database.update("ORIG_HEAD", id(2)) }
+
+        runUnderTest { database.link("refs/heads/alias", "HEAD") }
+        assertEquals(
+            SymbolicRef("refs/heads/alias", "HEAD"),
+            runUnderTest { database.get("refs/heads/alias") }
+        )
+        assertEquals(id(1), runUnderTest { database.resolve("refs/heads/alias") })
+
+        runUnderTest { database.link("refs/heads/from-orig", "ORIG_HEAD") }
+        assertEquals(id(2), runUnderTest { database.resolve("refs/heads/from-orig") })
+
+        // Git-written refs under refs/ may point at HEAD as well.
+        store.write("refs/heads/manual", "ref: HEAD\n".encodeToByteArray())
+        assertEquals(
+            SymbolicRef("refs/heads/manual", "HEAD"),
+            runUnderTest { database.get("refs/heads/manual") }
+        )
+        assertEquals(id(1), runUnderTest { database.resolve("refs/heads/manual") })
+
+        val transaction = runUnderTest {
+            database.beginTransaction(
+                listOf(RefChange.Symbolic("refs/heads/tx-alias", "HEAD"))
+            )
+        }
+        runUnderTest { transaction.publish() }
+        assertEquals(id(1), runUnderTest { database.resolve("refs/heads/tx-alias") })
+
+        assertFailsWith<RefUpdateException> {
+            runUnderTest { database.link("refs/heads/self", "refs/heads/self") }
+        }
+        assertFailsWith<RefUpdateException> {
+            runUnderTest { database.link("refs/heads/bad", "config") }
+        }
+    }
+
+    @Test
+    fun symbolicChainsAtGitsDepthLimitResolveAsDangling() {
+        assertEquals(5, RefDatabase.MAX_SYMBOLIC_DEPTH)
+        val store = MemoryFileStore()
+        val database = RefDatabase(store)
+        // Four symbolic hops followed by a direct ref resolve, matching Git.
+        for (index in 0 until RefDatabase.MAX_SYMBOLIC_DEPTH - 1) {
             runUnderTest { database.link("refs/heads/r$index", "refs/heads/r${index + 1}") }
         }
-        runUnderTest { database.update("refs/heads/r${RefDatabase.MAX_SYMBOLIC_DEPTH}", id(1)) }
+        runUnderTest { database.update("refs/heads/r${RefDatabase.MAX_SYMBOLIC_DEPTH - 1}", id(1)) }
         assertEquals(id(1), runUnderTest { database.resolve("refs/heads/r0") })
 
-        runUnderTest { database.link(
-            "refs/heads/r${RefDatabase.MAX_SYMBOLIC_DEPTH}",
-            "refs/heads/r${RefDatabase.MAX_SYMBOLIC_DEPTH + 1}"
-        ) }
-        runUnderTest { database.update("refs/heads/r${RefDatabase.MAX_SYMBOLIC_DEPTH + 1}", id(2)) }
-        assertFailsWith<IllegalStateException> { runUnderTest { database.resolve("refs/heads/r0") } }
+        // A fifth symbolic ref exceeds Git's SYMREF_MAXDEPTH and is dangling.
+        runUnderTest {
+            database.link(
+                "refs/heads/r${RefDatabase.MAX_SYMBOLIC_DEPTH - 1}",
+                "refs/heads/r${RefDatabase.MAX_SYMBOLIC_DEPTH}"
+            )
+        }
+        runUnderTest { database.update("refs/heads/r${RefDatabase.MAX_SYMBOLIC_DEPTH}", id(2)) }
+        assertNull(runUnderTest { database.resolve("refs/heads/r0") })
+        assertEquals(id(2), runUnderTest { database.resolve("refs/heads/r1") })
     }
 
     @Test
@@ -339,6 +387,80 @@ class RefDatabaseTest {
         runUnderTest { database.delete("refs/heads/main", expectedOld = id(2)) }
         assertNull(runUnderTest { database.get("refs/heads/main") })
         assertFalse(store.exists("packed-refs"))
+    }
+
+    @Test
+    fun transactionDeleteLockContentionLeavesUpdatesUnapplied() {
+        val store = MemoryFileStore()
+        val database = RefDatabase(store)
+        runUnderTest { database.update("refs/heads/aupdate", id(1)) }
+        runUnderTest { database.update("refs/heads/zdelete", id(2)) }
+        store.write("refs/heads/zdelete.lock", "other-owner".encodeToByteArray())
+
+        assertFailsWith<RefUpdateException> {
+            runUnderTest {
+                database.beginTransaction(
+                    listOf(
+                        RefChange.Direct("refs/heads/aupdate", id(3), id(1)),
+                        RefChange.Delete("refs/heads/zdelete", id(2))
+                    )
+                )
+            }
+        }
+
+        assertEquals(id(1), runUnderTest { database.resolve("refs/heads/aupdate") })
+        assertEquals(id(2), runUnderTest { database.resolve("refs/heads/zdelete") })
+        assertFalse(store.exists("refs/heads/aupdate.lock"))
+        assertContentEquals(
+            "other-owner".encodeToByteArray(),
+            store.read("refs/heads/zdelete.lock"),
+            "a lock owned by another writer must never be removed"
+        )
+    }
+
+    @Test
+    fun transactionDeleteRemovesLoosePackedAndReflogEntries() {
+        val store = MemoryFileStore()
+        store.write(
+            "packed-refs",
+            """
+            ${id(1).name()} refs/heads/packed
+            ${id(2).name()} refs/heads/keep
+            """.trimIndent().encodeToByteArray()
+        )
+        store.write("refs/heads/loose", "${id(3).name()}\n".encodeToByteArray())
+        store.write(
+            "logs/refs/heads/loose",
+            "${"0".repeat(40)} ${id(3).name()} A <a@example.com> 1700000000 +0000\tcreate\n"
+                .encodeToByteArray()
+        )
+        val database = RefDatabase(store)
+        runUnderTest { database.setHeadSymbolic("refs/heads/loose") }
+        runUnderTest { database.update("refs/heads/new", id(4)) }
+
+        val transaction = runUnderTest {
+            database.beginTransaction(
+                listOf(
+                    RefChange.Direct("refs/heads/new", id(6), id(4)),
+                    RefChange.Delete("refs/heads/loose", id(3)),
+                    RefChange.Delete("refs/heads/packed", id(1))
+                )
+            )
+        }
+        runUnderTest { transaction.publish() }
+
+        assertEquals(id(6), runUnderTest { database.resolve("refs/heads/new") })
+        assertNull(runUnderTest { database.resolve("refs/heads/loose") })
+        assertNull(runUnderTest { database.resolve("refs/heads/packed") })
+        assertEquals(id(2), runUnderTest { database.resolve("refs/heads/keep") })
+        assertFalse(store.exists("logs/refs/heads/loose"))
+        assertFalse(store.exists("refs/heads/packed.lock"))
+        assertFalse(store.exists("refs/heads/loose.lock"))
+        assertFalse(store.exists("packed-refs.lock"))
+        assertEquals(
+            "${id(2).name()} refs/heads/keep",
+            store.read("packed-refs").decodeToString()
+        )
     }
 
     @Test

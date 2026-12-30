@@ -65,8 +65,8 @@ class CliShallowInteropTest {
             val packsBefore = packEntries()
             val gc = kgOk(shallow, "gc")
             assertTrue(
-                gc.stdoutText().contains("Nothing new to pack."),
-                gc.stdoutText()
+                gc.stderr.contains("Nothing new to pack."),
+                gc.stderr
             )
             assertEquals(packsBefore, packEntries())
             val sourceFsck = runGit(shallow, "fsck", "--strict", "--no-progress")

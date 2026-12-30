@@ -1,11 +1,16 @@
 package org.kgit.core.worktree
 
+import org.kgit.core.ObjectId
 import org.kgit.core.ObjectType
 import org.kgit.core.errors.NoSuchFileException
 import org.kgit.core.fs.FileStore
+import org.kgit.core.fs.RootedFileStore
 import org.kgit.core.index.DirCacheEntry
 import org.kgit.core.objects.FileMode
 import org.kgit.core.objects.GitObjectCodec
+import org.kgit.core.repo.GitConfig
+import org.kgit.core.repo.LinkedWorktree
+import org.kgit.core.repo.Repository
 
 /** One file, symlink or embedded-repository boundary discovered in the working tree. */
 data class WorkTreeFile(
@@ -37,9 +42,66 @@ class WorkingTree(
     private val workTree: FileStore,
     private val ignore: IgnoreRules,
     /** Honours `core.ignorecase` when resolving an index path on disk. */
-    private val ignoreCase: Boolean = false
+    private val ignoreCase: Boolean = false,
+    /**
+     * Attributes used to clean working-tree content before hashing. When
+     * `null`, a [GitAttributes] built from the repository configuration is used
+     * (falling back to the work tree's `.git` directory or `gitdir:` file for
+     * callers that only have a work tree).
+     */
+    private val attributes: GitAttributes? = null,
+    /** Repository supplying configuration, attributes and `core.filemode`. */
+    private val repository: Repository? = null,
+    /** When null, resolved from `core.filemode` (default true). */
+    private val fileModeTrusted: Boolean? = null
 ) {
     private var caseFoldIndex: Map<String, String>? = null
+
+    private val fallbackGitLocations: FallbackGitLocations by lazy {
+        resolveFallbackGitLocations()
+    }
+
+    private val fallbackConfig: GitConfig by lazy {
+        try {
+            val commonDir = fallbackGitLocations.commonDir
+            if (commonDir == null) {
+                GitConfig()
+            } else {
+                val config = GitConfig.load(commonDir, CONFIG, missingOk = true)
+                if (config.getBoolean("extensions", null, "worktreeConfig") == true) {
+                    fallbackGitLocations.gitDir?.let { gitDir ->
+                        val worktreeConfig = GitConfig.load(
+                            gitDir,
+                            "config.worktree",
+                            missingOk = true
+                        )
+                        config.withOverrides(listOf(worktreeConfig))
+                    }
+                }
+                config
+            }
+        } catch (_: Exception) {
+            GitConfig()
+        }
+    }
+
+    private val resolvedAttributes: GitAttributes by lazy {
+        attributes ?: repository?.let {
+            GitAttributes(workTree, it.config, it.isWindows, gitDir = it.gitDir)
+        } ?: GitAttributes(
+            workTree,
+            fallbackConfig,
+            gitDir = fallbackGitLocations.commonDir
+        )
+    }
+
+    private val resolvedFileModeTrusted: Boolean by lazy {
+        fileModeTrusted ?: repository?.config?.getBoolean("core", null, "filemode") ?: try {
+            fallbackConfig.getBoolean("core", null, "filemode") ?: true
+        } catch (_: Exception) {
+            true
+        }
+    }
 
     /**
      * Resolves [path] to its actual worktree spelling.
@@ -223,8 +285,12 @@ class WorkingTree(
         if (entry.mode.isSymlink != symbolicLink) return false
         if (!symbolicLink) {
             if (!workTree.isRegularFile(path)) return false
-            if (entry.mode.isExecutableFile != isExecutable(path)) return false
-            if (entry.size != workTree.size(path)) return false
+            if (resolvedFileModeTrusted && entry.mode.isExecutableFile != isExecutable(path)) {
+                return false
+            }
+            // Do not compare raw byte sizes: `.gitattributes` clean conversion
+            // can change the size (for example CRLF in the worktree vs LF in
+            // the index), and contentEquals compares the cleaned bytes.
         }
         return contentEquals(entry)
     }
@@ -247,7 +313,12 @@ class WorkingTree(
             // instead of aborting the whole status/checkout.
             return false
         }
-        return GitObjectCodec.hashObject(ObjectType.BLOB, data) == entry.objectId
+        val cleaned = if (entry.mode.isSymlink) {
+            data
+        } else {
+            resolvedAttributes.clean(entry.path, data)
+        }
+        return GitObjectCodec.hashObject(ObjectType.BLOB, cleaned) == entry.objectId
     }
 
     private fun isExecutable(path: String): Boolean = try {
@@ -310,7 +381,233 @@ class WorkingTree(
         }
     }
 
+    private data class FallbackGitLocations(
+        val gitDir: FileStore?,
+        val commonDir: FileStore?
+    )
+
+    /**
+     * Resolves the Git directory (and linked worktree common directory) for
+     * callers that did not pass a repository. A `.git` file points at the
+     * worktree's private gitdir; its `commondir` file points at the shared
+     * directory holding `config` and `info/attributes`.
+     */
+    private fun resolveFallbackGitLocations(): FallbackGitLocations {
+        return try {
+            when {
+                workTree.isDirectory(DOT_GIT) -> {
+                    val gitDir = PrefixFileStore(workTree, DOT_GIT)
+                    FallbackGitLocations(gitDir, gitDir)
+                }
+                workTree.isFile(DOT_GIT) -> resolveGitFileLocations()
+                else -> FallbackGitLocations(null, null)
+            }
+        } catch (_: Exception) {
+            FallbackGitLocations(null, null)
+        }
+    }
+
+    private fun resolveGitFileLocations(): FallbackGitLocations {
+        val text = workTree.read(DOT_GIT).decodeToString()
+        val line = text.lineSequence().firstOrNull { it.isNotBlank() }?.trim()
+            ?: return FallbackGitLocations(null, null)
+        if (!line.startsWith("gitdir:")) return FallbackGitLocations(null, null)
+        val value = line.substring("gitdir:".length).trim()
+        if (value.isEmpty()) return FallbackGitLocations(null, null)
+
+        val rooted = workTree as? RootedFileStore
+        if (rooted != null) {
+            val gitDirPath = LinkedWorktree.resolveHostPath(rooted.rootPath, value)
+            val gitDir = rooted.openFileStore(gitDirPath)
+                ?: return FallbackGitLocations(null, null)
+            return FallbackGitLocations(gitDir, resolveCommonDir(gitDir))
+        }
+
+        val gitDirPath = resolveWithinStore("", value)
+            ?: return FallbackGitLocations(null, null)
+        if (!workTree.isDirectory(gitDirPath)) return FallbackGitLocations(null, null)
+        val gitDir = PrefixFileStore(workTree, gitDirPath)
+        return FallbackGitLocations(gitDir, resolveCommonDirInStore(gitDirPath, gitDir))
+    }
+
+    private fun resolveCommonDir(gitDir: FileStore): FileStore {
+        if (!gitDir.isFile("commondir")) return gitDir
+        val value = try {
+            gitDir.read("commondir").decodeToString().trim()
+        } catch (_: Exception) {
+            ""
+        }
+        if (value.isEmpty()) return gitDir
+        val rooted = gitDir as? RootedFileStore ?: return gitDir
+        val path = LinkedWorktree.resolveHostPath(rooted.rootPath, value)
+        return rooted.openFileStore(path) ?: gitDir
+    }
+
+    private fun resolveCommonDirInStore(gitDirPath: String, gitDir: FileStore): FileStore {
+        val commondirPath = storePath(gitDirPath, "commondir")
+        if (!workTree.isFile(commondirPath)) return gitDir
+        val value = try {
+            workTree.read(commondirPath).decodeToString().trim()
+        } catch (_: Exception) {
+            ""
+        }
+        if (value.isEmpty()) return gitDir
+        val commonPath = resolveWithinStore(gitDirPath, value) ?: return gitDir
+        if (!workTree.isDirectory(commonPath)) return gitDir
+        return PrefixFileStore(workTree, commonPath)
+    }
+
+    private fun storePath(parent: String, child: String): String =
+        if (parent.isEmpty()) child else "$parent/$child"
+
+    /** Resolves a relative metadata path inside the work tree store. */
+    private fun resolveWithinStore(base: String, value: String): String? {
+        val unified = value.replace('\\', '/')
+        if (unified.startsWith("/")) return null
+        if (unified.length >= 3 && unified[1] == ':' && unified[2] == '/') return null
+        val parts = ArrayList<String>()
+        if (base.isNotEmpty()) {
+            base.split('/').filter { it.isNotEmpty() }.forEach { parts.add(it) }
+        }
+        for (component in unified.split('/')) {
+            when (component) {
+                "", "." -> Unit
+                ".." -> {
+                    if (parts.isEmpty()) return null
+                    parts.removeAt(parts.lastIndex)
+                }
+                else -> parts.add(component)
+            }
+        }
+        return parts.joinToString("/")
+    }
+
     private companion object {
         const val DOT_GIT = ".git"
+        const val CONFIG = "config"
     }
+}
+
+/**
+ * Inspects an initialized submodule (a gitlink whose worktree directory has a
+ * `.git` directory or gitdir file) by opening its repository through a
+ * path-prefixed view of the superproject work tree.
+ */
+internal data class SubmoduleState(
+    val head: ObjectId?,
+    val dirty: Boolean
+)
+
+internal object SubmoduleSupport {
+    fun inspect(
+        workTree: FileStore,
+        path: String,
+        untrackedFiles: UntrackedFilesMode = UntrackedFilesMode.NORMAL
+    ): SubmoduleState? {
+        val gitDirPath = resolveGitDir(workTree, path) ?: return null
+        if (!workTree.isDirectory(gitDirPath)) return null
+        val repository = try {
+            Repository.open(
+                PrefixFileStore(workTree, gitDirPath),
+                PrefixFileStore(workTree, path)
+            )
+        } catch (_: Exception) {
+            return null
+        }
+        val head = try {
+            repository.headCommitId()
+        } catch (_: Exception) {
+            null
+        }
+        val dirty = try {
+            StatusService(repository).compute(untrackedFiles).entries.any { it.code != "  " }
+        } catch (_: Exception) {
+            false
+        }
+        return SubmoduleState(head, dirty)
+    }
+
+    fun isDirty(
+        workTree: FileStore,
+        path: String,
+        untrackedFiles: UntrackedFilesMode = UntrackedFilesMode.NORMAL
+    ): Boolean = inspect(workTree, path, untrackedFiles)?.dirty == true
+
+    private fun resolveGitDir(workTree: FileStore, path: String): String? {
+        val dotGit = if (path.isEmpty()) ".git" else "$path/.git"
+        if (workTree.isDirectory(dotGit)) return dotGit
+        if (!workTree.isFile(dotGit)) return null
+        val text = try {
+            workTree.read(dotGit).decodeToString()
+        } catch (_: Exception) {
+            return null
+        }
+        val line = text.lineSequence().firstOrNull { it.isNotBlank() }?.trim() ?: return null
+        if (!line.startsWith("gitdir:")) return null
+        val rawTarget = line.substringAfter("gitdir:").trim().replace('\\', '/')
+        if (rawTarget.isEmpty() || rawTarget.startsWith("/")) return null
+        val parts = ArrayList<String>()
+        val base = path.split('/').filter { it.isNotEmpty() }
+        parts.addAll(base)
+        for (component in rawTarget.split('/')) {
+            when (component) {
+                "", "." -> Unit
+                ".." -> {
+                    if (parts.isEmpty()) return null
+                    parts.removeAt(parts.size - 1)
+                }
+                else -> parts.add(component)
+            }
+        }
+        return parts.joinToString("/")
+    }
+}
+
+/** A [FileStore] view rooted at [prefix] inside [delegate]. */
+internal class PrefixFileStore(
+    private val delegate: FileStore,
+    private val prefix: String
+) : FileStore {
+    private fun at(path: String): String {
+        val normalized = if (path == ".") "" else path
+        return if (normalized.isEmpty()) prefix else "$prefix/$normalized"
+    }
+
+    override fun exists(path: String): Boolean =
+        if (path.isEmpty() || path == ".") delegate.exists(prefix) else delegate.exists(at(path))
+
+    override fun isDirectory(path: String): Boolean = delegate.isDirectory(at(path))
+    override fun isFile(path: String): Boolean = delegate.isFile(at(path))
+    override fun isRegularFile(path: String): Boolean = delegate.isRegularFile(at(path))
+    override fun isSymbolicLink(path: String): Boolean = delegate.isSymbolicLink(at(path))
+    override fun readSymbolicLink(path: String): String = delegate.readSymbolicLink(at(path))
+    override fun readSymbolicLinkBytes(path: String): ByteArray =
+        delegate.readSymbolicLinkBytes(at(path))
+
+    override fun writeSymbolicLink(path: String, target: String) =
+        delegate.writeSymbolicLink(at(path), target)
+
+    override fun writeSymbolicLinkBytes(path: String, target: ByteArray) =
+        delegate.writeSymbolicLinkBytes(at(path), target)
+
+    override fun isExecutable(path: String): Boolean = delegate.isExecutable(at(path))
+    override fun read(path: String): ByteArray = delegate.read(at(path))
+    override fun readRange(path: String, offset: Long, length: Int): ByteArray =
+        delegate.readRange(at(path), offset, length)
+
+    override fun write(path: String, data: ByteArray, executable: Boolean) =
+        delegate.write(at(path), data, executable)
+
+    override fun createNew(path: String, data: ByteArray, executable: Boolean): Boolean =
+        delegate.createNew(at(path), data, executable)
+
+    override fun mkdirs(path: String) = delegate.mkdirs(at(path))
+    override fun list(path: String): List<org.kgit.core.fs.FileInfo> = delegate.list(at(path))
+    override fun delete(path: String) = delegate.delete(at(path))
+    override fun deleteRecursively(path: String) = delegate.deleteRecursively(at(path))
+    override fun move(from: String, to: String) = delegate.move(at(from), at(to))
+    override fun size(path: String): Long = delegate.size(at(path))
+    override fun lastModified(path: String): Long = delegate.lastModified(at(path))
+    override fun setExecutable(path: String, executable: Boolean) =
+        delegate.setExecutable(at(path), executable)
 }

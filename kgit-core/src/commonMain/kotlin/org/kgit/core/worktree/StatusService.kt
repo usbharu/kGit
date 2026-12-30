@@ -196,11 +196,7 @@ class StatusService(private val repository: Repository) {
         repository.config,
         repository.externalFileReader,
         repository.homeDirectory,
-        ignoreCase = repository.ignoreCase
-    )
-    private val workingTree = WorkingTree(
-        workTree,
-        ignoreRules,
+        repository.xdgConfigHome,
         ignoreCase = repository.ignoreCase
     )
     private val attributes = GitAttributes(
@@ -208,6 +204,15 @@ class StatusService(private val repository: Repository) {
         repository.config,
         repository.isWindows,
         gitDir = repository.gitDir
+    )
+    private val fileModeTrusted: Boolean =
+        repository.config.getBoolean("core", null, "filemode") ?: true
+    private val workingTree = WorkingTree(
+        workTree,
+        ignoreRules,
+        ignoreCase = repository.ignoreCase,
+        attributes = attributes,
+        fileModeTrusted = fileModeTrusted
     )
 
     /** Computes status with Git's default untracked-files mode. */
@@ -238,8 +243,6 @@ class StatusService(private val repository: Repository) {
         ignoredFiles: IgnoredFilesMode = IgnoredFilesMode.NO
     ): Status {
         val index: DirCache = repository.indexFile.read()
-        val fileModeTrusted: Boolean =
-            repository.config.getBoolean("core", null, "filemode") ?: true
         val branch = branchInfo(trackUpstream)
         val headItems = headTreeItems(branch.headId)
         val stageZero = LinkedHashMap<String, DirCacheEntry>()
@@ -716,10 +719,10 @@ class StatusService(private val repository: Repository) {
         // filesystem, or a simulated one (MemoryFileStore with core.ignorecase).
         val actual = workingTree.resolvePath(path) ?: return 'D'
         if (entry.mode.isGitlink) {
-            return when {
-                workTree.isDirectory(actual) -> null
-                else -> 'T'
-            }
+            if (!workTree.isDirectory(actual)) return 'T'
+            val submodule = SubmoduleSupport.inspect(workTree, actual) ?: return null
+            val head = submodule.head ?: return 'M'
+            return if (head == entry.objectId && !submodule.dirty) null else 'M'
         }
         if (workTree.isDirectory(actual)) return 'D'
 

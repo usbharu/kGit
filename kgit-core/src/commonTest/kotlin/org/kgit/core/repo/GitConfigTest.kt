@@ -575,6 +575,142 @@ class GitConfigTest {
     }
 
     @Test
+    fun inlineIncludesApplyAtDirectivePositionForReads() {
+        val local = runUnderTest { GitConfig.parse(
+            """
+            [user]
+                name = Before
+            [kgit]
+                order = before
+            [include]
+                path = inc
+            [user]
+                name = After
+            [kgit]
+                order = after
+            """.trimIndent()
+        ) }
+        val included = runUnderTest { GitConfig.parse(
+            """
+            [user]
+                name = Included
+                email = included@example.com
+            [kgit]
+                order = included
+            """.trimIndent()
+        ) }
+        val config = runUnderTest {
+            local.withInlineIncludes { section, subsection, value ->
+                assertEquals("include", section)
+                assertNull(subsection)
+                assertEquals("inc", value)
+                included
+            }
+        }
+
+        assertEquals("After", runUnderTest { config.getString("user", null, "name") })
+        assertEquals(
+            listOf("Before", "Included", "After"),
+            runUnderTest { config.getAll("user", null, "name") }
+        )
+        assertEquals("after", runUnderTest { config.getString("kgit", null, "order") })
+        assertEquals(
+            listOf("before", "included", "after"),
+            runUnderTest { config.getAll("kgit", null, "order") }
+        )
+        // A key defined only by included content resolves regardless of whether
+        // the include sits after local values.
+        assertEquals(
+            "included@example.com",
+            runUnderTest { config.getString("user", null, "email") }
+        )
+
+        // An include at the end overrides an earlier local value, as in Git's
+        // inline expansion, unlike a lower-priority fallback layer.
+        val trailingLocal = runUnderTest { GitConfig.parse(
+            "[user]\n\tname = Local\n[include]\n\tpath = inc\n"
+        ) }
+        val trailing = runUnderTest {
+            trailingLocal.withInlineIncludes { _, _, _ -> included }
+        }
+        assertEquals("Included", runUnderTest { trailing.getString("user", null, "name") })
+        assertEquals(
+            listOf("Local", "Included"),
+            runUnderTest { trailing.getAll("user", null, "name") }
+        )
+
+        // Reads never render included entries into the local file.
+        val rendered = runUnderTest { trailing.render() }
+        assertTrue(rendered.contains("[include]"))
+        assertTrue(rendered.contains("path = inc"))
+        assertFalse(rendered.contains("Included"))
+        assertFalse(rendered.contains("included@example.com"))
+    }
+
+    @Test
+    fun inlineIncludesKeepMutationsAndSaveLocalOnly() {
+        val store = MemoryFileStore()
+        store.write(
+            "config",
+            (
+                "[core]\n\trepositoryformatversion = 0\n\tfilemode = false\n" +
+                    "[user]\n\tname = Local\n" +
+                    "[include]\n\tpath = inc\n" +
+                    "[extra]\n\tremovable = yes\n"
+                ).encodeToByteArray()
+        )
+        store.write(
+            "inc",
+            (
+                "[user]\n\tname = Included\n\temail = included@example.com\n" +
+                    "[kgit]\n\tfromInclude = yes\n"
+                ).encodeToByteArray()
+        )
+        val config = runUnderTest {
+            GitConfig.load(store, "config").withInlineIncludes { section, subsection, value ->
+                if (section.equals("include", ignoreCase = true) &&
+                    subsection == null &&
+                    value == "inc"
+                ) {
+                    GitConfig.load(store, "inc")
+                } else {
+                    null
+                }
+            }
+        }
+
+        assertEquals("Included", runUnderTest { config.getString("user", null, "name") })
+        assertEquals("included@example.com", runUnderTest { config.getString("user", null, "email") })
+        assertEquals("yes", runUnderTest { config.getString("kgit", null, "fromInclude") })
+
+        runUnderTest { config.setString("core", null, "filemode", "true") }
+        assertTrue(runUnderTest { config.remove("extra", null, "removable") })
+        // Mutations invalidate the expanded view and still leave included
+        // values resolvable, without adding them to the local entries.
+        assertEquals(true, runUnderTest { config.getBoolean("core", null, "filemode") })
+        assertEquals("included@example.com", runUnderTest { config.getString("user", null, "email") })
+        assertEquals(
+            listOf("Local", "Included"),
+            runUnderTest { config.getAll("user", null, "name") }
+        )
+
+        runUnderTest { config.save(store, "config") }
+        val savedBytes = store.read("config")
+        val savedText = savedBytes.decodeToString()
+        assertTrue(savedText.contains("path = inc"))
+        assertFalse(savedText.contains("Included"))
+        assertFalse(savedText.contains("fromInclude"))
+        assertFalse(savedText.contains("included@example.com"))
+
+        val saved = runUnderTest { GitConfig.load(store, "config") }
+        assertEquals(true, runUnderTest { saved.getBoolean("core", null, "filemode") })
+        assertEquals("Local", runUnderTest { saved.getString("user", null, "name") })
+        assertNull(runUnderTest { saved.getString("user", null, "email") })
+        assertNull(runUnderTest { saved.getString("kgit", null, "fromInclude") })
+        assertNull(runUnderTest { saved.getString("extra", null, "removable") })
+    }
+
+    @Test
     fun malformedInputIsRejected() {
         assertFailsWith<IllegalArgumentException> { runUnderTest { GitConfig.parse("key = value\n") } }
         assertFailsWith<IllegalArgumentException> { runUnderTest { GitConfig.parse("[unterminated\n") } }
@@ -618,6 +754,28 @@ class GitConfigTest {
         assertEquals(listOf(null, "Sub", "Sub"), entries.map { it.subsection })
         assertEquals(listOf("1", "true", "2"), entries.map { it.value })
         assertEquals(listOf(true, false, true), entries.map { it.hasValue })
+    }
+
+    @Test
+    fun bareVariablesReadAsTrueWhileEntriesKeepTheirImplicitForm() {
+        val config = runUnderTest { GitConfig.parse(
+            "[feature]\n\tenabled\n\tlegacy = true\n\tenabled = true\n"
+        ) }
+
+        assertEquals("true", runUnderTest { config.getString("feature", null, "enabled") })
+        assertEquals(true, runUnderTest { config.getBoolean("feature", null, "enabled") })
+        assertEquals(
+            listOf("true", "true"),
+            runUnderTest { config.getAll("feature", null, "enabled") }
+        )
+        val entries = runUnderTest { config.listEntries() }
+        assertEquals(listOf("enabled", "legacy", "enabled"), entries.map { it.key })
+        assertEquals(listOf("true", "true", "true"), entries.map { it.value })
+        assertEquals(listOf(false, true, true), entries.map { it.hasValue })
+        assertEquals(
+            "[feature]\n\tenabled\n\tlegacy = true\n\tenabled = true\n",
+            runUnderTest { config.render() }
+        )
     }
 
     @Test

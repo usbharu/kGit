@@ -2,6 +2,7 @@ package org.kgit.core.diff
 
 import org.kgit.core.ObjectId
 import org.kgit.core.objects.FileMode
+import org.kgit.core.storage.ObjectReader
 import org.kgit.core.util.ByteArrayBuilder
 import org.kgit.core.util.GitPathQuote
 
@@ -13,10 +14,25 @@ data class UnifiedDiffOptions(
     val stat: Boolean = false,
     val quotePaths: Boolean = true,
     /** Match `git diff`'s default indent heuristic; `--no-indent-heuristic` turns it off. */
-    val indentHeuristic: Boolean = true
+    val indentHeuristic: Boolean = true,
+    /**
+     * Minimum hex length for object ids in `index` headers (Git default 7).
+     * Git rejects lengths below 4 because its object lookup accepts at least
+     * four hex characters.
+     */
+    val abbreviationLength: Int = ObjectId.DEFAULT_ABBREVIATION,
+    /**
+     * Optional object database used to extend an abbreviation when the
+     * minimum prefix is ambiguous, matching Git's collision handling.
+     */
+    val objectReader: ObjectReader? = null
 ) {
     init {
         require(contextLines >= 0) { "contextLines must not be negative: $contextLines" }
+        require(abbreviationLength in 4..ObjectId.HEX_CHARS) {
+            "abbreviationLength must be in 4..${ObjectId.HEX_CHARS}, " +
+                "was $abbreviationLength"
+        }
     }
 }
 
@@ -351,6 +367,12 @@ class UnifiedDiffFormatter(
         builder.writeByte(' '.code)
         builder.write(quotedWithPrefix("b/", entry.pathBytes))
         builder.writeByte('\n'.code)
+        if (entry.oldMode != null && entry.newMode != null &&
+            entry.oldMode != entry.newMode
+        ) {
+            builder.writeAscii("old mode ${modeText(entry.oldMode)}\n")
+            builder.writeAscii("new mode ${modeText(entry.newMode)}\n")
+        }
         builder.writeAscii("similarity index ${entry.similarity ?: 100}%\n")
         builder.writeAscii("rename from ")
         builder.write(GitPathQuote.quote(oldPath, options.quotePaths))
@@ -361,30 +383,36 @@ class UnifiedDiffFormatter(
 
         val oldData = entry.oldData
         val newData = entry.newData
-        if ((entry.similarity ?: 100) >= 100 || oldData == null || newData == null) return
-        val oldBinary = containsNul(oldData)
-        val newBinary = containsNul(newData)
-        if (oldBinary || newBinary) {
-            builder.writeAscii("Binary files ")
-            builder.write(quotedWithPrefix("a/", oldPath))
-            builder.writeAscii(" and ")
-            builder.write(quotedWithPrefix("b/", entry.pathBytes))
-            builder.writeAscii(" differ\n")
+        val idsDiffer = idOrZero(entry.oldId) != idOrZero(entry.newId)
+        val binary = entry.binary ||
+            (oldData != null && containsNul(oldData)) ||
+            (newData != null && containsNul(newData))
+        if (binary) {
+            if (idsDiffer) {
+                writeIndexLine(
+                    builder,
+                    entry.oldId,
+                    entry.newId,
+                    entry.oldMode,
+                    entry.newMode
+                )
+                builder.writeAscii("Binary files ")
+                builder.write(quotedWithPrefix("a/", oldPath))
+                builder.writeAscii(" and ")
+                builder.write(quotedWithPrefix("b/", entry.pathBytes))
+                builder.writeAscii(" differ\n")
+            }
             return
         }
-        val idsDiffer = idOrZero(entry.oldId) != idOrZero(entry.newId)
+        if ((entry.similarity ?: 100) >= 100 || oldData == null || newData == null) return
         if (idsDiffer) {
-            builder.writeAscii("index ")
-            builder.writeAscii(abbreviate(entry.oldId))
-            builder.writeAscii("..")
-            builder.writeAscii(abbreviate(entry.newId))
-            if (entry.oldMode != null && entry.newMode != null &&
-                entry.oldMode == entry.newMode
-            ) {
-                builder.writeByte(' '.code)
-                builder.writeAscii(modeText(entry.oldMode))
-            }
-            builder.writeByte('\n'.code)
+            writeIndexLine(
+                builder,
+                entry.oldId,
+                entry.newId,
+                entry.oldMode,
+                entry.newMode
+            )
         }
         val oldLines = oldData.takeIf { it.isNotEmpty() }?.let { RawLine.split(it) }
             ?: emptyList()
@@ -395,6 +423,24 @@ class UnifiedDiffFormatter(
         writeFileHeader(builder, "--- ", "a/", oldPath, entry.oldMode)
         writeFileHeader(builder, "+++ ", "b/", entry.pathBytes, entry.newMode)
         writeHunks(builder, edits, oldLines, newLines)
+    }
+
+    private fun writeIndexLine(
+        builder: ByteArrayBuilder,
+        oldId: ObjectId?,
+        newId: ObjectId?,
+        oldMode: FileMode?,
+        newMode: FileMode?
+    ) {
+        builder.writeAscii("index ")
+        builder.writeAscii(abbreviate(oldId))
+        builder.writeAscii("..")
+        builder.writeAscii(abbreviate(newId))
+        if (oldMode != null && newMode != null && oldMode == newMode) {
+            builder.writeByte(' '.code)
+            builder.writeAscii(modeText(oldMode))
+        }
+        builder.writeByte('\n'.code)
     }
 
     /**
@@ -786,8 +832,25 @@ class UnifiedDiffFormatter(
     private fun modeText(mode: FileMode): String =
         mode.toString().padStart(6, '0')
 
-    private fun abbreviate(id: ObjectId?): String =
-        if (id == null) "0000000" else id.name().substring(0, 7)
+    private fun abbreviate(id: ObjectId?): String {
+        val minimum = options.abbreviationLength
+        if (id == null) return "0".repeat(minimum)
+        val hex = id.name()
+        var length = minimum
+        val reader = options.objectReader
+        if (reader != null) {
+            while (length < hex.length) {
+                val matches = try {
+                    reader.resolveAbbrev(hex.substring(0, length))
+                } catch (_: Exception) {
+                    emptyList()
+                }
+                if (matches.size <= 1) break
+                length++
+            }
+        }
+        return hex.substring(0, length)
+    }
 
     private fun idOrZero(id: ObjectId?): ObjectId = id ?: ObjectId.ZERO
 

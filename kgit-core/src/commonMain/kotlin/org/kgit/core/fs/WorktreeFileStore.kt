@@ -37,8 +37,12 @@ class WorktreeFileStore(
     /** True when [path] belongs to this worktree rather than the common dir. */
     fun isPerWorktree(path: String): Boolean {
         if (path.isEmpty()) return false
-        return when (path) {
-            "HEAD", "index", "index.lock", "FETCH_HEAD", "ORIG_HEAD", "MERGE_HEAD",
+        // Git writes `<file>.lock` beside the file it protects, so a lock file
+        // must be routed exactly like its base path. This covers HEAD.lock,
+        // MERGE_HEAD.lock, logs/HEAD.lock and the existing index.lock.
+        val basePath = if (path.endsWith(".lock")) path.removeSuffix(".lock") else path
+        return when (basePath) {
+            "HEAD", "index", "FETCH_HEAD", "ORIG_HEAD", "MERGE_HEAD",
             "MERGE_MSG", "MERGE_MODE", "MERGE_RR", "SQUASH_MSG", "AUTO_MERGE",
             "COMMIT_EDITMSG",
             "CHERRY_PICK_HEAD", "REVERT_HEAD", "REBASE_HEAD", "BISECT_LOG",
@@ -47,16 +51,16 @@ class WorktreeFileStore(
             "logs/HEAD" -> true
             "sequencer" -> true
             else -> {
-                path.startsWith("sequencer/") ||
-                    path == "refs/bisect" || path.startsWith("refs/bisect/") ||
-                    path == "refs/worktree" || path.startsWith("refs/worktree/") ||
-                    path == "refs/rewritten" || path.startsWith("refs/rewritten/") ||
-                    path == "logs/refs/bisect" ||
-                    path.startsWith("logs/refs/bisect/") ||
-                    path == "logs/refs/worktree" ||
-                    path.startsWith("logs/refs/worktree/") ||
-                    path == "logs/refs/rewritten" ||
-                    path.startsWith("logs/refs/rewritten/")
+                basePath.startsWith("sequencer/") ||
+                    basePath == "refs/bisect" || basePath.startsWith("refs/bisect/") ||
+                    basePath == "refs/worktree" || basePath.startsWith("refs/worktree/") ||
+                    basePath == "refs/rewritten" || basePath.startsWith("refs/rewritten/") ||
+                    basePath == "logs/refs/bisect" ||
+                    basePath.startsWith("logs/refs/bisect/") ||
+                    basePath == "logs/refs/worktree" ||
+                    basePath.startsWith("logs/refs/worktree/") ||
+                    basePath == "logs/refs/rewritten" ||
+                    basePath.startsWith("logs/refs/rewritten/")
             }
         }
     }

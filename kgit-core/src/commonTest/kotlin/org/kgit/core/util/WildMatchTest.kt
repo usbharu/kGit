@@ -176,6 +176,50 @@ class WildMatchTest {
     }
 
     @Test
+    fun ignoreCaseMatchesBothCasesForUpperAndLowerPosixClasses() {
+        for (pattern in listOf("[[:upper:]]", "[[:lower:]]")) {
+            for (value in listOf("a", "A", "z", "Z")) {
+                assertTrue(
+                    matches(pattern, value, ignoreCase = true),
+                    "pattern=$pattern value=$value"
+                )
+            }
+            for (value in listOf("1", "-", "é")) {
+                assertFalse(
+                    matches(pattern, value, ignoreCase = true),
+                    "pattern=$pattern value=$value"
+                )
+            }
+        }
+        for (pattern in listOf("[![:upper:]]", "[![:lower:]]")) {
+            for (value in listOf("a", "A", "z", "Z")) {
+                assertFalse(
+                    matches(pattern, value, ignoreCase = true),
+                    "pattern=$pattern value=$value"
+                )
+            }
+            for (value in listOf("1", "-")) {
+                assertTrue(
+                    matches(pattern, value, ignoreCase = true),
+                    "pattern=$pattern value=$value"
+                )
+            }
+        }
+        assertTrue(matches("[[:upper:][:digit:]]", "a", ignoreCase = true))
+        assertTrue(matches("[[:upper:][:digit:]]", "A", ignoreCase = true))
+        assertTrue(matches("[[:upper:][:digit:]]", "5", ignoreCase = true))
+        assertFalse(matches("[![:upper:][:digit:]]", "a", ignoreCase = true))
+        assertFalse(matches("[![:upper:][:digit:]]", "A", ignoreCase = true))
+        assertTrue(matches("[![:upper:][:digit:]]", "-", ignoreCase = true))
+
+        // Without WM_CASEFOLD each class keeps its one-case meaning.
+        assertTrue(matches("[[:upper:]]", "A"))
+        assertFalse(matches("[[:upper:]]", "a"))
+        assertTrue(matches("[[:lower:]]", "a"))
+        assertFalse(matches("[[:lower:]]", "A"))
+    }
+
+    @Test
     fun adversarialStarPatternsFinishQuickly() {
         val pattern = "*a".repeat(13) + "*b"
         val matching = "a".repeat(39) + "b"

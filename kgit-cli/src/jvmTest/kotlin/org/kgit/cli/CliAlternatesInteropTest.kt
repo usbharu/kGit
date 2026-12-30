@@ -42,7 +42,8 @@ class CliAlternatesInteropTest {
             assertTrue(catFile.stdoutText().contains("second"), catFile.stdoutText())
 
             val gc = kgOk(shared, "gc")
-            assertTrue(gc.stdoutText().contains("Packed"), gc.stdoutText())
+            assertTrue(gc.stderr.contains("Packed"), gc.stderr)
+            assertEquals("", gc.stdoutText())
             assertEquals(0, runGit(shared, "fsck", "--strict", "--no-progress").exitCode)
             assertEquals(
                 sourceObjects,

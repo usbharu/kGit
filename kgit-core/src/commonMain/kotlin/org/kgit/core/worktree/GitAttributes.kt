@@ -4,6 +4,7 @@ import org.kgit.core.errors.NoSuchFileException
 import org.kgit.core.fs.FileStore
 import org.kgit.core.fs.FileStorePaths
 import org.kgit.core.repo.GitConfig
+import org.kgit.core.util.WildMatch
 
 /**
  * Thrown when a path selects a Git feature kGit cannot implement.
@@ -62,14 +63,24 @@ data class EolAttributes(
  * Reads `.gitattributes` files and Git's end-of-line configuration.
  *
  * Supported attributes are `text`, `-text`, `text=auto`, `eol=lf`,
- * `eol=crlf`, `diff`/`-diff` and the built-in `binary` macro (equivalent to
- * `-text -diff`). Other attributes are ignored, as are unsupported attribute
- * values.
+ * `eol=crlf`, `diff`/`-diff`, `merge`/`-merge` and the built-in `binary` macro
+ * (equivalent to `-text -diff -merge`). A `!` assignment restores an attribute
+ * to unspecified, matching Git's attribute stack; `!binary` removes the macro's
+ * implied settings while preserving explicitly assigned text/diff/merge values.
+ * Other attributes are ignored, as are unsupported attribute values.
  *
- * `filter` and `working-tree-encoding` are parsed but not implemented: when a
- * path selects one of them, [clean] and [smudge] throw
+ * `merge=binary` behaves like `-merge`. `merge=text` selects the default text
+ * merge. `merge=union` and custom merge drivers are refused with
+ * [UnsupportedGitAttributeException] when a merge asks whether a path is
+ * mergeable, because silently applying the default text merge would produce
+ * content Git would not.
+ *
+ * `filter`, `working-tree-encoding` and `ident` are parsed but not implemented:
+ * when a path selects one of them, [clean] and [smudge] throw
  * [UnsupportedGitAttributeException] instead of silently storing or checking
- * out bytes that differ from what Git would produce.
+ * out bytes that differ from what Git would produce. Custom `[attr]` macro
+ * definitions are likewise refused when the file is consulted, because kGit
+ * does not expand them and must not treat the definition line as a pattern.
  *
  * Pattern matching follows Git's gitattributes rules: patterns are relative to
  * the directory containing the attributes file, a pattern without a slash
@@ -116,8 +127,8 @@ class GitAttributes(
 ) {
     private val autoCrlf: AutoCrlf = readAutoCrlf()
     private val coreEol: LineEnding = readCoreEol()
-    private val rulesByDirectory = HashMap<String, List<AttributeRule>>()
-    private val infoRules: List<AttributeRule> by lazy { loadInfoRules() }
+    private val rulesByDirectory = HashMap<String, AttributeFileRules>()
+    private val infoRules: AttributeFileRules by lazy { loadInfoRules() }
 
     /**
      * Resolves the effective conversion for [path].
@@ -133,21 +144,21 @@ class GitAttributes(
         val text = resolved.text
         val eol = resolved.eol
 
-        // An explicit eol attribute enables conversion on its own. -text still
-        // wins, matching Git.
+        // An explicit eol attribute enables conversion on its own, but
+        // text=auto still skips NUL-containing binary content first. -text
+        // wins over an eol attribute too, matching Git.
         if (text == TextState.BINARY) return EolAttributes(isText = false, eol = null)
-        if (eol != null) return EolAttributes(isText = true, eol = eol)
+        if (text == TextState.AUTO) {
+            return if (content == null || isBinary(content)) {
+                EolAttributes(isText = false, eol = null)
+            } else {
+                EolAttributes(true, eol ?: defaultEol())
+            }
+        }
+        if (eol != null) return EolAttributes(true, eol)
         return when (text) {
             TextState.TEXT -> EolAttributes(true, defaultEol())
-            TextState.AUTO -> {
-                if (content != null && isBinary(content)) {
-                    EolAttributes(false, null)
-                } else if (content == null) {
-                    EolAttributes(false, null)
-                } else {
-                    EolAttributes(true, defaultEol())
-                }
-            }
+            TextState.AUTO -> error("handled above")
             TextState.BINARY -> EolAttributes(false, null)
             TextState.UNSPECIFIED -> when (autoCrlf) {
                 AutoCrlf.TRUE -> configuredText(content, LineEnding.CRLF)
@@ -165,39 +176,130 @@ class GitAttributes(
      */
     fun isDiffDisabled(path: String): Boolean = resolve(path).diffDisabled == true
 
+    /**
+     * True when `binary`, `-merge` or `merge=binary` marks [path] as not
+     * mergeable. Git keeps the current side and records a conflict without
+     * conflict markers. `!merge` restores the unspecified default text merge.
+     *
+     * @throws UnsupportedGitAttributeException when [path] selects a merge
+     * driver kGit does not implement, such as `merge=union` or a custom driver.
+     */
+    fun isMergeDisabled(path: String): Boolean {
+        val resolved = resolve(path)
+        val driver = resolved.mergeDriver
+        if (driver != null) {
+            throw UnsupportedGitAttributeException(path, "merge", driver)
+        }
+        return resolved.mergeDisabled == true
+    }
+
     private fun resolve(path: String): ResolvedAttributes {
         val resolved = ResolvedAttributes()
+        var ruleOrder = 0L
         for (directory in attributeDirectories(path)) {
             val relative = relativePath(directory, path) ?: continue
-            for (rule in rules(directory)) {
+            val loaded = rules(directory)
+            rejectMacros(path, loaded)
+            for (rule in loaded.rules) {
                 if (!rule.pattern.matches(relative)) continue
-                applyRule(resolved, rule)
+                applyRule(resolved, rule, ruleOrder++)
             }
         }
         // `$GIT_DIR/info/attributes` is the last word: Git gives it precedence
         // over every .gitattributes file and reads its patterns relative to the
         // repository root.
-        for (rule in infoRules) {
+        rejectMacros(path, infoRules)
+        for (rule in infoRules.rules) {
             if (!rule.pattern.matches(path)) continue
-            applyRule(resolved, rule)
+            applyRule(resolved, rule, ruleOrder++)
         }
+        applyBinaryMacro(resolved)
         return resolved
     }
 
-    private fun applyRule(resolved: ResolvedAttributes, rule: AttributeRule) {
-        rule.text?.let { resolved.text = it }
+    private fun applyRule(
+        resolved: ResolvedAttributes,
+        rule: AttributeRule,
+        ruleOrder: Long
+    ) {
+        rule.text?.let {
+            resolved.text = it
+            resolved.textOrder = attributeOrder(ruleOrder, rule.textOrder)
+        }
         if (rule.eolAssigned) resolved.eol = rule.eol
-        if (rule.diffAssigned) resolved.diffDisabled = rule.diffDisabled
+        if (rule.diffAssigned) {
+            resolved.diffDisabled = rule.diffDisabled
+            resolved.diffOrder = attributeOrder(ruleOrder, rule.diffOrder)
+        }
+        if (rule.mergeAssigned) {
+            resolved.mergeDisabled = rule.mergeDisabled
+            resolved.mergeDriver = rule.mergeDriver
+            resolved.mergeOrder = attributeOrder(ruleOrder, rule.mergeOrder)
+        }
+        if (rule.binaryState != null) {
+            resolved.binaryMacroSet = rule.binaryState
+            resolved.binaryMacroOrder = attributeOrder(ruleOrder, rule.binaryOrder)
+        }
+        if (rule.identAssigned) resolved.ident = rule.ident
         if (rule.filterAssigned) resolved.filter = rule.filter
         if (rule.encodingAssigned) resolved.workingTreeEncoding = rule.encoding
+    }
+
+    /**
+     * Applies the built-in `binary` macro when it is still set. Its implied
+     * `-text -diff -merge` assignments rank at the line/field where `binary`
+     * appeared, so a later explicit attribute wins and `!binary`/`-binary`
+     * revives any explicit value that was already on the stack.
+     */
+    private fun applyBinaryMacro(resolved: ResolvedAttributes) {
+        if (resolved.binaryMacroSet != true) return
+        val macroOrder = resolved.binaryMacroOrder ?: return
+        val textOrder = resolved.textOrder
+        if (textOrder == null || macroOrder > textOrder) {
+            resolved.text = TextState.BINARY
+        }
+        val diffOrder = resolved.diffOrder
+        if (diffOrder == null || macroOrder > diffOrder) {
+            resolved.diffDisabled = true
+        }
+        val mergeOrder = resolved.mergeOrder
+        if (mergeOrder == null || macroOrder > mergeOrder) {
+            resolved.mergeDisabled = true
+            resolved.mergeDriver = null
+        }
+    }
+
+    private fun attributeOrder(ruleOrder: Long, tokenOrder: Int): Long =
+        (ruleOrder shl 32) or (tokenOrder.toLong() and 0xFFFFFFFFL)
+
+    private fun rejectMacros(path: String, loaded: AttributeFileRules) {
+        val macro = loaded.unsupportedMacros.firstOrNull() ?: return
+        throw UnsupportedGitAttributeException(path, "[attr]", macro)
     }
 
     private class ResolvedAttributes {
         var text: TextState = TextState.UNSPECIFIED
         var eol: LineEnding? = null
 
+        var textOrder: Long? = null
+
         /** `null` means no `diff` assignment; true means `-diff`/`binary`. */
         var diffDisabled: Boolean? = null
+        var diffOrder: Long? = null
+
+        /** True when `-merge`/`binary` disables the built-in text merge. */
+        var mergeDisabled: Boolean? = null
+
+        /** Non-null for `merge=<driver>` values kGit cannot apply itself. */
+        var mergeDriver: String? = null
+        var mergeOrder: Long? = null
+
+        /** Last `binary` macro assignment; true for `binary`, false for unset. */
+        var binaryMacroSet: Boolean? = null
+        var binaryMacroOrder: Long? = null
+
+        /** `null` means no `ident` assignment; true means `ident` is set. */
+        var ident: Boolean? = null
 
         /** Non-null when the path selects a clean/smudge filter. */
         var filter: String? = null
@@ -221,6 +323,9 @@ class GitAttributes(
         val encoding = resolved.workingTreeEncoding
         if (encoding != null) {
             throw UnsupportedGitAttributeException(path, "working-tree-encoding", encoding)
+        }
+        if (resolved.ident == true) {
+            throw UnsupportedGitAttributeException(path, "ident", null)
         }
     }
 
@@ -310,20 +415,20 @@ class GitAttributes(
         else -> null
     }
 
-    private fun rules(directory: String): List<AttributeRule> =
+    private fun rules(directory: String): AttributeFileRules =
         rulesByDirectory.getOrPut(directory) { loadRules(directory) }
 
-    private fun loadRules(directory: String): List<AttributeRule> {
+    private fun loadRules(directory: String): AttributeFileRules {
         val path = if (directory.isEmpty()) {
             ATTRIBUTES_FILE
         } else {
             "$directory/$ATTRIBUTES_FILE"
         }
         val bytes = when {
-            attributeOverrides == null -> readWorkTreeFile(path) ?: return emptyList()
+            attributeOverrides == null -> readWorkTreeFile(path) ?: return AttributeFileRules.EMPTY
             fallbackToWorkTree ->
-                readWorkTreeFile(path) ?: attributeOverrides[path] ?: return emptyList()
-            else -> attributeOverrides[path] ?: return emptyList()
+                readWorkTreeFile(path) ?: attributeOverrides[path] ?: return AttributeFileRules.EMPTY
+            else -> attributeOverrides[path] ?: return AttributeFileRules.EMPTY
         }
         return parseRules(bytes)
     }
@@ -332,52 +437,107 @@ class GitAttributes(
      * Reads `$GIT_DIR/info/attributes`. A missing or unreadable file means no
      * repository-specific attributes, matching Git.
      */
-    private fun loadInfoRules(): List<AttributeRule> {
-        val store = gitDir ?: return emptyList()
+    private fun loadInfoRules(): AttributeFileRules {
+        val store = gitDir ?: return AttributeFileRules.EMPTY
         val bytes = try {
             store.read(INFO_ATTRIBUTES)
         } catch (_: NoSuchFileException) {
-            return emptyList()
+            return AttributeFileRules.EMPTY
         } catch (_: IllegalArgumentException) {
-            return emptyList()
+            return AttributeFileRules.EMPTY
         } catch (_: Exception) {
-            return emptyList()
+            return AttributeFileRules.EMPTY
         }
         return parseRules(bytes)
     }
 
-    private fun parseRules(bytes: ByteArray): List<AttributeRule> {
+    private fun parseRules(bytes: ByteArray): AttributeFileRules {
         val text = bytes.decodeToString()
         val rules = ArrayList<AttributeRule>()
+        val unsupportedMacros = ArrayList<String>()
         for (rawLine in text.lineSequence()) {
             val line = rawLine.trimEnd('\r').trim()
             if (line.isEmpty() || line.startsWith("#")) continue
             // Negative patterns are forbidden in attributes files. Git ignores
             // them; a leading escaped `!` is an ordinary character.
             if (line.startsWith("!")) continue
+            // `[attr]name ...` defines a macro. kGit does not expand custom
+            // macros, and must never compile the definition line as a pattern
+            // that could match unrelated paths.
+            if (line.startsWith("[attr]")) {
+                val fields = splitFields(line)
+                unsupportedMacros.add(fields.first().removePrefix("[attr]"))
+                continue
+            }
             val fields = splitFields(line)
             if (fields.isEmpty()) continue
             val pattern = AttributePattern.compile(fields.first()) ?: continue
             var textState: TextState? = null
+            var textOrder = 0
             var eolAssigned = false
             var eol: LineEnding? = null
             var diffAssigned = false
             var diffDisabled: Boolean? = null
+            var diffOrder = 0
+            var mergeAssigned = false
+            var mergeDisabled: Boolean? = null
+            var mergeDriver: String? = null
+            var mergeOrder = 0
+            var binaryState: Boolean? = null
+            var binaryOrder = 0
+            var identAssigned = false
+            var ident: Boolean? = null
             var filterAssigned = false
             var filter: String? = null
             var encodingAssigned = false
             var encoding: String? = null
-            for (field in fields.drop(1)) {
+            for ((fieldIndex, field) in fields.drop(1).withIndex()) {
+                val order = fieldIndex + 1
                 when {
                     field == "binary" -> {
-                        textState = TextState.BINARY
-                        diffAssigned = true
-                        diffDisabled = true
+                        binaryState = true
+                        binaryOrder = order
                     }
-                    field == "-binary" -> {
-                        textState = TextState.UNSPECIFIED
-                        diffAssigned = true
-                        diffDisabled = null
+                    field == "-binary" || field == "!binary" -> {
+                        binaryState = false
+                        binaryOrder = order
+                    }
+                    field == "merge" -> {
+                        mergeAssigned = true
+                        mergeDisabled = false
+                        mergeDriver = null
+                        mergeOrder = order
+                    }
+                    field == "-merge" -> {
+                        mergeAssigned = true
+                        mergeDisabled = true
+                        mergeDriver = null
+                        mergeOrder = order
+                    }
+                    field == "!merge" -> {
+                        mergeAssigned = true
+                        mergeDisabled = null
+                        mergeDriver = null
+                        mergeOrder = order
+                    }
+                    field.startsWith("merge=") -> {
+                        val driver = field.substring("merge=".length)
+                        mergeAssigned = true
+                        mergeOrder = order
+                        when (driver) {
+                            "binary" -> {
+                                mergeDisabled = true
+                                mergeDriver = null
+                            }
+                            "text" -> {
+                                mergeDisabled = false
+                                mergeDriver = null
+                            }
+                            else -> {
+                                mergeDisabled = false
+                                mergeDriver = driver
+                            }
+                        }
                     }
                     field == "filter" -> {
                         filterAssigned = true
@@ -403,21 +563,41 @@ class GitAttributes(
                         encodingAssigned = true
                         encoding = field.substring("working-tree-encoding=".length)
                     }
+                    field == "ident" || field.startsWith("ident=") -> {
+                        identAssigned = true
+                        ident = true
+                    }
+                    field == "-ident" || field == "!ident" -> {
+                        identAssigned = true
+                        ident = false
+                    }
                     field == "diff" -> {
                         diffAssigned = true
                         diffDisabled = false
+                        diffOrder = order
                     }
                     field == "-diff" -> {
                         diffAssigned = true
                         diffDisabled = true
+                        diffOrder = order
                     }
                     field == "!diff" -> {
                         diffAssigned = true
                         diffDisabled = null
+                        diffOrder = order
                     }
-                    field == "text" -> textState = TextState.TEXT
-                    field == "-text" -> textState = TextState.BINARY
-                    field == "!text" -> textState = TextState.UNSPECIFIED
+                    field == "text" -> {
+                        textState = TextState.TEXT
+                        textOrder = order
+                    }
+                    field == "-text" -> {
+                        textState = TextState.BINARY
+                        textOrder = order
+                    }
+                    field == "!text" -> {
+                        textState = TextState.UNSPECIFIED
+                        textOrder = order
+                    }
                     field.startsWith("text=") -> {
                         textState = if (field.substring("text=".length) == "auto") {
                             TextState.AUTO
@@ -425,6 +605,7 @@ class GitAttributes(
                             // Git treats every other explicit value as "set".
                             TextState.TEXT
                         }
+                        textOrder = order
                     }
                     field == "eol" -> {
                         eolAssigned = true
@@ -445,7 +626,8 @@ class GitAttributes(
                 }
             }
             if (textState == null && !eolAssigned && !diffAssigned &&
-                !filterAssigned && !encodingAssigned
+                !mergeAssigned && !identAssigned && !filterAssigned &&
+                !encodingAssigned && binaryState == null
             ) {
                 continue
             }
@@ -453,10 +635,20 @@ class GitAttributes(
                 AttributeRule(
                     pattern = pattern,
                     text = textState,
+                    textOrder = textOrder,
                     eolAssigned = eolAssigned,
                     eol = eol,
                     diffAssigned = diffAssigned,
                     diffDisabled = diffDisabled,
+                    diffOrder = diffOrder,
+                    mergeAssigned = mergeAssigned,
+                    mergeDisabled = mergeDisabled,
+                    mergeDriver = mergeDriver,
+                    mergeOrder = mergeOrder,
+                    binaryState = binaryState,
+                    binaryOrder = binaryOrder,
+                    identAssigned = identAssigned,
+                    ident = ident,
                     filterAssigned = filterAssigned,
                     filter = filter,
                     encodingAssigned = encodingAssigned,
@@ -464,7 +656,7 @@ class GitAttributes(
                 )
             )
         }
-        return rules
+        return AttributeFileRules(rules, unsupportedMacros)
     }
 
     private fun readWorkTreeFile(path: String): ByteArray? = try {
@@ -478,8 +670,12 @@ class GitAttributes(
     }
 
     /**
-     * Splits a pattern and its attributes on unescaped whitespace. Backslash
-     * escapes are preserved so the pattern compiler can interpret them.
+     * Splits a pattern and its attributes on unescaped whitespace.
+     *
+     * A C-quoted token such as `"a b.txt"` is unquoted like Git's
+     * `unquote_c_style`, so spaces and escape sequences can be part of a
+     * pattern. Unquoted backslash escapes are preserved for the wildcard
+     * matcher to interpret.
      */
     private fun splitFields(line: String): List<String> {
         val result = ArrayList<String>()
@@ -488,6 +684,16 @@ class GitAttributes(
         while (index < line.length) {
             val character = line[index]
             when {
+                character == '"' && field.isEmpty() -> {
+                    val quoted = readQuotedField(line, index)
+                    if (quoted != null) {
+                        if (quoted.first.isNotEmpty()) result.add(quoted.first)
+                        index = quoted.second
+                    } else {
+                        field.append(character)
+                        index++
+                    }
+                }
                 character == '\\' && index + 1 < line.length -> {
                     field.append(character).append(line[index + 1])
                     index += 2
@@ -509,6 +715,62 @@ class GitAttributes(
         return result
     }
 
+    /** Decodes a C-quoted token starting at [start]; returns text and next index. */
+    private fun readQuotedField(line: String, start: Int): Pair<String, Int>? {
+        val bytes = ArrayList<Byte>()
+        var index = start + 1
+        while (index < line.length) {
+            val character = line[index]
+            when {
+                character == '"' -> {
+                    val decoded = try {
+                        bytes.toByteArray().decodeToString(throwOnInvalidSequence = true)
+                    } catch (_: Exception) {
+                        return null
+                    }
+                    return decoded to (index + 1)
+                }
+                character == '\\' -> {
+                    if (index + 1 >= line.length) return null
+                    val escaped = line[index + 1]
+                    when (escaped) {
+                        'a' -> { bytes.add(7); index += 2 }
+                        'b' -> { bytes.add(8); index += 2 }
+                        't' -> { bytes.add(9); index += 2 }
+                        'n' -> { bytes.add(10); index += 2 }
+                        'v' -> { bytes.add(11); index += 2 }
+                        'f' -> { bytes.add(12); index += 2 }
+                        'r' -> { bytes.add(13); index += 2 }
+                        '\\' -> { bytes.add('\\'.code.toByte()); index += 2 }
+                        '"' -> { bytes.add('"'.code.toByte()); index += 2 }
+                        in '0'..'7' -> {
+                            var value = 0
+                            var digits = 0
+                            var cursor = index + 1
+                            while (cursor < line.length && digits < 3 &&
+                                line[cursor] in '0'..'7'
+                            ) {
+                                value = value * 8 + (line[cursor] - '0')
+                                cursor++
+                                digits++
+                            }
+                            if (value > 0xFF) return null
+                            bytes.add(value.toByte())
+                            index = cursor
+                        }
+                        else -> return null
+                    }
+                }
+                else -> {
+                    val encoded = character.toString().encodeToByteArray()
+                    for (byte in encoded) bytes.add(byte)
+                    index++
+                }
+            }
+        }
+        return null
+    }
+
     private enum class TextState {
         UNSPECIFIED,
         TEXT,
@@ -519,15 +781,34 @@ class GitAttributes(
     private class AttributeRule(
         val pattern: AttributePattern,
         val text: TextState?,
+        val textOrder: Int,
         val eolAssigned: Boolean,
         val eol: LineEnding?,
         val diffAssigned: Boolean,
         val diffDisabled: Boolean?,
+        val diffOrder: Int,
+        val mergeAssigned: Boolean,
+        val mergeDisabled: Boolean?,
+        val mergeDriver: String?,
+        val mergeOrder: Int,
+        val binaryState: Boolean?,
+        val binaryOrder: Int,
+        val identAssigned: Boolean,
+        val ident: Boolean?,
         val filterAssigned: Boolean,
         val filter: String?,
         val encodingAssigned: Boolean,
         val encoding: String?
     )
+
+    private class AttributeFileRules(
+        val rules: List<AttributeRule>,
+        val unsupportedMacros: List<String>
+    ) {
+        companion object {
+            val EMPTY = AttributeFileRules(emptyList(), emptyList())
+        }
+    }
 
     private companion object {
         const val ATTRIBUTES_FILE = ".gitattributes"
@@ -597,16 +878,19 @@ class GitAttributes(
 }
 
 /**
- * One gitattributes pattern compiled to an anchored regular expression.
+ * One gitattributes pattern backed by [WildMatch].
  *
  * Matching is done against the path relative to the directory that contains
  * the attributes file. Patterns without a slash are matched against the file
  * name at any depth; patterns with a slash are anchored at that directory.
+ * WildMatch supplies Git's byte-based wildcards and POSIX character classes
+ * such as `[[:digit:]]`.
  */
 internal class AttributePattern private constructor(
-    private val regex: Regex?
+    private val pattern: String
 ) {
-    fun matches(path: String): Boolean = regex?.matches(path) == true
+    fun matches(path: String): Boolean =
+        WildMatch.matches(pattern, path, pathname = true)
 
     companion object {
         /** Returns `null` for a pattern that can never match a file. */
@@ -619,114 +903,11 @@ internal class AttributePattern private constructor(
             }
 
             val leadingSlash = raw.startsWith("/")
-            var index = if (leadingSlash) 1 else 0
-            val body = raw.substring(index)
+            val body = raw.substring(if (leadingSlash) 1 else 0)
             if (body.isEmpty()) return null
             val anchored = leadingSlash || body.contains('/')
-
-            val regex = StringBuilder("^")
-            if (!anchored) regex.append("(?:.*/)?")
-            while (index < raw.length) {
-                when (val character = raw[index]) {
-                    '\\' -> {
-                        if (index + 1 < raw.length) {
-                            appendLiteral(regex, raw[index + 1])
-                            index += 2
-                        } else {
-                            appendLiteral(regex, '\\')
-                            index++
-                        }
-                    }
-                    '*' -> {
-                        var end = index
-                        while (end < raw.length && raw[end] == '*') end++
-                        val componentStart = index == 0 || raw[index - 1] == '/'
-                        if (end - index >= 2 && componentStart &&
-                            end < raw.length && raw[end] == '/'
-                        ) {
-                            // `**/` matches zero or more leading directories.
-                            regex.append("(?:.*/)?")
-                            end++
-                        } else if (end - index >= 2 && componentStart && end == raw.length) {
-                            // A trailing `/**` matches everything below.
-                            regex.append(".*")
-                        } else {
-                            // Other consecutive asterisks behave like one `*`.
-                            regex.append("[^/]*")
-                        }
-                        index = end
-                    }
-                    '?' -> {
-                        regex.append("[^/]")
-                        index++
-                    }
-                    '[' -> {
-                        val translated = translateClass(raw, index)
-                        if (translated == null) {
-                            appendLiteral(regex, '[')
-                            index++
-                        } else {
-                            regex.append('[').append(translated.first).append(']')
-                            index = translated.second
-                        }
-                    }
-                    else -> {
-                        appendLiteral(regex, character)
-                        index++
-                    }
-                }
-            }
-            regex.append('$')
-            return try {
-                AttributePattern(Regex(regex.toString()))
-            } catch (_: IllegalArgumentException) {
-                null
-            }
+            val wildcardPattern = if (anchored) body else "**/$body"
+            return AttributePattern(wildcardPattern)
         }
-
-        /** Returns the class body and the index after the closing `]`. */
-        private fun translateClass(pattern: String, start: Int): Pair<String, Int>? {
-            var index = start + 1
-            if (index >= pattern.length) return null
-            val result = StringBuilder()
-            if (pattern[index] == '!' || pattern[index] == '^') {
-                result.append('^')
-                index++
-            }
-            var first = true
-            while (index < pattern.length) {
-                val character = pattern[index]
-                if (character == ']' && !first) {
-                    return result.toString() to (index + 1)
-                }
-                if (character == '\\' && index + 1 < pattern.length) {
-                    appendClassCharacter(result, pattern[index + 1])
-                    index += 2
-                } else {
-                    if (character == ']' && first) result.append('\\')
-                    if (character == '\\' || character == '[' || character == '^') {
-                        result.append('\\')
-                    }
-                    result.append(character)
-                    index++
-                }
-                first = false
-            }
-            return null
-        }
-
-        private fun appendClassCharacter(result: StringBuilder, character: Char) {
-            if (character in "\\]^[") result.append('\\')
-            result.append(character)
-        }
-
-        private fun appendLiteral(result: StringBuilder, character: Char) {
-            if (character in REGEX_SPECIAL) result.append('\\')
-            result.append(character)
-        }
-
-        private val REGEX_SPECIAL = setOf(
-            '\\', '.', '+', '*', '?', '(', ')', '[', ']', '{', '}', '^', '$', '|'
-        )
     }
 }

@@ -10,6 +10,7 @@ import org.kgit.core.ObjectId
 import org.kgit.core.ObjectType
 import org.kgit.core.index.DirCache
 import org.kgit.core.index.DirCacheEntry
+import org.kgit.core.index.IndexExtension
 import org.kgit.core.objects.FileMode
 import org.kgit.core.testing.MutationTest
 import org.kgit.core.testing.runUnderTest
@@ -89,6 +90,141 @@ class ResetServiceTest {
         assertEquals(fixture.aBlob("A\n"), fixture.base.indexEntry("a.txt")!!.objectId)
         assertEquals(null, fixture.base.indexEntry("c.txt"))
         assertTrue(result.unstaged.any { it == "M\ta.txt" }, result.unstaged.toString())
+    }
+
+    @Test
+    fun mixedResetInheritsSkipWorktreeAndAssumeUnchangedFlags() {
+        val fixture = Fixture()
+        val index = fixture.base.repository.indexFile.read()
+        fixture.base.repository.indexFile.update { current ->
+            DirCache(
+                current.entries.map { entry ->
+                    when (entry.path) {
+                        "a.txt" -> entry.withFlags(skipWorktree = true)
+                        "b.txt" -> entry.withFlags(assumeValid = true)
+                        else -> entry
+                    }
+                },
+                version = 3
+            )
+        }
+        assertEquals(3, index.size)
+
+        runUnderTest { fixture.service().reset(
+            ResetMode.MIXED,
+            fixture.commitA,
+            "HEAD~1",
+            fixture.base.ident
+        ) }
+
+        val after = fixture.base.repository.indexFile.read()
+        assertTrue(after.getEntry("a.txt")!!.skipWorktree)
+        assertFalse(after.getEntry("a.txt")!!.assumeValid)
+        assertTrue(after.getEntry("b.txt")!!.assumeValid)
+        assertFalse(after.getEntry("b.txt")!!.skipWorktree)
+    }
+
+    @Test
+    fun mixedResetClearsAssumeUnchangedOnContentOrModeChangeAndKeepsSkipWorktree() {
+        val base = WorktreeFixture()
+        val oldTree = base.tree(
+            listOf(
+                TestFile.text("content.txt", "old\n"),
+                TestFile.text("mode.txt", "same\n"),
+                TestFile.text("same.txt", "same\n"),
+                TestFile.text("skip.txt", "old\n")
+            )
+        )
+        val oldCommit = base.commit(oldTree, message = "old")
+        val newTree = base.tree(
+            listOf(
+                TestFile.text("content.txt", "new\n"),
+                TestFile.text("mode.txt", "same\n", executable = true),
+                TestFile.text("same.txt", "same\n"),
+                TestFile.text("skip.txt", "new\n")
+            )
+        )
+        val newCommit = base.commit(newTree, listOf(oldCommit), message = "new")
+        base.initialise(newCommit, newTree)
+        base.repository.indexFile.update { current ->
+            DirCache(
+                current.entries.map { entry ->
+                    when (entry.path) {
+                        "content.txt", "mode.txt", "same.txt" ->
+                            entry.withFlags(assumeValid = true, skipWorktree = true)
+                        "skip.txt" -> entry.withFlags(skipWorktree = true)
+                        else -> entry
+                    }
+                },
+                version = 3
+            )
+        }
+
+        runUnderTest {
+            ResetService(base.repository).reset(
+                ResetMode.MIXED,
+                oldCommit,
+                "HEAD~1",
+                base.ident
+            )
+        }
+
+        val after = base.repository.indexFile.read()
+        val contentChanged = after.getEntry("content.txt")!!
+        assertFalse(contentChanged.assumeValid)
+        assertTrue(contentChanged.skipWorktree)
+        val modeChanged = after.getEntry("mode.txt")!!
+        assertFalse(modeChanged.assumeValid)
+        assertTrue(modeChanged.skipWorktree)
+        val unchanged = after.getEntry("same.txt")!!
+        assertTrue(unchanged.assumeValid)
+        assertTrue(unchanged.skipWorktree)
+        val skipOnly = after.getEntry("skip.txt")!!
+        assertFalse(skipOnly.assumeValid)
+        assertTrue(skipOnly.skipWorktree)
+    }
+
+    @Test
+    fun mixedResetDropsFlaggedEntryMissingFromTheTargetTree() {
+        val fixture = Fixture()
+        fixture.base.repository.indexFile.update { current ->
+            DirCache(
+                current.entries.map { entry ->
+                    if (entry.path == "c.txt") entry.withFlags(skipWorktree = true) else entry
+                },
+                version = 3
+            )
+        }
+
+        runUnderTest { fixture.service().reset(
+            ResetMode.MIXED,
+            fixture.commitA,
+            "HEAD~1",
+            fixture.base.ident
+        ) }
+
+        assertNull(fixture.base.repository.indexFile.read().getEntry("c.txt"))
+        assertFalse(fixture.base.repository.indexFile.read().getEntry("a.txt")!!.skipWorktree)
+    }
+
+    @Test
+    fun mixedAndPathspecResetPreserveUnknownOptionalIndexExtensions() {
+        val fixture = Fixture()
+        val extension = IndexExtension("ZZZZ", byteArrayOf(7, 8))
+        fixture.base.repository.indexFile.update { index ->
+            DirCache(index.entries, index.version, listOf(extension))
+        }
+
+        runUnderTest { fixture.service().reset(
+            ResetMode.MIXED,
+            fixture.commitA,
+            "HEAD~1",
+            fixture.base.ident
+        ) }
+        assertEquals(listOf(extension), fixture.base.repository.indexFile.read().extensions)
+
+        runUnderTest { fixture.service().resetPaths("HEAD", listOf("a.txt")) }
+        assertEquals(listOf(extension), fixture.base.repository.indexFile.read().extensions)
     }
 
     @Test

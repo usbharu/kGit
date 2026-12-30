@@ -9,6 +9,8 @@ import java.io.IOException
 import java.nio.file.FileSystems
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.attribute.PosixFilePermission
+import java.nio.file.attribute.PosixFilePermissions
 import java.util.Comparator
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
@@ -56,6 +58,64 @@ class NioFileStoreTest : FileStoreContractTest() {
         assertFalse(Files.isExecutable(root.resolve("run.sh")))
         runUnderTest { store.setExecutable("run.sh", true) }
         assertTrue(Files.isExecutable(root.resolve("run.sh")))
+    }
+
+    @Test
+    fun writesAndCreatesRespectProcessUmaskForPlainAndExecutableFiles() {
+        assumeTrue(
+            "posix" in FileSystems.getDefault().supportedFileAttributeViews(),
+            "POSIX permissions are not supported"
+        )
+        assumeTrue(java.io.File.separatorChar == '/', "setting umask requires a POSIX shell")
+        val java = Path.of(System.getProperty("java.home"), "bin", "java").toString()
+        val classpath = System.getProperty("java.class.path")
+        val expectations = listOf(
+            // umask to plain write, executable write, executable createNew
+            "022" to listOf("rw-r--r--", "rwxr--r--", "rwxr--r--"),
+            "077" to listOf("rw-------", "rwx------", "rwx------")
+        )
+        for ((mask, expected) in expectations) {
+            val root = Files.createTempDirectory("kgit-nio-umask-$mask-")
+            temporaryDirectories.add(root)
+            val process = ProcessBuilder(
+                "sh",
+                "-c",
+                "umask $mask; exec \"$java\" -cp \"$classpath\" " +
+                    "org.kgit.core.fs.NioFileStoreUmaskProbe \"$root\""
+            ).redirectErrorStream(true).start()
+            process.outputStream.close()
+            val output = process.inputStream.readBytes().decodeToString()
+            val exitCode = process.waitFor()
+            assertEquals(0, exitCode, output)
+            assertEquals(expected, output.lines().filter { it.isNotEmpty() }, "umask $mask")
+        }
+    }
+
+    @Test
+    fun setExecutablePreservesExistingGroupAndOtherPermissions() {
+        assumeTrue(
+            "posix" in FileSystems.getDefault().supportedFileAttributeViews(),
+            "POSIX permissions are not supported"
+        )
+        val root = Files.createTempDirectory("kgit-nio-exec-preserve-")
+        temporaryDirectories.add(root)
+        val store = NioFileStore(root)
+        runUnderTest {
+            store.write("run.sh", "#!/bin/sh\n".encodeToByteArray(), executable = false)
+        }
+        val path = root.resolve("run.sh")
+        Files.setPosixFilePermissions(path, PosixFilePermissions.fromString("rw-r-----"))
+
+        runUnderTest { store.setExecutable("run.sh", true) }
+        assertEquals(
+            "rwxr-----",
+            PosixFilePermissions.toString(Files.getPosixFilePermissions(path))
+        )
+        runUnderTest { store.setExecutable("run.sh", false) }
+        assertEquals(
+            "rw-r-----",
+            PosixFilePermissions.toString(Files.getPosixFilePermissions(path))
+        )
     }
 
     @Test
@@ -233,6 +293,21 @@ class NioFileStoreTest : FileStoreContractTest() {
         if (!Files.exists(path)) return
         Files.walk(path).use { stream ->
             stream.sorted(Comparator.reverseOrder()).forEach { Files.deleteIfExists(it) }
+        }
+    }
+}
+
+/** Child-process entry point so tests can exercise different process umasks. */
+object NioFileStoreUmaskProbe {
+    @JvmStatic
+    fun main(args: Array<String>) {
+        val root = Path.of(args[0])
+        val store = NioFileStore(root)
+        store.write("plain.txt", "plain\n".encodeToByteArray(), executable = false)
+        store.write("run.sh", "#!/bin/sh\n".encodeToByteArray(), executable = true)
+        store.createNew("created.sh", "#!/bin/sh\n".encodeToByteArray(), executable = true)
+        for (name in listOf("plain.txt", "run.sh", "created.sh")) {
+            println(PosixFilePermissions.toString(Files.getPosixFilePermissions(root.resolve(name))))
         }
     }
 }

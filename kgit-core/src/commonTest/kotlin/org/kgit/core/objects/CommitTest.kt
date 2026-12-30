@@ -262,6 +262,24 @@ class CommitTest {
     }
 
     @Test
+    fun acceptsDuplicateEncodingAndPreservesRawPayload() {
+        val payload = buildString {
+            append("tree ${treeId.name()}\n")
+            append("author ${author.toGitString()}\n")
+            append("committer ${committer.toGitString()}\n")
+            append("encoding UTF-8\n")
+            append("encoding ISO-8859-1\n")
+            append("\n")
+            append("message\n")
+        }.encodeToByteArray()
+
+        val commit = runUnderTest { Commit.parse(payload) }
+        assertEquals("ISO-8859-1", commit.encoding)
+        assertEquals("message\n", commit.message)
+        assertContentEquals(payload, runUnderTest { commit.encode() })
+    }
+
+    @Test
     fun rejectsHeadersOutOfGitCanonicalOrder() {
         fun payload(vararg headers: String): ByteArray =
             (headers.joinToString("") + "\nmessage").encodeToByteArray()

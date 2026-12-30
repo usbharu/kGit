@@ -121,20 +121,40 @@ class TagTest {
         assertFailsWith<IllegalArgumentException> {
             runUnderTest { Tag.parse(valid.replace("tagger $taggerLine", "tagger invalid").encodeToByteArray()) }
         }
+        assertFailsWith<IllegalArgumentException> {
+            runUnderTest { Tag.parse("object ${target.name()}\ntype commit\ntag v1".encodeToByteArray()) }
+        }
+    }
+
+    @Test
+    fun acceptsDuplicateTaggerAndUnknownHeaderBeforeTaggerAndPreservesRawPayload() {
+        val secondTagger = PersonIdent("Bob", "bob@example.com", 1_700_000_300, -330)
         val duplicateTagger = buildString {
             append("object ${target.name()}\n")
             append("type commit\n")
             append("tag v1\n")
             append("tagger ${tagger.toGitString()}\n")
+            append("tagger ${secondTagger.toGitString()}\n")
+            append("\n")
+            append("message\n")
+        }.encodeToByteArray()
+        val duplicated = runUnderTest { Tag.parse(duplicateTagger) }
+        assertEquals(secondTagger, duplicated.tagger)
+        assertContentEquals(duplicateTagger, runUnderTest { duplicated.encode() })
+
+        val unknownBeforeTagger = buildString {
+            append("object ${target.name()}\n")
+            append("type commit\n")
+            append("tag v2\n")
+            append("custom-header value\n")
             append("tagger ${tagger.toGitString()}\n")
             append("\n")
+            append("message\n")
         }.encodeToByteArray()
-        assertFailsWith<IllegalArgumentException> {
-            runUnderTest { Tag.parse(duplicateTagger) }
-        }
-        assertFailsWith<IllegalArgumentException> {
-            runUnderTest { Tag.parse("object ${target.name()}\ntype commit\ntag v1".encodeToByteArray()) }
-        }
+        val withUnknown = runUnderTest { Tag.parse(unknownBeforeTagger) }
+        assertEquals(tagger, withUnknown.tagger)
+        assertEquals(listOf("custom-header" to "value"), withUnknown.extraHeaders)
+        assertContentEquals(unknownBeforeTagger, runUnderTest { withUnknown.encode() })
     }
 
     @Test
@@ -186,9 +206,6 @@ class TagTest {
         }
         assertFailsWith<IllegalArgumentException> {
             runUnderTest { Tag.parse(payload(objectLine, typeLine, taggerLine, tagLine)) }
-        }
-        assertFailsWith<IllegalArgumentException> {
-            runUnderTest { Tag.parse(payload(objectLine, typeLine, tagLine, "custom x\n", taggerLine)) }
         }
         assertFailsWith<IllegalArgumentException> {
             runUnderTest { Tag.parse(payload(objectLine, typeLine, tagLine, "custom x\n", "object ${target.name()}\n")) }

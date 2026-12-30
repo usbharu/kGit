@@ -1,6 +1,7 @@
 package org.kgit.core.diff
 
 import kotlin.test.Test
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 import org.kgit.core.ObjectId
@@ -10,12 +11,15 @@ import org.kgit.core.index.DirCache
 import org.kgit.core.index.DirCacheEntry
 import org.kgit.core.objects.Commit
 import org.kgit.core.objects.FileMode
+import org.kgit.core.objects.GitObject
 import org.kgit.core.objects.GitObjectCodec
 import org.kgit.core.objects.PersonIdent
 import org.kgit.core.objects.Tree
 import org.kgit.core.objects.TreeEntry
 import org.kgit.core.repo.CommitService
 import org.kgit.core.repo.Repository
+import org.kgit.core.storage.ObjectReader
+import org.kgit.core.storage.RawObject
 import org.kgit.core.testing.MutationTest
 import org.kgit.core.testing.runUnderTest
 import org.kgit.core.worktree.IndexOperations
@@ -106,6 +110,58 @@ class DiffServiceTest {
         assertEquals(listOf("a.txt", "b.txt", "mode.sh"), againstHead.map { it.path })
         assertEquals("two\n", againstHead[0].newData!!.decodeToString())
         assertEquals(DiffStatus.DELETED, againstHead[1].status)
+    }
+
+    private class RecordingObjectReader(private val delegate: ObjectReader) : ObjectReader {
+        val readRawIds = ArrayList<ObjectId>()
+
+        override fun has(id: ObjectId): Boolean = delegate.has(id)
+
+        override fun read(id: ObjectId): GitObject = delegate.read(id)
+
+        override fun readRaw(id: ObjectId): RawObject {
+            readRawIds.add(id)
+            return delegate.readRaw(id)
+        }
+
+        override fun resolveAbbrev(prefix: String): List<ObjectId> = delegate.resolveAbbrev(prefix)
+    }
+
+    @Test
+    fun unchangedFilesDoNotLoadTheirOldBlobFromObjectDatabase() {
+        val fixture = Fixture()
+        fixture.workTree.write("unchanged.txt", "same\n".encodeToByteArray())
+        fixture.workTree.write("changed.txt", "old\n".encodeToByteArray())
+        IndexOperations(fixture.repository).add(listOf("."))
+        val head = fixture.commit("initial\n")
+        val index = fixture.repository.indexFile.read()
+        val unchangedId = index.getEntry("unchanged.txt")!!.objectId
+        val changedId = index.getEntry("changed.txt")!!.objectId
+
+        val recording = RecordingObjectReader(fixture.objects)
+        val service = DiffService(fixture.repository, 50, null, recording)
+
+        // A clean indexToWorktree does not read any object at all.
+        val cleanUnstaged = runUnderTest { service.indexToWorktree() }
+        assertTrue(cleanUnstaged.isEmpty())
+        assertTrue(recording.readRawIds.isEmpty(), recording.readRawIds.toString())
+
+        fixture.workTree.write("changed.txt", "new\n".encodeToByteArray())
+        val unstaged = runUnderTest { service.indexToWorktree() }
+        assertEquals(listOf("changed.txt"), unstaged.map { it.path })
+        assertTrue(unchangedId !in recording.readRawIds)
+        assertTrue(changedId in recording.readRawIds)
+        assertEquals("old\n", unstaged.single().oldData!!.decodeToString())
+        assertEquals("new\n", unstaged.single().newData!!.decodeToString())
+
+        // Return the worktree to HEAD: commitToWorktree still reads commit and
+        // tree objects but must not load either file's blob.
+        fixture.workTree.write("changed.txt", "old\n".encodeToByteArray())
+        recording.readRawIds.clear()
+        val cleanHead = runUnderTest { service.commitToWorktree(head) }
+        assertTrue(cleanHead.isEmpty())
+        assertTrue(unchangedId !in recording.readRawIds)
+        assertTrue(changedId !in recording.readRawIds)
     }
 
     @Test
@@ -357,6 +413,41 @@ class DiffServiceTest {
         assertTrue("deleted file mode 160000" in deletedText, deletedText)
         assertTrue("-Subproject commit ${oldId.name()}" in deletedText, deletedText)
         assertTrue("Binary files" !in deletedText, deletedText)
+    }
+
+    @Test
+    fun symlinkDiffReadsRawTargetBytesWithoutUtf8Loss() {
+        val fixture = Fixture()
+        val rawTarget = byteArrayOf(0xFF.toByte(), 'x'.code.toByte(), 0xFE.toByte())
+        fixture.workTree.writeSymbolicLinkBytes("link", rawTarget)
+        val blobId = fixture.objects.insert(ObjectType.BLOB, rawTarget)
+        fixture.repository.indexFile.update {
+            DirCache(
+                listOf(
+                    DirCacheEntry(
+                        path = "link",
+                        objectId = blobId,
+                        mode = FileMode.SYMLINK
+                    ).withStat(
+                        fixture.workTree.lastModified("link"),
+                        fixture.workTree.size("link")
+                    )
+                )
+            )
+        }
+        val service = DiffService(fixture.repository)
+
+        assertEquals(emptyList(), runUnderTest { service.indexToWorktree() })
+
+        val changedTarget = byteArrayOf(0xFF.toByte(), 'y'.code.toByte())
+        fixture.workTree.writeSymbolicLinkBytes("link", changedTarget)
+        val entry = runUnderTest { service.indexToWorktree() }.single()
+        assertContentEquals(rawTarget, entry.oldData)
+        assertContentEquals(changedTarget, entry.newData)
+        assertEquals(
+            fixture.objects.insert(ObjectType.BLOB, changedTarget),
+            entry.newId
+        )
     }
 
     @Test

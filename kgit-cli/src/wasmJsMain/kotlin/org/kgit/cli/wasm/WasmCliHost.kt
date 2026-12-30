@@ -1,8 +1,12 @@
+@file:OptIn(kotlin.js.ExperimentalWasmJsInterop::class)
+
 package org.kgit.cli.wasm
 
 import org.kgit.cli.fs.HostPath
 import org.kgit.cli.host.CliHost
 import org.kgit.cli.host.CliOutput
+import org.kgit.cli.host.attachHostConfiguration
+import org.kgit.cli.host.gitConfigHost
 import org.kgit.core.fs.FileStore
 import org.kgit.core.fs.RootedFileStore
 import org.kgit.core.repo.GitConfig
@@ -10,6 +14,7 @@ import org.kgit.core.repo.Repository
 import org.kgit.core.repo.RepositoryLocation
 import org.kgit.core.repo.RepositoryLocator
 import org.kgit.core.repo.RepositoryPath
+import kotlin.random.Random
 
 /**
  * Node.js implementation of the common [CliHost] for Kotlin/Wasm.
@@ -28,6 +33,7 @@ class WasmCliHost(
     override val stderr: CliOutput = NodeFdCliOutput(2)
 ) : CliHost {
     private val windows: Boolean = nodePlatform() == "win32"
+    override val isWindows: Boolean get() = windows
 
     override val env: Map<String, String> = NodeEnvironment(envOverrides)
 
@@ -86,11 +92,16 @@ class WasmCliHost(
     override fun readFile(path: String): ByteArray =
         decodeNodeBytes(path, nodeReadFile(path))
 
+    override fun readHostFile(path: String): ByteArray? = try {
+        if (!isRegularFile(path)) null else decodeNodeBytes(path, nodeReadFile(path))
+    } catch (_: Throwable) {
+        null
+    }
+
     override fun writeFile(path: String, data: ByteArray) {
-        decodeNodeUnit(
-            path,
-            nodeWriteFileAtomic(path, encodeNodeBase64(data), executable = false)
-        )
+        // Match the JVM/JS/Native hosts: write directly, following an existing
+        // (or dangling) symbolic link and leaving parent creation to callers.
+        decodeNodeUnit(path, nodeWriteFileDirect(path, encodeNodeBase64(data)))
     }
 
     override fun readText(path: String): String = readFile(path).decodeToString()
@@ -105,25 +116,66 @@ class WasmCliHost(
 
     override fun createTempDirectory(parent: String, prefix: String): String {
         createDirectories(parent)
-        val seed = HostPath.resolve(parent, prefix, windows)
-        val encoded = nodeMkdtemp(seed)
-        if (encoded.startsWith(NODE_FS_ERROR_PREFIX)) throwNodeError(seed, encoded)
-        if (!encoded.startsWith("P|")) {
-            throw NodeFileSystemException("unexpected Node mkdtemp result: $encoded")
+        // `mkdtemp` creates 0700, which would leak into a clone destination
+        // renamed into place. Create a regular directory with the process
+        // umask instead, matching `git clone`, the JVM and the other hosts.
+        repeat(1000) {
+            val candidate = HostPath.resolve(
+                parent,
+                prefix + Random.nextLong().toULong().toString(16),
+                windows
+            )
+            val encoded = nodeMkdirOnce(candidate)
+            if (encoded == "K") return candidate
+            val error = nodeError(encoded)
+            if (error?.code == "EEXIST") return@repeat
+            throwNodeError(candidate, encoded)
         }
-        return HostPath.normalize(encoded.substring(2), windows)
+        throw NodeFileSystemException("unable to create a temporary directory under $parent")
     }
 
     override fun atomicMove(source: String, target: String, replaceExisting: Boolean) {
+        var effectiveTarget = target
+        if (decodeNodeMetadataOrNull(target, nodeLstat(target))?.isSymbolicLink == true) {
+            // Resolve a symlink that points at an existing destination so the
+            // move writes through the link like the JVM host does.
+            val encoded = nodeRealpath(target)
+            if (encoded.startsWith("P|")) {
+                val resolved = HostPath.normalize(encoded.substring(2), windows)
+                if (nodeFollowedMetadata(resolved) != null) {
+                    effectiveTarget = resolved
+                }
+            }
+        }
+        if (replaceExisting && nodeFollowedMetadata(effectiveTarget) != null) {
+            permissionBitsOf(effectiveTarget)?.let { setPermissionBits(source, it) }
+        }
         decodeNodeUnit(
             target,
-            nodeMove(source, target, replaceExisting)
+            nodeMove(source, effectiveTarget, replaceExisting)
         )
     }
 
     override fun deleteRecursively(path: String) {
-        if (nodeFollowedMetadata(path) == null) return
+        // Use lstat semantics so a dangling symbolic link is deleted instead
+        // of being mistaken for a missing path.
+        if (decodeNodeMetadataOrNull(path, nodeLstat(path)) == null) return
         decodeNodeUnit(path, nodeDeleteRecursively(path))
+    }
+
+    private fun permissionBitsOf(path: String): Int? = try {
+        if (windows) null else decodeNodeMetadata(path, nodeStat(path)).mode and 0x1FF
+    } catch (_: Throwable) {
+        null
+    }
+
+    private fun setPermissionBits(path: String, bits: Int) {
+        if (windows) return
+        try {
+            decodeNodeUnit(path, nodeChmod(path, bits and 0x1FF))
+        } catch (_: Throwable) {
+            // Best effort; a non-POSIX filesystem has no mode to preserve.
+        }
     }
 
     override fun fileStore(path: String): FileStore = WasmNodeFileStore(path)
@@ -151,10 +203,13 @@ class WasmCliHost(
     ): Repository {
         val workTree = HostPath.normalize(path, windows)
         val gitDir = if (bare) workTree else resolveDotGitFile(workTree)
+        val configHost = configHost(workTree)
         val repository = Repository.init(
             fileStore(gitDir),
             if (bare) null else fileStore(workTree),
-            initialBranch
+            initialBranch,
+            externalConfigs = configHost.loadExternalConfigs(gitDir),
+            localConfigIncludeResolver = configHost.repositoryIncludeResolver(gitDir)
         )
         attachRepositoryHooks(repository)
         return repository
@@ -166,22 +221,20 @@ class WasmCliHost(
         bare: Boolean,
         initialBranch: String
     ): Repository {
+        val configHost = configHost(gitDir)
         val repository = Repository.init(
             fileStore(gitDir),
             if (bare) null else workTree?.let { fileStore(it) },
-            initialBranch
+            initialBranch,
+            externalConfigs = configHost.loadExternalConfigs(gitDir),
+            localConfigIncludeResolver = configHost.repositoryIncludeResolver(gitDir)
         )
         attachRepositoryHooks(repository)
         return repository
     }
 
     override fun attachRepositoryHooks(repository: Repository) {
-        // Core common code cannot open arbitrary absolute host paths, so the
-        // Wasm host leaves `core.excludesFile` outside the repository unread.
-        // `~` expansion still works through homeDirectory.
-        repository.externalFileReader = null
-        repository.homeDirectory =
-            (env["HOME"] ?: env["USERPROFILE"])?.takeIf { it.isNotEmpty() }
+        attachHostConfiguration(repository)
     }
 
     override fun gitDirPath(repository: Repository): String =
@@ -195,16 +248,37 @@ class WasmCliHost(
         WasmRepositoryPath(HostPath.normalize(path, windows), windows)
 
     private fun openLocation(location: RepositoryLocation, inferWorkTree: Boolean): Repository {
-        val gitStore = fileStore(location.gitDir.value)
+        val gitDirPath = location.gitDir.value
+        val gitStore = fileStore(gitDirPath)
         var workTree = location.workTree
         if (workTree == null && inferWorkTree) {
             val config = GitConfig.load(gitStore, "config", missingOk = true)
             val bare = config.getBoolean("core", null, "bare") ?: true
             if (!bare) workTree = location.gitDir.parent()
         }
-        val repository = Repository.open(gitStore, workTree?.let { fileStore(it.value) })
+        val configHost = configHost(gitDirPath)
+        val repository = Repository.open(
+            gitStore,
+            workTree?.let { fileStore(it.value) },
+            externalConfigs = configHost.loadExternalConfigs(gitDirPath),
+            localConfigIncludeResolver = configHost.repositoryIncludeResolver(gitDirPath)
+        )
         attachRepositoryHooks(repository)
         return repository
+    }
+
+    private fun configHost(gitDir: String) = gitConfigHost(
+        basePath = gitDir,
+        isWindows = windows,
+        canonicalizePath = ::canonicalizeConfigPath
+    )
+
+    private fun canonicalizeConfigPath(path: String): String {
+        val encoded = nodeRealpath(path)
+        if (encoded.startsWith("P|")) {
+            return HostPath.normalize(encoded.substring(2), windows)
+        }
+        return normalizePath(path)
     }
 
     private fun resolveDotGitFile(workTree: String): String {
@@ -294,3 +368,43 @@ internal class WasmRepositoryPath(
 @OptIn(kotlin.io.encoding.ExperimentalEncodingApi::class)
 private fun encodeNodeBase64(data: ByteArray): String =
     kotlin.io.encoding.Base64.encode(data)
+
+@JsFun(
+    """(path, dataBase64) => {
+        try {
+            const fs = process.getBuiltinModule('fs');
+            const { Buffer } = process.getBuiltinModule('buffer');
+            fs.writeFileSync(path, Buffer.from(dataBase64, 'base64'));
+            return 'K';
+        } catch (e) {
+            return 'E|' + ((e && e.code) || 'EIO') + '|' + String((e && e.message) || e);
+        }
+    }"""
+)
+internal external fun nodeWriteFileDirect(path: String, dataBase64: String): String
+
+@JsFun(
+    """(path) => {
+        try {
+            const fs = process.getBuiltinModule('fs');
+            fs.mkdirSync(path);
+            return 'K';
+        } catch (e) {
+            return 'E|' + ((e && e.code) || 'EIO') + '|' + String((e && e.message) || e);
+        }
+    }"""
+)
+internal external fun nodeMkdirOnce(path: String): String
+
+@JsFun(
+    """(path, mode) => {
+        try {
+            const fs = process.getBuiltinModule('fs');
+            fs.chmodSync(path, mode);
+            return 'K';
+        } catch (e) {
+            return 'E|' + ((e && e.code) || 'EIO') + '|' + String((e && e.message) || e);
+        }
+    }"""
+)
+internal external fun nodeChmod(path: String, mode: Int): String

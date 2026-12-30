@@ -46,7 +46,10 @@ class WasmNodeFileStore(rootPath: String) : RootedFileStore {
         if (!existsAbsolute(this.rootPath)) {
             decodeNodeUnit(this.rootPath, nodeMkdirs(this.rootPath))
         }
-        val metadata = decodeNodeMetadataOrNull(this.rootPath, nodeLstat(this.rootPath))
+        // Follow symbolic links so a `.git` symlink to a real directory opens,
+        // matching the JVM/Okio stores. Dangling links and links to files are
+        // still rejected because the followed target must be a directory.
+        val metadata = decodeNodeMetadataOrNull(this.rootPath, nodeStat(this.rootPath))
             ?: throw IllegalArgumentException("file store root does not exist: $rootPath")
         if (!metadata.isDirectory) {
             throw IllegalArgumentException("file store root is not a directory: $rootPath")
@@ -137,7 +140,7 @@ class WasmNodeFileStore(rootPath: String) : RootedFileStore {
         if (windows) return false
         val metadata = decodeNodeMetadataOrNull(path, nodeLstat(resolve(path))) ?: return false
         if (!metadata.isFile) return false
-        return metadata.mode and 0x49 != 0 // 0o111: owner/group/other execute bits
+        return metadata.mode and 0x40 != 0 // 0o100: owner execute bit
     }
 
     override fun read(path: String): ByteArray {
@@ -335,7 +338,6 @@ class WasmNodeFileStore(rootPath: String) : RootedFileStore {
     }
 
     override fun setExecutable(path: String, executable: Boolean) {
-        if (windows) return
         val target = resolve(path)
         val metadata = decodeNodeMetadataOrNull(path, nodeLstat(target))
             ?: throw NoSuchFileException(path)
@@ -343,6 +345,9 @@ class WasmNodeFileStore(rootPath: String) : RootedFileStore {
             throw IllegalArgumentException("not a regular file: $path")
         }
         ensureReadableInsideRoot(target, path)
+        // Windows has no executable mode bits, but the target must still be
+        // validated like any other platform before this becomes a no-op.
+        if (windows) return
         decodeNodeUnit(path, nodeSetExecutable(target, executable))
     }
 

@@ -36,11 +36,25 @@ trap cleanup 0 1 2 15
 
 EMPTY_CONFIG="$TMP_DIR/empty-gitconfig"
 : >"$EMPTY_CONFIG"
+FAKE_HOME="$TMP_DIR/home"
+mkdir -p "$FAKE_HOME/.config"
 
 # Ignore user/system configuration so diff prefixes and external diff helpers
-# cannot change the comparison results.
+# cannot change the comparison results. Also clear GIT_CONFIG_COUNT overrides
+# and any inherited HOME/XDG settings for both git and kGit.
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY \
-    GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_EXTERNAL_DIFF GIT_DIFF_OPTS 2>/dev/null || true
+    GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_EXTERNAL_DIFF GIT_DIFF_OPTS \
+    GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS 2>/dev/null || true
+for config_var in $(env | sed -n \
+    -e 's/^\(GIT_CONFIG_KEY_[0-9][0-9]*\)=.*/\1/p' \
+    -e 's/^\(GIT_CONFIG_VALUE_[0-9][0-9]*\)=.*/\1/p'); do
+    unset "$config_var"
+done
+HOME="$FAKE_HOME"
+XDG_CONFIG_HOME="$FAKE_HOME/.config"
+GIT_CONFIG_GLOBAL="$EMPTY_CONFIG"
+GIT_CONFIG_NOSYSTEM=1
+export HOME XDG_CONFIG_HOME GIT_CONFIG_GLOBAL GIT_CONFIG_NOSYSTEM
 
 gitc() {
     GIT_CONFIG_GLOBAL="$EMPTY_CONFIG" \
@@ -53,7 +67,14 @@ gitc() {
 kg_in() {
     kg_dir=$1
     shift
-    (cd "$kg_dir" && "$KGIT" "$@")
+    (
+        cd "$kg_dir" && \
+        HOME="$FAKE_HOME" \
+        XDG_CONFIG_HOME="$FAKE_HOME/.config" \
+        GIT_CONFIG_GLOBAL="$EMPTY_CONFIG" \
+        GIT_CONFIG_NOSYSTEM=1 \
+            "$KGIT" "$@"
+    )
 }
 
 git_in() {

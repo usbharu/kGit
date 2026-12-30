@@ -317,6 +317,106 @@ class LineEndingInteropTest {
         }
     }
 
+    @Test
+    fun textAutoWithExplicitEolSkipsBinaryContentLikeGit() {
+        requireGit()
+        withTempDirectory { base ->
+            val gitRoot = base.resolve("git")
+            val kgitRoot = base.resolve("kgit")
+            initRepository(gitRoot)
+            initRepository(kgitRoot)
+            val attributes = """
+                *.auto-crlf text=auto eol=crlf
+                *.auto-lf text=auto eol=lf
+            """.trimIndent() + "\n"
+            val binary = "a\u0000b\r\nc\nd\r\n"
+            val text = "one\r\ntwo\r\n"
+            val files = mapOf(
+                "bin-crlf.auto-crlf" to binary,
+                "text-crlf.auto-crlf" to text,
+                "bin-lf.auto-lf" to binary,
+                "text-lf.auto-lf" to text
+            )
+            for (root in listOf(gitRoot, kgitRoot)) {
+                write(root, ".gitattributes", attributes)
+                for ((path, content) in files) write(root, path, content)
+            }
+
+            git(gitRoot, "add", "-A")
+            val repository = openRepository(kgitRoot)
+            runUnderTest { IndexOperations(repository).add(listOf(".")) }
+
+            for (path in files.keys) {
+                val entry = repository.indexFile.read().getEntry(path)
+                assertTrue(entry != null, "kGit index is missing $path")
+                val kGitBlob = repository.objectDatabase.readRaw(entry.objectId).data
+                assertContentEquals(
+                    gitIndexBlob(gitRoot, path),
+                    kGitBlob,
+                    "blob bytes for $path"
+                )
+                assertEquals(
+                    gitText(gitRoot, "rev-parse", ":$path").trim(),
+                    entry.objectId.name(),
+                    "blob id for $path"
+                )
+            }
+            assertContentEquals(
+                binary.encodeToByteArray(),
+                gitIndexBlob(gitRoot, "bin-crlf.auto-crlf")
+            )
+            assertContentEquals(
+                binary.encodeToByteArray(),
+                gitIndexBlob(gitRoot, "bin-lf.auto-lf")
+            )
+            assertContentEquals(
+                "one\ntwo\n".encodeToByteArray(),
+                gitIndexBlob(gitRoot, "text-crlf.auto-crlf")
+            )
+            assertContentEquals(
+                "one\ntwo\n".encodeToByteArray(),
+                gitIndexBlob(gitRoot, "text-lf.auto-lf")
+            )
+
+            git(gitRoot, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "base")
+            git(kgitRoot, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "base")
+            for (path in files.keys) {
+                Files.delete(gitRoot.resolve(path))
+                Files.delete(kgitRoot.resolve(path))
+            }
+            git(gitRoot, "checkout", "--", ".")
+            runUnderTest {
+                ResetService(repository).reset(
+                    ResetMode.HARD,
+                    requireNotNull(repository.headCommitId()),
+                    "HEAD",
+                    PersonIdent("Alice", "alice@example.com", 0, 0)
+                )
+            }
+            for (path in files.keys) {
+                val expected = Files.readAllBytes(gitRoot.resolve(path))
+                val actual = Files.readAllBytes(kgitRoot.resolve(path))
+                assertContentEquals(expected, actual, "checkout bytes for $path")
+            }
+            assertContentEquals(
+                binary.encodeToByteArray(),
+                Files.readAllBytes(kgitRoot.resolve("bin-crlf.auto-crlf"))
+            )
+            assertContentEquals(
+                binary.encodeToByteArray(),
+                Files.readAllBytes(kgitRoot.resolve("bin-lf.auto-lf"))
+            )
+            assertContentEquals(
+                "one\r\ntwo\r\n".encodeToByteArray(),
+                Files.readAllBytes(kgitRoot.resolve("text-crlf.auto-crlf"))
+            )
+            assertContentEquals(
+                "one\ntwo\n".encodeToByteArray(),
+                Files.readAllBytes(kgitRoot.resolve("text-lf.auto-lf"))
+            )
+        }
+    }
+
     private fun assertClean(repository: Repository, context: String) {
         assertEquals(
             emptyList(),

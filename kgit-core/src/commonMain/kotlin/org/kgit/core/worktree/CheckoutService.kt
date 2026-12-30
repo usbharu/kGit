@@ -5,8 +5,10 @@ import org.kgit.core.ObjectType
 import org.kgit.core.objects.Commit
 import org.kgit.core.objects.PersonIdent
 import org.kgit.core.repo.BranchAlreadyExistsException
+import org.kgit.core.repo.BranchInUseException
 import org.kgit.core.repo.DirectRef
 import org.kgit.core.repo.HeadUpdater
+import org.kgit.core.repo.LinkedWorktree
 import org.kgit.core.repo.MergeState
 import org.kgit.core.repo.Ref
 import org.kgit.core.repo.RefChange
@@ -89,6 +91,21 @@ class CheckoutService(private val repository: Repository) {
         }
         if (create && !resetExisting && branchOldId != null) {
             throw BranchAlreadyExistsException("a branch named '$branchName' already exists")
+        }
+        // A branch checked out in another worktree is owned by that worktree;
+        // checking it out here, including with `-B`/`-C`, would make its HEAD
+        // and index disagree with the branch tip.
+        val otherWorktree = LinkedWorktree.branchInUse(
+            repository,
+            branchName,
+            excludeCurrent = true
+        )
+        if (otherWorktree != null) {
+            val location = otherWorktree.worktreePath?.let { " at '$it'" } ?: ""
+            throw BranchInUseException(
+                branchName,
+                "'$branchName' is already used by worktree$location"
+            )
         }
 
         // `checkout -b/-B` records "Created from HEAD" when no explicit start

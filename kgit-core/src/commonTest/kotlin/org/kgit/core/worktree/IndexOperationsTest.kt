@@ -440,6 +440,91 @@ class IndexOperationsTest {
     }
 
     @Test
+    fun explicitPathspecSelectingSkipWorktreeReportsSparseRefusalWithoutUpdating() {
+        val f = Fixture()
+        f.workTree.write("skip.txt", "one\n".encodeToByteArray())
+        f.workTree.write("other.txt", "one\n".encodeToByteArray())
+        f.operations.add(listOf("."))
+        f.repository.indexFile.update { index ->
+            DirCache(
+                index.entries.map { entry ->
+                    if (entry.path == "skip.txt") entry.withSkipWorktree() else entry
+                },
+                version = 3
+            )
+        }
+        val before = f.index.getEntry("skip.txt")
+        f.workTree.write("skip.txt", "local\n".encodeToByteArray())
+        f.workTree.write("other.txt", "changed\n".encodeToByteArray())
+
+        val explicit = runUnderTest { f.operations.addWithResult(listOf("skip.txt")) }
+        assertTrue(explicit.refused)
+        assertEquals(0, explicit.changed)
+        assertEquals(listOf("skip.txt"), explicit.sparseSkipped)
+        val warning = explicit.warnings.single()
+        assertTrue("skip.txt" in warning, warning)
+        assertTrue("outside of your sparse-checkout definition" in warning, warning)
+        assertEquals(before, f.index.getEntry("skip.txt"))
+
+        val mixed = runUnderTest {
+            f.operations.addWithResult(listOf("skip.txt", "other.txt"))
+        }
+        assertEquals(1, mixed.changed)
+        assertEquals(listOf("skip.txt"), mixed.sparseSkipped)
+        assertEquals(before, f.index.getEntry("skip.txt"))
+        val otherBlob = f.repository.objectDatabase.readRaw(
+            f.index.getEntry("other.txt")!!.objectId
+        ).data
+        assertContentEquals("changed\n".encodeToByteArray(), otherBlob)
+    }
+
+    @Test
+    fun wholeTreeAndWildcardAddsSkipFlaggedPathsWithoutSparseWarning() {
+        val f = Fixture()
+        f.workTree.write("skip.txt", "one\n".encodeToByteArray())
+        f.operations.add(listOf("."))
+        f.repository.indexFile.update { index ->
+            DirCache(
+                index.entries.map { it.withSkipWorktree() },
+                version = 3
+            )
+        }
+        f.workTree.write("skip.txt", "local\n".encodeToByteArray())
+
+        val dot = runUnderTest { f.operations.addWithResult(listOf(".")) }
+        assertFalse(dot.refused)
+        assertEquals(emptyList(), dot.sparseSkipped)
+        val wildcard = runUnderTest { f.operations.addWithResult(listOf("*.txt")) }
+        assertFalse(wildcard.refused)
+        assertEquals(emptyList(), wildcard.sparseSkipped)
+        val all = runUnderTest { f.operations.addWithResult(emptyList(), all = true) }
+        assertFalse(all.refused)
+        assertTrue(f.index.getEntry("skip.txt")!!.skipWorktree)
+    }
+
+    @Test
+    fun sparseOptionRestagesSkipWorktreeEntryWhileKeepingTheFlag() {
+        val f = Fixture()
+        f.workTree.write("skip.txt", "one\n".encodeToByteArray())
+        f.operations.add(listOf("."))
+        f.repository.indexFile.update { index ->
+            DirCache(index.entries.map { it.withSkipWorktree() }, version = 3)
+        }
+        f.workTree.write("skip.txt", "local\n".encodeToByteArray())
+
+        val result = runUnderTest {
+            f.operations.addWithResult(listOf("skip.txt"), sparse = true)
+        }
+
+        assertEquals(1, result.changed)
+        assertFalse(result.refused)
+        val entry = f.index.getEntry("skip.txt")!!
+        assertTrue(entry.skipWorktree)
+        val blob = f.repository.objectDatabase.readRaw(entry.objectId).data
+        assertContentEquals("local\n".encodeToByteArray(), blob)
+    }
+
+    @Test
     fun commitAllPreservesAssumeUnchangedEntriesWhoseFilesWereDeleted() {
         val f = Fixture()
         f.workTree.write("assume.txt", "one\n".encodeToByteArray())

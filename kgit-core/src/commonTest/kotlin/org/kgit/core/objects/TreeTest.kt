@@ -4,6 +4,7 @@ import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 import org.kgit.core.ObjectId
 import org.kgit.core.ObjectType
@@ -226,7 +227,7 @@ class TreeTest {
     }
 
     @Test
-    fun parseRejectsNonCanonicalOrder() {
+    fun parseReadsUnsortedTreeAndPreservesRawPayloadForFsck() {
         val unsorted = ByteArrayBuilder().apply {
             writeAscii("40000 dir")
             writeByte(0)
@@ -235,7 +236,35 @@ class TreeTest {
             writeByte(0)
             write(blob.toByteArray())
         }.toByteArray()
-        assertFailsWith<IllegalArgumentException> { runUnderTest { Tree.parse(unsorted) } }
+        val parsed = runUnderTest { Tree.parse(unsorted) }
+        assertEquals(listOf("a.txt", "dir"), parsed.entries.map { it.name })
+        assertFalse(runUnderTest { parsed.parsedEntriesAreSorted })
+        assertFalse(runUnderTest { parsed.parsedHasZeroPaddedFileMode })
+        assertContentEquals(unsorted, runUnderTest { parsed.encode() })
+
+        val canonical = runUnderTest { Tree.parse(Tree(parsed.entries).encode()) }
+        assertTrue(runUnderTest { canonical.parsedEntriesAreSorted })
+    }
+
+    @Test
+    fun parseReadsZeroPaddedModesAndPreservesRawPayloadForFsck() {
+        val zeroPadded = ByteArrayBuilder().apply {
+            writeAscii("0100644 a.txt")
+            writeByte(0)
+            write(blob.toByteArray())
+            writeAscii("040000 dir")
+            writeByte(0)
+            write(emptyTree.toByteArray())
+        }.toByteArray()
+        val parsed = runUnderTest { Tree.parse(zeroPadded) }
+        assertEquals(listOf("a.txt", "dir"), parsed.entries.map { it.name })
+        assertTrue(runUnderTest { parsed.parsedEntriesAreSorted })
+        assertTrue(runUnderTest { parsed.parsedHasZeroPaddedFileMode })
+        assertContentEquals(zeroPadded, runUnderTest { parsed.encode() })
+        assertContentEquals(
+            zeroPadded,
+            runUnderTest { Tree.parse(parsed.encode()).encode() }
+        )
     }
 
     @Test

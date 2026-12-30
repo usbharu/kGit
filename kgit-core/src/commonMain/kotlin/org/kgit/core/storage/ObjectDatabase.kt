@@ -15,6 +15,7 @@ import org.kgit.core.objects.GitObjectCodec
 import org.kgit.core.pack.PackFile
 import org.kgit.core.pack.PackRegistry
 import org.kgit.core.pack.PackResolveContext
+import org.kgit.core.util.ByteArrayBuilder
 import org.kgit.core.util.Sha1
 import org.kgit.core.util.Zlib
 
@@ -134,9 +135,24 @@ internal object AlternateObjectDirectoryResolver {
             }
 
             for ((lineIndex, rawLine) in text.lineSequence().withIndex()) {
-                val line = rawLine.removeSuffix("\r")
-                if (line.isEmpty() || line.startsWith("#")) continue
+                val trimmedLine = rawLine.removeSuffix("\r")
+                if (trimmedLine.isEmpty() || trimmedLine.startsWith("#")) continue
                 val location = "${directory.display(ALTERNATES)}:${lineIndex + 1}"
+                // Git accepts C-style quoted paths in alternates lines, as
+                // written by `git clone --shared` when a path contains spaces
+                // or other characters that quote_path_fully() escapes.
+                val line = if (trimmedLine.startsWith("\"")) {
+                    val unquoted = unquoteCStyle(trimmedLine)
+                    if (unquoted == null) {
+                        diagnostics.add(
+                            "ignoring invalid alternate path at $location: $trimmedLine"
+                        )
+                        continue
+                    }
+                    unquoted
+                } else {
+                    trimmedLine
+                }
                 if ('\u0000' in line) {
                     diagnostics.add("ignoring invalid alternate path at $location")
                     continue
@@ -182,6 +198,63 @@ internal object AlternateObjectDirectoryResolver {
         return Result(directories, diagnostics)
     }
 
+    /**
+     * Decodes a C-style double-quoted alternates entry the way Git's
+     * `unquote_c_style()` does: `\"`, `\\`, `\a`, `\b`, `\f`, `\n`, `\r`,
+     * `\t`, `\v` and one to three octal digits. Returns `null` for an
+     * unterminated string, an unknown escape, or trailing characters after the
+     * closing quote, so a malformed line is ignored instead of misresolved.
+     */
+    private fun unquoteCStyle(quoted: String): String? {
+        val bytes = quoted.encodeToByteArray()
+        if (bytes.isEmpty() || bytes[0] != '"'.code.toByte()) return null
+        val output = ByteArrayBuilder()
+        var index = 1
+        while (index < bytes.size) {
+            val byte = bytes[index].toInt() and 0xFF
+            if (byte == '"'.code) {
+                if (index != bytes.lastIndex) return null
+                val decoded = output.toByteArray().decodeToString()
+                return if ('\u0000' in decoded) null else decoded
+            }
+            if (byte != '\\'.code) {
+                output.writeByte(byte)
+                index++
+                continue
+            }
+            index++
+            if (index >= bytes.size) return null
+            val escape = bytes[index].toInt() and 0xFF
+            index++
+            val decoded = when (escape) {
+                'a'.code -> 0x07
+                'b'.code -> 0x08
+                'f'.code -> 0x0C
+                'n'.code -> 0x0A
+                'r'.code -> 0x0D
+                't'.code -> 0x09
+                'v'.code -> 0x0B
+                '\\'.code -> '\\'.code
+                '"'.code -> '"'.code
+                in '0'.code..'7'.code -> {
+                    var value = escape - '0'.code
+                    var digits = 1
+                    while (digits < 3 && index < bytes.size) {
+                        val next = bytes[index].toInt() and 0xFF
+                        if (next !in '0'.code..'7'.code) break
+                        value = (value shl 3) + (next - '0'.code)
+                        index++
+                        digits++
+                    }
+                    value and 0xFF
+                }
+                else -> return null
+            }
+            output.writeByte(decoded)
+        }
+        return null
+    }
+
     private fun resolveHostPath(base: String, entry: String, windows: Boolean): String? {
         val normalizedEntry = if (windows) entry.replace('\\', '/') else entry
         if ('\u0000' in normalizedEntry) return null
@@ -213,7 +286,7 @@ internal object AlternateObjectDirectoryResolver {
     private fun isWindowsHostPath(path: String): Boolean =
         (path.length >= 3 && path[0].isLetter() && path[1] == ':' &&
             (path[2] == '/' || path[2] == '\\')) ||
-            path.startsWith("\\\\")
+            path.startsWith("\\\\") || path.startsWith("//")
 
     private fun visitKey(path: String, windows: Boolean): String =
         if (windows) path.lowercase() else path
@@ -249,7 +322,9 @@ internal object AlternateObjectDirectoryResolver {
             when (component) {
                 "", "." -> Unit
                 ".." -> {
-                    if (components.isNotEmpty()) {
+                    // Never let `..` pop `server` or `share` from a UNC root.
+                    val protectedCount = if (unc) minOf(components.size, 2) else 0
+                    if (components.size > protectedCount) {
                         components.removeAt(components.lastIndex)
                     } else if (rootPrefix.isEmpty()) {
                         return null

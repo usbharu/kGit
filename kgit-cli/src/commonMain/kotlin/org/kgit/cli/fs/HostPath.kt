@@ -33,27 +33,32 @@ object HostPath {
         val absolute: Boolean
         val prefix: String
         var rest: String
+        val unc: Boolean
         when {
-            unified.startsWith("//") -> {
+            windows && unified.startsWith("//") -> {
                 absolute = true
                 prefix = "//"
                 rest = unified.substring(2)
+                unc = true
             }
-            windows && hasDrivePrefix(unified) -> {
+            windows && hasDriveRoot(unified) -> {
                 absolute = true
                 prefix = unified.substring(0, 2)
                 rest = unified.substring(2)
                 if (rest.startsWith("/")) rest = rest.substring(1)
+                unc = false
             }
             unified.startsWith("/") -> {
                 absolute = true
                 prefix = ""
                 rest = unified.substring(1)
+                unc = false
             }
             else -> {
                 absolute = false
                 prefix = ""
                 rest = unified
+                unc = false
             }
         }
 
@@ -62,7 +67,10 @@ object HostPath {
             when (component) {
                 "", "." -> Unit
                 ".." -> {
-                    if (components.isNotEmpty()) {
+                    // A UNC path starts with `//server/share`; those two
+                    // components are the share root and cannot be popped.
+                    val protectedCount = if (unc) minOf(components.size, 2) else 0
+                    if (components.size > protectedCount) {
                         components.removeAt(components.lastIndex)
                     } else if (!absolute) {
                         components.add("..")
@@ -84,10 +92,32 @@ object HostPath {
     }
 
     fun resolve(base: String, value: String, windows: Boolean): String {
-        if (isAbsolute(value, windows) || (windows && hasDrivePrefix(value))) {
+        val normalizedBase = normalize(base, windows)
+        if (windows && isWindowsRootRelative(value)) {
+            // `\foo` and `/foo` are rooted on the current drive (or UNC share).
+            val root = windowsRoot(normalizedBase)
+            return if (root != null) normalize(root + value, windows) else normalize(value, windows)
+        }
+        if (isAbsolute(value, windows) || (windows && hasDriveRoot(value))) {
             return normalize(value, windows)
         }
-        val normalizedBase = normalize(base, windows)
+        if (windows && hasDrivePrefix(value)) {
+            // Drive-relative paths such as `C:` or `C:foo` refer to the current
+            // directory on that drive. When the base is on the same drive,
+            // resolve against the normalized base.
+            val baseHasDrive = normalizedBase.length >= 3 &&
+                hasDriveRoot(normalizedBase) &&
+                normalizedBase[0].equals(value[0], ignoreCase = true)
+            if (baseHasDrive) {
+                val tail = value.substring(2)
+                return if (tail.isEmpty()) {
+                    normalizedBase
+                } else {
+                    normalize("$normalizedBase/$tail", windows)
+                }
+            }
+            return normalize(value, windows)
+        }
         val separator = if (normalizedBase.endsWith("/")) "" else "/"
         return normalize("$normalizedBase$separator$value", windows)
     }
@@ -113,10 +143,19 @@ object HostPath {
 
     fun isRoot(path: String, windows: Boolean): Boolean {
         val normalized = normalize(path, windows)
-        return normalized == "/" ||
-            (windows && normalized.length == 3 && hasDrivePrefix(normalized) &&
-                normalized[2] == '/') ||
-            normalized == "//"
+        if (normalized == "/") return true
+        if (windows && normalized.length == 3 && hasDrivePrefix(normalized) &&
+            normalized[2] == '/'
+        ) {
+            return true
+        }
+        if (normalized == "//") return true
+        if (normalized.startsWith("//")) {
+            // `//server/share` is the UNC share root. A partial UNC prefix such
+            // as `//server` is also a root because it has no parent.
+            return normalized.substring(2).split('/').count { it.isNotEmpty() } <= 2
+        }
+        return false
     }
 
     fun resolveSibling(path: String, name: String, windows: Boolean): String {
@@ -169,6 +208,47 @@ object HostPath {
     fun hasDrivePrefix(path: String): Boolean =
         path.length >= 2 && path[1] == ':' && path[0].isLetter()
 
+    /**
+     * Returns true for a drive root (`C:/...`), but not for a drive-relative
+     * path such as `C:` or `C:foo`.
+     */
+    private fun hasDriveRoot(path: String): Boolean =
+        hasDrivePrefix(path) && path.length >= 3 && (path[2] == '/' || path[2] == '\\')
+
+    /** Returns true for a single-separator Windows path such as `\foo` or `/foo`. */
+    private fun isWindowsRootRelative(path: String): Boolean =
+        !isUncPath(path) && (path.startsWith("/") || path.startsWith("\\"))
+
+    /** Returns the drive or UNC share root of a normalized Windows path. */
+    private fun windowsRoot(normalized: String): String? = when {
+        normalized.length >= 3 && hasDriveRoot(normalized) && normalized[2] == '/' ->
+            normalized.substring(0, 2)
+        windowsUncPrefix(normalized) != null -> windowsUncPrefix(normalized)
+        else -> null
+    }
+
+    private fun windowsUncPrefix(normalized: String): String? {
+        if (!normalized.startsWith("//")) return null
+        val parts = normalized.substring(2).split('/').filter { it.isNotEmpty() }
+        return when {
+            parts.isEmpty() -> null
+            parts.size == 1 -> "//${parts[0]}"
+            else -> "//${parts[0]}/${parts[1]}"
+        }
+    }
+
+    /** Returns true when [path] is a Windows UNC path (`//server/share` or `\\server\share`). */
+    fun isUncPath(path: String): Boolean =
+        path.startsWith("//") || path.startsWith("\\\\")
+
+    /**
+     * Returns true when [path] uses Windows path syntax: a drive letter or a
+     * UNC prefix. This lets hosts that do not receive an explicit OS flag still
+     * apply Windows rules to Windows-shaped paths.
+     */
+    fun isWindowsPath(path: String): Boolean =
+        hasDrivePrefix(path) || isUncPath(path)
+
     private fun comparisonKey(path: String, windows: Boolean): String =
         if (windows) path.lowercase() else path
 
@@ -176,8 +256,8 @@ object HostPath {
         val normalized = normalize(path, windows)
         return when {
             normalized == "/" -> "/"
-            normalized.startsWith("//") -> normalized.split('/').take(4).joinToString("/")
-            windows && hasDrivePrefix(normalized) -> normalized.substring(0, 2).lowercase()
+            windows && normalized.startsWith("//") -> normalized.split('/').take(4).joinToString("/")
+            windows && hasDriveRoot(normalized) -> normalized.substring(0, 2).lowercase()
             else -> ""
         }
     }
@@ -185,9 +265,9 @@ object HostPath {
     private fun segments(path: String, windows: Boolean): List<String> {
         val normalized = normalize(path, windows)
         val withoutRoot = when {
-            normalized == "/" || normalized == "//" -> ""
-            normalized.startsWith("//") -> normalized.substring(2)
-            windows && hasDrivePrefix(normalized) -> {
+            normalized == "/" || (windows && normalized == "//") -> ""
+            windows && normalized.startsWith("//") -> normalized.substring(2)
+            windows && hasDriveRoot(normalized) -> {
                 val rest = normalized.substring(2)
                 if (rest.startsWith("/")) rest.substring(1) else rest
             }

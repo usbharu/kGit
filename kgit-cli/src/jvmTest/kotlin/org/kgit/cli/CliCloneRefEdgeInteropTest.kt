@@ -274,7 +274,8 @@ class CliCloneRefEdgeInteropTest {
             commitFile(repo)
 
             val result = kgOk(repo, "gc")
-            val stdout = result.stdoutText()
+            val stdout = result.stderr
+            assertEquals("", result.stdoutText())
             assertTrue(
                 Regex(
                     "^Packed \\d+ objects into \\.git/objects/pack/" +
@@ -288,7 +289,8 @@ class CliCloneRefEdgeInteropTest {
             val empty = root.resolve("empty")
             assertEquals(0, runKg(root, "init", "-q", empty.toString()).exitCode)
             val emptyGc = kgOk(empty, "gc")
-            assertEquals("Nothing new to pack.\n", emptyGc.stdoutText())
+            assertEquals("Nothing new to pack.\n", emptyGc.stderr)
+            assertEquals("", emptyGc.stdoutText())
         }
     }
 

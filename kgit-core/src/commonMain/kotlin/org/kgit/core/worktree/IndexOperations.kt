@@ -30,6 +30,23 @@ class RemoveRefusedException(message: String) : RuntimeException(message)
  * `index.lock` protocol is respected and concurrent writers are never
  * overwritten.
  */
+/**
+ * Result of staging paths.
+ *
+ * [sparseSkipped] lists `skip-worktree` entries that an explicit pathspec
+ * selected but that were left untouched because sparse updates were not
+ * allowed. [warnings] contains the same user-facing sparse advice Git prints;
+ * callers that need exit-code compatibility should treat a non-empty
+ * [sparseSkipped] as a refusal (`--sparse` overrides it).
+ */
+data class AddResult(
+    val changed: Int,
+    val sparseSkipped: List<String> = emptyList(),
+    val warnings: List<String> = emptyList()
+) {
+    val refused: Boolean get() = sparseSkipped.isNotEmpty()
+}
+
 class IndexOperations(private val repository: Repository) {
     private val workTree = repository.workTree
         ?: throw IllegalStateException("this operation must be run in a work tree")
@@ -40,9 +57,9 @@ class IndexOperations(private val repository: Repository) {
         repository.config,
         repository.externalFileReader,
         repository.homeDirectory,
+        repository.xdgConfigHome,
         ignoreCase = repository.ignoreCase
     )
-    private val workingTree = WorkingTree(workTree, ignoreRules, ignoreCase = repository.ignoreCase)
     private val attributes = GitAttributes(
         workTree,
         repository.config,
@@ -51,6 +68,13 @@ class IndexOperations(private val repository: Repository) {
     )
     private val fileModeTrusted: Boolean =
         repository.config.getBoolean("core", null, "filemode") ?: true
+    private val workingTree = WorkingTree(
+        workTree,
+        ignoreRules,
+        ignoreCase = repository.ignoreCase,
+        attributes = attributes,
+        fileModeTrusted = fileModeTrusted
+    )
 
     /**
      * Stages files and deletions.
@@ -64,8 +88,33 @@ class IndexOperations(private val repository: Repository) {
         pathspecs: List<String>,
         updateOnly: Boolean = false,
         all: Boolean = false,
-        force: Boolean = false
-    ): Int {
+        force: Boolean = false,
+        sparse: Boolean = false
+    ): Int = addWithResult(
+        pathspecs = pathspecs,
+        updateOnly = updateOnly,
+        all = all,
+        force = force,
+        sparse = sparse
+    ).changed
+
+    /**
+     * Stages paths and returns sparse-checkout refusal information along with
+     * the number of changed entries.
+     *
+     * Without [sparse], an explicit literal pathspec that selects a
+     * `skip-worktree` entry leaves that entry untouched and reports it in
+     * [AddResult.sparseSkipped], matching Git's sparse warning. Wildcard and
+     * whole-tree pathspecs silently skip flagged entries. With [sparse], the
+     * selected entry is restaged while its flag is preserved.
+     */
+    fun addWithResult(
+        pathspecs: List<String>,
+        updateOnly: Boolean = false,
+        all: Boolean = false,
+        force: Boolean = false,
+        sparse: Boolean = false
+    ): AddResult {
         // The caller may have changed the worktree since the previous call on
         // this instance; drop any case-insensitive path resolution cache.
         workingTree.invalidatePathIndex()
@@ -88,6 +137,7 @@ class IndexOperations(private val repository: Repository) {
             specs.filter { ignoredExplicitPaths(listOf(it)).isNotEmpty() }.toSet()
         }
         var affected = 0
+        val sparseSkipped = LinkedHashSet<String>()
 
         repository.indexFile.update { index ->
             if (ignoreCase) {
@@ -225,10 +275,17 @@ class IndexOperations(private val repository: Repository) {
                 processed.add(path)
                 processedFolded.add(foldPath(path))
                 val oldEntries = index.getEntries(path)
+                val hasSkipWorktree = oldEntries.any { it.skipWorktree }
+                if (hasSkipWorktree && !sparse &&
+                    isExplicitSparseSelection(path, implicitAll, compiledSpecs)
+                ) {
+                    sparseSkipped.add(path)
+                }
                 // Git trusts the index for skip-worktree and assume-unchanged
                 // paths. Updating them (or turning a missing one into a
-                // deletion) would discard the reason the flag was set.
-                if (oldEntries.any { it.assumeValid || it.skipWorktree }) {
+                // deletion) would discard the reason the flag was set, unless
+                // `--sparse` explicitly asks to restage a skip-worktree path.
+                if (oldEntries.any { it.assumeValid || (it.skipWorktree && !sparse) }) {
                     for (entry in oldEntries) builder.add(entry)
                     continue
                 }
@@ -287,7 +344,12 @@ class IndexOperations(private val repository: Repository) {
                             processedFolded.add(folded)
                             continue
                         }
-                        if (existing.assumeValid || existing.skipWorktree) {
+                        if (existing.skipWorktree && !sparse &&
+                            isExplicitSparseSelection(existing.path, implicitAll, compiledSpecs)
+                        ) {
+                            sparseSkipped.add(existing.path)
+                        }
+                        if (existing.assumeValid || (existing.skipWorktree && !sparse)) {
                             builder.add(existing)
                             processed.add(existing.path)
                             processedFolded.add(folded)
@@ -331,7 +393,34 @@ class IndexOperations(private val repository: Repository) {
 
             builder.build()
         }
-        return affected
+        val warnings = if (sparseSkipped.isEmpty()) {
+            emptyList()
+        } else {
+            listOf(sparseReport(sparseSkipped.toList()))
+        }
+        return AddResult(
+            changed = affected,
+            sparseSkipped = sparseSkipped.toList(),
+            warnings = warnings
+        )
+    }
+
+    /**
+     * True when explicit (non-wildcard, non-whole-tree) pathspec matching
+     * selects [path]. Git reports the sparse advice only in this shape:
+     * `add .`, `add -u`, and `add '*.txt'` silently leave flagged entries
+     * alone.
+     */
+    private fun isExplicitSparseSelection(
+        path: String,
+        implicitAll: Boolean,
+        specs: List<Pathspec>
+    ): Boolean {
+        if (implicitAll) return false
+        return specs.any { spec ->
+            !spec.matchesEverything && !spec.hasWildcard &&
+                Pathspec.matchesAny(path, listOf(spec))
+        }
     }
 
     /**

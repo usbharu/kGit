@@ -7,6 +7,8 @@ import org.kgit.cli.fs.OkioFileStore
 import org.kgit.cli.fs.OkioRepositoryPath
 import org.kgit.cli.host.CliHost
 import org.kgit.cli.host.CliOutput
+import org.kgit.cli.host.attachHostConfiguration
+import org.kgit.cli.host.gitConfigHost
 import org.kgit.core.fs.FileStore
 import org.kgit.core.fs.RootedFileStore
 import org.kgit.core.repo.GitConfig
@@ -14,6 +16,7 @@ import org.kgit.core.repo.Repository
 import org.kgit.core.repo.RepositoryLocation
 import org.kgit.core.repo.RepositoryLocator
 import org.kgit.core.repo.RepositoryPath
+import kotlin.random.Random
 
 /**
  * Node.js implementation of the common [CliHost].
@@ -31,6 +34,7 @@ class JsCliHost(
     override val stderr: CliOutput = NodeFdCliOutput(2)
 ) : CliHost {
     private val windows: Boolean = NodeProcess.platform == "win32"
+    override val isWindows: Boolean get() = windows
     private val fileSystem = NodeJsFileSystem
 
     override val env: Map<String, String> = NodeEnvironment(envOverrides)
@@ -79,6 +83,16 @@ class JsCliHost(
 
     override fun readFile(path: String): ByteArray = NodeFs.readBase64(path).fromNodeBase64()
 
+    override fun readHostFile(path: String): ByteArray? = try {
+        if (!isRegularFile(path)) {
+            null
+        } else {
+            fileSystem.read(path.toPath()) { readByteArray() }
+        }
+    } catch (_: Throwable) {
+        null
+    }
+
     override fun writeFile(path: String, data: ByteArray) {
         NodeFs.writeBase64(path, data)
     }
@@ -94,26 +108,104 @@ class JsCliHost(
     }
 
     override fun createTempDirectory(parent: String, prefix: String): String {
-        val seed = HostPath.resolve(parent, prefix, windows)
-        return HostPath.normalize(NodeFs.mkdtempSync(seed), windows)
+        // Node's `mkdtemp` creates a 0700 directory. A clone staging directory
+        // is renamed into place unchanged, so create a regular directory with
+        // the process umask instead, matching `git clone` and the JVM host.
+        repeat(1000) {
+            val candidate = HostPath.resolve(
+                parent,
+                prefix + Random.nextLong().toULong().toString(16),
+                windows
+            )
+            try {
+                fileSystem.createDirectory(candidate.toPath(), mustCreate = true)
+                return candidate
+            } catch (error: okio.IOException) {
+                if (fileSystem.metadataOrNull(candidate.toPath()) == null) throw error
+            }
+        }
+        throw okio.IOException("unable to create a unique temporary directory in $parent")
     }
 
     override fun atomicMove(source: String, target: String, replaceExisting: Boolean) {
         val from = source.toPath()
-        val to = target.toPath()
+        var to = target.toPath()
+
+        // Writing through an existing symlink to a directory keeps the link,
+        // exactly like `git clone <src> <symlink-to-dir>` and the JVM host.
+        if (fileSystem.metadataOrNull(to)?.symlinkTarget != null) {
+            try {
+                val resolved = fileSystem.canonicalize(to)
+                if (fileSystem.metadataOrNull(resolved) != null) {
+                    to = resolved
+                }
+            } catch (_: Throwable) {
+                // Dangling or unreadable link: keep the lexical target.
+            }
+        }
         if (!replaceExisting && fileSystem.metadataOrNull(to) != null) {
             throw okio.IOException("target already exists: $target")
+        }
+        if (replaceExisting) {
+            permissionBits(to.toString())?.let { setPermissionBits(from.toString(), it) }
         }
         try {
             fileSystem.atomicMove(from, to)
         } catch (first: okio.IOException) {
-            if (!replaceExisting || fileSystem.metadataOrNull(to) == null) throw first
+            if (!replaceExisting || from.parent != to.parent) throw first
+            val targetMetadata = try {
+                fileSystem.metadataOrNull(to)
+            } catch (_: okio.IOException) {
+                null
+            } ?: throw first
+            if (targetMetadata.isDirectory) throw first
+            val sourceMetadata = try {
+                fileSystem.metadataOrNull(from)
+            } catch (_: okio.IOException) {
+                null
+            } ?: throw first
+            if (sourceMetadata.isDirectory) throw first
+            if (!isReplaceConflict(first)) throw first
             fileSystem.delete(to, mustExist = false)
             try {
                 fileSystem.atomicMove(from, to)
             } catch (_: okio.IOException) {
                 throw first
             }
+        }
+    }
+
+    private fun isReplaceConflict(failure: okio.IOException): Boolean {
+        val message = buildString {
+            append(failure.message ?: "")
+            failure.cause?.let { append(' ').append(it.message ?: "") }
+        }.lowercase()
+        val notAConflict = listOf(
+            "eacces", "eperm", "access is denied", "permission denied", "permission",
+            "exdev", "cross-device", "cross device", "enoent", "no such file",
+            "enotdir", "not a directory", "enotempty", "directory not empty",
+            "eisdir", "is a directory", "enospc", "no space", "disk full",
+            "input/output", "eio"
+        )
+        if (notAConflict.any { it in message }) return false
+        return listOf(
+            "eexist", "already exists", "file exists", "error_already_exists",
+            "error_file_exists", "conflict", "target exists"
+        ).any { it in message }
+    }
+
+    private fun permissionBits(path: String): Int? = try {
+        if (windows) null else NodeFs.statSync(path).mode and 0x1FF
+    } catch (_: Throwable) {
+        null
+    }
+
+    private fun setPermissionBits(path: String, bits: Int) {
+        if (windows) return
+        try {
+            NodeFs.chmodSync(path, bits and 0x1FF)
+        } catch (_: Throwable) {
+            // Best effort; a non-POSIX filesystem has no mode to preserve.
         }
     }
 
@@ -152,10 +244,13 @@ class JsCliHost(
         } else {
             resolveDotGitFile(workTree)
         }
+        val configHost = configHost(workTree)
         val repository = Repository.init(
             fileStore(gitDir),
             if (bare) null else fileStore(workTree),
-            initialBranch
+            initialBranch,
+            externalConfigs = configHost.loadExternalConfigs(gitDir),
+            localConfigIncludeResolver = configHost.repositoryIncludeResolver(gitDir)
         )
         attachRepositoryHooks(repository)
         return repository
@@ -167,18 +262,20 @@ class JsCliHost(
         bare: Boolean,
         initialBranch: String
     ): Repository {
+        val configHost = configHost(gitDir)
         val repository = Repository.init(
             fileStore(gitDir),
             if (bare) null else workTree?.let { fileStore(it) },
-            initialBranch
+            initialBranch,
+            externalConfigs = configHost.loadExternalConfigs(gitDir),
+            localConfigIncludeResolver = configHost.repositoryIncludeResolver(gitDir)
         )
         attachRepositoryHooks(repository)
         return repository
     }
 
     override fun attachRepositoryHooks(repository: Repository) {
-        repository.externalFileReader = null
-        repository.homeDirectory = (env["HOME"] ?: env["USERPROFILE"])?.takeIf { it.isNotEmpty() }
+        attachHostConfiguration(repository)
     }
 
     override fun gitDirPath(repository: Repository): String =
@@ -192,16 +289,35 @@ class JsCliHost(
         OkioRepositoryPath(fileSystem, HostPath.normalize(path, windows), windows)
 
     private fun openLocation(location: RepositoryLocation, inferWorkTree: Boolean): Repository {
-        val gitStore = fileStore(location.gitDir.value)
+        val gitDirPath = location.gitDir.value
+        val gitStore = fileStore(gitDirPath)
         var workTree = location.workTree
         if (workTree == null && inferWorkTree) {
             val config = GitConfig.load(gitStore, "config", missingOk = true)
             val bare = config.getBoolean("core", null, "bare") ?: true
             if (!bare) workTree = location.gitDir.parent()
         }
-        val repository = Repository.open(gitStore, workTree?.let { fileStore(it.value) })
+        val configHost = configHost(gitDirPath)
+        val repository = Repository.open(
+            gitStore,
+            workTree?.let { fileStore(it.value) },
+            externalConfigs = configHost.loadExternalConfigs(gitDirPath),
+            localConfigIncludeResolver = configHost.repositoryIncludeResolver(gitDirPath)
+        )
         attachRepositoryHooks(repository)
         return repository
+    }
+
+    private fun configHost(gitDir: String) = gitConfigHost(
+        basePath = gitDir,
+        isWindows = windows,
+        canonicalizePath = ::canonicalizeConfigPath
+    )
+
+    private fun canonicalizeConfigPath(path: String): String = try {
+        fileSystem.canonicalize(path.toPath()).toString()
+    } catch (_: Throwable) {
+        normalizePath(path)
     }
 
     private fun resolveDotGitFile(workTree: String): String {

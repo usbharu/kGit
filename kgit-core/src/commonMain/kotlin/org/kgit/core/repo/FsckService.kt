@@ -61,7 +61,17 @@ class FsckService(private val repository: Repository) {
     private var errors = 0
 
     fun check(options: FsckOptions): FsckResult {
+        stdout.clear()
+        stderr.clear()
+        infos.clear()
+        corrupt.clear()
+        errors = 0
         val objects = repository.objectDatabase
+        // Git reports a damaged pack as a fatal error (exit 128) instead of
+        // silently skipping the objects it cannot read or downgrading it to an
+        // ordinary fsck object error (exit 1). Validate every discovered pack
+        // before walking objects so corruption cannot be missed.
+        objects.packRegistry.strictPacks()
         val allIds = objects.allObjectIds()
         for (id in allIds) {
             try {
@@ -90,6 +100,22 @@ class FsckService(private val repository: Repository) {
                         } catch (failure: Throwable) {
                             objectError(id, raw.type, failure)
                             Tree(emptyList())
+                        }
+                        if (!tree.parsedEntriesAreSorted) {
+                            objectError(
+                                id,
+                                raw.type,
+                                IllegalArgumentException("treeNotSorted: not properly sorted")
+                            )
+                        }
+                        if (tree.parsedHasZeroPaddedFileMode) {
+                            objectError(
+                                id,
+                                raw.type,
+                                IllegalArgumentException(
+                                    "zeroPaddedFilemode: contains zero-padded file modes"
+                                )
+                            )
                         }
                         Info(
                             raw.type,
@@ -120,7 +146,8 @@ class FsckService(private val repository: Repository) {
             } catch (failure: CorruptObjectException) {
                 corruptObject(id, failure.message ?: "object corrupt")
             } catch (failure: CorruptPackException) {
-                corruptObject(id, failure.message ?: "pack corrupt")
+                // A damaged pack is fatal in Git, not a per-object fsck error.
+                throw failure
             } catch (_: NoSuchObjectException) {
                 // allObjectIds() and readRawStrict() disagree; treat as corrupt.
                 corruptObject(id, "object disappeared while checking")
@@ -226,10 +253,19 @@ class FsckService(private val repository: Repository) {
         val database = repository.refDatabase
         val refs = database.list("refs/") + listOfNotNull(database.get("HEAD"))
         for (ref in refs) {
-            val id = database.resolve(ref.name)
+            val id = try {
+                database.resolve(ref.name)
+            } catch (_: IllegalStateException) {
+                null
+            }
             if (id == null) {
-                if (ref is DirectRef) {
-                    stderr.add("error: ${ref.name}: invalid sha1 pointer ${ref.objectId.name()}")
+                // An unborn HEAD is normal, but a symbolic ref below refs/
+                // that cannot resolve to an object is reported like Git's
+                // "invalid sha1 pointer 000...".
+                if (ref.name != "HEAD" && ref.name.startsWith("refs/")) {
+                    stderr.add(
+                        "error: ${ref.name}: invalid sha1 pointer ${ObjectId.ZERO.name()}"
+                    )
                     errors = errors or 2
                 }
                 continue

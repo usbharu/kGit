@@ -1,6 +1,8 @@
 package org.kgit.cli.fs
 
 import okio.FileSystem
+import okio.ForwardingFileSystem
+import okio.IOException
 import okio.Path
 import okio.Path.Companion.toPath
 import org.kgit.core.errors.FileTooLargeException
@@ -23,7 +25,8 @@ internal fun exerciseOkioFileStore(
     fileSystem: FileSystem,
     scratch: Path,
     symlinksSupported: Boolean,
-    executableSupported: Boolean
+    executableSupported: Boolean,
+    posixPathsSupported: Boolean = symlinksSupported
 ) {
     val root = scratch / "store"
     val store = OkioFileStore(fileSystem, root.toString())
@@ -70,6 +73,23 @@ internal fun exerciseOkioFileStore(
     assertFalse(store.exists("moved/replacement.txt"))
     assertEquals("replacement", store.read("moved/new/deep.txt").decodeToString())
 
+    // Failed moves must never destroy an existing destination directory or file.
+    store.write("move-source.txt", "new-content".encodeToByteArray())
+    store.mkdirs("move-dest-dir")
+    store.write("move-dest-dir/keep.txt", "keep".encodeToByteArray())
+    assertFailsWith<IOException> { store.move("move-source.txt", "move-dest-dir") }
+    assertEquals("new-content", store.read("move-source.txt").decodeToString())
+    assertEquals("keep", store.read("move-dest-dir/keep.txt").decodeToString())
+    store.delete("move-source.txt")
+    store.deleteRecursively("move-dest-dir")
+
+    store.write("existing-target.txt", "keep-target".encodeToByteArray())
+    assertFailsWith<NoSuchFileException> {
+        store.move("missing-source.txt", "existing-target.txt")
+    }
+    assertEquals("keep-target", store.read("existing-target.txt").decodeToString())
+    store.delete("existing-target.txt")
+
     // Directory operations, recursive delete and file delete.
     store.mkdirs("a/b/c")
     assertTrue(store.isDirectory("a/b/c"))
@@ -112,6 +132,17 @@ internal fun exerciseOkioFileStore(
         assertTrue(listed.getValue("link.txt").isSymbolicLink)
         assertFalse(listed.getValue("link.txt").isDirectory)
 
+        // Okio's Path parser normalizes these targets; the raw platform path
+        // must round-trip them byte-for-byte as Git stores them.
+        val exactTargets = listOf("dir/", "./a", "a//b", "../d")
+        for ((index, exact) in exactTargets.withIndex()) {
+            val name = "exact-$index"
+            store.writeSymbolicLink(name, exact)
+            assertTrue(store.isSymbolicLink(name))
+            assertEquals(exact, store.readSymbolicLink(name))
+            assertEquals(exact.encodeToByteArray().toList(), store.readSymbolicLinkBytes(name).toList())
+        }
+
         // Writes may not escape the root through a symlink.
         val outside = scratch / "outside"
         fileSystem.createDirectories(outside)
@@ -120,6 +151,206 @@ internal fun exerciseOkioFileStore(
             store.write("escape/escaped.txt", "nope".encodeToByteArray())
         }
         assertFalse(fileSystem.exists(outside / "escaped.txt"))
+
+        // A non-host or forwarding FileSystem must receive symlink operations
+        // itself instead of the store bypassing it for host primitives.
+        val forwardingRoot = scratch / "forwarding-store"
+        val spy = SymlinkSpyFileSystem(fileSystem, "wrapped-target".toPath())
+        val spyStore = OkioFileStore(spy, forwardingRoot.toString())
+        spyStore.writeSymbolicLink("wrapped-link", "host-target")
+        assertEquals(1, spy.createSymlinkCalls)
+        assertEquals("host-target", spy.createdTarget)
+        assertEquals("wrapped-target", spyStore.readSymbolicLink("wrapped-link"))
+        assertNull(fileSystem.metadataOrNull(forwardingRoot / "wrapped-link"))
+    }
+
+    if (posixPathsSupported) {
+        // A backslash is an ordinary name character on POSIX. It must never be
+        // split into a directory separator by the Okio Path parser.
+        store.deleteRecursively("dir")
+        val backslashName = "dir\\file"
+        val payload = "backslash\\name\n".encodeToByteArray()
+        store.write(backslashName, payload)
+        assertTrue(store.exists(backslashName))
+        assertTrue(store.isFile(backslashName))
+        assertTrue(store.isRegularFile(backslashName))
+        assertFalse(store.isDirectory(backslashName))
+        assertFalse(store.exists("dir/file"))
+        assertFalse(store.exists("dir"))
+        assertEquals(payload.decodeToString(), store.read(backslashName).decodeToString())
+        assertEquals(payload.toList(), store.readRange(backslashName, 0, payload.size).toList())
+        assertEquals(payload.toList(), store.readLimited(backslashName, payload.size.toLong()).toList())
+        val rootNames = store.list("")
+        assertEquals(listOf(backslashName), rootNames.filter { it.name.contains('\\') }.map { it.name })
+        assertTrue(rootNames.none { it.name == "dir" })
+
+        assertTrue(store.createNew("lock\\a", "x".encodeToByteArray()))
+        assertFalse(store.createNew("lock\\a", "y".encodeToByteArray()))
+        assertEquals("x", store.read("lock\\a").decodeToString())
+        store.move("lock\\a", "moved\\b")
+        assertFalse(store.exists("lock\\a"))
+        assertEquals("x", store.read("moved\\b").decodeToString())
+        store.delete(backslashName)
+        assertFalse(store.exists(backslashName))
+        store.delete("moved\\b")
+        assertFalse(store.exists("moved\\b"))
+
+        // A normal directory can contain a child whose whole name has a backslash.
+        store.write("sub/dir\\file", payload)
+        assertTrue(store.isDirectory("sub"))
+        assertEquals(listOf("dir\\file"), store.list("sub").map { it.name })
+        assertEquals(payload.toList(), store.read("sub/dir\\file").toList())
+        store.deleteRecursively("sub")
+        assertFalse(store.exists("sub"))
+
+        if (symlinksSupported) {
+            store.writeSymbolicLink("link\\x", "dir/")
+            assertTrue(store.isSymbolicLink("link\\x"))
+            assertEquals("dir/", store.readSymbolicLink("link\\x"))
+            store.delete("link\\x")
+        }
+        if (executableSupported) {
+            store.write("script\\x", "#!/bin/sh\n".encodeToByteArray(), executable = true)
+            assertTrue(store.isExecutable("script\\x"))
+            store.setExecutable("script\\x", false)
+            assertFalse(store.isExecutable("script\\x"))
+            store.delete("script\\x")
+        }
+    }
+
+    if (symlinksSupported) {
+        // A `.git` entry may be a symbolic link to the real Git directory.
+        val realGit = scratch / "real-git-dir"
+        fileSystem.createDirectories(realGit / "objects")
+        fileSystem.write(realGit / "HEAD") { writeUtf8("ref: refs/heads/main\n") }
+        val linkedGit = scratch / "linked-git-dir"
+        fileSystem.createSymlink(linkedGit, "real-git-dir".toPath())
+        val linkedStore = OkioFileStore(fileSystem, linkedGit.toString())
+        assertTrue(linkedStore.isDirectory("objects"))
+        assertEquals("ref: refs/heads/main\n", linkedStore.read("HEAD").decodeToString())
+        linkedStore.write("config", "linked\n".encodeToByteArray())
+        assertEquals(
+            "linked\n",
+            fileSystem.read(realGit / "config") { readUtf8() }
+        )
+
+        // Dangling links and links to regular files are still rejected.
+        val dangling = scratch / "dangling-git-dir"
+        fileSystem.createSymlink(dangling, "missing-git-dir".toPath())
+        assertFailsWith<IllegalArgumentException> {
+            OkioFileStore(fileSystem, dangling.toString())
+        }
+        assertTrue(fileSystem.metadataOrNull(dangling)?.symlinkTarget != null)
+
+        val plain = scratch / "plain-file"
+        fileSystem.write(plain) { writeUtf8("not a directory\n") }
+        val fileLink = scratch / "file-git-dir"
+        fileSystem.createSymlink(fileLink, "plain-file".toPath())
+        assertFailsWith<IllegalArgumentException> {
+            OkioFileStore(fileSystem, fileLink.toString())
+        }
+    }
+
+    // Fault-injected moves: a vanished source must preserve the destination,
+    // while a real same-parent destination conflict can still be replaced.
+    val faultRoot = (scratch / "fault-store").toString()
+    val disappearing = DisappearingSourceFileSystem(fileSystem)
+    val disappearingStore = OkioFileStore(disappearing, faultRoot)
+    disappearingStore.write("source.txt", "new".encodeToByteArray())
+    disappearingStore.write("target.txt", "old".encodeToByteArray())
+    disappearing.failNextMove = true
+    assertFailsWith<IOException> { disappearingStore.move("source.txt", "target.txt") }
+    assertFalse(disappearingStore.exists("source.txt"))
+    assertEquals("old", disappearingStore.read("target.txt").decodeToString())
+    disappearingStore.delete("target.txt")
+
+    val conflict = ConflictOnceFileSystem(fileSystem)
+    val conflictStore = OkioFileStore(conflict, faultRoot)
+    conflictStore.write("source.txt", "new".encodeToByteArray())
+    conflictStore.write("target.txt", "old".encodeToByteArray())
+    assertTrue(conflict.failNextMove)
+    conflictStore.move("source.txt", "target.txt")
+    assertFalse(conflictStore.exists("source.txt"))
+    assertEquals("new", conflictStore.read("target.txt").decodeToString())
+    conflictStore.delete("target.txt")
+
+    val nonConflict = NonConflictFailureFileSystem(fileSystem)
+    val nonConflictStore = OkioFileStore(nonConflict, faultRoot)
+    nonConflictStore.write("source.txt", "new".encodeToByteArray())
+    nonConflictStore.write("target.txt", "old".encodeToByteArray())
+    nonConflict.failNextMove = true
+    assertFailsWith<IOException> { nonConflictStore.move("source.txt", "target.txt") }
+    assertEquals("old", nonConflictStore.read("target.txt").decodeToString())
+    assertTrue(nonConflictStore.exists("source.txt"))
+
+    val crossParentConflict = ConflictOnceFileSystem(fileSystem)
+    val crossParentStore = OkioFileStore(crossParentConflict, faultRoot)
+    crossParentStore.write("nested/source.txt", "new".encodeToByteArray())
+    crossParentStore.write("cross-target.txt", "old".encodeToByteArray())
+    assertTrue(crossParentConflict.failNextMove)
+    assertFailsWith<IOException> {
+        crossParentStore.move("nested/source.txt", "cross-target.txt")
+    }
+    assertEquals("old", crossParentStore.read("cross-target.txt").decodeToString())
+    assertTrue(crossParentStore.exists("nested/source.txt"))
+}
+
+private class DisappearingSourceFileSystem(delegate: FileSystem) : ForwardingFileSystem(delegate) {
+    var failNextMove = false
+
+    override fun atomicMove(source: Path, target: Path) {
+        if (failNextMove) {
+            failNextMove = false
+            delete(source, mustExist = false)
+            throw IOException("source disappeared during rename")
+        }
+        super.atomicMove(source, target)
+    }
+}
+
+private class ConflictOnceFileSystem(delegate: FileSystem) : ForwardingFileSystem(delegate) {
+    var failNextMove = true
+
+    override fun atomicMove(source: Path, target: Path) {
+        if (failNextMove && metadataOrNull(target) != null) {
+            failNextMove = false
+            throw IOException("EEXIST: target already exists")
+        }
+        super.atomicMove(source, target)
+    }
+}
+
+private class NonConflictFailureFileSystem(delegate: FileSystem) : ForwardingFileSystem(delegate) {
+    var failNextMove = false
+
+    override fun atomicMove(source: Path, target: Path) {
+        if (failNextMove) {
+            failNextMove = false
+            throw IOException("disk full")
+        }
+        super.atomicMove(source, target)
+    }
+}
+
+private class SymlinkSpyFileSystem(
+    delegate: FileSystem,
+    private val spoofTarget: Path
+) : ForwardingFileSystem(delegate) {
+    var createSymlinkCalls = 0
+    var createdTarget: String? = null
+    private var created = false
+
+    override fun createSymlink(source: Path, target: Path) {
+        createSymlinkCalls++
+        createdTarget = target.toString()
+        created = true
+    }
+
+    override fun metadataOrNull(path: Path): okio.FileMetadata? {
+        if (created && path.name == "wrapped-link") {
+            return okio.FileMetadata(symlinkTarget = spoofTarget)
+        }
+        return super.metadataOrNull(path)
     }
 }
 
@@ -143,8 +374,8 @@ internal fun exerciseOkioRepositoryLocator(
     val location = RepositoryLocator.locate(
         OkioRepositoryPath(fileSystem, nested.toString(), windows)
     )
-    assertEquals(dotGit.toString(), location.gitDir.value)
-    assertEquals(work.toString(), location.workTree?.value)
+    assertEquals(HostPath.normalize(dotGit.toString(), windows), location.gitDir.value)
+    assertEquals(HostPath.normalize(work.toString(), windows), location.workTree?.value)
 
     val separate = scratch / "separate.git"
     fileSystem.createDirectories(separate / "objects")
@@ -157,13 +388,13 @@ internal fun exerciseOkioRepositoryLocator(
     val linkedLocation = RepositoryLocator.locate(
         OkioRepositoryPath(fileSystem, linked.toString(), windows)
     )
-    assertEquals(separate.toString(), linkedLocation.gitDir.value)
-    assertEquals(linked.toString(), linkedLocation.workTree?.value)
+    assertEquals(HostPath.normalize(separate.toString(), windows), linkedLocation.gitDir.value)
+    assertEquals(HostPath.normalize(linked.toString(), windows), linkedLocation.workTree?.value)
 
     val bare = RepositoryLocator.locate(
         OkioRepositoryPath(fileSystem, separate.toString(), windows)
     )
-    assertEquals(separate.toString(), bare.gitDir.value)
+    assertEquals(HostPath.normalize(separate.toString(), windows), bare.gitDir.value)
     assertNull(bare.workTree)
 }
 

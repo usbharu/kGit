@@ -11,7 +11,9 @@ import org.kgit.core.ObjectType
 import org.kgit.core.errors.CorruptObjectException
 import org.kgit.core.errors.NoSuchObjectException
 import org.kgit.core.errors.ObjectTooLargeException
+import org.kgit.core.fs.FileStore
 import org.kgit.core.fs.MemoryFileStore
+import org.kgit.core.fs.RootedFileStore
 import org.kgit.core.objects.Blob
 import org.kgit.core.objects.Commit
 import org.kgit.core.objects.FileMode
@@ -446,5 +448,60 @@ class ObjectDatabaseTest {
         assertFailsWith<org.kgit.core.errors.CorruptPackException> { runUnderTest { database.readRaw(id) } }
         val larger = ObjectDatabase(store, maxObjectSizeBytes = payload.size)
         assertContentEquals(payload, runUnderTest { larger.readRaw(id).data })
+    }
+
+    @Test
+    fun resolvesUncAlternateObjectDirectoriesWithoutCollapsingTheSharePrefix() {
+        val primary = RecordingRootedStore("//server/share/repo/.git")
+        primary.write(
+            "objects/info/alternates",
+            "//server/share/shared/objects\n\\\\server\\share\\other\\objects\n"
+                .encodeToByteArray()
+        )
+
+        val result = runUnderTest { AlternateObjectDirectoryResolver.resolve(primary) }
+
+        assertTrue(result.diagnostics.isEmpty(), result.diagnostics.toString())
+        assertEquals(
+            listOf(
+                "//server/share/repo/.git/objects",
+                "//server/share/shared/objects",
+                "//server/share/other/objects"
+            ),
+            primary.openedPaths
+        )
+        assertEquals(2, result.directories.size)
+    }
+
+    @Test
+    fun recognizesBackslashUncRootsAsWindowsHostPaths() {
+        val primary = RecordingRootedStore("\\\\server\\share\\repo\\.git")
+        primary.write(
+            "objects/info/alternates",
+            "//server/share/shared/objects\n".encodeToByteArray()
+        )
+
+        val result = runUnderTest { AlternateObjectDirectoryResolver.resolve(primary) }
+
+        assertTrue(result.diagnostics.isEmpty(), result.diagnostics.toString())
+        assertEquals(
+            listOf(
+                "\\\\server\\share\\repo\\.git/objects",
+                "//server/share/shared/objects"
+            ),
+            primary.openedPaths
+        )
+    }
+
+    private class RecordingRootedStore(
+        override val rootPath: String
+    ) : RootedFileStore, FileStore by MemoryFileStore() {
+        val openedPaths = ArrayList<String>()
+        private val opened = HashMap<String, FileStore>()
+
+        override fun openFileStore(path: String): FileStore? {
+            openedPaths.add(path)
+            return opened.getOrPut(path) { MemoryFileStore() }
+        }
     }
 }

@@ -9,8 +9,11 @@ import org.kgit.core.objects.GitObjectCodec
 import org.kgit.core.objects.TreeFlattener
 import org.kgit.core.objects.TreeItem
 import org.kgit.core.repo.Repository
+import org.kgit.core.storage.ObjectReader
 import org.kgit.core.worktree.GitAttributes
 import org.kgit.core.worktree.Pathspec
+import org.kgit.core.worktree.SubmoduleSupport
+import org.kgit.core.worktree.UntrackedFilesMode
 
 /** The kind of change represented by a [DiffEntry]. */
 enum class DiffStatus(val letter: Char) {
@@ -86,12 +89,18 @@ class DiffEntry(
  * from the index is treated as deleted even if an untracked file with the same
  * name exists.
  */
-class DiffService(
+class DiffService internal constructor(
     private val repository: Repository,
-    private val minimumScore: Int = 50,
-    renames: Boolean? = null
+    private val minimumScore: Int,
+    renames: Boolean?,
+    private val objects: ObjectReader
 ) {
-    private val objects = repository.objectDatabase
+    constructor(
+        repository: Repository,
+        minimumScore: Int = 50,
+        renames: Boolean? = null
+    ) : this(repository, minimumScore, renames, repository.objectDatabase)
+
     private val renamesEnabled: Boolean = renames
         ?: (repository.config.getString("diff", key = "renames")?.lowercase() != "false")
     private val workTree = repository.workTree
@@ -233,13 +242,21 @@ class DiffService(
                 fileModeTrusted,
                 oldId
             )
-            if (current != null && current.mode == oldMode && current.id == oldId) {
+            val sameIdentity = current != null && current.mode == oldMode && current.id == oldId
+            // Identical mode and blob id already prove the content is
+            // unchanged for ordinary files; avoid loading the old blob.
+            if (sameIdentity && !oldMode.isGitlink) {
                 continue
             }
             val oldData = if (entry.intentToAdd) {
                 intentItem?.let { entryData(it) }
             } else {
                 entryData(entry.mode, entry.objectId)
+            }
+            // A gitlink's identity is its HEAD commit, so a dirty submodule
+            // still needs its pseudo-blob compared.
+            if (sameIdentity && oldData != null && current.data.contentEquals(oldData)) {
+                continue
             }
             if (current == null) {
                 if (oldMode != null) {
@@ -358,6 +375,22 @@ class DiffService(
             if (old != null && current != null &&
                 old.mode == current.mode && old.id == current.id
             ) {
+                if (!old.mode.isGitlink) continue
+                // A dirty submodule keeps its HEAD id but changes its
+                // pseudo-blob, so compare the data for gitlinks only.
+                val oldGitlinkData = entryData(old)
+                if (current.data.contentEquals(oldGitlinkData)) continue
+                addEntry(
+                    result,
+                    pathBytes,
+                    old.mode,
+                    old.id,
+                    oldGitlinkData,
+                    current.mode,
+                    current.id,
+                    current.data,
+                    newFromWorktree = true
+                )
                 continue
             }
             if (old == null && current == null) continue
@@ -577,11 +610,13 @@ class DiffService(
         newFromWorktree: Boolean = false
     ) {
         if (oldMode == null && newMode == null) return
+        val dataDiffers = oldData != null && newData != null &&
+            !oldData.contentEquals(newData)
         val status = when {
             oldMode == null -> DiffStatus.ADDED
             newMode == null -> DiffStatus.DELETED
             kind(oldMode) != kind(newMode) -> DiffStatus.TYPE_CHANGED
-            oldId != newId || oldMode != newMode -> DiffStatus.MODIFIED
+            oldId != newId || oldMode != newMode || dataDiffers -> DiffStatus.MODIFIED
             else -> return
         }
         val forcedBinary = attributes
@@ -653,13 +688,27 @@ class DiffService(
             // this repository's object database. An unreadable HEAD is left
             // as the index id rather than reported as a deletion.
             val head = submoduleHead(path) ?: fallbackGitlinkId ?: return null
+            // `git diff` only marks a submodule `-dirty` for tracked changes;
+            // untracked files inside the submodule affect status, not diff.
+            if (SubmoduleSupport.isDirty(store, path, UntrackedFilesMode.NO)) {
+                val dirtyText = "Subproject commit ${head.name()}-dirty\n".encodeToByteArray()
+                return WorkTreeContent(FileMode.GITLINK, dirtyText, head)
+            }
             return WorkTreeContent(FileMode.GITLINK, gitlinkText(head), head)
         }
         if (store.isDirectory(path)) return null
         val symbolicLink = store.isSymbolicLink(path)
+        if (!symbolicLink && !store.isRegularFile(path)) {
+            // Git reports tracked FIFOs, sockets and device nodes as hashing
+            // failures instead of blocking on them or treating them as text.
+            throw IllegalStateException(
+                "error: $path: unsupported file type\n" +
+                    "fatal: cannot hash $path"
+            )
+        }
         val raw = try {
             if (symbolicLink) {
-                store.readSymbolicLink(path).encodeToByteArray()
+                store.readSymbolicLinkBytes(path)
             } else {
                 store.read(path)
             }

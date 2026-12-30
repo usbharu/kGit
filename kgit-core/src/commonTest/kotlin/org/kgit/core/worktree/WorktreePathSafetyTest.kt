@@ -29,6 +29,16 @@ class WorktreePathSafetyTest {
             ".g\u200Cit/config",
             "git~1/config",
             "dir/GIT~1/config",
+            ".git:foo",
+            ".git:foo/config",
+            "dir/.git:foo/config",
+            ".git::\$INDEX_ALLOCATION",
+            ".git::\$DATA",
+            ".GIT:stream",
+            ".git.:stream",
+            ".git :stream",
+            "git~1:stream",
+            "dir/git~1::\$INDEX_ALLOCATION/config",
             "dir/../.git/config",
             "./.git/config",
             "/.git/config",
@@ -54,6 +64,45 @@ class WorktreePathSafetyTest {
                 "test checkout"
             )
         }
+    }
+
+    @Test
+    fun checkoutAndPathCheckoutTreatBackslashAsSeparatorOnWindows() {
+        val fixture = WorktreeFixture()
+        fixture.repository.isWindows = true
+        val base = fixture.tree(listOf(TestFile.text("keep.txt", "keep\n")))
+        val baseCommit = fixture.commit(base, message = "base")
+        fixture.initialise(baseCommit, base)
+        val malicious = fixture.tree(
+            listOf(
+                TestFile.text("keep.txt", "keep\n"),
+                TestFile.text(".git\\config", "[core]\n")
+            )
+        )
+
+        assertFailsWith<UnrepresentablePathException> {
+            runUnderTest { WorktreeUpdater(fixture.repository).updateToTree(malicious) }
+        }
+        assertEquals("keep\n", fixture.read("keep.txt"))
+
+        val blob = fixture.objects.insert(
+            ObjectType.BLOB,
+            "evil\n".encodeToByteArray()
+        )
+        val entry = org.kgit.core.index.DirCacheEntry(
+            path = ".git\\hooks\\pre-commit",
+            objectId = blob,
+            mode = org.kgit.core.objects.FileMode.REGULAR_FILE
+        )
+        fixture.repository.indexFile.update { index ->
+            org.kgit.core.index.DirCache(index.entries + entry)
+        }
+        assertFailsWith<UnrepresentablePathException> {
+            runUnderTest {
+                WorktreeUpdater(fixture.repository).restorePaths(listOf("."))
+            }
+        }
+        assertTrue(!fixture.workTree.exists(".git/hooks/pre-commit"))
     }
 
     @Test

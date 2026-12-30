@@ -1,6 +1,10 @@
+@file:OptIn(kotlin.js.ExperimentalWasmJsInterop::class)
+
 package org.kgit.cli.wasm
 
 import org.kgit.cli.fs.HostPath
+import org.kgit.cli.fs.platformIsExecutable
+import org.kgit.cli.fs.platformSetExecutable
 import org.kgit.core.errors.FileTooLargeException
 import org.kgit.core.errors.NoSuchFileException
 import kotlin.test.Test
@@ -174,4 +178,255 @@ class WasmNodeFileStoreTest {
             wasmTestCleanup(scratch)
         }
     }
+
+    @Test
+    fun failedMoveKeepsTheExistingDestination() {
+        val scratch = wasmTestTempRoot("kgit-wasm-move-failure-")
+        try {
+            val root = HostPath.resolve(scratch, "store", windows)
+            val store = WasmNodeFileStore(root)
+            store.write("existing.txt", "keep".encodeToByteArray())
+            val existing = HostPath.resolve(root, "existing.txt", windows)
+            val missing = HostPath.resolve(root, "missing.txt", windows)
+
+            // A missing source must not delete an existing file destination.
+            val missingFileResult = nodeMove(missing, existing, replaceExisting = true)
+            assertTrue(missingFileResult.startsWith("E|"), missingFileResult)
+            assertEquals("keep", store.read("existing.txt").decodeToString())
+
+            // Nor may it delete an existing empty directory destination.
+            store.mkdirs("empty-dest")
+            val emptyDest = HostPath.resolve(root, "empty-dest", windows)
+            val missingDirResult = nodeMove(missing, emptyDest, replaceExisting = true)
+            assertTrue(missingDirResult.startsWith("E|"), missingDirResult)
+            assertTrue(store.isDirectory("empty-dest"))
+
+            // A non-empty destination directory must be preserved as well.
+            store.write("source.txt", "source".encodeToByteArray())
+            store.mkdirs("nonempty-dest")
+            store.write("nonempty-dest/child.txt", "child".encodeToByteArray())
+            val source = HostPath.resolve(root, "source.txt", windows)
+            val nonEmptyDest = HostPath.resolve(root, "nonempty-dest", windows)
+            val nonEmptyResult = nodeMove(source, nonEmptyDest, replaceExisting = true)
+            assertTrue(nonEmptyResult.startsWith("E|"), nonEmptyResult)
+            assertTrue(store.isDirectory("nonempty-dest"))
+            assertEquals("child", store.read("nonempty-dest/child.txt").decodeToString())
+            assertEquals("source", store.read("source.txt").decodeToString())
+
+            if (!windows) {
+                // A permission failure is not a destination conflict. The
+                // fallback must not unlink the existing destination.
+                store.write("locked/source.txt", "locked-source".encodeToByteArray())
+                store.write("locked-target.txt", "locked-target".encodeToByteArray())
+                val lockedDir = HostPath.resolve(root, "locked", windows)
+                val lockedSource = HostPath.resolve(lockedDir, "source.txt", windows)
+                val lockedTarget = HostPath.resolve(root, "locked-target.txt", windows)
+                wasmTestChmod(lockedDir, 0x16D) // 0o555
+                try {
+                    val lockedResult = nodeMove(lockedSource, lockedTarget, replaceExisting = true)
+                    assertTrue(lockedResult.startsWith("E|"), lockedResult)
+                    assertEquals("locked-target", store.read("locked-target.txt").decodeToString())
+                    assertEquals("locked-source", store.read("locked/source.txt").decodeToString())
+                } finally {
+                    wasmTestChmod(lockedDir, 0x1ED) // 0o755
+                }
+            }
+        } finally {
+            wasmTestCleanup(scratch)
+        }
+    }
+
+    @Test
+    fun readLimitedAcceptsTheExactLimitAndRejectsOneExtraByte() {
+        val scratch = wasmTestTempRoot("kgit-wasm-limited-")
+        try {
+            val root = HostPath.resolve(scratch, "store", windows)
+            val store = WasmNodeFileStore(root)
+            // Cross a read chunk boundary while staying exact at the limit.
+            val data = ByteArray(64 * 1024 + 37) { index -> (index * 31).toByte() }
+            store.write("bounded.bin", data)
+            val path = HostPath.resolve(root, "bounded.bin", windows)
+
+            assertContentEquals(data, store.readLimited("bounded.bin", data.size.toLong()))
+
+            val failure = assertFailsWith<FileTooLargeException> {
+                store.readLimited("bounded.bin", data.size.toLong() - 1)
+            }
+            assertEquals(data.size.toLong(), failure.size)
+            assertEquals(data.size.toLong() - 1, failure.maxBytes)
+
+            // One byte over the limit must be rejected with exactly the
+            // observed size, without reading the rest of the file.
+            val encoded = nodeReadFileLimited(path, (data.size - 1).toString())
+            assertTrue(encoded.startsWith("E|ETOOLARGE|"), encoded)
+            assertEquals(
+                data.size.toLong(),
+                encoded.substringAfter("E|ETOOLARGE|").toLong()
+            )
+        } finally {
+            wasmTestCleanup(scratch)
+        }
+    }
+
+    @Test
+    fun initFollowsSymlinkedGitDirectoryAndRejectsInvalidLinks() {
+        if (windows) return
+        val scratch = wasmTestTempRoot("kgit-wasm-gitlink-")
+        try {
+            val work = HostPath.resolve(scratch, "work", windows)
+            val realGit = HostPath.resolve(scratch, "real-git", windows)
+            val workStore = WasmNodeFileStore(work)
+            val realStore = WasmNodeFileStore(realGit)
+            realStore.write("HEAD", "ref: refs/heads/main\n".encodeToByteArray())
+            workStore.writeSymbolicLink(".git", "../real-git")
+
+            val linked = WasmNodeFileStore(HostPath.resolve(work, ".git", windows))
+            assertEquals("ref: refs/heads/main\n", linked.read("HEAD").decodeToString())
+            linked.write("extra", "written-through-link".encodeToByteArray())
+            assertEquals("written-through-link", realStore.read("extra").decodeToString())
+
+            workStore.writeSymbolicLink("dangling", "../missing-git")
+            assertFailsWith<IllegalArgumentException> {
+                WasmNodeFileStore(HostPath.resolve(work, "dangling", windows))
+            }
+
+            realStore.write("not-a-dir", "file".encodeToByteArray())
+            workStore.writeSymbolicLink("file-link", "../real-git/not-a-dir")
+            assertFailsWith<IllegalArgumentException> {
+                WasmNodeFileStore(HostPath.resolve(work, "file-link", windows))
+            }
+        } finally {
+            wasmTestCleanup(scratch)
+        }
+    }
+
+    @Test
+    fun setExecutableValidatesTheTargetBeforePlatformHandling() {
+        val scratch = wasmTestTempRoot("kgit-wasm-exec-contract-")
+        try {
+            val root = HostPath.resolve(scratch, "store", windows)
+            val store = WasmNodeFileStore(root)
+
+            assertFailsWith<NoSuchFileException> {
+                store.setExecutable("missing.sh", true)
+            }
+            store.mkdirs("dir")
+            assertFailsWith<IllegalArgumentException> {
+                store.setExecutable("dir", true)
+            }
+            if (!windows) {
+                store.write("target.txt", "target".encodeToByteArray())
+                store.writeSymbolicLink("link.txt", "target.txt")
+                assertFailsWith<IllegalArgumentException> {
+                    store.setExecutable("link.txt", true)
+                }
+            }
+        } finally {
+            wasmTestCleanup(scratch)
+        }
+    }
+
+    @Test
+    fun executableWritesRespectUmaskAndPreserveExistingBits() {
+        if (windows) return
+        val scratch = wasmTestTempRoot("kgit-wasm-exec-mode-")
+        try {
+            val root = HostPath.resolve(scratch, "store", windows)
+            val store = WasmNodeFileStore(root)
+            val umask = wasmTestUmask()
+            val expectedPlain = 0x1B6 and umask.inv() // 0o666 & ~umask
+            val expectedWritten = expectedPlain or 0x40 // executable adds 0o100
+
+            store.write("plain.txt", "plain\n".encodeToByteArray())
+            assertEquals(
+                expectedPlain,
+                wasmTestStatMode(HostPath.resolve(root, "plain.txt", windows))
+            )
+            assertTrue(store.createNew("plain-created.txt", "plain\n".encodeToByteArray()))
+            assertEquals(
+                expectedPlain,
+                wasmTestStatMode(HostPath.resolve(root, "plain-created.txt", windows))
+            )
+
+            store.write("new.sh", "#!/bin/sh\n".encodeToByteArray(), executable = true)
+            val writtenPath = HostPath.resolve(root, "new.sh", windows)
+            assertEquals(expectedWritten, wasmTestStatMode(writtenPath))
+
+            assertTrue(
+                store.createNew("created.sh", "#!/bin/sh\n".encodeToByteArray(), executable = true)
+            )
+            val createdPath = HostPath.resolve(root, "created.sh", windows)
+            assertEquals(expectedWritten, wasmTestStatMode(createdPath))
+
+            store.write("existing.sh", "#!/bin/sh\n".encodeToByteArray())
+            val existingPath = HostPath.resolve(root, "existing.sh", windows)
+            wasmTestChmod(existingPath, 0x180) // 0o600: no group/other bits
+            store.setExecutable("existing.sh", true)
+            assertEquals(0x1C0, wasmTestStatMode(existingPath)) // 0o700
+            platformSetExecutable(existingPath, false)
+            assertEquals(0x180, wasmTestStatMode(existingPath))
+        } finally {
+            wasmTestCleanup(scratch)
+        }
+    }
+
+    @Test
+    fun executableCheckUsesOwnerExecuteBitOnly() {
+        if (windows) return
+        val scratch = wasmTestTempRoot("kgit-wasm-exec-")
+        try {
+            val root = HostPath.resolve(scratch, "store", windows)
+            val store = WasmNodeFileStore(root)
+            val path = HostPath.resolve(root, "mode.sh", windows)
+            store.write("mode.sh", "#!/bin/sh\n".encodeToByteArray())
+
+            // Group execute alone is not an executable file for git/kGit.
+            wasmTestChmod(path, 0x8)
+            assertFalse(store.isExecutable("mode.sh"))
+            assertFalse(platformIsExecutable(path))
+
+            // Owner execute is the single bit that counts.
+            wasmTestChmod(path, 0x40)
+            assertTrue(store.isExecutable("mode.sh"))
+            assertTrue(platformIsExecutable(path))
+        } finally {
+            wasmTestCleanup(scratch)
+        }
+    }
 }
+
+@JsFun(
+    """(path, mode) => {
+        try {
+            const fs = process.getBuiltinModule('fs');
+            fs.chmodSync(path, mode);
+            return 'K';
+        } catch (e) {
+            return 'E|' + ((e && e.code) || 'EIO') + '|' + String((e && e.message) || e);
+        }
+    }"""
+)
+private external fun wasmTestChmod(path: String, mode: Int): String
+
+@JsFun(
+    """(path) => {
+        try {
+            const fs = process.getBuiltinModule('fs');
+            return 'M|' + (fs.statSync(path).mode & 0o7777);
+        } catch (e) {
+            return 'E|' + ((e && e.code) || 'EIO') + '|' + String((e && e.message) || e);
+        }
+    }"""
+)
+private external fun wasmTestStatModeEncoded(path: String): String
+
+private fun wasmTestStatMode(path: String): Int {
+    val encoded = wasmTestStatModeEncoded(path)
+    require(encoded.startsWith("M|")) { "could not stat $path: $encoded" }
+    return encoded.substringAfter("M|").toInt()
+}
+
+@JsFun(
+    "() => process.umask()"
+)
+private external fun wasmTestUmask(): Int

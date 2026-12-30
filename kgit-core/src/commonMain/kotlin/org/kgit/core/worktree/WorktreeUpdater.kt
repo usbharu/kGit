@@ -89,9 +89,9 @@ class WorktreeUpdater(private val repository: Repository) {
         repository.config,
         repository.externalFileReader,
         repository.homeDirectory,
+        repository.xdgConfigHome,
         ignoreCase = repository.ignoreCase
     )
-    private val workingTree = WorkingTree(workTree, ignoreRules, ignoreCase = repository.ignoreCase)
     private val attributes = GitAttributes(
         workTree,
         repository.config,
@@ -100,6 +100,13 @@ class WorktreeUpdater(private val repository: Repository) {
     )
     private val fileModeTrusted: Boolean =
         repository.config.getBoolean("core", null, "filemode") ?: true
+    private val workingTree = WorkingTree(
+        workTree,
+        ignoreRules,
+        ignoreCase = repository.ignoreCase,
+        attributes = attributes,
+        fileModeTrusted = fileModeTrusted
+    )
 
     /**
      * Updates the working tree and index to [targetTree].
@@ -253,7 +260,8 @@ class WorktreeUpdater(private val repository: Repository) {
             targetItems.map { it.pathBytes } +
                 currentIndex.entries.map { it.pathBytes } +
                 baseline.values.map { it.pathBytes },
-            "checkout target"
+            "checkout target",
+            repository.isWindows
         )
         val target = targetItems.associateBy { it.path }
         // Checkout applies the target tree's attributes to the files it writes.
@@ -532,7 +540,7 @@ class WorktreeUpdater(private val repository: Repository) {
         return DirCache(
             newEntries,
             plan.currentIndex.version,
-            emptyList()
+            plan.currentIndex.extensions
         )
     }
 
@@ -639,7 +647,8 @@ class WorktreeUpdater(private val repository: Repository) {
         WorktreePathValidator.validate(
             currentIndex.entries.map { it.pathBytes } +
                 sourceItems?.values?.map { it.pathBytes }.orEmpty(),
-            "path checkout"
+            "path checkout",
+            repository.isWindows
         )
 
         // When a source tree is given, only its paths are candidates. The index
@@ -816,7 +825,7 @@ class WorktreeUpdater(private val repository: Repository) {
             if (entry.path !in plan.actions) newEntries.add(entry)
         }
         newEntries.addAll(replacement.values)
-        return DirCache(newEntries, currentIndex.version, emptyList())
+        return DirCache(newEntries, currentIndex.version, currentIndex.extensions)
     }
 
     private fun stageZero(index: DirCache): Map<String, DirCacheEntry> {

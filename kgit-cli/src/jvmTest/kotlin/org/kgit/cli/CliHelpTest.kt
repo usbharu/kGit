@@ -175,4 +175,75 @@ class CliHelpTest {
             assertTrue(result.stderr.contains("usage: kgit [-C <path>]"), result.stderr)
         }
     }
+    @Test
+    fun usageMentionsImplementedMajorOptions() {
+        withTempDir { directory ->
+            fun usage(command: String): String {
+                val result = runKg(directory, command, "--help")
+                assertEquals(0, result.exitCode, "$command: ${result.stderr}")
+                assertEquals("", result.stderr, command)
+                return result.stdoutText()
+            }
+            assertTrue(usage("cat-file").contains("--batch"), usage("cat-file"))
+            assertTrue(usage("update-ref").contains("--stdin"), usage("update-ref"))
+            assertTrue(usage("status").contains("--long"), usage("status"))
+            assertTrue(usage("log").contains("--graph"), usage("log"))
+            assertTrue(usage("log").contains("--author-date-order"), usage("log"))
+            assertTrue(usage("rev-list").contains("--author-date-order"), usage("rev-list"))
+            assertTrue(usage("worktree").contains("list [--porcelain] [-v|--verbose]"), usage("worktree"))
+            assertTrue(usage("worktree").contains("--reason=<string>"), usage("worktree"))
+            assertTrue(usage("reflog").contains("reflog delete"), usage("reflog"))
+            assertTrue(usage("reflog").contains("reflog expire"), usage("reflog"))
+            assertFalse(usage("reflog").contains("--rewrite"), usage("reflog"))
+            assertTrue(usage("branch").contains("[-r|--remotes]"), usage("branch"))
+            assertTrue(usage("merge").contains("--no-edit"), usage("merge"))
+            assertTrue(usage("commit").contains("--reset-author"), usage("commit"))
+            assertTrue(usage("rev-parse").contains("--is-shallow-repository"), usage("rev-parse"))
+            assertTrue(usage("add").contains("--intent-to-add"), usage("add"))
+            assertTrue(usage("push").contains("-n|--dry-run"), usage("push"))
+
+            val topLevel = runKg(directory, "--help")
+            assertEquals(0, topLevel.exitCode, topLevel.stderr)
+            val helpText = topLevel.stdoutText()
+            for (option in listOf(
+                "-c <name>=<value>",
+                "--bare",
+                "--no-pager",
+                "-v, --version"
+            )) {
+                assertTrue(helpText.contains(option), "top-level help missing $option: $helpText")
+            }
+        }
+    }
+
+    @Test
+    fun additionalCommandHelpMatchesInsideRepository() {
+        withTempDir { directory ->
+            assertEquals(0, runKg(directory, "init", "-q").exitCode)
+            for (command in listOf(
+                "reflog",
+                "worktree",
+                "fetch",
+                "push",
+                "fsck",
+                "describe",
+                "clean",
+                "for-each-ref",
+                "remote"
+            )) {
+                val direct = runKg(directory, command, "--help")
+                val throughHelp = runKg(directory, "help", command)
+                assertEquals(0, direct.exitCode, "$command: ${direct.stderr}")
+                assertEquals(0, throughHelp.exitCode, "$command: ${throughHelp.stderr}")
+                assertEquals("", direct.stderr, command)
+                assertEquals("", throughHelp.stderr, command)
+                assertEquals(direct.stdoutText(), throughHelp.stdoutText(), command)
+                assertTrue(
+                    direct.stdoutText().startsWith("usage: kgit $command"),
+                    direct.stdoutText()
+                )
+            }
+        }
+    }
+
 }

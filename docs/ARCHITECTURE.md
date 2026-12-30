@@ -60,6 +60,13 @@ JVM 以外のリポジトリ探索は `org.kgit.core.repo.RepositoryLocator` と
 `gitdir:` ファイル・bare リポジトリを共通ルールで解決する。JVM ホストは
 従来どおり `JvmRepository` を使うため、既存の挙動とテストは変わらない。
 
+各ホストは `CliHost` の共通境界を通じて `readHostFile`、`homeDirectory`、
+`xdgConfigHome`、`systemConfigPath`、`isWindows` を提供し、
+`attachHostConfiguration` がこれらを `Repository.externalFileReader` /
+`homeDirectory` / `xdgConfigHome` / `isWindows` と `GitConfig.xdgConfigHome`
+へ束ねる。JVM / JS / Native / Wasm のすべてで system / global config の
+`include.path` / `includeIf` と絶対パスの `core.excludesFile` を解決する。
+
 ### パス共通化
 
 `HostPath` は `commonMain` にあり、JS / Wasm / Native が同じ POSIX / Windows の
@@ -94,7 +101,9 @@ no-op / false である。
 
 Okio は wasmJs の共通コアを公開するが、`okio-nodefilesystem` の wasmJs 版は提供して
 いない。`wasmJsMain` は Okio を使わず、`process.getBuiltinModule('fs')` /
-`('path')` / `('os')` を `@JsFun` で同期的に呼ぶ小さな interop を持つ。
+`('path')` / `('buffer')` を `@JsFun` で同期的に呼ぶ小さな interop を持つ。
+`process.getBuiltinModule` は Node.js 24 以降にしかないため、Wasm 実行ファイルには
+Node.js 24 以降が必須である。
 
 - `NodeInterop`: `lstat` / `stat` / `readFile` / `readRange` / `writeFile`（temp +
   rename）/ `mkdir` / `readdir` / `rm` / `rename` / `readlink` / `symlink` /
@@ -107,10 +116,11 @@ Okio は wasmJs の共通コアを公開するが、`okio-nodefilesystem` の wa
   拒否する。欠損は `NoSuchFileException`、上限超過は `FileTooLargeException` に
   変換する。
 - `WasmCliHost`: `process.cwd()` / `process.env` / `process.exit`、fd 経由の
-  バイナリ安全な標準入出力、`os.tmpdir()` + `mkdtemp` の一時ディレクトリ、
-  `Date` ベースの時刻を提供する。リポジトリ探索は `RepositoryLocator` と
-  `WasmRepositoryPath` を使い、`Repository.open` / `Repository.init` には
-  `WasmNodeFileStore` を渡す。
+  バイナリ安全な標準入出力、`Date` ベースの時刻を提供する。一時ディレクトリは
+  `mkdtemp`（0700 固定）を使わず、`WasmCliHost.kt` の `nodeMkdirOnce`（`mkdirSync`）
+  で親ディレクトリ配下にランダム名で作成し、umask を尊重する（衝突時は最大 1000 回
+  再試行）。リポジトリ探索は `RepositoryLocator` と `WasmRepositoryPath` を使い、
+  `Repository.open` / `Repository.init` には `WasmNodeFileStore` を渡す。
 - バイナリデータは Kotlin/Wasm の `Base64` と Node `Buffer` の間で往復する。
   `process.stdout` は使わず `fs.writeSync(fd, Buffer)` で書き切るため、
   `process.exit()` 後も出力が欠けない。
@@ -141,14 +151,22 @@ Node の `process.stdout` は `process.exit()` 時に未 flush の出力を落�
   `.git/objects/ab/cdef...` に格納する。zlib 実装は commonMain の Pure Kotlin。
 - refs: loose ref (`refs/heads/main` 等) と `packed-refs` を読み、更新は loose ref に書く。
   `HEAD` は `ref: refs/heads/main` のシンボリック ref をサポートする。
-- index: dircache v2/v3。エントリは path 昇順、stat 情報、stage、mode、blob ID を持ち、
+- linked worktree: `.git` ファイルの `gitdir:` が指す per-worktree Git directory と
+  `commondir` を読み、objects / refs / common config を common directory から解決する。
+  HEAD / index / logs / ORIG_HEAD / COMMIT_EDITMSG は per-worktree、`extensions.worktreeConfig`
+  有効時の `config.worktree` も per-worktree に置く。`worktree add/list/remove/move/repair/
+  prune/lock/unlock`、同一 branch の複数 worktree での checkout 防止、per-worktree の
+  `.lock` ルーティング、`rev-parse --git-common-dir` に対応する。
+- index: dircache v2/v3/v4。エントリは path 昇順、stat 情報、stage、mode、blob ID を持ち、
   末尾に SHA-1 チェックサムを付ける。v3 の extended flags (skip-worktree /
   intent-to-add) を読み書きする。拡張の分類は Git の規約に従い、upper-case
   (A-Z) は optional として未知でもバイト列を保持し、lower-case (a-z) は
   mandatory として未知なら拒否する。TREE などの揮発性拡張は index 更新時に
-  破棄する。v4 と split index (`link`) は未対応。読み込み時はエントリの
-  シリアライズ順序と stage の整合性 (stage 0 と 1..3 の共存禁止) を検証し、
-  壊れた index を黙って並べ替えない。
+  破棄する。v4 は直前のエントリからの共通 prefix を Git の varint で剥がし、
+  残りの suffix を格納する形式で読み書きする（8-byte padding なし）。split index
+  (`link`) と sparse index は未対応。読み込み時はエントリのシリアライズ順序と
+  stage の整合性 (stage 0 と 1..3 の共存禁止) を検証し、壊れた index を黙って
+  並べ替えない。
 - pack: `PACK` v2/v3 の読み込み (ofs-delta / ref-delta 解決、CRC32・pack/idx チェックサム検証)、
   idx v1/v2 の読み込みを実装する。ルーズオブジェクトを優先し、`objects/pack` 以下の任意の
   `<basename>.idx` と同名の `.pack` を遅延検出して透過的に読む。pack ごとに開いて検証し、
@@ -161,6 +179,13 @@ Node の `process.stdout` は `process.exit()` 時に未 flush の出力を落�
   `clone` も実装する。CRC32 は Pure Kotlin。pack ライタは delta を作らないため Git の
   aggressive pack より大きくなるが、形式としては完全に有効である。idx v2 は CRC32 と
   64-bit large-offset テーブルを書き、pack の全 entry と CRC の対応を書き込み前に検証する。
+  pack の変更検出は `objects/pack` のファイル名・サイズ・mtime のスナップショットに基づき、
+  registry の refresh はロックで直列化する。同じサイズと mtime のまま差し替えた pack は
+  リポジトリを開き直すまで古い index / pack を使い続けることがある。
+- alternates: `<gitDir>/objects/info/alternates` を再帰的に最大 5 段、ファイル 1 MiB まで
+  読み（C-quoted パスを含む）、loose / pack / cross-pack delta を alternate object directory
+  から解決する。`gc` は alternates 先を変更せず、alternates にしかない到達可能 object を
+  primary repository の新しい pack にコピーする。
 - 文字コード: path は UTF-8 バイト列として扱い、core.quotepath 相当の表示は CLI 層で行う。
 
 ## 整合性の原則
@@ -170,154 +195,14 @@ Node の `process.stdout` は `process.exit()` 時に未 flush の出力を落�
 - オブジェクト ID はバイト列 (20 bytes) を正とし、16 進文字列は境界でのみ扱う。
 - tree エントリの並びは Git のツリーソート規則 (ディレクトリ名は `/` 付きで比較) に従う。
 - タイムゾーンは `+0900` 形式のオフセットとして保持し、エポック秒と分離する。
+- `FileStore.readRange` は実装必須で、各実装は要求された範囲だけを読み出す。ファイル全体を
+  読んで切り出す既定実装は持たない。
 
 ## 既知の制限
 
-- linked worktree (`git worktree add`) は未対応である。`.git` ファイルの
-  `gitdir:` は追従するが、per-worktree の管理ディレクトリに置かれる `commondir` を読まず、
-  `objects` と共通 refs を共通ディレクトリから解決しない。通常の linked worktree は
-  `Repository.isGitDir` の検査で拒否される。
-- `NioFileStore` のシンボリックリンク検査は「検査してから操作する」方式であり、
-  検査と実際のファイル操作の間に親ディレクトリを外部への symlink に差し替えられると
-  競合 (TOCTOU) が成立する。POSIX の `openat(2)` / `O_NOFOLLOW` 相当を共通 API に
-  持ち込むまでの既知の制限とし、ストアルート外への書き込みは通常経路では拒否する。
-- `OkioFileStore` は Okio の `FileMetadata` に存在しない値 (作成時刻など) を
-  `0` として返す。`lastModifiedAtMillis` と `size` はバックエンドが返す場合だけ
-  実値になる。Okio の `FileSystem` はパーミッションを公開しないため、実行ビットは
-  プラットフォーム別ヘルパーで処理する。
-- MinGW では POSIX 実行ビットが存在しないため `platformIsExecutable` は常に
-  `false`、`platformSetExecutable` は no-op である。Git の index 上の mode は
-  読み書きできるが、Windows のファイル属性には反映されない。symlink の作成も
-  Windows の開発者モード / 管理者権限に依存する。
-- `OkioFileStore` の symlink 検査も「検査してから操作する」方式であり、
-  JVM の `NioFileStore` と同じ TOCTOU の窓が残る。Okio は `openat` /
-  `O_NOFOLLOW` 相当を公開しない。
-- Wasm/Node は Node.js 専用である。ブラウザにも WASI にも対応せず、Node の `fs` /
-  `os` / `process` が存在しない環境では起動できない。絶対パスの `core.excludesFile`
-  は読まず、`HOME` / `USERPROFILE` による `~` 展開だけを行う。
-- `WasmNodeFileStore` の symlink 検査も「realpath で確認してから操作する」方式で
-  あり、JVM / Okio と同じ TOCTOU の窓が残る。Windows では実行ビットが常に false、
-  symlink 作成は Node の権限・設定に依存する。
-- index v4 (path の prefix compression) と split index (`link` 拡張) は未対応。
-  Git の既定 v2 と v3 のみ読み書きする。また `core.filemode=false` の環境では
-  実行ビットを index の既存モードから保持するが、Windows での完全な filemode
-  互換は未検証である。
-- gitlink (submodule) エントリは index 上で読み書き・表示できるが、`add`/`rm` の
-  作業ツリー操作は submodule の更新を解決しない。
-- 非 UTF-8 の作業ツリーパスには既知の制限がある。index と tree 内の path は raw
-  bytes のまま保持し、オブジェクトの読み書きでは失われない。`ls-files` は index
-  エントリを raw bytes のまま出力し、`-z`・クォート表示・呼び出しディレクトリ
-  からの相対化もバイト単位で行う。しかし作業ツリー操作は `FileStore` の String
-  パスを経由するため、UTF-8 として同じ文字列にデコードされる異なるバイト列の
-  ファイル名 (invalid UTF-8) を `status` や `status --porcelain -z`、untracked の
-  `ls-files` で忠実に区別・再現できない。checkout/reset/merge は、作業ツリーを
-  変更する前に全対象 path が UTF-8 へ往復変換できることと、デコード後の文字列が
-  衝突しないことを検証し、満たさない場合は worktree/index/ref を変更せずに
-  fatal error とする。バイト列単位の filesystem API を導入するまでは、そのような
-  名前の完全なサポートは主張しない。
-- criss-cross 履歴で best merge base が複数ある場合、recursive merge base の
-  合成は未実装であり、worktree/index/ref/state を変更する前に
-  `recursive merge bases are not supported` で明示的に拒否する。単一 base の
-  three-way merge のみをサポートする。
-- file/directory conflict (`p` と `p/...` が同時に結果に現れるケース) は互換な
-  conflict index を構成できないため、worktree/index を変更する前に拒否する。
-- 型が分岐した conflict (regular file / symlink / gitlink の組み合わせ) は ours を
-  作業ツリーと index に残す。gitattributes による merge driver
-  (`merge=...`, `driver`) と rename detection は未対応である。
-- unmerged path の diff は、2 parent の combined diff のうち conflict marker を
-  含む content conflict と add/add の代表形のみを Git 互換に出力する。それ以外
-  (delete/modify、binary、marker を失った worktree など) は Git と同じ
-  `Unmerged path: <path>` 行にフォールバックする。`diff --cached` は Git と同様に
-  常に `Unmerged path:` を列挙する。
-- checkout/reset/merge の worktree と index は、index.lock の取得、事前の blob
-  読み込み・衝突検査、スナップショット、index の最後の publish により失敗時に
-  ロールバックする。ref 公開に失敗した場合は、操作前の index ファイルを byte 単位で、
-  作業ツリーを内容・symlink target・実行ビット単位で復元する。staged / unstaged の
-  変更、強制 checkout / hard reset で上書き・削除される path、untracked file も
-  スナップショットに含まれる。タイムスタンプ、所有者、実行ビット以外の permission
-  は復元対象ではない。ref (HEAD/branch) の更新は worktree/index の publish 後に
-  別のロックで行うため、その間の電源断に対する完全なトランザクションではない。
-  HEAD の symbolic ref と object id は操作開始時にスナップショットし、作業ツリー変更
-  直前と ref 更新直前 (expected-old 付き) に検証するが、検証と ref 更新の間には
-  依然として TOCTOU の窓が残る。merge の `MERGE_HEAD`/`MERGE_MSG` も conflict index
-  の publish 後に書くため、その間の失敗では conflict index だけが残る可能性がある
-  (`MERGE_HEAD` が conflict index より先に存在することはない)。
-- `merge --abort` は hard reset ではなく `reset --merge` 相当で、merge に関与した
-  path のみ ORIG_HEAD から復元する。関与 path の作業ツリー編集は Git と同様に
-  破棄し、非関与 path の unstaged 編集は保持する。関与 path が untracked file を
-  含む directory に置き換えられている場合は、Git と同様に abort を拒否する。
-- pack 読み込みは `objects/pack/pack-*.idx` と同名の `.pack` の組だけを対象とする。
-  `multi-pack-index`、`.rev` (reverse index)、`.bitmap`、`.keep`、cruft pack の
-  `*.mtimes` は無視する。複数 pack はそれぞれの idx をロードして横断解決するが、
-  multi-pack-index による高速化や重複排除は行わない。`objects/info/alternates` も
-  未対応であり、alternate object directory の pack / loose object は参照しない。
-- idx は v2 に加えて v1 も読める。v1 には CRC32 がないため `crcAt` は 0 を返し、
-  エントリ CRC 検証は行わない。v1 の 32-bit offset 制限もそのまま適用される。
-  idx v2 の書き出しは CRC32 と large-offset テーブルに対応する。pack の読み込み時には
-  pack 全体の SHA-1 を 64 KiB ずつ検証し、先頭 12 byte のヘッダ、idx の fanout /
-  ソート順 / offset / large-offset 参照 / チェックサムを厳密に検査する。加えて非空 pack は
-  最小 offset が 12、空 pack はファイルサイズが 32 byte であることを要求する。checksum が
-  正しくても、先頭に未索引データがある pack や余分なデータを持つ空 pack は拒否する。
-- pack ライタは非 delta のみを生成し、pack 全体をメモリ上に組み立てる。したがって
-  `git gc --aggressive` が作る pack より大きくなり、`gc` を繰り返しても古い pack は削除しない
-  (到達可能オブジェクトが複数の pack に重複して存在し得る)。これは到達不能オブジェクトを
-  誤って削除しないための保守的な設計であり、`git fsck` / `git verify-pack` / その後の
-  `git gc` はすべて受け入れる。単一 pack が `kgit.maxPackSizeBytes` (既定 1 GiB) を超える場合、
-  `gc` は自動分割せず、上限値と設定キーを含む明示的なエラーで停止する。非常に大きな
-  リポジトリでは上限とヒープを引き上げるか、外部ツールで repack する必要がある。
-- `gc` は refs、`HEAD`、index、reflog の old/new 両方の id を到達可能性の根とする。gitlink
-  (submodule) の commit はサブモジュール側のオブジェクトなので追跡しない。reflog は
-  読み取り専用で、書き換えない。到達可能な loose object だけを、新しい pack の検証後に
-  削除する。到達不能な loose object は削除せず、古い pack も削除しない。したがって
-  到達不能オブジェクトが古い pack に含まれる場合も loose の場合も残る。`--prune=now`
-  は、ref 作成と prune の削除を排他する共通ロックがなく、再検証後に作られた ref が
-  削除対象の object を指し得るため、リポジトリを変更せず exit 128 で拒否する。
-- `count-objects` の loose `size` は論理ファイルサイズの合計を KiB に切り捨てた値である。
-  Git はファイルシステムの割り当てブロック (st_blocks) を数えるため、小さなファイルが多い
-  リポジトリでは値が小さくなる。`count` / `in-pack` / `packs` / `size-pack` /
-  `prune-packable` / `garbage` / `size-garbage` の判定は Git と同じ分類に従う。
-- `verify-pack` の `size` 列は解決後のオブジェクトサイズを表示する。Git は delta entry の
-  場合に delta データ自体のサイズを表示するため、この列だけは Git と一致しないことがある。
-  `compressed-size` / `offset` / delta の `depth` と base id は pack の実データと一致する。
-  CLI は複数の `.idx` 引数を受け付け、各 pack の出力を順に書き、1 つでも失敗すれば非ゼロを返す。
-- `clone` はローカルファイルシステムのパスのみを扱い、ネットワーク transport、fetch、
-  push は実装しない。通常 clone は source `HEAD` の branch だけをローカル branch にし、
-  source の全 head を `refs/remotes/origin/` に写し、tag をコピーする。source の
-  `refs/remotes/` やその他の custom ref はコピーしない。detached HEAD は同じ commit を指す
-  branch のうち名前順で最初のものに接続し、該当 branch がなければ detached のままにする。
-  bare clone は source head をローカル head、tag を tag としてコピーし、worktree、index、
-  tracking ref、reflog を作らない。`remote.origin.url` は両方で設定する。
-- clone は destination が空であることを要求する。コアの `CloneService` は
-  `ownsDestination = false` が既定で、失敗時に destination を削除せず、部分的な内容を
-  `CloneDestinationNotOwnedException` で報告する。`ownsDestination = true` は、
-  呼び出し元が destination を排他的に所有している場合にだけ使用でき、失敗時は
-  Git directory と working tree の下をすべて削除する。CLI は新規・既存の空
-  destination のどちらも sibling の一時 directory に構築し、その一時 directory を
-  排他的に所有して成功時に atomic rename で公開する。既存の空 directory は rename で
-  置換され、チェック後に別プロセスがファイルを追加した場合は rename が失敗して
-  そのファイルを残す。CLI の失敗時 cleanup は一時 directory だけを対象とする。
-- pack の変更検出は `objects/pack` のファイル名・サイズ・mtime のスナップショットに
-  基づく。同じサイズと mtime のまま pack を差し替えた場合は、リポジトリを開き直す
-  まで古い index / pack を使い続ける可能性がある。registry の refresh はロックで直列化し、
-  並行 refresh が古い snapshot を後から公開しないようにする。
-- SHA-256 リポジトリ (`extensions.objectFormat = sha256`) は未対応である。オブジェクト
-  ID、pack の trailer、idx の checksum はすべて SHA-1 を前提とする。SHA-256 の pack を
-  読もうとした場合は object id 長やチェックサムの不一致として明示的に失敗する。
-- 既定の上限は、オブジェクト 256 MiB (`kgit.maxObjectSizeBytes`)、idx 1 GiB
-  (`kgit.maxIndexSizeBytes`)、delta 深さ 4095 (`kgit.maxDeltaDepth`)、1 オブジェクト解決あたりの
-  累積展開量 1 GiB (`kgit.maxCumulativeDeltaBytes`)、書き出す単一 pack 1 GiB
-  (`kgit.maxPackSizeBytes`)、1 pack のオブジェクト数 2^31-1 (`kgit.maxPackObjects`)。
-  これらは repository config の `[kgit]` セクション、または `RepositoryLimits` を
-  `Repository` / `JvmRepository` の factory に渡して変更できる。上限を超える entry は
-  `CorruptPackException` などの明示的なエラーとして拒否し、無制限の allocation は行わない。
-- `FileStore.readRange` は実装必須であり、各実装は要求された範囲だけを読み出す。
-  ファイル全体を読んで切り出す既定実装は持たない。
-
-- `core.excludesFile` はリポジトリ設定の値を読み、作業ツリーからの相対パス、
-  絶対パス、`~/...` / `~` に対応する。ホームディレクトリは `Repository.homeDirectory`
-  を境界としてプラットフォーム側 (JVM は `user.home`) が設定し、テストでは
-  一時ディレクトリを注入できる。`~user` 形式はアカウントデータベースが必要なため
-  未対応であり、その値は無視する。
+kGit の対応範囲、既知の差分、固定上限、破壊的操作の公開順序と crash window は
+[COMPATIBILITY.md](COMPATIBILITY.md) に一本化して記載する。個別の制限をここに
+重複して列挙しない。
 
 ## テスト方針
 

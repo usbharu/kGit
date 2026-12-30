@@ -164,6 +164,37 @@ class AlternatesInteropTest {
     }
 
     @Test
+    fun resolvesCQuotedAlternatePathsLikeGit() {
+        requireGit()
+        withTempDirectory { root ->
+            val sourceRoot = root.resolve("source \"quoted\" back\\slash")
+            val sourceObjects = sourceRoot.resolve("objects")
+            val payload = "quoted alternate\n".encodeToByteArray()
+            val id = writeLooseObject(sourceObjects, ObjectType.BLOB, payload)
+
+            val workTree = root.resolve("target")
+            Files.createDirectories(workTree)
+            JvmRepository.init(workTree)
+            val info = workTree.resolve(".git/objects/info")
+            Files.createDirectories(info)
+            Files.writeString(
+                info.resolve("alternates"),
+                cQuote(sourceObjects.toAbsolutePath().toString()) + "\n"
+            )
+
+            val repository = runUnderTest { JvmRepository.open(workTree) }
+            assertTrue(runUnderTest { repository.alternateObjectDiagnostics.isEmpty() })
+            assertEquals(1, runUnderTest { repository.alternateObjectDirectories.size })
+            assertContentEquals(payload, runUnderTest { repository.objectDatabase.readRaw(id).data })
+            assertEquals(
+                "blob\n",
+                git(workTree, "cat-file", "-t", id.name()),
+                "Git must decode the same C-quoted alternates line"
+            )
+        }
+    }
+
+    @Test
     fun resolvesRelativePathsAgainstTheObjectDirectory() {
         withTempDirectory { root ->
             val sourceObjects = root.resolve("source/.git/objects")
@@ -353,6 +384,20 @@ class AlternatesInteropTest {
             assertEquals(0, runGit(shared, "fsck", "--strict", "--no-progress").exitCode)
             assertEquals(looseBefore, looseObjectNames(sourceObjects))
         }
+    }
+
+    private fun cQuote(path: String): String = buildString {
+        append('"')
+        for (character in path) {
+            when (character) {
+                '\\' -> append("\\\\")
+                '"' -> append("\\\"")
+                '\n' -> append("\\n")
+                ' ' -> append("\\040")
+                else -> append(character)
+            }
+        }
+        append('"')
     }
 
     private fun writeAlternates(workTree: Path, vararg objectDirectories: Path) {

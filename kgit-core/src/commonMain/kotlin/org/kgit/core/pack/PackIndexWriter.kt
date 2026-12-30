@@ -68,8 +68,8 @@ object PackIndexWriter {
      * Encodes a complete v2 index.
      *
      * @param entries entries in any order; the output is sorted by object id.
-     * @param packChecksum SHA-1 of the matching pack file's contents including
-     * its trailer.
+     * @param packChecksum SHA-1 of the matching pack file's contents preceding
+     * its trailer (the trailer itself repeats this checksum).
      * @param packData when non-null, the complete `.pack` bytes. The writer
      * verifies the pack trailer, the object count, the offset partition and each
      * entry's CRC-32 against this data.

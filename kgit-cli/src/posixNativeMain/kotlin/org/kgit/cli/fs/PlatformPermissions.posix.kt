@@ -11,13 +11,12 @@ import kotlinx.cinterop.memScoped
 import kotlinx.cinterop.ptr
 import kotlin.native.OsFamily
 import kotlin.native.Platform
-import platform.posix.S_IXGRP
-import platform.posix.S_IXOTH
 import platform.posix.S_IXUSR
 import platform.posix.chmod
 import platform.posix.stat
 
-private val executableBits: Int = (S_IXUSR or S_IXGRP or S_IXOTH).toInt()
+// Git's index mode only tracks the owner execute bit (`0o100`).
+private val executableBits: Int = S_IXUSR
 
 actual fun platformIsExecutable(path: String): Boolean {
     if (Platform.osFamily == OsFamily.WINDOWS) return false

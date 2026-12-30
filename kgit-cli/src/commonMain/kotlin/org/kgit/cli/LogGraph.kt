@@ -9,7 +9,9 @@ import org.kgit.core.ObjectId
  * hold the next commit of each active branch, `mapping` records where a column
  * has to collapse to, and the output states emit the commit row, merge rows and
  * collapse rows. Octopus merges and Git's visual-root indentation are outside
- * this subset (kGit's merge command only creates two-parent commits).
+ * this subset: kGit creates octopus merge commits, but this renderer only draws
+ * the first two parents ([update] truncates with `take(2)`), so additional
+ * parent edges of a 4+ commit are omitted as a known limitation.
  */
 internal class LogGraph {
     private enum class State {

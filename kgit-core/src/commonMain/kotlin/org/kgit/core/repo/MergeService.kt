@@ -218,7 +218,14 @@ class MergeService(private val repository: Repository) {
     ): MergeResult {
         val targetName = targetArg ?: target.name()
         val label = targetLabel ?: targetName
-        val mergeMode = if (noFf) "no-ff".encodeToByteArray() else ByteArray(0)
+        val fastForwardPolicy = when {
+            ffOnly -> FastForwardPolicy.ONLY
+            noFf -> FastForwardPolicy.NEVER
+            ff -> FastForwardPolicy.ALLOW
+            else -> configuredFastForwardPolicy()
+        }
+        val effectiveNoFf = noFf || fastForwardPolicy == FastForwardPolicy.NEVER
+        val mergeMode = if (effectiveNoFf) "no-ff".encodeToByteArray() else ByteArray(0)
         // Git treats an explicitly supplied blank message differently from no
         // message at all: a merge commit cannot be created with it.
         val emptyMessageRequested = message != null && message.isBlank()
@@ -274,12 +281,6 @@ class MergeService(private val repository: Repository) {
             )
         }
 
-        val fastForwardPolicy = when {
-            ffOnly -> FastForwardPolicy.ONLY
-            noFf -> FastForwardPolicy.NEVER
-            ff -> FastForwardPolicy.ALLOW
-            else -> configuredFastForwardPolicy()
-        }
         val canFastForward = MergeBase.isAncestor(repository, previousHead, targetCommitId)
         if (canFastForward && fastForwardPolicy != FastForwardPolicy.NEVER) {
             ensureClean(
@@ -707,7 +708,14 @@ class MergeService(private val repository: Repository) {
             )
         }
         val headCommit = readCommit(previousHead)
-        val mergeMode = if (noFf) "no-ff".encodeToByteArray() else ByteArray(0)
+        val fastForwardPolicy = when {
+            ffOnly -> FastForwardPolicy.ONLY
+            noFf -> FastForwardPolicy.NEVER
+            ff -> FastForwardPolicy.ALLOW
+            else -> configuredFastForwardPolicy()
+        }
+        val effectiveNoFf = noFf || fastForwardPolicy == FastForwardPolicy.NEVER
+        val mergeMode = if (effectiveNoFf) "no-ff".encodeToByteArray() else ByteArray(0)
         val unmerged = repository.indexFile.read().entries
             .filter { it.stage != 0 }
             .map { it.path }
@@ -723,13 +731,7 @@ class MergeService(private val repository: Repository) {
             )
         }
 
-        val policy = when {
-            ffOnly -> FastForwardPolicy.ONLY
-            noFf -> FastForwardPolicy.NEVER
-            ff -> FastForwardPolicy.ALLOW
-            else -> configuredFastForwardPolicy()
-        }
-        if (policy == FastForwardPolicy.ONLY) {
+        if (fastForwardPolicy == FastForwardPolicy.ONLY) {
             // No sequence of two or more heads can be a single fast-forward.
             throw MergeNotFastForwardException()
         }
@@ -793,7 +795,12 @@ class MergeService(private val repository: Repository) {
             val conflicts = outcomes.values.filterIsInstance<Outcome.Conflict>()
             if (conflicts.isNotEmpty()) {
                 val paths = conflicts.map { it.conflict.path }.distinct().sorted()
-                if (targets.size >= 3) {
+                // Git's octopus driver aborts without leaving merge state for
+                // every 4+ head merge, and for a 3-head merge whose first
+                // (non-fast-forward) target conflicts with HEAD. Only a
+                // 3-head conflict after the first target fast-forwarded or
+                // merged cleanly is recorded for resolution.
+                if (targets.size >= 3 || (!startFromFirst && index == 0)) {
                     throw OctopusMergeConflictException(
                         paths,
                         attemptedTargets = mergeTargetArgs.take(index + 1),
@@ -859,7 +866,7 @@ class MergeService(private val repository: Repository) {
                         rollbackFailure
                     )
                 }
-                val conflictParents = if (startFromFirst && !noFf) {
+                val conflictParents = if (startFromFirst && !effectiveNoFf) {
                     targets
                 } else {
                     listOf(previousHead) + targets
@@ -894,7 +901,7 @@ class MergeService(private val repository: Repository) {
             currentId = targetId
         }
 
-        val parents = if (startFromFirst && !noFf) {
+        val parents = if (startFromFirst && !effectiveNoFf) {
             targets
         } else {
             listOf(previousHead) + targets
@@ -953,7 +960,6 @@ class MergeService(private val repository: Repository) {
         }
 
         if (!commit) {
-            val mergeMode = if (noFf) "no-ff".encodeToByteArray() else ByteArray(0)
             val guard = headUpdater.beginGuard(headSnapshot)
             val stateTransaction = try {
                 state.beginTransaction()
@@ -1225,8 +1231,8 @@ class MergeService(private val repository: Repository) {
         try {
             if (storedOrig == null) stateTransaction.writeOrigHead(currentHead)
             stateTransaction.clearMergeFiles()
-            val newIndex = IndexBuilder.fromTree(objects, origCommit.tree)
-            repository.indexFile.updateTransaction { _, publish ->
+            repository.indexFile.updateTransaction { currentIndex, publish ->
+                val newIndex = IndexBuilder.fromTree(objects, origCommit.tree, currentIndex)
                 val snapshots = WorktreeTransactions.capture(workTree, mutationRoots, repository.isWindows)
                 try {
                     // Delete deepest paths first, then restore every involved path
@@ -2206,26 +2212,32 @@ class MergeService(private val repository: Repository) {
         val ourData = readBlob(ours.id)
         val theirData = readBlob(theirs.id)
         autoMerging.add(path)
-        val result: FileMergeResult = contentMerge.merge(
-            baseData,
-            ourData,
-            theirData,
-            oursLabel = "HEAD",
-            theirsLabel = theirsLabel,
-            // `git merge` (tree merges included) applies the same conflict
-            // simplification as merge-file.
-            mergeFileStyle = true,
-            conflictStyle = mergeOptions.conflictStyle,
-            baseLabel = mergeOptions.baseLabel
-        )
-        if (result.binary) {
+        val attributesForceBinary = attributes.isMergeDisabled(path)
+        val result: FileMergeResult? = if (attributesForceBinary) {
+            null
+        } else {
+            contentMerge.merge(
+                baseData,
+                ourData,
+                theirData,
+                oursLabel = "HEAD",
+                theirsLabel = theirsLabel,
+                // `git merge` (tree merges included) applies the same conflict
+                // simplification as merge-file.
+                mergeFileStyle = true,
+                conflictStyle = mergeOptions.conflictStyle,
+                baseLabel = mergeOptions.baseLabel
+            )
+        }
+        if (result == null || result.binary) {
+            val type = when {
+                conflictType == MergeConflictType.ADD_ADD -> MergeConflictType.ADD_ADD
+                attributesForceBinary -> conflictType
+                else -> MergeConflictType.BINARY
+            }
             return conflict(
                 key,
-                if (conflictType == MergeConflictType.ADD_ADD) {
-                    MergeConflictType.ADD_ADD
-                } else {
-                    MergeConflictType.BINARY
-                },
+                type,
                 base,
                 ours,
                 theirs,
@@ -2585,7 +2597,7 @@ class MergeService(private val repository: Repository) {
         // Keep the index in path/stage order after adding conflict stages.
         entries.addAll(stageZero.values)
         entries.addAll(plan.conflictEntries)
-        return DirCache(entries, currentIndex.version)
+        return DirCache(entries, currentIndex.version, currentIndex.extensions)
     }
 
     private fun addStage(entries: MutableList<DirCacheEntry>, item: TreeItem?, stage: Int) {

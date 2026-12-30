@@ -157,6 +157,42 @@ class PackIndexTest {
     }
 
     @Test
+    fun rejectsDuplicateAndUnreferencedLargeOffsetEntries() {
+        // Three large offsets give a three-entry large-offset table.
+        val entries = listOf(
+            entry("00", 5_000_000_000L),
+            entry("40", 6_000_000_000L),
+            entry("ff", 7_000_000_000L)
+        )
+        val data = PackTestData.buildIndexV2(entries, packChecksum())
+        val offsetStart = 8 + 256 * 4 + 3 * 20 + 3 * 4
+
+        // Reference table entry 2 twice and leave entry 1 unreferenced. The old
+        // highest-index check accepted this because index 2 was still reached.
+        val duplicate = setU32(data, offsetStart + 4, 0x80000002L)
+        val resealedDuplicate = PackTestData.resealIndex(duplicate)
+        val duplicateFailure = assertFailsWith<CorruptPackException> {
+            runUnderTest { PackIndex.parse(resealedDuplicate) }
+        }
+        assertTrue(
+            "large offset" in (duplicateFailure.message ?: ""),
+            duplicateFailure.message
+        )
+
+        // Leave the last table entry unreferenced by turning its offset into a
+        // normal 32-bit offset.
+        val unreferenced = setU32(data, offsetStart + 8, 9_000L)
+        val resealedUnreferenced = PackTestData.resealIndex(unreferenced)
+        val unreferencedFailure = assertFailsWith<CorruptPackException> {
+            runUnderTest { PackIndex.parse(resealedUnreferenced) }
+        }
+        assertTrue(
+            "large offset" in (unreferencedFailure.message ?: ""),
+            unreferencedFailure.message
+        )
+    }
+
+    @Test
     fun rejectsTruncatedDataAndTrailingGarbage() {
         val data = PackTestData.buildIndexV2(basicEntries(), packChecksum())
         val truncated = data.copyOfRange(0, data.size - 10)

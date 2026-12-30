@@ -27,31 +27,43 @@ jobs:
             tasks: ":kgit-core:jvmTest :kgit-cli:jvmTest"
             native: false
             cache-writer: true
+            smoke-build: ""
+            smoke-target: ""
           - platform: JS (Node.js)
             os: ubuntu-latest
             tasks: ":kgit-core:jsTest :kgit-cli:jsTest"
             native: false
             cache-writer: false
+            smoke-build: ":kgit-cli:jsDevelopmentExecutableCompileSync"
+            smoke-target: "js"
           - platform: WasmJs (Node.js)
             os: ubuntu-latest
             tasks: ":kgit-core:wasmJsTest :kgit-cli:wasmJsTest"
             native: false
             cache-writer: false
+            smoke-build: ":kgit-cli:wasmJsDevelopmentExecutableCompileSync"
+            smoke-target: "wasm"
           - platform: Linux x64
             os: ubuntu-latest
             tasks: ":kgit-core:linuxX64Test :kgit-cli:linuxX64Test"
             native: true
             cache-writer: false
+            smoke-build: ":kgit-cli:linkDebugExecutableLinuxX64"
+            smoke-target: "native"
           - platform: macOS Arm64
             os: macos-15
             tasks: ":kgit-core:macosArm64Test :kgit-cli:macosArm64Test"
             native: true
             cache-writer: true
+            smoke-build: ":kgit-cli:linkDebugExecutableMacosArm64"
+            smoke-target: "native"
           - platform: MinGW x64
             os: windows-latest
             tasks: ":kgit-core:mingwX64Test :kgit-cli:mingwX64Test"
             native: true
             cache-writer: true
+            smoke-build: ""
+            smoke-target: ""
     steps:
       - name: Check out
         uses: actions/checkout@v7
@@ -70,6 +82,12 @@ jobs:
           cache-provider: basic
           cache-read-only: ${{ !matrix.cache-writer }}
 
+      - name: Set up Node.js 24
+        if: matrix.smoke-target == 'js' || matrix.smoke-target == 'wasm'
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
       - name: Cache Kotlin/Native toolchain
         if: matrix.native
         uses: actions/cache@v6
@@ -82,6 +100,26 @@ jobs:
       - name: Run tests
         shell: bash
         run: ./gradlew --continue ${{ matrix.tasks }}
+
+      - name: Build CLI distribution
+        if: matrix.platform == 'JVM'
+        shell: bash
+        run: ./gradlew :kgit-cli-launcher:installDist
+
+      - name: Run kGit interoperability smoke test
+        if: matrix.platform == 'JVM'
+        shell: bash
+        run: ./scripts/interop-smoke.sh
+
+      - name: Build CLI backend for smoke test
+        if: matrix.smoke-target != ''
+        shell: bash
+        run: ./gradlew ${{ matrix.smoke-build }}
+
+      - name: Run multiplatform kGit interoperability smoke test
+        if: matrix.smoke-target != ''
+        shell: bash
+        run: ./scripts/interop-smoke-multiplatform.sh ${{ matrix.smoke-target }}
 
   status:
     name: CI Status

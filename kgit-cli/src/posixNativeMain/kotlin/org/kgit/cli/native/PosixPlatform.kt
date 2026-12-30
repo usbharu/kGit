@@ -58,6 +58,7 @@ internal actual fun nativePlatformGetEnv(name: String): String? =
     getenv(name)?.toKString()
 
 internal actual fun nativePlatformReadStdin(): ByteArray {
+    ensureBinaryStdio()
     val output = Buffer()
     val chunk = ByteArray(8192)
     while (true) {
@@ -93,11 +94,15 @@ internal actual fun nativePlatformOffsetMinutes(): Int = memScoped {
     )
 }
 
-internal actual fun nativeStdoutOutput(): CliOutput =
-    StdioCliOutput(platform.posix.stdout)
+internal actual fun nativeStdoutOutput(): CliOutput {
+    ensureBinaryStdio()
+    return StdioCliOutput(platform.posix.stdout)
+}
 
-internal actual fun nativeStderrOutput(): CliOutput =
-    StdioCliOutput(platform.posix.stderr)
+internal actual fun nativeStderrOutput(): CliOutput {
+    ensureBinaryStdio()
+    return StdioCliOutput(platform.posix.stderr)
+}
 
 private class StdioCliOutput(
     private val file: CValuesRef<platform.posix.FILE>?

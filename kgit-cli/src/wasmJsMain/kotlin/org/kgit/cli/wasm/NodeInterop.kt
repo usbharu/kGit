@@ -299,20 +299,36 @@ internal external fun nodeReadFile(path: String): String
 
 @JsFun(
     """(path, maxBytesText) => {
+        let fd = -1;
         try {
             const fs = process.getBuiltinModule('fs');
+            const { Buffer } = process.getBuiltinModule('buffer');
             const maxBytes = Number(maxBytesText);
-            const st = fs.statSync(path);
-            if (st.size > maxBytes) {
-                return 'E|ETOOLARGE|' + st.size;
+            fd = fs.openSync(path, 'r');
+            const chunks = [];
+            const chunkSize = 64 * 1024;
+            let total = 0;
+            while (total <= maxBytes) {
+                const remaining = maxBytes === Number.MAX_SAFE_INTEGER
+                    ? chunkSize
+                    : Math.min(chunkSize, maxBytes + 1 - total);
+                if (remaining <= 0) break;
+                const buffer = Buffer.allocUnsafe(remaining);
+                const read = fs.readSync(fd, buffer, 0, remaining, null);
+                if (read <= 0) break;
+                total += read;
+                if (total > maxBytes) {
+                    return 'E|ETOOLARGE|' + total;
+                }
+                chunks.push(buffer.subarray(0, read));
             }
-            const data = fs.readFileSync(path);
-            if (data.length > maxBytes) {
-                return 'E|ETOOLARGE|' + data.length;
-            }
-            return 'R|' + data.toString('base64');
+            return 'R|' + Buffer.concat(chunks, total).toString('base64');
         } catch (e) {
             return 'E|' + ((e && e.code) || 'EIO') + '|' + String((e && e.message) || e);
+        } finally {
+            if (fd >= 0) {
+                try { process.getBuiltinModule('fs').closeSync(fd); } catch (_) {}
+            }
         }
     }"""
 )
@@ -382,13 +398,28 @@ internal external fun nodeReadRange(path: String, offsetText: String, length: In
                     Math.random().toString(36).slice(2) + '.tmp'
             );
             const data = Buffer.from(dataBase64, 'base64');
-            const mode = executable ? 0o755 : 0o644;
-            fs.writeFileSync(temporary, data, { mode: mode, flag: 'wx' });
-            if (executable) fs.chmodSync(temporary, mode);
+            // Let the umask decide the base mode, then add the owner execute
+            // bit without widening group/other permissions.
+            fs.writeFileSync(temporary, data, { mode: 0o666, flag: 'wx' });
+            if (executable) {
+                const current = fs.statSync(temporary).mode & 0o7777;
+                fs.chmodSync(temporary, current | 0o100);
+            }
             try {
                 fs.renameSync(temporary, path);
                 temporary = null;
             } catch (renameError) {
+                const retryableCodes = new Set(['EEXIST', 'ENOTEMPTY', 'EISDIR']);
+                if (!renameError || !retryableCodes.has(renameError.code)) {
+                    throw renameError;
+                }
+                if (pathModule.dirname(temporary) !== pathModule.dirname(path)) {
+                    throw renameError;
+                }
+                const temporaryMetadata = lstatOrNull(temporary);
+                if (!temporaryMetadata || temporaryMetadata.isDirectory()) {
+                    throw renameError;
+                }
                 const target = lstatOrNull(path);
                 if (!target || target.isDirectory()) throw renameError;
                 fs.unlinkSync(path);
@@ -413,17 +444,19 @@ internal external fun nodeWriteFileAtomic(path: String, dataBase64: String, exec
             const pathModule = process.getBuiltinModule('path');
             const { Buffer } = process.getBuiltinModule('buffer');
             fs.mkdirSync(pathModule.dirname(path), { recursive: true });
-            const mode = executable ? 0o755 : 0o644;
             try {
                 fs.writeFileSync(path, Buffer.from(dataBase64, 'base64'), {
                     flag: 'wx',
-                    mode: mode
+                    mode: 0o666
                 });
             } catch (e) {
                 if (e && e.code === 'EEXIST') return 'X';
                 throw e;
             }
-            if (executable) fs.chmodSync(path, mode);
+            if (executable) {
+                const current = fs.statSync(path).mode & 0o7777;
+                fs.chmodSync(path, current | 0o100);
+            }
             return 'K';
         } catch (e) {
             return 'E|' + ((e && e.code) || 'EIO') + '|' + String((e && e.message) || e);
@@ -524,15 +557,24 @@ internal external fun nodeDeleteRecursively(path: String): String
                 fs.renameSync(source, target);
             } catch (renameError) {
                 if (!replaceExisting) throw renameError;
-                const existing = lstatOrNull(target);
-                if (!existing) throw renameError;
-                if (existing.isDirectory()) {
-                    // Windows cannot rename over an existing directory; an
-                    // empty destination is part of the CliHost move contract.
-                    fs.rmdirSync(target);
-                } else {
-                    fs.unlinkSync(target);
+                // Only retry when the source still exists, the move stays
+                // within one parent and the failure is a destination file
+                // collision. Permission failures, cross-parent moves, missing
+                // sources and directories must leave the destination untouched.
+                const retryableCodes = new Set([
+                    'EEXIST', 'ENOTEMPTY', 'EISDIR'
+                ]);
+                if (!renameError || !retryableCodes.has(renameError.code)) {
+                    throw renameError;
                 }
+                if (pathModule.dirname(source) !== pathModule.dirname(target)) {
+                    throw renameError;
+                }
+                const sourceMetadata = lstatOrNull(source);
+                if (!sourceMetadata || sourceMetadata.isDirectory()) throw renameError;
+                const existing = lstatOrNull(target);
+                if (!existing || existing.isDirectory()) throw renameError;
+                fs.unlinkSync(target);
                 fs.renameSync(source, target);
             }
             return 'K';
@@ -618,7 +660,7 @@ internal external fun nodeWriteSymbolicLinkBytes(path: String, targetBase64: Str
             const fs = process.getBuiltinModule('fs');
             const st = fs.statSync(path);
             const current = st.mode & 0o7777;
-            const updated = executable ? (current | 0o111) : (current & ~0o111);
+            const updated = executable ? (current | 0o100) : (current & ~0o100);
             fs.chmodSync(path, updated);
             return 'K';
         } catch (e) {

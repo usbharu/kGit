@@ -16,7 +16,11 @@ class CliStage2UnitTest {
 
             val noAddSpec = runKg(directory, "add")
             assertEquals(0, noAddSpec.exitCode)
-            assertEquals("Nothing specified, nothing added.\n", noAddSpec.stdoutText())
+            assertEquals("", noAddSpec.stdoutText())
+            assertTrue(
+                noAddSpec.stderr.startsWith("Nothing specified, nothing added.\n"),
+                noAddSpec.stderr
+            )
 
             val noRmSpec = runKg(directory, "rm")
             assertEquals(128, noRmSpec.exitCode)

@@ -25,6 +25,49 @@ class BranchInUseException(
     message: String
 ) : RuntimeException(message)
 
+/**
+ * Resolves local remote-tracking refs by reversing a remote's configured
+ * `remote.<name>.fetch` refspecs.
+ *
+ * Git does not require tracking refs to live under
+ * `refs/remotes/<remote>/<branch>`: the fetch refspec may map any source
+ * pattern to any local namespace (for example a wildcard heads mapping into
+ * `refs/remotes/origin/mirror/`). Upstream lookup and push tracking updates
+ * therefore ask this helper instead of constructing the conventional name.
+ */
+internal object RemoteTrackingRefs {
+    /** Maps a remote ref such as `refs/heads/main` to its local tracking ref. */
+    fun resolve(repository: Repository, remote: String, remoteRef: String): String? {
+        if (remote == ".") return remoteRef
+        for (raw in repository.config.getAll("remote", remote, "fetch")) {
+            if (raw.startsWith("^")) continue
+            val spec = raw.removePrefix("+")
+            val colon = spec.indexOf(':')
+            if (colon < 0) continue
+            val sourcePattern = spec.substring(0, colon)
+            val destinationPattern = spec.substring(colon + 1)
+            if (sourcePattern.isEmpty() || destinationPattern.isEmpty()) continue
+            mapRefspec(sourcePattern, destinationPattern, remoteRef)?.let { return it }
+        }
+        return null
+    }
+
+    private fun mapRefspec(
+        sourcePattern: String,
+        destinationPattern: String,
+        ref: String
+    ): String? {
+        val star = sourcePattern.indexOf('*')
+        if (star < 0) return if (sourcePattern == ref) destinationPattern else null
+        val prefix = sourcePattern.substring(0, star)
+        val suffix = sourcePattern.substring(star + 1)
+        if (ref.length < prefix.length + suffix.length) return null
+        if (!ref.startsWith(prefix) || !ref.endsWith(suffix)) return null
+        val matched = ref.substring(prefix.length, ref.length - suffix.length)
+        return destinationPattern.replace("*", matched)
+    }
+}
+
 /** One branch shown by `branch`/`branch -a`. */
 data class BranchInfo(
     /** Short local name, or `remotes/<name>` for a remote-tracking branch. */
@@ -249,11 +292,15 @@ class BranchService(private val repository: Repository) {
         if (previous != null && !force) {
             throw BranchAlreadyExistsException("a branch named '$name' already exists")
         }
-        if (previous != null && force && repository.headBranchName() == name) {
-            throw BranchInUseException(
-                name,
-                "cannot force update the branch '$name' used by worktree"
-            )
+        if (previous != null && force) {
+            val inUse = LinkedWorktree.branchInUse(repository, name)
+            if (inUse != null) {
+                throw BranchInUseException(
+                    name,
+                    "cannot force update the branch '$name' used by worktree" +
+                        worktreeLocation(inUse)
+                )
+            }
         }
 
         val warnings = ArrayList<String>()
@@ -289,7 +336,7 @@ class BranchService(private val repository: Repository) {
      * `HEAD` otherwise. The checked-out branch is refused even with force.
      */
     fun delete(name: String, force: Boolean = false): BranchDeleteResult {
-        if (repository.headBranchName() == name) {
+        if (LinkedWorktree.branchInUse(repository, name) != null) {
             throw BranchInUseException(
                 name,
                 "cannot delete branch '$name' used by worktree"
@@ -305,13 +352,13 @@ class BranchService(private val repository: Repository) {
             val remote = repository.config.getString("branch", name, "remote")
             val merge = repository.config.getString("branch", name, "merge")
             if (remote != null && merge != null) {
-                val upstreamRef = when {
-                    remote == "." -> merge
-                    else -> "refs/remotes/$remote/" +
-                        merge.removePrefix("refs/heads/")
+                val upstreamRef = if (remote == ".") {
+                    merge
+                } else {
+                    RemoteTrackingRefs.resolve(repository, remote, merge)
                 }
-                val upstream = refs.resolve(upstreamRef)
-                if (upstream == null) {
+                val upstream = upstreamRef?.let { refs.resolve(it) }
+                if (upstreamRef == null || upstream == null) {
                     // Git falls back to HEAD when the configured upstream ref no
                     // longer exists (for example after pruning a remote).
                     val merged = head != null && isAncestor(tip, head)
@@ -373,17 +420,20 @@ class BranchService(private val repository: Repository) {
         if (oldRef == newRef) {
             return BranchRenameResult(source, newName, target)
         }
-        // Git refuses to overwrite the branch HEAD is on, even with -M: the
-        // old commit would become unreachable while the worktree stays put.
-        if (repository.headBranchName() == newName) {
-            throw BranchInUseException(
-                newName,
-                "cannot force update the branch '$newName' used by worktree"
-            )
-        }
         val previous = refs.resolve(newRef)
         if (previous != null && !force) {
             throw BranchAlreadyExistsException("a branch named '$newName' already exists")
+        }
+        // Git refuses to overwrite a branch checked out in any worktree, even
+        // with -M: the old commit would become unreachable while the worktree
+        // stays put.
+        val destinationUse = LinkedWorktree.branchInUse(repository, newName)
+        if (destinationUse != null) {
+            throw BranchInUseException(
+                newName,
+                "cannot force update the branch '$newName' used by worktree" +
+                    worktreeLocation(destinationUse)
+            )
         }
         val wasCurrent = repository.headBranchName() == source
         val warnings = ArrayList<String>()
@@ -409,6 +459,7 @@ class BranchService(private val repository: Repository) {
         }
         refs.update(newRef, target, previous ?: ObjectId.ZERO)
         refs.delete(oldRef, target)
+        LinkedWorktree.retargetBranchHead(repository.commonDir, oldRef, newRef)
         if (wasCurrent) refs.setHeadSymbolic(newRef)
         if (oldLogAvailable) {
             try {
@@ -477,6 +528,9 @@ class BranchService(private val repository: Repository) {
 
     private fun peelCommit(id: ObjectId, context: String): ObjectId =
         parser.peelToCommit(id, context)
+
+    private fun worktreeLocation(use: WorktreeBranchUse): String =
+        use.worktreePath?.let { " at '$it'" } ?: ""
 
     private fun matches(pattern: String?, value: String): Boolean =
         pattern == null || WildMatch.matches(pattern, value)

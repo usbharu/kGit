@@ -32,17 +32,32 @@ class OkioFileStore(
     private val fileSystem: FileSystem,
     rootPath: String
 ) : RootedFileStore {
-    private val windows: Boolean = HostPath.hasDrivePrefix(rootPath)
-    private val absoluteRoot: Path = HostPath.normalize(rootPath, windows).toPath()
+    private val windows: Boolean = HostPath.isWindowsPath(rootPath)
+    private val displayRoot: String = HostPath.normalize(rootPath, windows)
+    private val hostFileSystem: Boolean = OkioPlatformOps.isHostFileSystem(fileSystem)
+    private val posixHost: Boolean = OkioPlatformOps.isPosixHost && hostFileSystem
+    private val forceRawRoot: Boolean = posixHost && displayRoot.contains('\\')
+    private val rawStore: RawPathFileStore by lazy(LazyThreadSafetyMode.NONE) {
+        RawPathFileStore(fileSystem, displayRoot)
+    }
+    private val absoluteRoot: Path = displayRoot.toOkioPath()
     private val realRoot: Path
 
-    override val rootPath: String = absoluteRoot.toString()
+    override val rootPath: String = displayRoot
 
     override fun openFileStore(path: String): FileStore? = try {
         // Canonicalize through the filesystem so `..` after a symbolic link is
         // resolved in filesystem order, not lexically.
         val candidate = if (windows) path.replace('\\', '/') else path
-        val canonical = fileSystem.canonicalize(candidate.toPath())
+        if (forceRawRoot || (posixHost && candidate.contains('\\'))) {
+            val canonical = OkioPlatformOps.realpath(candidate) ?: return null
+            return if (OkioPlatformOps.stat(canonical)?.isDirectory == true) {
+                OkioFileStore(fileSystem, canonical)
+            } else {
+                null
+            }
+        }
+        val canonical = fileSystem.canonicalize(candidate.toOkioPath())
         if (fileSystem.metadataOrNull(canonical)?.isDirectory == true) {
             OkioFileStore(fileSystem, canonical.toString())
         } else {
@@ -53,39 +68,61 @@ class OkioFileStore(
     }
 
     init {
-        if (!fileSystem.exists(absoluteRoot)) {
-            fileSystem.createDirectories(absoluteRoot)
-        }
-        if (fileSystem.metadataOrNull(absoluteRoot)?.isDirectory != true) {
-            throw IllegalArgumentException("file store root is not a directory: $rootPath")
-        }
-        realRoot = try {
-            fileSystem.canonicalize(absoluteRoot)
-        } catch (_: IOException) {
-            absoluteRoot
+        if (forceRawRoot) {
+            rawStore
+            realRoot = absoluteRoot
+        } else {
+            if (!fileSystem.exists(absoluteRoot)) {
+                fileSystem.createDirectories(absoluteRoot)
+            }
+            // Follow a symlinked store root (for example a `.git` link to the
+            // real Git directory). Canonicalization also rejects dangling
+            // links, and the target must itself be a directory.
+            val followed = try {
+                fileSystem.canonicalize(absoluteRoot)
+            } catch (_: IOException) {
+                throw IllegalArgumentException("file store root is not a directory: $rootPath")
+            }
+            if (fileSystem.metadataOrNull(followed)?.isDirectory != true) {
+                throw IllegalArgumentException("file store root is not a directory: $rootPath")
+            }
+            realRoot = followed
         }
     }
 
+    private fun usesRaw(path: String): Boolean =
+        forceRawRoot || (posixHost && path.contains('\\'))
+
+    private fun usesRawTraversal(path: String): Boolean =
+        forceRawRoot || posixHost || usesRaw(path)
+
     override fun exists(path: String): Boolean =
-        fileSystem.metadataOrNull(resolve(path)) != null
+        if (usesRaw(path)) rawStore.exists(path) else fileSystem.metadataOrNull(resolve(path)) != null
 
     override fun isDirectory(path: String): Boolean {
+        if (usesRaw(path)) return rawStore.isDirectory(path)
         val metadata = fileSystem.metadataOrNull(resolve(path)) ?: return false
         return metadata.isDirectory && metadata.symlinkTarget == null
     }
 
     override fun isFile(path: String): Boolean {
+        if (usesRaw(path)) return rawStore.isFile(path)
         val metadata = fileSystem.metadataOrNull(resolve(path)) ?: return false
         return metadata.isRegularFile && metadata.symlinkTarget == null
     }
 
     override fun isRegularFile(path: String): Boolean {
+        if (usesRaw(path)) return rawStore.isRegularFile(path)
         val metadata = fileSystem.metadataOrNull(resolve(path)) ?: return false
         return metadata.isRegularFile && metadata.symlinkTarget == null
     }
 
     override fun isSymbolicLink(path: String): Boolean =
-        fileSystem.metadataOrNull(resolve(path))?.symlinkTarget != null
+        if (usesRaw(path)) {
+            rawStore.isSymbolicLink(path)
+        } else {
+            fileSystem.metadataOrNull(resolve(path))?.symlinkTarget != null
+        }
 
     /**
      * Okio models paths as strings on every backend, so a link target that is
@@ -94,13 +131,22 @@ class OkioFileStore(
      * `WasmNodeFileStore` (Node Buffer bindings) instead.
      */
     override fun readSymbolicLink(path: String): String {
+        if (usesRaw(path)) return rawStore.readSymbolicLink(path)
         val target = resolve(path)
         val metadata = fileSystem.metadataOrNull(target) ?: throw NoSuchFileException(path)
-        return metadata.symlinkTarget?.toString()
+        val stored = metadata.symlinkTarget
             ?: throw IllegalArgumentException("not a symbolic link: $path")
+        if (posixHost) {
+            return OkioPlatformOps.readSymbolicLink(target.toString())
+        }
+        return stored.toString()
     }
 
     override fun writeSymbolicLink(path: String, target: String) {
+        if (usesRaw(path)) {
+            rawStore.writeSymbolicLink(path, target)
+            return
+        }
         val link = resolve(path)
         if (link == absoluteRoot) {
             throw IllegalArgumentException("cannot create a symbolic link at the store root")
@@ -115,7 +161,11 @@ class OkioFileStore(
             fileSystem.delete(link, mustExist = false)
         }
         try {
-            fileSystem.createSymlink(link, target.toPath())
+            if (posixHost) {
+                OkioPlatformOps.createSymbolicLink(link.toString(), target)
+            } else {
+                fileSystem.createSymlink(link, target.toPath())
+            }
         } catch (exception: UnsupportedOperationException) {
             throw UnsupportedOperationException(
                 "symbolic links are not supported on this filesystem: ${exception.message}",
@@ -125,6 +175,7 @@ class OkioFileStore(
     }
 
     override fun isExecutable(path: String): Boolean {
+        if (usesRaw(path)) return rawStore.isExecutable(path)
         val target = resolve(path)
         val metadata = fileSystem.metadataOrNull(target) ?: return false
         if (!metadata.isRegularFile || metadata.symlinkTarget != null) return false
@@ -132,6 +183,7 @@ class OkioFileStore(
     }
 
     override fun read(path: String): ByteArray {
+        if (usesRaw(path)) return rawStore.read(path)
         val target = resolve(path)
         ensureReadableInsideRoot(target, path)
         return try {
@@ -142,6 +194,7 @@ class OkioFileStore(
     }
 
     override fun readRange(path: String, offset: Long, length: Int): ByteArray {
+        if (usesRaw(path)) return rawStore.readRange(path, offset, length)
         require(offset >= 0) { "offset must not be negative: $offset" }
         require(length >= 0) { "length must not be negative: $length" }
         require(offset <= Long.MAX_VALUE - length.toLong()) {
@@ -177,6 +230,7 @@ class OkioFileStore(
     }
 
     override fun readLimited(path: String, maxBytes: Long): ByteArray {
+        if (usesRaw(path)) return rawStore.readLimited(path, maxBytes)
         require(maxBytes >= 0) { "maxBytes must not be negative: $maxBytes" }
         val target = resolve(path)
         ensureReadableInsideRoot(target, path)
@@ -202,6 +256,10 @@ class OkioFileStore(
     }
 
     override fun write(path: String, data: ByteArray, executable: Boolean) {
+        if (usesRaw(path)) {
+            rawStore.write(path, data, executable)
+            return
+        }
         val target = resolve(path)
         if (target == absoluteRoot) throw IllegalArgumentException("cannot write to the store root")
         val metadata = fileSystem.metadataOrNull(target)
@@ -232,6 +290,7 @@ class OkioFileStore(
     }
 
     override fun createNew(path: String, data: ByteArray, executable: Boolean): Boolean {
+        if (usesRaw(path)) return rawStore.createNew(path, data, executable)
         val target = resolve(path)
         if (target == absoluteRoot) throw IllegalArgumentException("cannot create the store root")
         if (fileSystem.metadataOrNull(target) != null) return false
@@ -262,6 +321,10 @@ class OkioFileStore(
     }
 
     override fun mkdirs(path: String) {
+        if (usesRaw(path)) {
+            rawStore.mkdirs(path)
+            return
+        }
         val target = resolve(path)
         if (target == absoluteRoot) return
         if (fileSystem.metadataOrNull(target)?.symlinkTarget != null) {
@@ -276,6 +339,7 @@ class OkioFileStore(
     }
 
     override fun list(path: String): List<FileInfo> {
+        if (usesRawTraversal(path)) return rawStore.list(path)
         val directory = resolve(path)
         ensureReadableInsideRoot(directory, path)
         if (fileSystem.metadataOrNull(directory)?.isDirectory != true) {
@@ -304,6 +368,10 @@ class OkioFileStore(
     }
 
     override fun delete(path: String) {
+        if (usesRaw(path)) {
+            rawStore.delete(path)
+            return
+        }
         val target = resolve(path)
         if (target == absoluteRoot) throw IllegalArgumentException("cannot delete the store root")
         if (fileSystem.metadataOrNull(target) == null) throw NoSuchFileException(path)
@@ -316,6 +384,10 @@ class OkioFileStore(
     }
 
     override fun deleteRecursively(path: String) {
+        if (usesRawTraversal(path)) {
+            rawStore.deleteRecursively(path)
+            return
+        }
         val target = resolve(path)
         if (target == absoluteRoot) {
             for (child in list("")) deleteRecursively(child.name)
@@ -327,6 +399,10 @@ class OkioFileStore(
     }
 
     override fun move(from: String, to: String) {
+        if (usesRaw(from) || usesRaw(to)) {
+            rawStore.move(from, to)
+            return
+        }
         val source = resolve(from)
         val target = resolve(to)
         if (source == absoluteRoot || target == absoluteRoot) {
@@ -341,6 +417,7 @@ class OkioFileStore(
     }
 
     override fun size(path: String): Long {
+        if (usesRaw(path)) return rawStore.size(path)
         val target = resolve(path)
         val metadata = fileSystem.metadataOrNull(target) ?: throw NoSuchFileException(path)
         if (metadata.symlinkTarget != null) return metadata.size ?: 0L
@@ -350,6 +427,7 @@ class OkioFileStore(
     }
 
     override fun lastModified(path: String): Long {
+        if (usesRaw(path)) return rawStore.lastModified(path)
         val target = resolve(path)
         val metadata = fileSystem.metadataOrNull(target) ?: throw NoSuchFileException(path)
         if (metadata.symlinkTarget == null) ensureReadableInsideRoot(target, path)
@@ -357,6 +435,10 @@ class OkioFileStore(
     }
 
     override fun setExecutable(path: String, executable: Boolean) {
+        if (usesRaw(path)) {
+            rawStore.setExecutable(path, executable)
+            return
+        }
         val target = resolve(path)
         val metadata = fileSystem.metadataOrNull(target) ?: throw NoSuchFileException(path)
         if (metadata.symlinkTarget != null) {
@@ -383,16 +465,54 @@ class OkioFileStore(
         try {
             fileSystem.atomicMove(source, target)
         } catch (first: IOException) {
-            if (fileSystem.metadataOrNull(target) == null) throw first
-            // Windows rename does not replace an existing destination. Delete it
-            // first and retry. POSIX hosts normally take the branch above.
-            fileSystem.delete(target, mustExist = false)
+            val targetMetadata = try {
+                fileSystem.metadataOrNull(target)
+            } catch (_: IOException) {
+                null
+            } ?: throw first
+            // Never replace a real directory, empty or not.
+            if (targetMetadata.isDirectory && targetMetadata.symlinkTarget == null) throw first
+            val sourceMetadata = try {
+                fileSystem.metadataOrNull(source)
+            } catch (_: IOException) {
+                null
+            } ?: throw first
+            if (sourceMetadata.isDirectory && sourceMetadata.symlinkTarget == null) throw first
+            // Only a same-parent destination conflict is safe to retry by
+            // removing the file being replaced. Cross-device moves, permission
+            // failures and a vanished source must leave the target intact.
+            if (source.parent != target.parent) throw first
+            if (!isReplaceConflict(first)) throw first
+            try {
+                fileSystem.delete(target, mustExist = false)
+            } catch (_: IOException) {
+                throw first
+            }
             try {
                 fileSystem.atomicMove(source, target)
             } catch (_: IOException) {
                 throw first
             }
         }
+    }
+
+    private fun isReplaceConflict(failure: IOException): Boolean {
+        val message = buildString {
+            append(failure.message ?: "")
+            failure.cause?.let { append(' ').append(it.message ?: "") }
+        }.lowercase()
+        val notAConflict = listOf(
+            "eacces", "eperm", "access is denied", "permission denied", "permission",
+            "exdev", "cross-device", "cross device", "enoent", "no such file",
+            "enotdir", "not a directory", "enotempty", "directory not empty",
+            "eisdir", "is a directory", "enospc", "no space", "disk full",
+            "input/output", "eio"
+        )
+        if (notAConflict.any { it in message }) return false
+        return listOf(
+            "eexist", "already exists", "file exists", "error_already_exists",
+            "error_file_exists", "conflict", "target exists"
+        ).any { it in message }
     }
 
     /**
@@ -445,3 +565,10 @@ class OkioFileStore(
     private fun isWithin(path: Path, root: Path): Boolean =
         HostPath.pathStartsWith(path.toString(), root.toString(), windows)
 }
+
+/**
+ * Converts a normalized host path string to an Okio [Path] without letting
+ * Okio collapse a UNC `//server/share` prefix into `/server/share`.
+ */
+internal fun String.toOkioPath(): Path =
+    if (startsWith("//")) replace('/', '\\').toPath() else toPath()

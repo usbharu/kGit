@@ -21,7 +21,8 @@ actual fun platformIsExecutable(path: String): Boolean {
     if (parts.size != 5 || parts[0] != "M") return false
     val type = parts[1].toIntOrNull() ?: return false
     val mode = parts[4].toIntOrNull() ?: return false
-    return type == NodeMetadata.TYPE_FILE && (mode and 0x49) != 0
+    // Git's index mode only tracks the owner execute bit (`0o100`).
+    return type == NodeMetadata.TYPE_FILE && (mode and 0x40) != 0
 }
 
 actual fun platformSetExecutable(path: String, executable: Boolean) {

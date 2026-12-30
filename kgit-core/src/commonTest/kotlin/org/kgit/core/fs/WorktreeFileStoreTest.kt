@@ -54,6 +54,42 @@ class WorktreeFileStoreTest {
     }
 
     @Test
+    fun routesLockFilesByTheirBasePathOwner() {
+        val worktree = MemoryFileStore()
+        val common = MemoryFileStore()
+        val store = WorktreeFileStore(worktree, common)
+
+        val perWorktree = listOf(
+            "index.lock",
+            "HEAD.lock",
+            "MERGE_HEAD.lock",
+            "ORIG_HEAD.lock",
+            "MERGE_MSG.lock",
+            "logs/HEAD.lock",
+            "refs/worktree/x.lock",
+            "config.worktree.lock"
+        )
+        val shared = listOf(
+            "refs/heads/main.lock",
+            "logs/refs/heads/main.lock",
+            "config.lock"
+        )
+
+        for (path in perWorktree) {
+            runUnderTest { store.write(path, path.encodeToByteArray()) }
+            assertTrue(worktree.isFile(path), path)
+            assertFalse(common.exists(path), path)
+            assertEquals(path, runUnderTest { store.read(path).decodeToString() })
+        }
+        for (path in shared) {
+            runUnderTest { store.write(path, path.encodeToByteArray()) }
+            assertTrue(common.isFile(path), path)
+            assertFalse(worktree.exists(path), path)
+            assertEquals(path, runUnderTest { store.read(path).decodeToString() })
+        }
+    }
+
+    @Test
     fun mergesDirectoryListingsAcrossBothStores() {
         val worktree = MemoryFileStore()
         val common = MemoryFileStore()

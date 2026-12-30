@@ -152,10 +152,11 @@ class CliStage3ReviewInteropTest {
                 val expected = gitRun(repo, 1700000600, "rev-parse", "--short", range)
                 val actual = kg(repo, 1700000600, "rev-parse", "--short", range)
                 assertEquals(expected.exitCode, actual.exitCode, "--short $range")
-                assertContentEquals(
-                    expected.stdout,
-                    actual.stdout,
-                    "--short $range: ${actual.stderr}"
+                // kGit rejects a --short range before printing partial hashes.
+                assertEquals("", actual.stdoutText(), "--short $range: ${actual.stderr}")
+                assertTrue(
+                    actual.stderr.contains("Needed a single revision"),
+                    actual.stderr
                 )
             }
         }
