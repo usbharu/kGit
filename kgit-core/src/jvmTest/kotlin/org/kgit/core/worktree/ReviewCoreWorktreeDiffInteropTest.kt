@@ -1,8 +1,12 @@
 package org.kgit.core.worktree
 
 import org.junit.jupiter.api.Assumptions.assumeTrue
+import org.kgit.core.ObjectType
 import org.kgit.core.diff.DiffService
 import org.kgit.core.diff.UnifiedDiffFormatter
+import org.kgit.core.index.DirCacheEntry
+import org.kgit.core.objects.FileMode
+import org.kgit.core.objects.GitObjectCodec
 import org.kgit.core.repo.GitConfig
 import org.kgit.core.repo.JvmHostEnvironment
 import org.kgit.core.repo.JvmRepository
@@ -192,6 +196,81 @@ class ReviewCoreWorktreeDiffInteropTest {
 
     private fun gitText(directory: Path, vararg args: String): String =
         runGit(directory, *args).stdout.decodeToString()
+
+    @Test
+    fun linkedWorktreeFallbackReadsCommonConfigAndInfoAttributes() {
+        requireGit()
+        withTempDirectory { root ->
+            val main = root.resolve("main")
+            initRepository(main)
+            write(main, "a.txt", "a\n")
+            git(main, "add", "a.txt")
+            git(main, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "base")
+            git(main, "config", "core.filemode", "false")
+            git(main, "config", "core.autocrlf", "input")
+            write(main.resolve(".git"), "info/attributes", "*.crlf -text\n")
+
+            val linked = root.resolve("linked")
+            git(main, "worktree", "add", "-q", linked.toString())
+            val repository = openRepository(linked)
+            val workTreeStore = requireNotNull(repository.workTree)
+            Files.write(linked.resolve("script.txt"), "run\n".encodeToByteArray())
+            val workingTree = WorkingTree(
+                workTreeStore,
+                IgnoreRules(repository.gitDir, workTreeStore, repository.config)
+            )
+
+            // core.filemode=false lives in the common config.
+            assertTrue(
+                runUnderTest {
+                    workingTree.isUpToDate(
+                        DirCacheEntry(
+                            path = "script.txt",
+                            objectId = GitObjectCodec.hashObject(
+                                ObjectType.BLOB,
+                                "run\n".encodeToByteArray()
+                            ),
+                            mode = FileMode.EXECUTABLE_FILE
+                        )
+                    )
+                }
+            )
+
+            // core.autocrlf=input converts ordinary CRLF text to LF.
+            Files.write(linked.resolve("line.txt"), "line\r\n".encodeToByteArray())
+            assertTrue(
+                runUnderTest {
+                    workingTree.isUpToDate(
+                        DirCacheEntry(
+                            path = "line.txt",
+                            objectId = GitObjectCodec.hashObject(
+                                ObjectType.BLOB,
+                                "line\n".encodeToByteArray()
+                            ),
+                            mode = FileMode.REGULAR_FILE
+                        )
+                    )
+                }
+            )
+
+            // info/attributes in the common directory overrides autocrlf.
+            Files.write(linked.resolve("line.crlf"), "line\r\n".encodeToByteArray())
+            assertTrue(
+                runUnderTest {
+                    workingTree.isUpToDate(
+                        DirCacheEntry(
+                            path = "line.crlf",
+                            objectId = GitObjectCodec.hashObject(
+                                ObjectType.BLOB,
+                                "line\r\n".encodeToByteArray()
+                            ),
+                            mode = FileMode.REGULAR_FILE
+                        )
+                    )
+                }
+            )
+        }
+    }
 
     private fun gitCheckAttr(root: Path, path: String): Map<String, String> {
         val result = runGit(root, "check-attr", "text", "diff", "merge", "--", path)

@@ -4,10 +4,12 @@ import org.kgit.core.ObjectId
 import org.kgit.core.ObjectType
 import org.kgit.core.errors.NoSuchFileException
 import org.kgit.core.fs.FileStore
+import org.kgit.core.fs.RootedFileStore
 import org.kgit.core.index.DirCacheEntry
 import org.kgit.core.objects.FileMode
 import org.kgit.core.objects.GitObjectCodec
 import org.kgit.core.repo.GitConfig
+import org.kgit.core.repo.LinkedWorktree
 import org.kgit.core.repo.Repository
 
 /** One file, symlink or embedded-repository boundary discovered in the working tree. */
@@ -44,8 +46,8 @@ class WorkingTree(
     /**
      * Attributes used to clean working-tree content before hashing. When
      * `null`, a [GitAttributes] built from the repository configuration is used
-     * (falling back to `.git/config` under the work tree for callers that only
-     * have a work tree).
+     * (falling back to the work tree's `.git` directory or `gitdir:` file for
+     * callers that only have a work tree).
      */
     private val attributes: GitAttributes? = null,
     /** Repository supplying configuration, attributes and `core.filemode`. */
@@ -55,9 +57,29 @@ class WorkingTree(
 ) {
     private var caseFoldIndex: Map<String, String>? = null
 
+    private val fallbackGitLocations: FallbackGitLocations by lazy {
+        resolveFallbackGitLocations()
+    }
+
     private val fallbackConfig: GitConfig by lazy {
         try {
-            GitConfig.load(workTree, ".git/config", missingOk = true)
+            val commonDir = fallbackGitLocations.commonDir
+            if (commonDir == null) {
+                GitConfig()
+            } else {
+                val config = GitConfig.load(commonDir, CONFIG, missingOk = true)
+                if (config.getBoolean("extensions", null, "worktreeConfig") == true) {
+                    fallbackGitLocations.gitDir?.let { gitDir ->
+                        val worktreeConfig = GitConfig.load(
+                            gitDir,
+                            "config.worktree",
+                            missingOk = true
+                        )
+                        config.withOverrides(listOf(worktreeConfig))
+                    }
+                }
+                config
+            }
         } catch (_: Exception) {
             GitConfig()
         }
@@ -66,7 +88,11 @@ class WorkingTree(
     private val resolvedAttributes: GitAttributes by lazy {
         attributes ?: repository?.let {
             GitAttributes(workTree, it.config, it.isWindows, gitDir = it.gitDir)
-        } ?: GitAttributes(workTree, fallbackConfig)
+        } ?: GitAttributes(
+            workTree,
+            fallbackConfig,
+            gitDir = fallbackGitLocations.commonDir
+        )
     }
 
     private val resolvedFileModeTrusted: Boolean by lazy {
@@ -355,8 +381,110 @@ class WorkingTree(
         }
     }
 
+    private data class FallbackGitLocations(
+        val gitDir: FileStore?,
+        val commonDir: FileStore?
+    )
+
+    /**
+     * Resolves the Git directory (and linked worktree common directory) for
+     * callers that did not pass a repository. A `.git` file points at the
+     * worktree's private gitdir; its `commondir` file points at the shared
+     * directory holding `config` and `info/attributes`.
+     */
+    private fun resolveFallbackGitLocations(): FallbackGitLocations {
+        return try {
+            when {
+                workTree.isDirectory(DOT_GIT) -> {
+                    val gitDir = PrefixFileStore(workTree, DOT_GIT)
+                    FallbackGitLocations(gitDir, gitDir)
+                }
+                workTree.isFile(DOT_GIT) -> resolveGitFileLocations()
+                else -> FallbackGitLocations(null, null)
+            }
+        } catch (_: Exception) {
+            FallbackGitLocations(null, null)
+        }
+    }
+
+    private fun resolveGitFileLocations(): FallbackGitLocations {
+        val text = workTree.read(DOT_GIT).decodeToString()
+        val line = text.lineSequence().firstOrNull { it.isNotBlank() }?.trim()
+            ?: return FallbackGitLocations(null, null)
+        if (!line.startsWith("gitdir:")) return FallbackGitLocations(null, null)
+        val value = line.substring("gitdir:".length).trim()
+        if (value.isEmpty()) return FallbackGitLocations(null, null)
+
+        val rooted = workTree as? RootedFileStore
+        if (rooted != null) {
+            val gitDirPath = LinkedWorktree.resolveHostPath(rooted.rootPath, value)
+            val gitDir = rooted.openFileStore(gitDirPath)
+                ?: return FallbackGitLocations(null, null)
+            return FallbackGitLocations(gitDir, resolveCommonDir(gitDir))
+        }
+
+        val gitDirPath = resolveWithinStore("", value)
+            ?: return FallbackGitLocations(null, null)
+        if (!workTree.isDirectory(gitDirPath)) return FallbackGitLocations(null, null)
+        val gitDir = PrefixFileStore(workTree, gitDirPath)
+        return FallbackGitLocations(gitDir, resolveCommonDirInStore(gitDirPath, gitDir))
+    }
+
+    private fun resolveCommonDir(gitDir: FileStore): FileStore {
+        if (!gitDir.isFile("commondir")) return gitDir
+        val value = try {
+            gitDir.read("commondir").decodeToString().trim()
+        } catch (_: Exception) {
+            ""
+        }
+        if (value.isEmpty()) return gitDir
+        val rooted = gitDir as? RootedFileStore ?: return gitDir
+        val path = LinkedWorktree.resolveHostPath(rooted.rootPath, value)
+        return rooted.openFileStore(path) ?: gitDir
+    }
+
+    private fun resolveCommonDirInStore(gitDirPath: String, gitDir: FileStore): FileStore {
+        val commondirPath = storePath(gitDirPath, "commondir")
+        if (!workTree.isFile(commondirPath)) return gitDir
+        val value = try {
+            workTree.read(commondirPath).decodeToString().trim()
+        } catch (_: Exception) {
+            ""
+        }
+        if (value.isEmpty()) return gitDir
+        val commonPath = resolveWithinStore(gitDirPath, value) ?: return gitDir
+        if (!workTree.isDirectory(commonPath)) return gitDir
+        return PrefixFileStore(workTree, commonPath)
+    }
+
+    private fun storePath(parent: String, child: String): String =
+        if (parent.isEmpty()) child else "$parent/$child"
+
+    /** Resolves a relative metadata path inside the work tree store. */
+    private fun resolveWithinStore(base: String, value: String): String? {
+        val unified = value.replace('\\', '/')
+        if (unified.startsWith("/")) return null
+        if (unified.length >= 3 && unified[1] == ':' && unified[2] == '/') return null
+        val parts = ArrayList<String>()
+        if (base.isNotEmpty()) {
+            base.split('/').filter { it.isNotEmpty() }.forEach { parts.add(it) }
+        }
+        for (component in unified.split('/')) {
+            when (component) {
+                "", "." -> Unit
+                ".." -> {
+                    if (parts.isEmpty()) return null
+                    parts.removeAt(parts.lastIndex)
+                }
+                else -> parts.add(component)
+            }
+        }
+        return parts.joinToString("/")
+    }
+
     private companion object {
         const val DOT_GIT = ".git"
+        const val CONFIG = "config"
     }
 }
 

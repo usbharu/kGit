@@ -7,7 +7,9 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 import org.kgit.core.ObjectType
+import org.kgit.core.fs.FileStore
 import org.kgit.core.fs.MemoryFileStore
+import org.kgit.core.fs.RootedFileStore
 import org.kgit.core.index.DirCacheEntry
 import org.kgit.core.objects.FileMode
 import org.kgit.core.objects.GitObjectCodec
@@ -134,6 +136,118 @@ class WorkingTreeTest {
         )
 
         assertTrue(runUnderTest { f.tree.isUpToDate(entry) })
+    }
+
+    private class InMemoryHostFileStore(
+        override val rootPath: String,
+        private val stores: Map<String, MemoryFileStore>
+    ) : RootedFileStore, FileStore by stores.getValue(rootPath) {
+        override fun openFileStore(path: String): FileStore? {
+            val normalized = path.replace('\\', '/').trimEnd('/')
+            return stores[normalized]?.let { InMemoryHostFileStore(normalized, stores) }
+        }
+    }
+
+    @Test
+    fun gitFileFallbackResolvesLinkedWorktreeCommondirConfigAndInfoAttributes() {
+        val linkedStore = MemoryFileStore()
+        val linkedGitDir = MemoryFileStore()
+        val commonDir = MemoryFileStore()
+        val stores = mapOf(
+            "/repo/linked" to linkedStore,
+            "/repo/main/.git/worktrees/linked" to linkedGitDir,
+            "/repo/main/.git" to commonDir
+        )
+        linkedStore.write(
+            ".git",
+            "gitdir: ../main/.git/worktrees/linked\n".encodeToByteArray()
+        )
+        linkedGitDir.write("commondir", "../..\n".encodeToByteArray())
+        linkedGitDir.write(
+            "config.worktree",
+            "[core]\n\tfilemode = false\n".encodeToByteArray()
+        )
+        commonDir.write(
+            "config",
+            (
+                "[extensions]\n" +
+                    "\tworktreeConfig = true\n" +
+                    "[core]\n" +
+                    "\tfilemode = true\n" +
+                    "\tautocrlf = input\n"
+                ).encodeToByteArray()
+        )
+        commonDir.write("info/attributes", "*.crlf -text\n".encodeToByteArray())
+        val workTree = InMemoryHostFileStore("/repo/linked", stores)
+        val tree = WorkingTree(workTree, IgnoreRules(MemoryFileStore(), workTree))
+
+        // config.worktree in the per-worktree gitdir overrides shared config.
+        workTree.write("script.txt", "run\n".encodeToByteArray())
+        val scriptEntry = DirCacheEntry(
+            path = "script.txt",
+            objectId = GitObjectCodec.hashObject(ObjectType.BLOB, "run\n".encodeToByteArray()),
+            mode = FileMode.EXECUTABLE_FILE
+        )
+        assertTrue(runUnderTest { tree.isUpToDate(scriptEntry) })
+
+        // Shared config supplies core.autocrlf=input for ordinary text paths.
+        workTree.write("line.txt", "line\r\n".encodeToByteArray())
+        val lfEntry = DirCacheEntry(
+            path = "line.txt",
+            objectId = GitObjectCodec.hashObject(ObjectType.BLOB, "line\n".encodeToByteArray()),
+            mode = FileMode.REGULAR_FILE
+        )
+        assertTrue(runUnderTest { tree.isUpToDate(lfEntry) })
+        val rawTextEntry = DirCacheEntry(
+            path = "line.txt",
+            objectId = GitObjectCodec.hashObject(ObjectType.BLOB, "line\r\n".encodeToByteArray()),
+            mode = FileMode.REGULAR_FILE
+        )
+        assertFalse(runUnderTest { tree.isUpToDate(rawTextEntry) })
+
+        // info/attributes in the common directory overrides autocrlf for *.crlf.
+        workTree.write("line.crlf", "line\r\n".encodeToByteArray())
+        val rawCrlfEntry = DirCacheEntry(
+            path = "line.crlf",
+            objectId = GitObjectCodec.hashObject(ObjectType.BLOB, "line\r\n".encodeToByteArray()),
+            mode = FileMode.REGULAR_FILE
+        )
+        assertTrue(runUnderTest { tree.isUpToDate(rawCrlfEntry) })
+    }
+
+    @Test
+    fun gitFileFallbackResolvesCustomGitDirWithoutCommondir() {
+        val workStore = MemoryFileStore()
+        val customGitDir = MemoryFileStore()
+        val stores = mapOf(
+            "/work/project" to workStore,
+            "/work/separate/gitdir" to customGitDir
+        )
+        workStore.write(".git", "gitdir: ../separate/gitdir\n".encodeToByteArray())
+        customGitDir.write(
+            "config",
+            "[core]\n\tfilemode = false\n".encodeToByteArray()
+        )
+        customGitDir.write("info/attributes", "*.raw -text\n".encodeToByteArray())
+        val workTree = InMemoryHostFileStore("/work/project", stores)
+        val tree = WorkingTree(workTree, IgnoreRules(MemoryFileStore(), workTree))
+
+        workTree.write("run.txt", "run\n".encodeToByteArray())
+        val executableEntry = DirCacheEntry(
+            path = "run.txt",
+            objectId = GitObjectCodec.hashObject(ObjectType.BLOB, "run\n".encodeToByteArray()),
+            mode = FileMode.EXECUTABLE_FILE
+        )
+        assertTrue(runUnderTest { tree.isUpToDate(executableEntry) })
+        // info/attributes is read from the custom gitdir itself.
+        workTree.write(".gitattributes", "*.raw text\n".encodeToByteArray())
+        workTree.write("data.raw", "data\r\n".encodeToByteArray())
+        val rawEntry = DirCacheEntry(
+            path = "data.raw",
+            objectId = GitObjectCodec.hashObject(ObjectType.BLOB, "data\r\n".encodeToByteArray()),
+            mode = FileMode.REGULAR_FILE
+        )
+        assertTrue(runUnderTest { tree.isUpToDate(rawEntry) })
     }
 
     @Test
