@@ -2,7 +2,6 @@ package org.kgit.cli.wasm
 
 import kotlin.test.Test
 import kotlin.test.assertEquals
-import kotlin.test.assertFails
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
@@ -107,9 +106,9 @@ class WasmFileStoreExtraContractTest {
             if (!windows) {
                 assertFailsWith<NoSuchFileException> { store.setExecutable("missing", true) }
             }
-            assertFails { store.list("file") }
-            assertFails { store.delete("directory") }
-            assertFails { store.write("directory", byteArrayOf(1)) }
+            assertFailsWith<IllegalArgumentException> { store.list("file") }
+            assertFailsWith<NodeFileSystemException> { store.delete("directory") }
+            assertFailsWith<NodeFileSystemException> { store.write("directory", byteArrayOf(1)) }
             assertFailsWith<IllegalArgumentException> { store.write("", byteArrayOf(1)) }
             store.deleteRecursively("missing")
 
@@ -136,7 +135,7 @@ class WasmFileStoreExtraContractTest {
             store.mkdirs("a/b/d")
             assertTrue(store.isDirectory("a/b/d"))
             store.write("a/file", byteArrayOf(1))
-            assertFails { store.mkdirs("a/file/sub") }
+            assertFailsWith<NoSuchFileException> { store.mkdirs("a/file/sub") }
         }
     }
 
@@ -169,20 +168,26 @@ class WasmFileStoreExtraContractTest {
             outsideStore.write("secret.txt", "secret".encodeToByteArray())
             store.writeSymbolicLink("escape", "../outside")
 
-            assertFails { store.read("escape/secret.txt") }
-            assertFails { store.list("escape") }
-            assertFails { store.write("escape/escaped.txt", "nope".encodeToByteArray()) }
+            assertFailsWith<NodeFileSystemException> { store.read("escape/secret.txt") }
+            assertFailsWith<NodeFileSystemException> { store.list("escape") }
+            assertFailsWith<NodeFileSystemException> {
+                store.write("escape/escaped.txt", "nope".encodeToByteArray())
+            }
             assertFalse(outsideStore.exists("escaped.txt"))
-            assertFails { store.createNew("escape/lock", byteArrayOf(1)) }
-            assertFails { store.mkdirs("escape/dir") }
-            assertFails { store.write("escape", "nope".encodeToByteArray()) }
+            assertFailsWith<NodeFileSystemException> { store.createNew("escape/lock", byteArrayOf(1)) }
+            assertFailsWith<NodeFileSystemException> { store.mkdirs("escape/dir") }
+            assertFailsWith<NodeFileSystemException> {
+                store.write("escape", "nope".encodeToByteArray())
+            }
 
             store.write("target.txt", "original".encodeToByteArray())
             store.writeSymbolicLink("link", "target.txt")
             assertFalse(store.isDirectory("link"))
             assertFalse(store.isFile("link"))
             assertFalse(store.isRegularFile("link"))
-            assertFails { store.write("link", "replacement".encodeToByteArray()) }
+            assertFailsWith<NodeFileSystemException> {
+                store.write("link", "replacement".encodeToByteArray())
+            }
             assertEquals("original", store.read("target.txt").decodeToString())
 
             store.write("replace-file", "old".encodeToByteArray())

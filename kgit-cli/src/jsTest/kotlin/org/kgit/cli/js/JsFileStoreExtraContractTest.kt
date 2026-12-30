@@ -2,7 +2,6 @@ package org.kgit.cli.js
 
 import kotlin.test.Test
 import kotlin.test.assertEquals
-import kotlin.test.assertFails
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
@@ -140,9 +139,9 @@ class JsFileStoreExtraContractTest {
             if (!windows) {
                 assertFailsWith<NoSuchFileException> { store.setExecutable("missing", true) }
             }
-            assertFails { store.list("file") }
-            assertFails { store.delete("directory") }
-            assertFails { store.write("directory", byteArrayOf(1)) }
+            assertFailsWith<IllegalArgumentException> { store.list("file") }
+            assertFailsWith<okio.IOException> { store.delete("directory") }
+            assertFailsWith<okio.IOException> { store.write("directory", byteArrayOf(1)) }
             assertFailsWith<IllegalArgumentException> { store.write("", byteArrayOf(1)) }
             store.deleteRecursively("missing")
 
@@ -169,7 +168,7 @@ class JsFileStoreExtraContractTest {
             store.mkdirs("a/b/d")
             assertTrue(store.isDirectory("a/b/d"))
             store.write("a/file", byteArrayOf(1))
-            assertFails { store.mkdirs("a/file/sub") }
+            assertFailsWith<okio.IOException> { store.mkdirs("a/file/sub") }
         }
     }
 
@@ -203,20 +202,22 @@ class JsFileStoreExtraContractTest {
             NodeJsFileSystem.write(secret) { writeUtf8("secret") }
             store.writeSymbolicLink("escape", "../outside")
 
-            assertFails { store.read("escape/secret.txt") }
-            assertFails { store.list("escape") }
-            assertFails { store.write("escape/escaped.txt", "nope".encodeToByteArray()) }
+            assertFailsWith<okio.IOException> { store.read("escape/secret.txt") }
+            assertFailsWith<okio.IOException> { store.list("escape") }
+            assertFailsWith<okio.IOException> {
+                store.write("escape/escaped.txt", "nope".encodeToByteArray())
+            }
             assertFalse(NodeJsFileSystem.exists(outside / "escaped.txt"))
-            assertFails { store.createNew("escape/lock", byteArrayOf(1)) }
-            assertFails { store.mkdirs("escape/dir") }
-            assertFails { store.write("escape", "nope".encodeToByteArray()) }
+            assertFailsWith<okio.IOException> { store.createNew("escape/lock", byteArrayOf(1)) }
+            assertFailsWith<okio.IOException> { store.mkdirs("escape/dir") }
+            assertFailsWith<okio.IOException> { store.write("escape", "nope".encodeToByteArray()) }
 
             store.write("target.txt", "original".encodeToByteArray())
             store.writeSymbolicLink("link", "target.txt")
             assertFalse(store.isDirectory("link"))
             assertFalse(store.isFile("link"))
             assertFalse(store.isRegularFile("link"))
-            assertFails { store.write("link", "replacement".encodeToByteArray()) }
+            assertFailsWith<okio.IOException> { store.write("link", "replacement".encodeToByteArray()) }
             assertEquals("original", store.read("target.txt").decodeToString())
 
             store.writeSymbolicLink("replace-me", "../elsewhere")
