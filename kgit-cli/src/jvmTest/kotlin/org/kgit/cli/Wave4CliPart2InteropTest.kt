@@ -935,6 +935,29 @@ class Wave4CliPart2InteropTest {
             assertTrue(kgitV1.stdout.contains(0xFF.toByte()))
             assertTrue(kgitV1.stdout.contains(0xFE.toByte()))
 
+            // The default long format must keep raw rename bytes too, not just
+            // porcelain output.
+            fun containsBytes(haystack: ByteArray, needle: ByteArray): Boolean =
+                haystack.size >= needle.size && (0..haystack.size - needle.size).any { start ->
+                    needle.indices.all { haystack[start + it] == needle[it] }
+                }
+            val longArgs = arrayOf("status", "--long", "--untracked-files=no")
+            val gitLong = runGit(repo, *longArgs)
+            val kgitLong = runKg(repo, *longArgs)
+            assertEquals(0, gitLong.exitCode, gitLong.stderr)
+            assertEquals(0, kgitLong.exitCode, kgitLong.stderr)
+            val renameLine = "\trenamed:    ".encodeToByteArray() + oldPath +
+                " -> ".encodeToByteArray() + newPath
+            assertTrue(containsBytes(gitLong.stdout, renameLine))
+            assertTrue(
+                containsBytes(kgitLong.stdout, renameLine),
+                "long status did not emit the raw rename paths"
+            )
+            assertFalse(
+                containsBytes(kgitLong.stdout, "\uFFFD".encodeToByteArray()),
+                "long status decoded non-UTF-8 paths into replacement characters"
+            )
+
             // Second commit changes the raw path blob; log --graph -p must keep
             // the raw path bytes in the indented diff output.
             setIndex(listOf(newPath to secondBlob))
@@ -946,10 +969,6 @@ class Wave4CliPart2InteropTest {
             // decoding them to U+FFFD replacement characters.
             assertTrue(kgitLog.stdout.contains(0xFE.toByte()), "new path byte missing")
             assertTrue(kgitLog.stdout.contains(0xFF.toByte()), "old path byte missing")
-            fun containsBytes(haystack: ByteArray, needle: ByteArray): Boolean =
-                haystack.size >= needle.size && (0..haystack.size - needle.size).any { start ->
-                    needle.indices.all { haystack[start + it] == needle[it] }
-                }
             val replacement = "\uFFFD".encodeToByteArray()
             assertFalse(
                 containsBytes(kgitLog.stdout, replacement),

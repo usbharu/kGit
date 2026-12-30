@@ -263,6 +263,26 @@ class ReviewCliFixesInteropTest {
     }
 
     @Test
+    fun statusRejectsExplicitLongWithZeroTerminationLikeGit() {
+        requireGit()
+        withTempDir { root ->
+            val repo = root.resolve("repo")
+            initCommittedRepo(repo, mapOf("f.txt" to "one\n"))
+            for (args in listOf(
+                arrayOf("status", "--long", "-z"),
+                arrayOf("status", "-z", "--long")
+            )) {
+                val expected = runGit(repo, *args)
+                val actual = runKg(repo, *args)
+                assertEquals(128, expected.exitCode, args.joinToString(" "))
+                assertEquals(expected.exitCode, actual.exitCode, args.joinToString(" "))
+                assertEquals(expected.stdoutText(), actual.stdoutText())
+                assertEquals(expected.stderr, actual.stderr)
+            }
+        }
+    }
+
+    @Test
     fun updateRefStdinAppliesUpdateAndDeleteAsOneTransaction() {
         requireGit()
         withTempDir { root ->

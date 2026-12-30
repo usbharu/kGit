@@ -4969,7 +4969,8 @@ object Cli {
                     repository,
                     status,
                     repository.config.getBoolean("core", null, "quotepath") ?: true,
-                    prefix.encodeToByteArray()
+                    prefix.encodeToByteArray(),
+                    statusRawPathResolver(repository)
                 )
                 return 1
             }
@@ -6647,6 +6648,7 @@ object Cli {
         host: CliHost
     ): Int {
         var format = StatusFormat.LONG
+        var explicitLong = false
         var zeroTerminated = false
         var showBranch = false
         var untrackedMode = UntrackedFilesMode.NORMAL
@@ -6672,7 +6674,10 @@ object Cli {
                     }
                 }
                 argument == "-s" || argument == "--short" -> format = StatusFormat.SHORT
-                argument == "--long" -> format = StatusFormat.LONG
+                argument == "--long" -> {
+                    format = StatusFormat.LONG
+                    explicitLong = true
+                }
                 argument == "-z" -> zeroTerminated = true
                 argument == "-b" || argument == "--branch" -> showBranch = true
                 // The argument is optional and this spelling (without '=')
@@ -6708,6 +6713,9 @@ object Cli {
             }
             index++
         }
+        if (explicitLong && zeroTerminated) {
+            throw CliFailure("options '--long' and '-z' cannot be used together")
+        }
         // `-z` always uses porcelain's root-relative paths, regardless of
         // option order, but an explicit `--porcelain=v2` stays v2.
         if (zeroTerminated && format != StatusFormat.PORCELAIN_V2) {
@@ -6735,26 +6743,9 @@ object Cli {
         )
         val quotePaths = repository.config.getBoolean("core", null, "quotepath") ?: true
         // StatusEntry keeps paths as lossy Strings; recover the original bytes
-        // from the index and HEAD tree where possible so porcelain output does
-        // not corrupt non-UTF-8 names.
-        val rawPathBytes = HashMap<String, ByteArray>()
-        fun rememberPath(path: String, bytes: ByteArray) {
-            if (!rawPathBytes.containsKey(path)) rawPathBytes[path] = bytes.copyOf()
-        }
-        for (entry in repository.indexFile.read().entries) {
-            rememberPath(entry.path, entry.pathBytes)
-        }
-        repository.headCommitId()?.let { head ->
-            val raw = repository.objectDatabase.readRaw(head)
-            if (raw.type == ObjectType.COMMIT) {
-                val tree = Commit.parse(raw.data).tree
-                for (item in TreeFlattener(repository.objectDatabase).flatten(tree)) {
-                    rememberPath(item.path, item.pathBytes)
-                }
-            }
-        }
-        fun rawPath(path: String): ByteArray =
-            rawPathBytes[path] ?: path.encodeToByteArray()
+        // from the index and HEAD tree where possible so output does not
+        // corrupt non-UTF-8 names.
+        val rawPath = statusRawPathResolver(repository)
 
         if (format == StatusFormat.PORCELAIN_V2) {
             printPorcelainV2(
@@ -6764,7 +6755,7 @@ object Cli {
                 zeroTerminated,
                 quotePaths,
                 prefixBytes,
-                ::rawPath
+                rawPath
             )
             return 0
         }
@@ -6826,7 +6817,7 @@ object Cli {
             return 0
         }
 
-        printLongStatus(out, repository, status, quotePaths, prefixBytes)
+        printLongStatus(out, repository, status, quotePaths, prefixBytes, rawPath)
         return 0
     }
 
@@ -13551,12 +13542,33 @@ object Cli {
         return builder.toByteArray()
     }
 
+    private fun statusRawPathResolver(repository: Repository): (String) -> ByteArray {
+        val rawPathBytes = HashMap<String, ByteArray>()
+        fun rememberPath(path: String, bytes: ByteArray) {
+            if (!rawPathBytes.containsKey(path)) rawPathBytes[path] = bytes.copyOf()
+        }
+        for (entry in repository.indexFile.read().entries) {
+            rememberPath(entry.path, entry.pathBytes)
+        }
+        repository.headCommitId()?.let { head ->
+            val raw = repository.objectDatabase.readRaw(head)
+            if (raw.type == ObjectType.COMMIT) {
+                val tree = Commit.parse(raw.data).tree
+                for (item in TreeFlattener(repository.objectDatabase).flatten(tree)) {
+                    rememberPath(item.path, item.pathBytes)
+                }
+            }
+        }
+        return { path -> rawPathBytes[path] ?: path.encodeToByteArray() }
+    }
+
     private fun printLongStatus(
         out: Output,
         repository: Repository,
         status: Status,
         quotePaths: Boolean,
-        prefixBytes: ByteArray = ByteArray(0)
+        prefixBytes: ByteArray = ByteArray(0),
+        rawPath: (String) -> ByteArray = { it.encodeToByteArray() }
     ) {
         val branch = status.branch
         var trackingPrinted = false
@@ -13660,7 +13672,7 @@ object Cli {
             if (oldPath != null) {
                 out.bytes(
                     quotePathBytes(
-                        displayStatusPathBytes(oldPath.encodeToByteArray(), prefixBytes),
+                        displayStatusPathBytes(rawPath(oldPath), prefixBytes),
                         quotePaths
                     )
                 )
@@ -13668,7 +13680,7 @@ object Cli {
             }
             out.bytes(
                 quotePathBytes(
-                    displayStatusPathBytes(entry.pathBytes, prefixBytes),
+                    displayStatusPathBytes(rawPath(entry.path), prefixBytes),
                     quotePaths
                 )
             )
