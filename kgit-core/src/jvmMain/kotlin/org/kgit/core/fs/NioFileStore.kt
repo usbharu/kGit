@@ -23,6 +23,7 @@ import java.nio.file.attribute.BasicFileAttributes
 import java.nio.file.attribute.PosixFileAttributeView
 import java.nio.file.attribute.PosixFilePermission
 import java.nio.file.attribute.PosixFilePermissions
+import java.util.UUID
 import java.nio.file.NoSuchFileException as JavaNoSuchFileException
 
 /**
@@ -231,9 +232,9 @@ class NioFileStore(val root: Path) : RootedFileStore {
         ensureWritablePathInsideRoot(parent, path)
         Files.createDirectories(parent)
 
-        val temporary = Files.createTempFile(parent, ".kgit-", ".tmp")
+        var temporary: Path? = null
         try {
-            Files.write(temporary, data)
+            temporary = writeTemporaryFile(parent, data)
             applyPermissions(temporary, executable)
             try {
                 Files.move(
@@ -246,7 +247,47 @@ class NioFileStore(val root: Path) : RootedFileStore {
                 Files.move(temporary, target, StandardCopyOption.REPLACE_EXISTING)
             }
         } finally {
-            Files.deleteIfExists(temporary)
+            temporary?.let {
+                try {
+                    Files.deleteIfExists(it)
+                } catch (_: IOException) {
+                    // Preserve the original failure when cleanup also fails.
+                }
+            }
+        }
+    }
+
+    /**
+     * Writes [data] to a fresh temporary file in [parent].
+     *
+     * `Files.createTempFile` requests mode 0600 on POSIX, which ignores the
+     * process umask and makes every written file private. Creating the file
+     * with `CREATE_NEW` uses the filesystem default (`0666 & ~umask`), which
+     * matches how Git creates working-tree and metadata files.
+     */
+    private fun writeTemporaryFile(parent: Path, data: ByteArray): Path {
+        while (true) {
+            val candidate = parent.resolve(".kgit-${UUID.randomUUID()}.tmp")
+            val stream = try {
+                Files.newOutputStream(
+                    candidate,
+                    StandardOpenOption.CREATE_NEW,
+                    StandardOpenOption.WRITE
+                )
+            } catch (_: FileAlreadyExistsException) {
+                continue
+            }
+            try {
+                stream.use { it.write(data) }
+                return candidate
+            } catch (exception: Throwable) {
+                try {
+                    Files.deleteIfExists(candidate)
+                } catch (_: IOException) {
+                    // Preserve the original write failure.
+                }
+                throw exception
+            }
         }
     }
 
