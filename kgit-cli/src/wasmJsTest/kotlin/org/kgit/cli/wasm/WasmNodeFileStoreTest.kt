@@ -212,6 +212,25 @@ class WasmNodeFileStoreTest {
             assertTrue(store.isDirectory("nonempty-dest"))
             assertEquals("child", store.read("nonempty-dest/child.txt").decodeToString())
             assertEquals("source", store.read("source.txt").decodeToString())
+
+            if (!windows) {
+                // A permission failure is not a destination conflict. The
+                // fallback must not unlink the existing destination.
+                store.write("locked/source.txt", "locked-source".encodeToByteArray())
+                store.write("locked-target.txt", "locked-target".encodeToByteArray())
+                val lockedDir = HostPath.resolve(root, "locked", windows)
+                val lockedSource = HostPath.resolve(lockedDir, "source.txt", windows)
+                val lockedTarget = HostPath.resolve(root, "locked-target.txt", windows)
+                wasmTestChmod(lockedDir, 0x16D) // 0o555
+                try {
+                    val lockedResult = nodeMove(lockedSource, lockedTarget, replaceExisting = true)
+                    assertTrue(lockedResult.startsWith("E|"), lockedResult)
+                    assertEquals("locked-target", store.read("locked-target.txt").decodeToString())
+                    assertEquals("locked-source", store.read("locked/source.txt").decodeToString())
+                } finally {
+                    wasmTestChmod(lockedDir, 0x1ED) // 0o755
+                }
+            }
         } finally {
             wasmTestCleanup(scratch)
         }

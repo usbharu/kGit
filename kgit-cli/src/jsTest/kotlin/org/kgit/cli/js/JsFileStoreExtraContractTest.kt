@@ -95,6 +95,35 @@ class JsFileStoreExtraContractTest {
     }
 
     @Test
+    fun atomicMovePreservesDestinationOnNonConflictFailure() {
+        withStore { scratch, _ ->
+            val host = JsCliHost(cwd = scratch.toString())
+            val target = (scratch / "target.txt").toString()
+            val missing = (scratch / "missing.txt").toString()
+            host.writeText(target, "keep")
+            assertFailsWith<okio.IOException> {
+                host.atomicMove(missing, target, replaceExisting = true)
+            }
+            assertEquals("keep", host.readText(target))
+
+            val source = (scratch / "source.txt").toString()
+            host.writeText(source, "new")
+            val directory = (scratch / "destination-dir").toString()
+            host.createDirectories(directory)
+            assertFailsWith<okio.IOException> {
+                host.atomicMove(source, directory, replaceExisting = true)
+            }
+            assertTrue(host.isDirectory(directory))
+            assertTrue(host.pathExists(source))
+            assertEquals("new", host.readText(source))
+
+            host.atomicMove(source, target, replaceExisting = true)
+            assertFalse(host.pathExists(source))
+            assertEquals("new", host.readText(target))
+        }
+    }
+
+    @Test
     fun missingPathsAndInvalidArgumentsFollowTheCommonContract() {
         withStore { _, store ->
             store.write("file", byteArrayOf(1))

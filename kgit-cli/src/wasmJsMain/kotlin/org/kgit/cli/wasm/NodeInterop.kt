@@ -409,6 +409,17 @@ internal external fun nodeReadRange(path: String, offsetText: String, length: In
                 fs.renameSync(temporary, path);
                 temporary = null;
             } catch (renameError) {
+                const retryableCodes = new Set(['EEXIST', 'ENOTEMPTY', 'EISDIR']);
+                if (!renameError || !retryableCodes.has(renameError.code)) {
+                    throw renameError;
+                }
+                if (pathModule.dirname(temporary) !== pathModule.dirname(path)) {
+                    throw renameError;
+                }
+                const temporaryMetadata = lstatOrNull(temporary);
+                if (!temporaryMetadata || temporaryMetadata.isDirectory()) {
+                    throw renameError;
+                }
                 const target = lstatOrNull(path);
                 if (!target || target.isDirectory()) throw renameError;
                 fs.unlinkSync(path);
@@ -546,28 +557,24 @@ internal external fun nodeDeleteRecursively(path: String): String
                 fs.renameSync(source, target);
             } catch (renameError) {
                 if (!replaceExisting) throw renameError;
-                // Only retry when the source still exists and the failure is a
-                // destination collision with a replaceable target. Missing
-                // sources and non-empty directories must leave the existing
-                // destination untouched.
+                // Only retry when the source still exists, the move stays
+                // within one parent and the failure is a destination file
+                // collision. Permission failures, cross-parent moves, missing
+                // sources and directories must leave the destination untouched.
                 const retryableCodes = new Set([
-                    'EEXIST', 'ENOTEMPTY', 'EPERM', 'EACCES', 'EISDIR'
+                    'EEXIST', 'ENOTEMPTY', 'EISDIR'
                 ]);
                 if (!renameError || !retryableCodes.has(renameError.code)) {
                     throw renameError;
                 }
-                const sourceMetadata = lstatOrNull(source);
-                if (!sourceMetadata) throw renameError;
-                const existing = lstatOrNull(target);
-                if (!existing) throw renameError;
-                if (existing.isDirectory()) {
-                    // Windows cannot rename over an existing directory; an
-                    // empty destination is part of the CliHost move contract.
-                    if (fs.readdirSync(target).length > 0) throw renameError;
-                    fs.rmdirSync(target);
-                } else {
-                    fs.unlinkSync(target);
+                if (pathModule.dirname(source) !== pathModule.dirname(target)) {
+                    throw renameError;
                 }
+                const sourceMetadata = lstatOrNull(source);
+                if (!sourceMetadata || sourceMetadata.isDirectory()) throw renameError;
+                const existing = lstatOrNull(target);
+                if (!existing || existing.isDirectory()) throw renameError;
+                fs.unlinkSync(target);
                 fs.renameSync(source, target);
             }
             return 'K';

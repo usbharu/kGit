@@ -262,6 +262,26 @@ internal fun exerciseOkioFileStore(
     assertFalse(conflictStore.exists("source.txt"))
     assertEquals("new", conflictStore.read("target.txt").decodeToString())
     conflictStore.delete("target.txt")
+
+    val nonConflict = NonConflictFailureFileSystem(fileSystem)
+    val nonConflictStore = OkioFileStore(nonConflict, faultRoot)
+    nonConflictStore.write("source.txt", "new".encodeToByteArray())
+    nonConflictStore.write("target.txt", "old".encodeToByteArray())
+    nonConflict.failNextMove = true
+    assertFailsWith<IOException> { nonConflictStore.move("source.txt", "target.txt") }
+    assertEquals("old", nonConflictStore.read("target.txt").decodeToString())
+    assertTrue(nonConflictStore.exists("source.txt"))
+
+    val crossParentConflict = ConflictOnceFileSystem(fileSystem)
+    val crossParentStore = OkioFileStore(crossParentConflict, faultRoot)
+    crossParentStore.write("nested/source.txt", "new".encodeToByteArray())
+    crossParentStore.write("cross-target.txt", "old".encodeToByteArray())
+    assertTrue(crossParentConflict.failNextMove)
+    assertFailsWith<IOException> {
+        crossParentStore.move("nested/source.txt", "cross-target.txt")
+    }
+    assertEquals("old", crossParentStore.read("cross-target.txt").decodeToString())
+    assertTrue(crossParentStore.exists("nested/source.txt"))
 }
 
 private class DisappearingSourceFileSystem(delegate: FileSystem) : ForwardingFileSystem(delegate) {
@@ -284,6 +304,18 @@ private class ConflictOnceFileSystem(delegate: FileSystem) : ForwardingFileSyste
         if (failNextMove && metadataOrNull(target) != null) {
             failNextMove = false
             throw IOException("EEXIST: target already exists")
+        }
+        super.atomicMove(source, target)
+    }
+}
+
+private class NonConflictFailureFileSystem(delegate: FileSystem) : ForwardingFileSystem(delegate) {
+    var failNextMove = false
+
+    override fun atomicMove(source: Path, target: Path) {
+        if (failNextMove) {
+            failNextMove = false
+            throw IOException("disk full")
         }
         super.atomicMove(source, target)
     }

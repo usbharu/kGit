@@ -502,17 +502,17 @@ class OkioFileStore(
             failure.cause?.let { append(' ').append(it.message ?: "") }
         }.lowercase()
         val notAConflict = listOf(
-            "eacces", "eperm", "permission", "exdev", "cross-device", "cross device",
-            "enoent", "no such file", "enotdir", "not a directory",
-            "enotempty", "directory not empty", "input/output"
+            "eacces", "eperm", "access is denied", "permission denied", "permission",
+            "exdev", "cross-device", "cross device", "enoent", "no such file",
+            "enotdir", "not a directory", "enotempty", "directory not empty",
+            "eisdir", "is a directory", "enospc", "no space", "disk full",
+            "input/output", "eio"
         )
         if (notAConflict.any { it in message }) return false
-        if (OkioPlatformOps.isPosixHost) {
-            return listOf(
-                "eexist", "already exists", "file exists", "conflict", "target exists"
-            ).any { it in message }
-        }
-        return true
+        return listOf(
+            "eexist", "already exists", "file exists", "error_already_exists",
+            "error_file_exists", "conflict", "target exists"
+        ).any { it in message }
     }
 
     /**

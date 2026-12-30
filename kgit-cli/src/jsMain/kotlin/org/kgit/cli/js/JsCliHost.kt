@@ -152,7 +152,20 @@ class JsCliHost(
         try {
             fileSystem.atomicMove(from, to)
         } catch (first: okio.IOException) {
-            if (!replaceExisting || fileSystem.metadataOrNull(to) == null) throw first
+            if (!replaceExisting || from.parent != to.parent) throw first
+            val targetMetadata = try {
+                fileSystem.metadataOrNull(to)
+            } catch (_: okio.IOException) {
+                null
+            } ?: throw first
+            if (targetMetadata.isDirectory) throw first
+            val sourceMetadata = try {
+                fileSystem.metadataOrNull(from)
+            } catch (_: okio.IOException) {
+                null
+            } ?: throw first
+            if (sourceMetadata.isDirectory) throw first
+            if (!isReplaceConflict(first)) throw first
             fileSystem.delete(to, mustExist = false)
             try {
                 fileSystem.atomicMove(from, to)
@@ -160,6 +173,25 @@ class JsCliHost(
                 throw first
             }
         }
+    }
+
+    private fun isReplaceConflict(failure: okio.IOException): Boolean {
+        val message = buildString {
+            append(failure.message ?: "")
+            failure.cause?.let { append(' ').append(it.message ?: "") }
+        }.lowercase()
+        val notAConflict = listOf(
+            "eacces", "eperm", "access is denied", "permission denied", "permission",
+            "exdev", "cross-device", "cross device", "enoent", "no such file",
+            "enotdir", "not a directory", "enotempty", "directory not empty",
+            "eisdir", "is a directory", "enospc", "no space", "disk full",
+            "input/output", "eio"
+        )
+        if (notAConflict.any { it in message }) return false
+        return listOf(
+            "eexist", "already exists", "file exists", "error_already_exists",
+            "error_file_exists", "conflict", "target exists"
+        ).any { it in message }
     }
 
     private fun permissionBits(path: String): Int? = try {
