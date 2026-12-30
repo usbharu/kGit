@@ -521,14 +521,19 @@ class Wave4CliPart2InteropTest {
             Files.writeString(repo.resolve("base.txt"), "amended\n")
             git(repo, "add", "base.txt")
 
+            val before = System.currentTimeMillis() / 1000L
             val amend = runKg(repo, "commit", "--amend", "--reset-author", "-m", "reset")
+            val after = System.currentTimeMillis() / 1000L
             assertEquals(0, amend.exitCode, amend.stderr)
             assertEquals(
                 "Alice Ünïcode <alice@example.com>",
                 git(repo, "log", "-1", "--format=%an <%ae>").trim()
             )
             val authorDate = git(repo, "log", "-1", "--format=%at").trim().toLong()
-            assertTrue(authorDate > 1700000000L, "author timestamp was not reset: $authorDate")
+            assertTrue(
+                authorDate in before..after,
+                "author timestamp $authorDate was outside the commit window $before..$after"
+            )
             assertEquals(
                 "reset",
                 git(repo, "log", "-1", "--format=%s").trim()

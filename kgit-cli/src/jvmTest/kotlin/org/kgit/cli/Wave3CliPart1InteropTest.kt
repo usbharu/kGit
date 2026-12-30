@@ -236,15 +236,27 @@ class Wave3CliPart1InteropTest {
             both("config", "list", "--local")
 
             // The task also requires the hyphenated aliases to be accepted.
-            for (args in listOf(
-                arrayOf("config", "get-all", "demo.sub.nested"),
-                arrayOf("config", "get-regexp", "^demo\\."),
-                arrayOf("config", "unset-all", "demo.none")
+            // Compare each alias against the equivalent Git 2.56.1 option form
+            // so exit code and stdout are verified strictly.
+            for ((kgitArgs, gitArgs) in listOf(
+                arrayOf("config", "get-all", "demo.sub.nested") to
+                    arrayOf("config", "--get-all", "demo.sub.nested"),
+                arrayOf("config", "get-regexp", "^demo\\.") to
+                    arrayOf("config", "--get-regexp", "^demo\\."),
+                arrayOf("config", "unset-all", "demo.none") to
+                    arrayOf("config", "--unset-all", "demo.none")
             )) {
-                val result = runKg(kgitRepo, *args, env = env)
-                assertTrue(
-                    result.exitCode == 0 || result.exitCode == 1 || result.exitCode == 5,
-                    "${args.joinToString(" ")} failed: ${result.stderr}"
+                val gitResult = runGit(gitRepo, *gitArgs, environment = env)
+                val kgitResult = runKg(kgitRepo, *kgitArgs, env = env)
+                assertEquals(
+                    gitResult.exitCode,
+                    kgitResult.exitCode,
+                    kgitArgs.joinToString(" ") + ": ${kgitResult.stderr}"
+                )
+                assertContentEquals(
+                    gitResult.stdout,
+                    kgitResult.stdout,
+                    kgitArgs.joinToString(" ")
                 )
             }
             assertEquals(
