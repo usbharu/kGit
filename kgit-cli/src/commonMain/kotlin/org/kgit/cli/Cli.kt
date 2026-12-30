@@ -921,8 +921,9 @@ object Cli {
         }
 
         fun globalLayers(): List<ConfigLayer> {
-            val explicit = host.env["GIT_CONFIG_GLOBAL"]?.takeIf { it.isNotEmpty() }
+            val explicit = host.env["GIT_CONFIG_GLOBAL"]
             if (explicit != null) {
+                if (explicit.isEmpty()) return emptyList()
                 val path = host.resolvePath(workDir, explicit)
                 return listOf(makeLayer("global", path, path))
             }
@@ -940,7 +941,25 @@ object Cli {
         }
 
         fun globalWriteLayer(): ConfigLayer {
-            val explicit = host.env["GIT_CONFIG_GLOBAL"]?.takeIf { it.isNotEmpty() }
+            val explicit = host.env["GIT_CONFIG_GLOBAL"]
+            if (explicit != null && explicit.isEmpty()) {
+                // Git resolves the empty GIT_CONFIG_GLOBAL against the working
+                // directory, fails reads as a missing file and fails writes
+                // with "Is a directory".
+                return ConfigLayer(
+                    scope = "global",
+                    displayPath = "",
+                    store = host.fileStore(workDir),
+                    fileName = "config",
+                    exists = false,
+                    config = GitConfig(),
+                    saveFailure = CliFailure(
+                        "could not write config file : Is a directory",
+                        exitCode = 4,
+                        prefix = "error"
+                    )
+                )
+            }
             val path = if (explicit != null) {
                 host.resolvePath(workDir, explicit)
             } else {
@@ -12208,16 +12227,18 @@ object Cli {
         if (!configFlagEnabled(host.env["GIT_CONFIG_NOSYSTEM"])) {
             host.systemConfigPath(workDir)?.let { fallbacks.add(loadAbsolute(it)) }
         }
-        val explicit = host.env["GIT_CONFIG_GLOBAL"]?.takeIf { it.isNotEmpty() }
-        if (explicit != null) {
-            fallbacks.add(loadAbsolute(host.resolvePath(workDir, explicit)))
-        } else {
-            host.xdgConfigHome()?.let {
-                fallbacks.add(loadAbsolute(host.resolvePath(it, "git/config")))
+        val explicit = host.env["GIT_CONFIG_GLOBAL"]
+        when {
+            explicit == null -> {
+                host.xdgConfigHome()?.let {
+                    fallbacks.add(loadAbsolute(host.resolvePath(it, "git/config")))
+                }
+                host.homeDirectory()?.let {
+                    fallbacks.add(loadAbsolute(host.resolvePath(it, ".gitconfig")))
+                }
             }
-            host.homeDirectory()?.let {
-                fallbacks.add(loadAbsolute(host.resolvePath(it, ".gitconfig")))
-            }
+            explicit.isEmpty() -> Unit
+            else -> fallbacks.add(loadAbsolute(host.resolvePath(workDir, explicit)))
         }
         val combined = GitConfig().withFallbacks(fallbacks)
         val overrides = (host as? ConfigOverrideCliHost)?.overrides ?: emptyList()
@@ -13958,9 +13979,11 @@ object Cli {
         val fileName: String,
         val exists: Boolean,
         val config: GitConfig,
-        val commandLine: Boolean = false
+        val commandLine: Boolean = false,
+        val saveFailure: CliFailure? = null
     ) {
         fun save() {
+            saveFailure?.let { throw it }
             config.save(store, fileName)
         }
     }
