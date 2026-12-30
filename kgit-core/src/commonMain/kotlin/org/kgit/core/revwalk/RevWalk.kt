@@ -16,8 +16,10 @@ enum class RevSort {
 
     /**
      * Newest author timestamp first, while still emitting a commit only after
-     * its children (Git's `--author-date-order`). Equal timestamps preserve
-     * the order in which commits entered the walk.
+     * its children (Git's `--author-date-order`). When multiple starts contain
+     * an ancestor and its descendant, the ancestor waits until it is reached
+     * from the descendant. Equal timestamps preserve the order in which
+     * commits entered the walk.
      */
     AUTHOR_DATE_DESC,
 
@@ -178,14 +180,48 @@ class RevWalk(
     }
 
     private fun initializeDateQueue(): CommitHeap {
-        val queue = CommitHeap(authorDate = RevSort.AUTHOR_DATE_DESC in sorts)
+        val authorDate = RevSort.AUTHOR_DATE_DESC in sorts
+        val queue = CommitHeap(authorDate = authorDate)
+        // Git's --author-date-order never shows a parent before its children.
+        // A start that is an ancestor of another start must therefore not be
+        // queued up front even when its author date is newer; it is scheduled
+        // normally when its descendant path reaches it.
+        val deferredAncestors = if (authorDate) ancestorStarts() else emptySet()
         for (id in starts) {
-            if (id in uninteresting || id in scheduled) continue
+            if (id in uninteresting || id in scheduled || id in deferredAncestors) continue
             scheduled.add(id)
             queue.add(QueuedCommit(id, readCommit(id), nextQueueOrder++))
         }
         dateQueue = queue
         return queue
+    }
+
+    /** Starts reachable as ancestors of another interesting start. */
+    private fun ancestorStarts(): Set<ObjectId> {
+        if (starts.size < 2) return emptySet()
+        val interestingStarts = starts.filter { it !in uninteresting }
+        if (interestingStarts.size < 2) return emptySet()
+        val startSet = interestingStarts.toHashSet()
+        val ancestors = HashSet<ObjectId>()
+        for (start in interestingStarts) {
+            val visited = HashSet<ObjectId>()
+            visited.add(start)
+            val stack = ArrayDeque<ObjectId>()
+            for (parent in parentsToFollow(start, readCommit(start))) {
+                if (parent !in uninteresting) stack.addLast(parent)
+            }
+            while (stack.isNotEmpty()) {
+                val current = stack.removeLast()
+                if (!visited.add(current)) continue
+                if (current in uninteresting) continue
+                if (current in startSet) ancestors.add(current)
+                val commit = readCommit(current)
+                for (parent in parentsToFollow(current, commit)) {
+                    if (parent !in visited) stack.addLast(parent)
+                }
+            }
+        }
+        return ancestors
     }
 
     private fun buildDateOrder(): List<RevCommit> {

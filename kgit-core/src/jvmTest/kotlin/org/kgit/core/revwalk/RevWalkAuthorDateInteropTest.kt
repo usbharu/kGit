@@ -74,6 +74,51 @@ class RevWalkAuthorDateInteropTest {
         }
     }
 
+    @Test
+    fun authorDateOrderDefersAncestorStartsUntilAfterTheirDescendants() {
+        requireGit()
+        withTempDirectory { root ->
+            git(root, "init", "-q", "-b", "main")
+            git(root, "config", "user.name", "Alice")
+            git(root, "config", "user.email", "alice@example.com")
+
+            Files.writeString(root.resolve("f.txt"), "parent\n")
+            git(root, "add", "f.txt")
+            commit(root, authorEpoch = 300, committerEpoch = 100, message = "parent")
+            val parent = git(root, "rev-parse", "HEAD").trim()
+
+            Files.writeString(root.resolve("f.txt"), "parent\nchild\n")
+            git(root, "add", "f.txt")
+            commit(root, authorEpoch = 200, committerEpoch = 200, message = "child")
+            val child = git(root, "rev-parse", "HEAD").trim()
+
+            val expectedParentFirst = ids(
+                git(root, "rev-list", "--author-date-order", parent, child)
+            )
+            val expectedChildFirst = ids(
+                git(root, "rev-list", "--author-date-order", child, parent)
+            )
+            assertEquals(listOf(child, parent), expectedParentFirst)
+            assertEquals(expectedParentFirst, expectedChildFirst)
+
+            val repository = JvmRepository.open(root)
+            for ((startOrder, expected) in listOf(
+                listOf(parent, child) to expectedParentFirst,
+                listOf(child, parent) to expectedChildFirst
+            )) {
+                val walk = RevWalk(repository)
+                for (id in startOrder) walk.markStart(org.kgit.core.ObjectId.fromHexOrNull(id)!!)
+                walk.sort(RevSort.AUTHOR_DATE_DESC)
+                val actual = ArrayList<String>()
+                while (true) {
+                    val commit = walk.next() ?: break
+                    actual.add(commit.id.name())
+                }
+                assertEquals(expected, actual, "start order $startOrder")
+            }
+        }
+    }
+
     private fun ids(output: String): List<String> =
         output.lines().map { it.trim() }.filter { it.isNotEmpty() }
 
