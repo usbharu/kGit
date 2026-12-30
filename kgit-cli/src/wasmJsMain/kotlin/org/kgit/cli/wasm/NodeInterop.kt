@@ -400,7 +400,7 @@ internal external fun nodeReadRange(path: String, offsetText: String, length: In
             const data = Buffer.from(dataBase64, 'base64');
             // Let the umask decide the base mode, then add the owner execute
             // bit without widening group/other permissions.
-            fs.writeFileSync(temporary, data, { mode: 0o644, flag: 'wx' });
+            fs.writeFileSync(temporary, data, { mode: 0o666, flag: 'wx' });
             if (executable) {
                 const current = fs.statSync(temporary).mode & 0o7777;
                 fs.chmodSync(temporary, current | 0o100);
@@ -447,7 +447,7 @@ internal external fun nodeWriteFileAtomic(path: String, dataBase64: String, exec
             try {
                 fs.writeFileSync(path, Buffer.from(dataBase64, 'base64'), {
                     flag: 'wx',
-                    mode: 0o644
+                    mode: 0o666
                 });
             } catch (e) {
                 if (e && e.code === 'EEXIST') return 'X';

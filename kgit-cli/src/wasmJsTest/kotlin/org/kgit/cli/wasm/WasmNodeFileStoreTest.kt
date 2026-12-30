@@ -333,7 +333,20 @@ class WasmNodeFileStoreTest {
         try {
             val root = HostPath.resolve(scratch, "store", windows)
             val store = WasmNodeFileStore(root)
-            val expectedWritten = (0x1A4 and wasmTestUmask().inv()) or 0x40 // 0o644 & ~umask | 0o100
+            val umask = wasmTestUmask()
+            val expectedPlain = 0x1B6 and umask.inv() // 0o666 & ~umask
+            val expectedWritten = expectedPlain or 0x40 // executable adds 0o100
+
+            store.write("plain.txt", "plain\n".encodeToByteArray())
+            assertEquals(
+                expectedPlain,
+                wasmTestStatMode(HostPath.resolve(root, "plain.txt", windows))
+            )
+            assertTrue(store.createNew("plain-created.txt", "plain\n".encodeToByteArray()))
+            assertEquals(
+                expectedPlain,
+                wasmTestStatMode(HostPath.resolve(root, "plain-created.txt", windows))
+            )
 
             store.write("new.sh", "#!/bin/sh\n".encodeToByteArray(), executable = true)
             val writtenPath = HostPath.resolve(root, "new.sh", windows)
