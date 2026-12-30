@@ -86,7 +86,7 @@ jobs:
         if: matrix.smoke-target == 'js' || matrix.smoke-target == 'wasm'
         uses: actions/setup-node@v4
         with:
-          node-version: "24"
+          node-version: "26"
 
       - name: Cache Kotlin/Native toolchain
         if: matrix.native
