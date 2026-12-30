@@ -136,7 +136,7 @@ class OkioFileStore(
         val metadata = fileSystem.metadataOrNull(target) ?: throw NoSuchFileException(path)
         val stored = metadata.symlinkTarget
             ?: throw IllegalArgumentException("not a symbolic link: $path")
-        if (OkioPlatformOps.isPosixHost) {
+        if (posixHost) {
             return OkioPlatformOps.readSymbolicLink(target.toString())
         }
         return stored.toString()
@@ -161,7 +161,7 @@ class OkioFileStore(
             fileSystem.delete(link, mustExist = false)
         }
         try {
-            if (OkioPlatformOps.isPosixHost) {
+            if (posixHost) {
                 OkioPlatformOps.createSymbolicLink(link.toString(), target)
             } else {
                 fileSystem.createSymlink(link, target.toPath())

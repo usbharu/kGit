@@ -151,6 +151,17 @@ internal fun exerciseOkioFileStore(
             store.write("escape/escaped.txt", "nope".encodeToByteArray())
         }
         assertFalse(fileSystem.exists(outside / "escaped.txt"))
+
+        // A non-host or forwarding FileSystem must receive symlink operations
+        // itself instead of the store bypassing it for host primitives.
+        val forwardingRoot = scratch / "forwarding-store"
+        val spy = SymlinkSpyFileSystem(fileSystem, "wrapped-target".toPath())
+        val spyStore = OkioFileStore(spy, forwardingRoot.toString())
+        spyStore.writeSymbolicLink("wrapped-link", "host-target")
+        assertEquals(1, spy.createSymlinkCalls)
+        assertEquals("host-target", spy.createdTarget)
+        assertEquals("wrapped-target", spyStore.readSymbolicLink("wrapped-link"))
+        assertNull(fileSystem.metadataOrNull(forwardingRoot / "wrapped-link"))
     }
 
     if (posixPathsSupported) {
@@ -318,6 +329,28 @@ private class NonConflictFailureFileSystem(delegate: FileSystem) : ForwardingFil
             throw IOException("disk full")
         }
         super.atomicMove(source, target)
+    }
+}
+
+private class SymlinkSpyFileSystem(
+    delegate: FileSystem,
+    private val spoofTarget: Path
+) : ForwardingFileSystem(delegate) {
+    var createSymlinkCalls = 0
+    var createdTarget: String? = null
+    private var created = false
+
+    override fun createSymlink(source: Path, target: Path) {
+        createSymlinkCalls++
+        createdTarget = target.toString()
+        created = true
+    }
+
+    override fun metadataOrNull(path: Path): okio.FileMetadata? {
+        if (created && path.name == "wrapped-link") {
+            return okio.FileMetadata(symlinkTarget = spoofTarget)
+        }
+        return super.metadataOrNull(path)
     }
 }
 
