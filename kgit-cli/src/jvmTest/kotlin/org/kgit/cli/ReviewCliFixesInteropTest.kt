@@ -283,6 +283,48 @@ class ReviewCliFixesInteropTest {
     }
 
     @Test
+    fun forEachRefRejectsNegativeCountWithUsageLikeGit() {
+        requireGit()
+        withTempDir { root ->
+            val repo = root.resolve("repo")
+            initCommittedRepo(repo, mapOf("f.txt" to "one\n"))
+            val expected = runGit(repo, "for-each-ref", "--count=-1")
+            val actual = runKg(repo, "for-each-ref", "--count=-1")
+            assertEquals(129, expected.exitCode)
+            assertEquals(expected.exitCode, actual.exitCode, actual.stderr)
+            assertEquals("", actual.stdoutText())
+            assertTrue(
+                actual.stderr.startsWith("error: invalid --count argument: `-1'"),
+                actual.stderr
+            )
+            assertTrue(actual.stderr.contains("usage: kgit for-each-ref"), actual.stderr)
+        }
+    }
+
+    @Test
+    fun hintsDoNotRecommendUnimplementedCommands() {
+        requireGit()
+        withTempDir { root ->
+            val repo = root.resolve("repo")
+            initCommittedRepo(repo, mapOf("f.txt" to "one\n"))
+            git(repo, "config", "branch.main.remote", "origin")
+            git(repo, "config", "branch.main.merge", "refs/heads/main")
+            val status = runKg(repo, "status")
+            assertEquals(0, status.exitCode, status.stderr)
+            assertTrue(status.stdoutText().contains("upstream is gone"), status.stdoutText())
+            assertFalse(
+                status.stdoutText().contains("branch --unset-upstream"),
+                status.stdoutText()
+            )
+
+            val wt = runKg(repo, "worktree", "add", "-b", "bad..name", "wt")
+            assertNotEquals(0, wt.exitCode)
+            assertTrue(wt.stderr.contains("is not a valid branch name"), wt.stderr)
+            assertFalse(wt.stderr.contains("check-ref-format"), wt.stderr)
+        }
+    }
+
+    @Test
     fun updateRefStdinAppliesUpdateAndDeleteAsOneTransaction() {
         requireGit()
         withTempDir { root ->

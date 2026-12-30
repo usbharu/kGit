@@ -9189,7 +9189,6 @@ object Cli {
                 if (branchNameInvalid(name)) {
                     if (!quiet) err.line("Preparing worktree (new branch '$name')")
                     err.line("fatal: '$name' is not a valid branch name")
-                    err.line("hint: See 'kgit help check-ref-format'")
                     err.line("hint: Disable this message with \"kgit config set " +
                         "advice.refSyntax false\"")
                     return 255
@@ -9277,7 +9276,6 @@ object Cli {
                     if (branchNameInvalid(defaultName)) {
                         if (!quiet) err.line("Preparing worktree (new branch '$defaultName')")
                         err.line("fatal: '$defaultName' is not a valid branch name")
-                        err.line("hint: See 'kgit help check-ref-format'")
                         err.line("hint: Disable this message with \"kgit config set " +
                             "advice.refSyntax false\"")
                         return 255
@@ -10684,13 +10682,30 @@ object Cli {
                 argument.startsWith("--format=") ->
                     format = argument.substringAfter('=')
                 argument == "--count" -> {
-                    count = requiredOptionValue(args, index, argument).toIntOrNull()
-                        ?: throw CliFailure("invalid count")
+                    val raw = requiredOptionValue(args, index, argument)
+                    val parsed = raw.toIntOrNull()
+                    if (parsed == null || parsed < 0) {
+                        throw CliFailure(
+                            "invalid --count argument: `$raw'\n${commandUsage("for-each-ref")}",
+                            exitCode = 129,
+                            prefix = "error"
+                        )
+                    }
+                    count = parsed
                     index++
                 }
-                argument.startsWith("--count=") ->
-                    count = argument.substringAfter('=').toIntOrNull()
-                        ?: throw CliFailure("invalid count")
+                argument.startsWith("--count=") -> {
+                    val raw = argument.substringAfter('=')
+                    val parsed = raw.toIntOrNull()
+                    if (parsed == null || parsed < 0) {
+                        throw CliFailure(
+                            "invalid --count argument: `$raw'\n${commandUsage("for-each-ref")}",
+                            exitCode = 129,
+                            prefix = "error"
+                        )
+                    }
+                    count = parsed
+                }
                 argument == "--sort" -> {
                     sortSpecs.add(requiredOptionValue(args, index, argument))
                     index++
@@ -13592,7 +13607,6 @@ object Cli {
                             out.line(
                                 "Your branch is based on '$upstream', but the upstream is gone."
                             )
-                            out.line("  (use \"kgit branch --unset-upstream\" to fixup)")
                             trackingPrinted = true
                         }
                         ahead != null && behind != null -> {
@@ -14208,7 +14222,8 @@ object Cli {
         "status" to CommandSpec(
             "Working tree",
             "Show the working tree status",
-            "usage: kgit status [--porcelain[=v1|v2]] [-s|--short] [-z] [-b|--branch] " +
+            "usage: kgit status [--porcelain[=v1|v2]] [-s|--short] [--long] [-z] " +
+                "[-b|--branch] " +
                 "[-u|--untracked-files[=no|normal|all]] " +
                 "[--ignored[=no|traditional|matching]] [--] [<pathspec>...]"
         ),
@@ -14232,7 +14247,7 @@ object Cli {
             "Commit history",
             "List commit objects in reverse chronological order",
             "usage: kgit rev-list [--count] [-n <n>|--max-count=<n>] [--reverse] " +
-                "[--topo-order|--date-order] [--first-parent] [--parents] " +
+                "[--topo-order|--date-order|--author-date-order] [--first-parent] [--parents] " +
                 "[--objects|--objects-edge] [--boundary] [--no-merges|--merges] " +
                 "[--abbrev-commit[=<n>]|--no-abbrev-commit] " +
                 "[--all|--branches|--tags|--remotes] [--not] " +
@@ -14304,7 +14319,7 @@ object Cli {
                 "[--] [<ref>]\n" +
                 "   or: kgit reflog delete [-n|--dry-run] [--updateref] <ref>@{<n>}...\n" +
                 "   or: kgit reflog expire [--expire=<time>] " +
-                "[--expire-unreachable=<time>] [--rewrite] [--updateref]\n" +
+                "[--expire-unreachable=<time>] [--updateref]\n" +
                 "                         [--dry-run] [--verbose] [--all [<ref>...]]"
         ),
         "gc" to CommandSpec(
@@ -14432,8 +14447,11 @@ object Cli {
         appendLine()
         appendLine("Options:")
         appendLine("  -C <path>          Run as if started in <path>")
+        appendLine("  -c <name>=<value>  Pass a configuration parameter to the command")
         appendLine("  --git-dir <path>   Use <path> as the Git directory")
-        appendLine("  --version          Show the kGit version")
+        appendLine("  --bare             Treat the repository as a bare repository")
+        appendLine("  --no-pager         Do not pipe output into a pager")
+        appendLine("  -v, --version      Show the kGit version")
         appendLine("  -h, --help         Show this help")
         appendLine("  help [<command>]   Show help for a command")
     }

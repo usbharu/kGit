@@ -101,7 +101,7 @@ no-op / false である。
 
 Okio は wasmJs の共通コアを公開するが、`okio-nodefilesystem` の wasmJs 版は提供して
 いない。`wasmJsMain` は Okio を使わず、`process.getBuiltinModule('fs')` /
-`('path')` / `('os')` を `@JsFun` で同期的に呼ぶ小さな interop を持つ。
+`('path')` / `('buffer')` を `@JsFun` で同期的に呼ぶ小さな interop を持つ。
 `process.getBuiltinModule` は Node.js 24 以降にしかないため、Wasm 実行ファイルには
 Node.js 24 以降が必須である。
 
@@ -116,10 +116,11 @@ Node.js 24 以降が必須である。
   拒否する。欠損は `NoSuchFileException`、上限超過は `FileTooLargeException` に
   変換する。
 - `WasmCliHost`: `process.cwd()` / `process.env` / `process.exit`、fd 経由の
-  バイナリ安全な標準入出力、`os.tmpdir()` + `mkdtemp` の一時ディレクトリ、
-  `Date` ベースの時刻を提供する。リポジトリ探索は `RepositoryLocator` と
-  `WasmRepositoryPath` を使い、`Repository.open` / `Repository.init` には
-  `WasmNodeFileStore` を渡す。
+  バイナリ安全な標準入出力、`Date` ベースの時刻を提供する。一時ディレクトリは
+  `mkdtemp`（0700 固定）を使わず、`WasmCliHost.kt` の `nodeMkdirOnce`（`mkdirSync`）
+  で親ディレクトリ配下にランダム名で作成し、umask を尊重する（衝突時は最大 1000 回
+  再試行）。リポジトリ探索は `RepositoryLocator` と `WasmRepositoryPath` を使い、
+  `Repository.open` / `Repository.init` には `WasmNodeFileStore` を渡す。
 - バイナリデータは Kotlin/Wasm の `Base64` と Node `Buffer` の間で往復する。
   `process.stdout` は使わず `fs.writeSync(fd, Buffer)` で書き切るため、
   `process.exit()` 後も出力が欠けない。

@@ -180,7 +180,9 @@ private val emptyGlobalConfig: Path = Files.createTempFile("kgit-empty-gitconfig
  */
 internal fun normalizeGitStatusHintsForKgit(text: String): String {
     var upstream = "origin/main"
-    val lines = text.split("\n").map { line ->
+    val lines = text.split("\n")
+        .filterNot { it == "  (use \"git branch --unset-upstream\" to fixup)" }
+        .map { line ->
         Regex("^Your branch (?:is (?:ahead of|behind) |and )'([^']+)'").find(line)?.let {
             upstream = it.groupValues[1]
         }
@@ -203,7 +205,6 @@ internal fun normalizeGitStatusHintsForKgit(text: String): String {
             .replace("(use \"git add -f <file>...\" to include in what will be committed)", "(use \"kgit add -f <file>...\" to include in what will be committed)")
             .replace("(use \"git add\" to track)", "(use \"kgit add\" to track)")
             .replace("(use \"git add\" and/or \"git commit -a\")", "(use \"kgit add\" and/or \"kgit commit -a\")")
-            .replace("(use \"git branch --unset-upstream\" to fixup)", "(use \"kgit branch --unset-upstream\" to fixup)")
             .replace("(use \"git push\" to publish your local commits)", "(use \"kgit push\" to publish your local commits)")
             .replace("(use \"git pull\" to update your local branch)", "(use \"kgit merge $upstream\" to update your local branch)")
             .replace(

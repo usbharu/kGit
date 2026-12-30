@@ -66,8 +66,9 @@ pathspec と、ファイルに一致する末尾 `/` の pathspec も拒否し�
 materialize せず、フラグを保持します。
 
 `gc` は到達可能なオブジェクトを pack し、pack 済みになった loose object だけを
-削除します。到達不能な loose object は削除しません。`gc --prune=now` は安全な
-並行 prune を保証できないため、リポジトリを変更せずに exit 128 で拒否します。
+削除します。到達不能な loose object は削除しません。`gc --prune` / `gc --prune=<value>` は
+指定値（`now` や相対時刻など）に関わらず、安全な並行 prune を保証できないため、
+リポジトリを変更せずに exit 128 で拒否します。
 
 CLI の `clone` は常に宛先の兄弟ディレクトリに一時ディレクトリを作り、その中だけで
 clone を組み立てます。失敗時に削除するのはこの一時ディレクトリだけです。コアの
@@ -353,7 +354,8 @@ KGIT=/path/to/kgit-cli ./scripts/interop-smoke.sh
   `push` はローカルパスと `file://` URL に対応
 - `refs/replace/*` による object 置換と `info/grafts` による履歴改変、lowercase
   one-level root ref は未対応
-- `gc --prune=now` は未対応。到達不能オブジェクトの削除は行わない
+- `gc --prune` / `gc --prune=<value>` は未対応（指定値に関わらず拒否）。到達不能オブジェクトの
+  削除は行わない
 - `CloneService` の既定 (`ownsDestination = false`) は失敗時に宛先を削除しない。
   部分的な内容が残るため、呼び出し元が後始末する必要がある
 - SHA-256 リポジトリは未対応 (SHA-1 前提)
