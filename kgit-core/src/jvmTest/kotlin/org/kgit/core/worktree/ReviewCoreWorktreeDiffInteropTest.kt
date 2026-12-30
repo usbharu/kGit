@@ -1,6 +1,8 @@
 package org.kgit.core.worktree
 
 import org.junit.jupiter.api.Assumptions.assumeTrue
+import org.kgit.core.diff.DiffService
+import org.kgit.core.diff.UnifiedDiffFormatter
 import org.kgit.core.repo.GitConfig
 import org.kgit.core.repo.JvmHostEnvironment
 import org.kgit.core.repo.JvmRepository
@@ -11,6 +13,7 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.util.Comparator
 import kotlin.test.Test
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
@@ -121,6 +124,74 @@ class ReviewCoreWorktreeDiffInteropTest {
             }
         }
     }
+
+    @Test
+    fun submoduleUntrackedFilesAffectStatusButNotDiff() {
+        requireGit()
+        withTempDirectory { root ->
+            val source = root.resolve("source")
+            initRepository(source)
+            write(source, "a.txt", "one\n")
+            git(source, "add", "a.txt")
+            git(source, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "one")
+
+            val repo = root.resolve("repo")
+            initRepository(repo)
+            write(repo, "top.txt", "top\n")
+            git(repo, "add", "top.txt")
+            git(repo, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "base")
+            git(
+                repo,
+                "-c", "protocol.file.allow=always",
+                "submodule", "add", "-q", source.toString(), "sub"
+            )
+            git(repo, "add", "-A")
+            git(repo, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "add submodule")
+
+            val repository = openRepository(repo)
+            val statusService = StatusService(repository)
+            val diffService = DiffService(repository)
+            val formatter = UnifiedDiffFormatter()
+            val head = requireNotNull(repository.headCommitId())
+
+            write(repo.resolve("sub"), "untracked.txt", "u\n")
+            assertEquals(
+                " M sub\n",
+                gitText(repo, "status", "--porcelain")
+            )
+            assertEquals(
+                listOf("sub"),
+                runUnderTest { statusService.compute(UntrackedFilesMode.NO) }
+                    .changed.map { it.path }
+            )
+            assertEquals(
+                emptyList(),
+                runUnderTest { diffService.indexToWorktree() }.map { it.path }
+            )
+            assertEquals(
+                emptyList(),
+                runUnderTest { diffService.commitToWorktree(head) }.map { it.path }
+            )
+            assertContentEquals(
+                ByteArray(0),
+                UnifiedDiffFormatter().format(runUnderTest { diffService.commitToWorktree(head) })
+            )
+
+            write(repo.resolve("sub"), "a.txt", "two\n")
+            assertEquals(" M sub\n", gitText(repo, "status", "--porcelain"))
+            val expected = runGit(repo, "diff", "--no-color").stdout
+            assertTrue("-dirty" in expected.decodeToString(), expected.decodeToString())
+            val indexEntries = runUnderTest { diffService.indexToWorktree() }
+            assertContentEquals(expected, formatter.format(indexEntries))
+            assertContentEquals(
+                expected,
+                formatter.format(runUnderTest { diffService.commitToWorktree(head) })
+            )
+        }
+    }
+
+    private fun gitText(directory: Path, vararg args: String): String =
+        runGit(directory, *args).stdout.decodeToString()
 
     private fun gitCheckAttr(root: Path, path: String): Map<String, String> {
         val result = runGit(root, "check-attr", "text", "diff", "merge", "--", path)

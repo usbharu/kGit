@@ -371,7 +371,11 @@ internal data class SubmoduleState(
 )
 
 internal object SubmoduleSupport {
-    fun inspect(workTree: FileStore, path: String): SubmoduleState? {
+    fun inspect(
+        workTree: FileStore,
+        path: String,
+        untrackedFiles: UntrackedFilesMode = UntrackedFilesMode.NORMAL
+    ): SubmoduleState? {
         val gitDirPath = resolveGitDir(workTree, path) ?: return null
         if (!workTree.isDirectory(gitDirPath)) return null
         val repository = try {
@@ -388,15 +392,18 @@ internal object SubmoduleSupport {
             null
         }
         val dirty = try {
-            StatusService(repository).compute().entries.any { it.code != "  " }
+            StatusService(repository).compute(untrackedFiles).entries.any { it.code != "  " }
         } catch (_: Exception) {
             false
         }
         return SubmoduleState(head, dirty)
     }
 
-    fun isDirty(workTree: FileStore, path: String): Boolean =
-        inspect(workTree, path)?.dirty == true
+    fun isDirty(
+        workTree: FileStore,
+        path: String,
+        untrackedFiles: UntrackedFilesMode = UntrackedFilesMode.NORMAL
+    ): Boolean = inspect(workTree, path, untrackedFiles)?.dirty == true
 
     private fun resolveGitDir(workTree: FileStore, path: String): String? {
         val dotGit = if (path.isEmpty()) ".git" else "$path/.git"

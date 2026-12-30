@@ -11,6 +11,8 @@ import org.kgit.core.objects.TreeItem
 import org.kgit.core.repo.Repository
 import org.kgit.core.worktree.GitAttributes
 import org.kgit.core.worktree.Pathspec
+import org.kgit.core.worktree.SubmoduleSupport
+import org.kgit.core.worktree.UntrackedFilesMode
 
 /** The kind of change represented by a [DiffEntry]. */
 enum class DiffStatus(val letter: Char) {
@@ -659,7 +661,9 @@ class DiffService(
             // this repository's object database. An unreadable HEAD is left
             // as the index id rather than reported as a deletion.
             val head = submoduleHead(path) ?: fallbackGitlinkId ?: return null
-            if (org.kgit.core.worktree.SubmoduleSupport.isDirty(store, path)) {
+            // `git diff` only marks a submodule `-dirty` for tracked changes;
+            // untracked files inside the submodule affect status, not diff.
+            if (SubmoduleSupport.isDirty(store, path, UntrackedFilesMode.NO)) {
                 val dirtyText = "Subproject commit ${head.name()}-dirty\n".encodeToByteArray()
                 return WorkTreeContent(FileMode.GITLINK, dirtyText, head)
             }
