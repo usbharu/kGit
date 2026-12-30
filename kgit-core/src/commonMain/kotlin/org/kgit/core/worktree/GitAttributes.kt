@@ -64,8 +64,16 @@ data class EolAttributes(
  *
  * Supported attributes are `text`, `-text`, `text=auto`, `eol=lf`,
  * `eol=crlf`, `diff`/`-diff`, `merge`/`-merge` and the built-in `binary` macro
- * (equivalent to `-text -diff -merge`). Other attributes are ignored, as are
- * unsupported attribute values.
+ * (equivalent to `-text -diff -merge`). A `!` assignment restores an attribute
+ * to unspecified, matching Git's attribute stack; `!binary` removes the macro's
+ * implied settings while preserving explicitly assigned text/diff/merge values.
+ * Other attributes are ignored, as are unsupported attribute values.
+ *
+ * `merge=binary` behaves like `-merge`. `merge=text` selects the default text
+ * merge. `merge=union` and custom merge drivers are refused with
+ * [UnsupportedGitAttributeException] when a merge asks whether a path is
+ * mergeable, because silently applying the default text merge would produce
+ * content Git would not.
  *
  * `filter`, `working-tree-encoding` and `ident` are parsed but not implemented:
  * when a path selects one of them, [clean] and [smudge] throw
@@ -171,19 +179,30 @@ class GitAttributes(
     /**
      * True when `binary`, `-merge` or `merge=binary` marks [path] as not
      * mergeable. Git keeps the current side and records a conflict without
-     * conflict markers.
+     * conflict markers. `!merge` restores the unspecified default text merge.
+     *
+     * @throws UnsupportedGitAttributeException when [path] selects a merge
+     * driver kGit does not implement, such as `merge=union` or a custom driver.
      */
-    fun isMergeDisabled(path: String): Boolean = resolve(path).mergeDisabled == true
+    fun isMergeDisabled(path: String): Boolean {
+        val resolved = resolve(path)
+        val driver = resolved.mergeDriver
+        if (driver != null) {
+            throw UnsupportedGitAttributeException(path, "merge", driver)
+        }
+        return resolved.mergeDisabled == true
+    }
 
     private fun resolve(path: String): ResolvedAttributes {
         val resolved = ResolvedAttributes()
+        var ruleOrder = 0L
         for (directory in attributeDirectories(path)) {
             val relative = relativePath(directory, path) ?: continue
             val loaded = rules(directory)
             rejectMacros(path, loaded)
             for (rule in loaded.rules) {
                 if (!rule.pattern.matches(relative)) continue
-                applyRule(resolved, rule)
+                applyRule(resolved, rule, ruleOrder++)
             }
         }
         // `$GIT_DIR/info/attributes` is the last word: Git gives it precedence
@@ -192,20 +211,66 @@ class GitAttributes(
         rejectMacros(path, infoRules)
         for (rule in infoRules.rules) {
             if (!rule.pattern.matches(path)) continue
-            applyRule(resolved, rule)
+            applyRule(resolved, rule, ruleOrder++)
         }
+        applyBinaryMacro(resolved)
         return resolved
     }
 
-    private fun applyRule(resolved: ResolvedAttributes, rule: AttributeRule) {
-        rule.text?.let { resolved.text = it }
+    private fun applyRule(
+        resolved: ResolvedAttributes,
+        rule: AttributeRule,
+        ruleOrder: Long
+    ) {
+        rule.text?.let {
+            resolved.text = it
+            resolved.textOrder = attributeOrder(ruleOrder, rule.textOrder)
+        }
         if (rule.eolAssigned) resolved.eol = rule.eol
-        if (rule.diffAssigned) resolved.diffDisabled = rule.diffDisabled
-        if (rule.mergeAssigned) resolved.mergeDisabled = rule.mergeDisabled
+        if (rule.diffAssigned) {
+            resolved.diffDisabled = rule.diffDisabled
+            resolved.diffOrder = attributeOrder(ruleOrder, rule.diffOrder)
+        }
+        if (rule.mergeAssigned) {
+            resolved.mergeDisabled = rule.mergeDisabled
+            resolved.mergeDriver = rule.mergeDriver
+            resolved.mergeOrder = attributeOrder(ruleOrder, rule.mergeOrder)
+        }
+        if (rule.binaryState != null) {
+            resolved.binaryMacroSet = rule.binaryState
+            resolved.binaryMacroOrder = attributeOrder(ruleOrder, rule.binaryOrder)
+        }
         if (rule.identAssigned) resolved.ident = rule.ident
         if (rule.filterAssigned) resolved.filter = rule.filter
         if (rule.encodingAssigned) resolved.workingTreeEncoding = rule.encoding
     }
+
+    /**
+     * Applies the built-in `binary` macro when it is still set. Its implied
+     * `-text -diff -merge` assignments rank at the line/field where `binary`
+     * appeared, so a later explicit attribute wins and `!binary`/`-binary`
+     * revives any explicit value that was already on the stack.
+     */
+    private fun applyBinaryMacro(resolved: ResolvedAttributes) {
+        if (resolved.binaryMacroSet != true) return
+        val macroOrder = resolved.binaryMacroOrder ?: return
+        val textOrder = resolved.textOrder
+        if (textOrder == null || macroOrder > textOrder) {
+            resolved.text = TextState.BINARY
+        }
+        val diffOrder = resolved.diffOrder
+        if (diffOrder == null || macroOrder > diffOrder) {
+            resolved.diffDisabled = true
+        }
+        val mergeOrder = resolved.mergeOrder
+        if (mergeOrder == null || macroOrder > mergeOrder) {
+            resolved.mergeDisabled = true
+            resolved.mergeDriver = null
+        }
+    }
+
+    private fun attributeOrder(ruleOrder: Long, tokenOrder: Int): Long =
+        (ruleOrder shl 32) or (tokenOrder.toLong() and 0xFFFFFFFFL)
 
     private fun rejectMacros(path: String, loaded: AttributeFileRules) {
         val macro = loaded.unsupportedMacros.firstOrNull() ?: return
@@ -216,11 +281,22 @@ class GitAttributes(
         var text: TextState = TextState.UNSPECIFIED
         var eol: LineEnding? = null
 
+        var textOrder: Long? = null
+
         /** `null` means no `diff` assignment; true means `-diff`/`binary`. */
         var diffDisabled: Boolean? = null
+        var diffOrder: Long? = null
 
         /** True when `-merge`/`binary` disables the built-in text merge. */
         var mergeDisabled: Boolean? = null
+
+        /** Non-null for `merge=<driver>` values kGit cannot apply itself. */
+        var mergeDriver: String? = null
+        var mergeOrder: Long? = null
+
+        /** Last `binary` macro assignment; true for `binary`, false for unset. */
+        var binaryMacroSet: Boolean? = null
+        var binaryMacroOrder: Long? = null
 
         /** `null` means no `ident` assignment; true means `ident` is set. */
         var ident: Boolean? = null
@@ -397,45 +473,71 @@ class GitAttributes(
             if (fields.isEmpty()) continue
             val pattern = AttributePattern.compile(fields.first()) ?: continue
             var textState: TextState? = null
+            var textOrder = 0
             var eolAssigned = false
             var eol: LineEnding? = null
             var diffAssigned = false
             var diffDisabled: Boolean? = null
+            var diffOrder = 0
             var mergeAssigned = false
             var mergeDisabled: Boolean? = null
+            var mergeDriver: String? = null
+            var mergeOrder = 0
+            var binaryState: Boolean? = null
+            var binaryOrder = 0
             var identAssigned = false
             var ident: Boolean? = null
             var filterAssigned = false
             var filter: String? = null
             var encodingAssigned = false
             var encoding: String? = null
-            for (field in fields.drop(1)) {
+            for ((fieldIndex, field) in fields.drop(1).withIndex()) {
+                val order = fieldIndex + 1
                 when {
                     field == "binary" -> {
-                        textState = TextState.BINARY
-                        diffAssigned = true
-                        diffDisabled = true
-                        mergeAssigned = true
-                        mergeDisabled = true
+                        binaryState = true
+                        binaryOrder = order
                     }
-                    field == "-binary" -> {
-                        textState = TextState.UNSPECIFIED
-                        diffAssigned = true
-                        diffDisabled = null
-                        mergeAssigned = true
-                        mergeDisabled = false
+                    field == "-binary" || field == "!binary" -> {
+                        binaryState = false
+                        binaryOrder = order
                     }
                     field == "merge" -> {
                         mergeAssigned = true
                         mergeDisabled = false
+                        mergeDriver = null
+                        mergeOrder = order
                     }
-                    field == "-merge" || field == "!merge" -> {
+                    field == "-merge" -> {
                         mergeAssigned = true
                         mergeDisabled = true
+                        mergeDriver = null
+                        mergeOrder = order
+                    }
+                    field == "!merge" -> {
+                        mergeAssigned = true
+                        mergeDisabled = null
+                        mergeDriver = null
+                        mergeOrder = order
                     }
                     field.startsWith("merge=") -> {
+                        val driver = field.substring("merge=".length)
                         mergeAssigned = true
-                        mergeDisabled = field.substring("merge=".length) == "binary"
+                        mergeOrder = order
+                        when (driver) {
+                            "binary" -> {
+                                mergeDisabled = true
+                                mergeDriver = null
+                            }
+                            "text" -> {
+                                mergeDisabled = false
+                                mergeDriver = null
+                            }
+                            else -> {
+                                mergeDisabled = false
+                                mergeDriver = driver
+                            }
+                        }
                     }
                     field == "filter" -> {
                         filterAssigned = true
@@ -472,18 +574,30 @@ class GitAttributes(
                     field == "diff" -> {
                         diffAssigned = true
                         diffDisabled = false
+                        diffOrder = order
                     }
                     field == "-diff" -> {
                         diffAssigned = true
                         diffDisabled = true
+                        diffOrder = order
                     }
                     field == "!diff" -> {
                         diffAssigned = true
                         diffDisabled = null
+                        diffOrder = order
                     }
-                    field == "text" -> textState = TextState.TEXT
-                    field == "-text" -> textState = TextState.BINARY
-                    field == "!text" -> textState = TextState.UNSPECIFIED
+                    field == "text" -> {
+                        textState = TextState.TEXT
+                        textOrder = order
+                    }
+                    field == "-text" -> {
+                        textState = TextState.BINARY
+                        textOrder = order
+                    }
+                    field == "!text" -> {
+                        textState = TextState.UNSPECIFIED
+                        textOrder = order
+                    }
                     field.startsWith("text=") -> {
                         textState = if (field.substring("text=".length) == "auto") {
                             TextState.AUTO
@@ -491,6 +605,7 @@ class GitAttributes(
                             // Git treats every other explicit value as "set".
                             TextState.TEXT
                         }
+                        textOrder = order
                     }
                     field == "eol" -> {
                         eolAssigned = true
@@ -511,7 +626,8 @@ class GitAttributes(
                 }
             }
             if (textState == null && !eolAssigned && !diffAssigned &&
-                !mergeAssigned && !identAssigned && !filterAssigned && !encodingAssigned
+                !mergeAssigned && !identAssigned && !filterAssigned &&
+                !encodingAssigned && binaryState == null
             ) {
                 continue
             }
@@ -519,12 +635,18 @@ class GitAttributes(
                 AttributeRule(
                     pattern = pattern,
                     text = textState,
+                    textOrder = textOrder,
                     eolAssigned = eolAssigned,
                     eol = eol,
                     diffAssigned = diffAssigned,
                     diffDisabled = diffDisabled,
+                    diffOrder = diffOrder,
                     mergeAssigned = mergeAssigned,
                     mergeDisabled = mergeDisabled,
+                    mergeDriver = mergeDriver,
+                    mergeOrder = mergeOrder,
+                    binaryState = binaryState,
+                    binaryOrder = binaryOrder,
                     identAssigned = identAssigned,
                     ident = ident,
                     filterAssigned = filterAssigned,
@@ -659,12 +781,18 @@ class GitAttributes(
     private class AttributeRule(
         val pattern: AttributePattern,
         val text: TextState?,
+        val textOrder: Int,
         val eolAssigned: Boolean,
         val eol: LineEnding?,
         val diffAssigned: Boolean,
         val diffDisabled: Boolean?,
+        val diffOrder: Int,
         val mergeAssigned: Boolean,
         val mergeDisabled: Boolean?,
+        val mergeDriver: String?,
+        val mergeOrder: Int,
+        val binaryState: Boolean?,
+        val binaryOrder: Int,
         val identAssigned: Boolean,
         val ident: Boolean?,
         val filterAssigned: Boolean,

@@ -25,6 +25,7 @@ import org.kgit.core.worktree.RemoveRefusedException
 import org.kgit.core.worktree.StatusService
 import org.kgit.core.worktree.TestFile
 import org.kgit.core.worktree.UntrackedFilesMode
+import org.kgit.core.worktree.UnsupportedGitAttributeException
 import org.kgit.core.worktree.WorktreeFixture
 
 @MutationTest
@@ -447,6 +448,54 @@ class MergeServiceTest {
             assertEquals("a\nOURS\nc\n", fixture.read("f.txt"))
             assertEquals(listOf(1, 2, 3), stages(fixture, "f.txt").map { it.stage })
             assertTrue(result.warnings.any { "Cannot merge binary files" in it })
+        }
+    }
+
+    @Test
+    fun unsetMergeUsesTextMergeAndUnsupportedMergeDriversFailClosed() {
+        val textFixture = fixture()
+        val textAttrs = TestFile.text(".gitattributes", "f.txt !merge\n")
+        val textBase = listOf(textAttrs, TestFile.text("f.txt", "a\nb\nc\n"))
+        val (_, _, textSide) = diverged(
+            textFixture,
+            textBase,
+            listOf(textAttrs, TestFile.text("f.txt", "a\nOURS\nc\n")),
+            listOf(textAttrs, TestFile.text("f.txt", "a\nTHEIRS\nc\n"))
+        )
+
+        val textResult = runUnderTest { merge(textFixture, textSide) }
+
+        assertEquals(MergeStatus.CONFLICT, textResult.status)
+        val textConflict = textResult.conflicts.single()
+        assertFalse(textConflict.binary)
+        assertEquals(
+            "a\n<<<<<<< HEAD\nOURS\n=======\nTHEIRS\n>>>>>>> side\nc\n",
+            textFixture.read("f.txt")
+        )
+
+        for (attribute in listOf("merge=union", "merge=my-driver")) {
+            val fixture = fixture()
+            val attrs = TestFile.text(".gitattributes", "f.txt $attribute\n")
+            val baseFiles = listOf(attrs, TestFile.text("f.txt", "a\nb\nc\n"))
+            val (_, ourCommit, sideCommit) = diverged(
+                fixture,
+                baseFiles,
+                listOf(attrs, TestFile.text("f.txt", "a\nOURS\nc\n")),
+                listOf(attrs, TestFile.text("f.txt", "a\nTHEIRS\nc\n"))
+            )
+            val indexBefore = fixture.repository.indexFile.read()
+
+            val failure = assertFailsWith<UnsupportedGitAttributeException> {
+                runUnderTest { merge(fixture, sideCommit) }
+            }
+
+            assertEquals("f.txt", failure.path)
+            assertEquals("merge", failure.attribute)
+            assertEquals(attribute.substringAfter("="), failure.value)
+            assertEquals(ourCommit, fixture.headId())
+            assertEquals("a\nOURS\nc\n", fixture.read("f.txt"))
+            assertEquals(indexBefore, fixture.repository.indexFile.read())
+            assertFalse(fixture.gitStore.exists("MERGE_HEAD"))
         }
     }
 

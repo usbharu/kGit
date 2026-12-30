@@ -1,0 +1,229 @@
+package org.kgit.core.worktree
+
+import org.junit.jupiter.api.Assumptions.assumeTrue
+import org.kgit.core.repo.GitConfig
+import org.kgit.core.repo.JvmHostEnvironment
+import org.kgit.core.repo.JvmRepository
+import org.kgit.core.repo.Repository
+import org.kgit.core.testing.MutationTest
+import org.kgit.core.testing.runUnderTest
+import java.nio.file.Files
+import java.nio.file.Path
+import java.util.Comparator
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
+
+/**
+ * Interoperability checks for review fixes in worktree, attributes and diff
+ * handling. Every Git invocation runs in a temporary repository with isolated
+ * global/system configuration, and the directory is removed afterwards.
+ */
+@MutationTest
+class ReviewCoreWorktreeDiffInteropTest {
+    private data class GitResult(val exitCode: Int, val stdout: ByteArray, val stderr: String)
+
+    @Test
+    fun gitAttributesUnsetAndMergeDriversMatchGit() {
+        requireGit()
+        withTempDirectory { root ->
+            initRepository(root)
+            write(
+                root,
+                ".gitattributes",
+                """
+                *.unset-binary binary !binary
+                *.explicit-text text
+                *.explicit-text !binary
+                *.binary-minus-merge binary -merge !binary
+                *.binary-unset-merge binary !merge
+                *.binary-then-text binary text
+                *.text-then-binary text binary
+                *.minus-merge -merge
+                *.unset-merge !merge
+                *.override-merge -merge merge
+                *.union merge=union
+                *.custom merge=my-driver
+                *.cleared merge=union !merge
+                """.trimIndent() + "\n"
+            )
+
+            val repository = openRepository(root)
+            val store = requireNotNull(repository.workTree)
+            val attributes = GitAttributes(
+                store,
+                repository.config,
+                repository.isWindows,
+                gitDir = repository.gitDir
+            )
+            val explicitConfig = GitConfig().apply {
+                setString("core", null, "autocrlf", "false")
+                setString("core", null, "eol", "crlf")
+            }
+            val inputConfig = GitConfig().apply {
+                setString("core", null, "autocrlf", "input")
+            }
+            val explicitAttributes = GitAttributes(store, explicitConfig, gitDir = repository.gitDir)
+            val inputAttributes = GitAttributes(store, inputConfig, gitDir = repository.gitDir)
+            val paths = listOf(
+                "x.unset-binary",
+                "x.explicit-text",
+                "x.binary-minus-merge",
+                "x.binary-unset-merge",
+                "x.binary-then-text",
+                "x.text-then-binary",
+                "x.minus-merge",
+                "x.unset-merge",
+                "x.override-merge",
+                "x.union",
+                "x.custom",
+                "x.cleared"
+            )
+
+            for (path in paths) {
+                val expected = gitCheckAttr(root, path)
+                val content = "line\n".encodeToByteArray()
+                val explicit = runUnderTest {
+                    explicitAttributes.attributesFor(path, content)
+                }
+                val automatic = runUnderTest {
+                    inputAttributes.attributesFor(path, content)
+                }
+                val actualText = when {
+                    explicit.isText -> "set"
+                    !automatic.isText -> "unset"
+                    else -> "unspecified"
+                }
+                assertEquals(expected.getValue("text"), actualText, "text for $path")
+
+                assertEquals(
+                    expected.getValue("diff") == "unset",
+                    runUnderTest { attributes.isDiffDisabled(path) },
+                    "diff for $path"
+                )
+
+                val merge = expected.getValue("merge")
+                if (merge == "union" || merge == "my-driver") {
+                    val failure = assertFailsWith<UnsupportedGitAttributeException> {
+                        runUnderTest { attributes.isMergeDisabled(path) }
+                    }
+                    assertEquals("merge", failure.attribute, "attribute for $path")
+                    assertEquals(merge, failure.value, "driver for $path")
+                } else {
+                    assertEquals(
+                        merge == "unset",
+                        runUnderTest { attributes.isMergeDisabled(path) },
+                        "merge for $path"
+                    )
+                }
+            }
+        }
+    }
+
+    private fun gitCheckAttr(root: Path, path: String): Map<String, String> {
+        val result = runGit(root, "check-attr", "text", "diff", "merge", "--", path)
+        check(result.exitCode == 0) {
+            "git check-attr failed: ${result.stderr}"
+        }
+        val prefix = "$path: "
+        return result.stdout.decodeToString().lineSequence()
+            .filter { it.isNotBlank() }
+            .associate { line ->
+                val body = line.removePrefix(prefix)
+                val separator = body.indexOf(": ")
+                check(separator > 0) { "unexpected check-attr line: $line" }
+                body.substring(0, separator) to body.substring(separator + 2)
+            }
+    }
+
+    private fun initRepository(directory: Path) {
+        Files.createDirectories(directory)
+        git(directory, "init", "-q", "-b", "main")
+        git(directory, "config", "user.name", "Alice")
+        git(directory, "config", "user.email", "alice@example.com")
+    }
+
+    private fun openRepository(directory: Path): Repository =
+        JvmRepository.open(
+            directory,
+            host = JvmHostEnvironment(
+                environment = mapOf(
+                    "GIT_CONFIG_NOSYSTEM" to "1",
+                    "GIT_CONFIG_GLOBAL" to emptyGlobalConfig.toString()
+                )
+            )
+        )
+
+    private fun write(directory: Path, name: String, text: String) {
+        val file = directory.resolve(name)
+        file.parent?.let { Files.createDirectories(it) }
+        Files.write(file, text.encodeToByteArray())
+    }
+
+    private fun git(directory: Path, vararg args: String): GitResult =
+        runGit(directory, *args).also { result ->
+            check(result.exitCode == 0) {
+                "git ${args.joinToString(" ")} failed with ${result.exitCode}: ${result.stderr}"
+            }
+        }
+
+    private fun runGit(directory: Path, vararg args: String): GitResult {
+        val builder = ProcessBuilder(listOf("git") + args)
+        builder.directory(directory.toFile())
+        builder.environment().apply {
+            put("GIT_CONFIG_NOSYSTEM", "1")
+            put("GIT_CONFIG_GLOBAL", emptyGlobalConfig.toString())
+            put("GIT_TERMINAL_PROMPT", "0")
+            put("GIT_PAGER", "cat")
+            remove("GIT_DIR")
+            remove("GIT_WORK_TREE")
+            remove("GIT_INDEX_FILE")
+            remove("GIT_OBJECT_DIRECTORY")
+            remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+        }
+        val process = builder.start()
+        process.outputStream.close()
+        val stdout = process.inputStream.readBytes()
+        val stderr = process.errorStream.readBytes().decodeToString()
+        return GitResult(process.waitFor(), stdout, stderr)
+    }
+
+    private fun requireGit() {
+        val available = try {
+            val process = ProcessBuilder("git", "--version")
+                .redirectErrorStream(true)
+                .start()
+            process.inputStream.readBytes()
+            process.waitFor() == 0
+        } catch (_: Exception) {
+            false
+        }
+        assumeTrue(available, "git CLI is not available")
+    }
+
+    private fun <T> withTempDirectory(block: (Path) -> T): T {
+        val directory = Files.createTempDirectory("kgit-review-core-interop-")
+        try {
+            return block(directory)
+        } finally {
+            deleteRecursively(directory)
+        }
+    }
+
+    private fun deleteRecursively(directory: Path) {
+        if (!Files.exists(directory)) return
+        Files.walk(directory).use { stream ->
+            stream.sorted(Comparator.reverseOrder()).forEach { Files.deleteIfExists(it) }
+        }
+    }
+
+    private companion object {
+        val emptyGlobalConfig: Path =
+            Files.createTempFile("kgit-review-core-empty-gitconfig", ".conf").also {
+                Files.writeString(it, "")
+                it.toFile().deleteOnExit()
+            }
+    }
+}

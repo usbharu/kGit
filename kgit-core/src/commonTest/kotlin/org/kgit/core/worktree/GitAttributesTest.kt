@@ -99,6 +99,110 @@ class GitAttributesTest {
     }
 
     @Test
+    fun unsetMergeAndUnsetBinaryFollowGitAttributeStack() {
+        write(
+            ".gitattributes",
+            """
+            *.unset-binary binary !binary
+            *.explicit-text text eol=crlf
+            *.explicit-text !binary
+            *.binary-minus-merge binary -merge !binary
+            *.binary-unset-merge binary !merge
+            *.binary-then-text binary text eol=crlf
+            *.text-then-binary text binary
+            *.minus-merge -merge
+            *.unset-merge !merge
+            *.merge-text merge=text
+            *.override-merge -merge merge
+            *.override-unset -merge !merge
+            """.trimIndent()
+        )
+        val inputAttributes = GitAttributes(
+            store,
+            GitConfig().apply { setString("core", null, "autocrlf", "input") }
+        )
+        val lf = "a\n".encodeToByteArray()
+
+        // `!binary` removes the macro's -text/-diff/-merge; text becomes
+        // unspecified again, so core.autocrlf=input applies.
+        assertTrue(runUnderTest { inputAttributes.attributesFor("x.unset-binary", lf) }.isText)
+        assertFalse(runUnderTest { inputAttributes.isDiffDisabled("x.unset-binary") })
+        assertFalse(runUnderTest { inputAttributes.isMergeDisabled("x.unset-binary") })
+
+        // Explicit assignments made before the macro survive !binary.
+        val explicitText = runUnderTest {
+            attributes { setString("core", null, "eol", "lf") }
+                .attributesFor("x.explicit-text", lf)
+        }
+        assertTrue(explicitText.isText)
+        assertEquals(LineEnding.CRLF, explicitText.eol)
+
+        val binaryThenMinusMerge = "x.binary-minus-merge"
+        assertTrue(runUnderTest { inputAttributes.attributesFor(binaryThenMinusMerge, lf) }.isText)
+        assertFalse(runUnderTest { inputAttributes.isDiffDisabled(binaryThenMinusMerge) })
+        assertTrue(runUnderTest { inputAttributes.isMergeDisabled(binaryThenMinusMerge) })
+
+        // `!merge` restores unspecified merge while leaving text/diff alone.
+        assertFalse(runUnderTest { inputAttributes.attributesFor("x.binary-unset-merge", lf) }.isText)
+        assertTrue(runUnderTest { inputAttributes.isDiffDisabled("x.binary-unset-merge") })
+        assertFalse(runUnderTest { inputAttributes.isMergeDisabled("x.binary-unset-merge") })
+
+        // A field after `binary` overrides only that attribute; later `binary`
+        // overrides fields that appeared before it.
+        val binaryThenText = runUnderTest {
+            inputAttributes.attributesFor("x.binary-then-text", lf)
+        }
+        assertTrue(binaryThenText.isText)
+        assertEquals(LineEnding.CRLF, binaryThenText.eol)
+        assertTrue(runUnderTest { inputAttributes.isDiffDisabled("x.binary-then-text") })
+        assertTrue(runUnderTest { inputAttributes.isMergeDisabled("x.binary-then-text") })
+        assertFalse(runUnderTest { inputAttributes.attributesFor("x.text-then-binary", lf) }.isText)
+        assertTrue(runUnderTest { inputAttributes.isDiffDisabled("x.text-then-binary") })
+
+        assertTrue(runUnderTest { inputAttributes.isMergeDisabled("x.minus-merge") })
+        assertFalse(runUnderTest { inputAttributes.isMergeDisabled("x.unset-merge") })
+        assertFalse(runUnderTest { inputAttributes.isMergeDisabled("x.merge-text") })
+        assertFalse(runUnderTest { inputAttributes.isMergeDisabled("x.override-merge") })
+        assertFalse(runUnderTest { inputAttributes.isMergeDisabled("x.override-unset") })
+    }
+
+    @Test
+    fun unionAndCustomMergeDriversFailClosedInsteadOfTextMerging() {
+        write(
+            ".gitattributes",
+            """
+            *.union merge=union
+            *.custom merge=my-driver
+            *.cleared merge=union !merge
+            *.cleared-custom merge=my-driver -merge
+            """.trimIndent()
+        )
+        val attributes = attributes()
+
+        for ((path, driver) in listOf(
+            "f.union" to "union",
+            "f.custom" to "my-driver"
+        )) {
+            val failure = assertFailsWith<UnsupportedGitAttributeException> {
+                runUnderTest { attributes.isMergeDisabled(path) }
+            }
+            assertEquals(path, failure.path)
+            assertEquals("merge", failure.attribute)
+            assertEquals(driver, failure.value)
+            assertTrue(failure.message!!.contains("merge=$driver"))
+        }
+        assertFalse(runUnderTest { attributes.isMergeDisabled("f.cleared") })
+        // `-merge` after a custom driver selects the built-in binary driver,
+        // which Git gives priority over the custom driver.
+        assertTrue(runUnderTest { attributes.isMergeDisabled("f.cleared-custom") })
+        // The unsupported driver only blocks merging; clean/smudge stay usable.
+        assertContentEquals(
+            "a\n".encodeToByteArray(),
+            runUnderTest { attributes.clean("f.union", "a\n".encodeToByteArray()) }
+        )
+    }
+
+    @Test
     fun attributePatternsSupportPosixCharacterClasses() {
         write(
             ".gitattributes",
