@@ -191,56 +191,77 @@ class PushService(
                 }
             }
         } else {
-            val branch = local.headBranchName()
-            if (branch == null) {
-                stderr.add("fatal: You are not currently on a branch.")
-                return PushResult(128, stdout, stderr)
-            }
             val pushDefault = (local.config.getString("push", null, "default") ?: "simple")
                 .lowercase()
-            if (pushDefault == "nothing") {
-                stderr.add(
-                    "fatal: You didn't specify any refspecs to push, and " +
-                        "push.default is \"nothing\"."
-                )
-                return PushResult(128, stdout, stderr)
-            }
-            if (pushDefault == "current") {
-                addUpdate(branch, "refs/heads/$branch", options.force)
+            if (pushDefault == "matching") {
+                val localHeads = local.refDatabase.list("refs/heads/")
+                    .filter { it !is SymbolicRef }
+                val remoteHeads = target.refDatabase.list("refs/heads/")
+                    .filter { it !is SymbolicRef }
+                    .map { it.name.removePrefix("refs/heads/") }
+                    .toHashSet()
+                if (localHeads.isNotEmpty() && remoteHeads.isEmpty()) {
+                    stderr.add("No refs in common and none specified; doing nothing.")
+                    stderr.add("Perhaps you should specify a branch.")
+                    stderr.add("fatal: the remote end hung up unexpectedly")
+                    stderr.add("error: failed to push some refs to '$remoteUrl'")
+                    return PushResult(1, stdout, stderr)
+                }
+                for (ref in localHeads) {
+                    if (ref.name.removePrefix("refs/heads/") in remoteHeads) {
+                        addUpdate(ref.name, ref.name, options.force)
+                    }
+                }
             } else {
-                val configuredRemote = local.config.getString("branch", branch, "remote")
-                val merge = local.config.getString("branch", branch, "merge")
-                if (configuredRemote == null || merge == null) {
-                    stderr.add("fatal: The current branch $branch has no upstream branch.")
-                    stderr.add("To push the current branch and set the remote as upstream, use")
-                    stderr.add("")
-                    stderr.add("    git push --set-upstream $remoteName $branch")
-                    stderr.add("")
-                    stderr.add("To have this happen automatically for branches without a tracking")
-                    stderr.add("upstream, see 'push.autoSetupRemote' in 'git help config'.")
-                    stderr.add("")
+                val branch = local.headBranchName()
+                if (branch == null) {
+                    stderr.add("fatal: You are not currently on a branch.")
                     return PushResult(128, stdout, stderr)
                 }
-                if (pushDefault == "simple" && merge != "refs/heads/$branch") {
-                    val upstreamBranch = merge.removePrefix("refs/heads/")
-                    val pushRemote = remoteName ?: configuredRemote
-                    stderr.add("fatal: The upstream branch of your current branch does not match")
-                    stderr.add("the name of your current branch.  To push to the upstream branch")
-                    stderr.add("on the remote, use")
-                    stderr.add("")
-                    stderr.add("    git push $pushRemote HEAD:$upstreamBranch")
-                    stderr.add("")
-                    stderr.add("To push to the branch of the same name on the remote, use")
-                    stderr.add("")
-                    stderr.add("    git push $pushRemote HEAD")
-                    stderr.add("")
-                    stderr.add("To avoid automatically configuring an upstream branch when its name")
-                    stderr.add("won't match the local branch, see option 'simple' of branch.autoSetupMerge")
-                    stderr.add("in 'git help config'.")
-                    stderr.add("")
+                if (pushDefault == "nothing") {
+                    stderr.add(
+                        "fatal: You didn't specify any refspecs to push, and " +
+                            "push.default is \"nothing\"."
+                    )
                     return PushResult(128, stdout, stderr)
                 }
-                addUpdate(branch, merge, options.force)
+                if (pushDefault == "current") {
+                    addUpdate(branch, "refs/heads/$branch", options.force)
+                } else {
+                    val configuredRemote = local.config.getString("branch", branch, "remote")
+                    val merge = local.config.getString("branch", branch, "merge")
+                    if (configuredRemote == null || merge == null) {
+                        stderr.add("fatal: The current branch $branch has no upstream branch.")
+                        stderr.add("To push the current branch and set the remote as upstream, use")
+                        stderr.add("")
+                        stderr.add("    git push --set-upstream $remoteName $branch")
+                        stderr.add("")
+                        stderr.add("To have this happen automatically for branches without a tracking")
+                        stderr.add("upstream, see 'push.autoSetupRemote' in 'git help config'.")
+                        stderr.add("")
+                        return PushResult(128, stdout, stderr)
+                    }
+                    if (pushDefault == "simple" && merge != "refs/heads/$branch") {
+                        val upstreamBranch = merge.removePrefix("refs/heads/")
+                        val pushRemote = remoteName ?: configuredRemote
+                        stderr.add("fatal: The upstream branch of your current branch does not match")
+                        stderr.add("the name of your current branch.  To push to the upstream branch")
+                        stderr.add("on the remote, use")
+                        stderr.add("")
+                        stderr.add("    git push $pushRemote HEAD:$upstreamBranch")
+                        stderr.add("")
+                        stderr.add("To push to the branch of the same name on the remote, use")
+                        stderr.add("")
+                        stderr.add("    git push $pushRemote HEAD")
+                        stderr.add("")
+                        stderr.add("To avoid automatically configuring an upstream branch when its name")
+                        stderr.add("won't match the local branch, see option 'simple' of branch.autoSetupMerge")
+                        stderr.add("in 'git help config'.")
+                        stderr.add("")
+                        return PushResult(128, stdout, stderr)
+                    }
+                    addUpdate(branch, merge, options.force)
+                }
             }
         }
 
@@ -262,11 +283,15 @@ class PushService(
         var attempted = false
         val hints = ArrayList<String>()
         val remoteWarnings = ArrayList<String>()
-        val denyCurrentBranch = (target.config.getString(
-            "receive",
-            null,
-            "denyCurrentBranch"
-        ) ?: "refuse").lowercase()
+        val denyCurrentBranch = parseDenyCurrentBranch(
+            target.config.getString("receive", null, "denyCurrentBranch")
+        )
+        val denyDeleteCurrent = parseDenyAction(
+            target.config.getString("receive", null, "denyDeleteCurrent")
+        )
+        val denyDeletes = parseConfigBoolean(
+            target.config.getString("receive", null, "denyDeletes")
+        ) ?: false
         val denyNonFastForwards = target.config.getBoolean(
             "receive",
             null,
@@ -285,19 +310,65 @@ class PushService(
                     rejected = true
                     continue
                 }
-                if (isCheckedOutTargetBranch(update.destinationRef)) {
+                val isBranch = update.destinationRef.startsWith("refs/heads/")
+                val checkedOut = isBranch &&
+                    checkedOutTargetUse(update.destinationRef) != null
+                if (checkedOut) {
+                    when (denyCurrentBranch) {
+                        DenyAction.IGNORE, DenyAction.UPDATE_INSTEAD -> Unit
+                        DenyAction.WARN -> {
+                            remoteWarnings.add("remote: warning: updating the current branch")
+                        }
+                        DenyAction.REFUSE -> {
+                            stderr.add(
+                                " ! [remote rejected] ${update.destinationDisplay} " +
+                                    "(branch is currently checked out)"
+                            )
+                            attempted = true
+                            rejected = true
+                            continue
+                        }
+                    }
+                }
+                if (isBranch && denyDeletes) {
+                    remoteWarnings.add(
+                        "remote: error: denying ref deletion for ${update.destinationRef}"
+                    )
                     stderr.add(
                         " ! [remote rejected] ${update.destinationDisplay} " +
-                            "(branch is currently checked out)"
+                            "(deletion prohibited)"
                     )
                     attempted = true
                     rejected = true
                     continue
                 }
+                var warnDeleteCurrent = false
+                if (checkedOut) {
+                    when (denyDeleteCurrent) {
+                        DenyAction.IGNORE -> Unit
+                        DenyAction.WARN -> warnDeleteCurrent = true
+                        DenyAction.REFUSE, DenyAction.UPDATE_INSTEAD -> {
+                            remoteWarnings.add(
+                                "remote: error: refusing to delete the current branch: " +
+                                    update.destinationRef
+                            )
+                            stderr.add(
+                                " ! [remote rejected] ${update.destinationDisplay} " +
+                                    "(deletion of the current branch prohibited)"
+                            )
+                            attempted = true
+                            rejected = true
+                            continue
+                        }
+                    }
+                }
                 attempted = true
                 if (!options.dryRun) {
                     target.refDatabase.delete(update.destinationRef)
                     removeTracking(update)
+                }
+                if (warnDeleteCurrent) {
+                    remoteWarnings.add("remote: warning: deleting the current branch")
                 }
                 changed = true
                 if (!options.quiet) {
@@ -314,9 +385,9 @@ class PushService(
                 val checkedOutUse = checkedOutTargetUse(update.destinationRef)
                 if (checkedOutUse != null) {
                     when (denyCurrentBranch) {
-                        "ignore", "false" -> Unit
-                        "warn" -> warnCheckedOut = true
-                        "updateinstead" -> {
+                        DenyAction.IGNORE -> Unit
+                        DenyAction.WARN -> warnCheckedOut = true
+                        DenyAction.UPDATE_INSTEAD -> {
                             if (checkedOutUse.isCurrent) {
                                 updateInstead = true
                             } else {
@@ -330,7 +401,7 @@ class PushService(
                                 continue
                             }
                         }
-                        else -> {
+                        DenyAction.REFUSE -> {
                             stderr.add(
                                 " ! [remote rejected] ${update.sourceDisplay} -> " +
                                     "${update.destinationDisplay} (branch is currently checked out)"
@@ -526,10 +597,6 @@ class PushService(
         return PushResult(0, stdout, stderr)
     }
 
-    /** True when [ref] is a branch checked out in any worktree of the non-bare target. */
-    private fun isCheckedOutTargetBranch(ref: String): Boolean =
-        checkedOutTargetUse(ref) != null
-
     /** Returns the worktree that has [ref] checked out, if any. */
     private fun checkedOutTargetUse(ref: String): WorktreeBranchUse? {
         if (target.isBare || !ref.startsWith("refs/heads/")) return null
@@ -617,5 +684,50 @@ class PushService(
             current++
         }
         return id.name()
+    }
+
+    private enum class DenyAction {
+        REFUSE,
+        WARN,
+        IGNORE,
+        UPDATE_INSTEAD
+    }
+
+    private fun parseDenyCurrentBranch(raw: String?): DenyAction {
+        if (raw == null) return DenyAction.REFUSE
+        return when (raw.trim().lowercase()) {
+            "ignore" -> DenyAction.IGNORE
+            "warn" -> DenyAction.WARN
+            "updateinstead" -> DenyAction.UPDATE_INSTEAD
+            "refuse" -> DenyAction.REFUSE
+            else -> if (parseConfigBoolean(raw) == false) {
+                DenyAction.IGNORE
+            } else {
+                DenyAction.REFUSE
+            }
+        }
+    }
+
+    private fun parseDenyAction(raw: String?): DenyAction {
+        if (raw == null) return DenyAction.REFUSE
+        return when (raw.trim().lowercase()) {
+            "ignore" -> DenyAction.IGNORE
+            "warn" -> DenyAction.WARN
+            "refuse" -> DenyAction.REFUSE
+            else -> if (parseConfigBoolean(raw) == false) {
+                DenyAction.IGNORE
+            } else {
+                DenyAction.REFUSE
+            }
+        }
+    }
+
+    private fun parseConfigBoolean(raw: String?): Boolean? {
+        if (raw == null) return null
+        return try {
+            GitConfig.parseBooleanValue(raw)
+        } catch (_: IllegalArgumentException) {
+            null
+        }
     }
 }

@@ -146,4 +146,281 @@ class ReviewCoreRepoInteropTest {
             )
         }
     }
+
+    @Test
+    fun PushDefaultMatchingPushesSameNamedBranchesWithoutUpstream() {
+        requireGit()
+        withTempDir { root ->
+            fun matchingWorld(name: String): Pair<Path, Path> {
+                val base = root.resolve(name)
+                val remote = base.resolve("remote.git")
+                val seed = base.resolve("seed")
+                val local = base.resolve("local")
+                gitOk(root, "init", "-q", "--bare", "-b", "main", remote.toString())
+                gitOk(root, "clone", "-q", remote.toString(), seed.toString())
+                gitOk(seed, "config", "user.name", "Review User")
+                gitOk(seed, "config", "user.email", "review@example.com")
+                commitFile(seed, "base.txt", "base\n", "base")
+                gitOk(seed, "branch", "topic")
+                gitOk(seed, "push", "-q", "origin", "main", "topic")
+
+                gitOk(root, "clone", "-q", remote.toString(), local.toString())
+                gitOk(local, "config", "user.name", "Review User")
+                gitOk(local, "config", "user.email", "review@example.com")
+                commitFile(local, "local.txt", "local\n", "local")
+                gitOk(local, "checkout", "-q", "-b", "topic", "origin/topic")
+                commitFile(local, "topic.txt", "topic\n", "topic")
+                gitOk(local, "checkout", "-q", "main")
+                gitOk(local, "branch", "newlocal")
+                // Matching must not require any upstream configuration.
+                for (branch in listOf("main", "topic")) {
+                    gitRun(local, "config", "--remove-section", "branch.$branch")
+                }
+                gitOk(local, "config", "push.default", "matching")
+                return remote to local
+            }
+
+            val (gitRemote, gitLocal) = matchingWorld("git-matching")
+            val (kgitRemote, kgitLocal) = matchingWorld("kgit-matching")
+            val firstGit = gitRun(gitLocal, "push", "origin")
+            val firstKgit = kg(kgitLocal, "push", "origin")
+            assertEquals(0, firstGit.exitCode, firstGit.stderr)
+            assertEquals(0, firstKgit.exitCode, firstKgit.stderr)
+            for ((remote, local) in listOf(gitRemote to gitLocal, kgitRemote to kgitLocal)) {
+                val refs = gitOk(remote, "for-each-ref", "--format=%(refname)").lines()
+                    .filter { it.isNotBlank() }
+                    .sorted()
+                assertEquals(listOf("refs/heads/main", "refs/heads/topic"), refs)
+                assertEquals(
+                    gitOk(local, "rev-parse", "refs/heads/main"),
+                    gitOk(remote, "rev-parse", "refs/heads/main")
+                )
+                assertEquals(
+                    gitOk(local, "rev-parse", "refs/heads/topic"),
+                    gitOk(remote, "rev-parse", "refs/heads/topic")
+                )
+            }
+
+            // Matching still runs from a detached HEAD and only updates the
+            // local branches whose names exist on the remote.
+            for ((remote, local) in listOf(gitRemote to gitLocal, kgitRemote to kgitLocal)) {
+                gitOk(local, "checkout", "-q", "topic")
+                commitFile(local, "topic-extra.txt", "extra\n", "topic extra")
+                gitOk(local, "checkout", "-q", "--detach")
+            }
+            val secondGit = gitRun(gitLocal, "push", "origin")
+            val secondKgit = kg(kgitLocal, "push", "origin")
+            assertEquals(0, secondGit.exitCode, secondGit.stderr)
+            assertEquals(0, secondKgit.exitCode, secondKgit.stderr)
+            for ((remote, local) in listOf(gitRemote to gitLocal, kgitRemote to kgitLocal)) {
+                assertEquals(
+                    gitOk(local, "rev-parse", "refs/heads/topic"),
+                    gitOk(remote, "rev-parse", "refs/heads/topic")
+                )
+                assertEquals(
+                    1,
+                    gitRun(remote, "rev-parse", "--verify", "-q", "refs/heads/newlocal").exitCode
+                )
+            }
+            assertEquals(
+                gitOk(gitRemote, "for-each-ref", "--format=%(refname) %(objectname)"),
+                gitOk(kgitRemote, "for-each-ref", "--format=%(refname) %(objectname)")
+            )
+
+            // With no branch in common on an empty remote, Git reports the
+            // same failure and does not create a branch.
+            fun emptyRemoteWorld(name: String): Pair<Path, Path> {
+                val base = root.resolve(name)
+                val remote = base.resolve("empty.git")
+                val local = base.resolve("local")
+                gitOk(root, "init", "-q", "--bare", "-b", "main", remote.toString())
+                gitOk(root, "init", "-q", "-b", "main", local.toString())
+                gitOk(local, "config", "user.name", "Review User")
+                gitOk(local, "config", "user.email", "review@example.com")
+                gitOk(local, "remote", "add", "origin", remote.toString())
+                commitFile(local, "x.txt", "x\n", "x")
+                gitOk(local, "config", "push.default", "matching")
+                return remote to local
+            }
+            val (gitEmpty, gitEmptyLocal) = emptyRemoteWorld("git-empty")
+            val (kgEmpty, kgEmptyLocal) = emptyRemoteWorld("kgit-empty")
+            val gitEmptyPush = gitRun(gitEmptyLocal, "push", "origin")
+            val kgEmptyPush = kg(kgEmptyLocal, "push", "origin")
+            assertEquals(gitEmptyPush.exitCode, kgEmptyPush.exitCode, kgEmptyPush.stderr)
+            assertEquals(1, kgEmptyPush.exitCode)
+            assertEquals("", gitOk(gitEmpty, "for-each-ref"))
+            assertEquals("", gitOk(kgEmpty, "for-each-ref"))
+        }
+    }
+
+    @Test
+    fun PushReceiveDenyCurrentBranchDeleteAndDeleteCurrentMatchGit() {
+        requireGit()
+        withTempDir { root ->
+            fun updateWorld(name: String, denyCurrentBranch: String): Pair<Path, Path> {
+                val base = root.resolve(name)
+                val remote = base.resolve("remote")
+                val local = base.resolve("local")
+                gitOk(root, "init", "-q", "-b", "main", remote.toString())
+                gitOk(remote, "config", "user.name", "Review User")
+                gitOk(remote, "config", "user.email", "review@example.com")
+                gitOk(remote, "config", "receive.denyCurrentBranch", denyCurrentBranch)
+                commitFile(remote, "base.txt", "base\n", "base")
+                gitOk(root, "clone", "-q", remote.toString(), local.toString())
+                gitOk(local, "config", "user.name", "Review User")
+                gitOk(local, "config", "user.email", "review@example.com")
+                gitOk(local, "checkout", "-q", "-b", "other")
+                commitFile(local, "other.txt", "other\n", "other")
+                return remote to local
+            }
+
+            // Every boolean false spelling disables denyCurrentBranch.
+            for (value in listOf("no", "off", "0", "false")) {
+                val (gitRemote, gitLocal) = updateWorld("git-update-$value", value)
+                val (kgRemote, kgLocal) = updateWorld("kgit-update-$value", value)
+                val expected = gitRun(gitLocal, "push", "origin", "other:main")
+                val actual = kg(kgLocal, "push", "origin", "other:main")
+                assertEquals(0, expected.exitCode, value)
+                assertEquals(expected.exitCode, actual.exitCode, "$value: ${actual.stderr}")
+                assertEquals(
+                    gitOk(gitRemote, "rev-parse", "refs/heads/main"),
+                    gitOk(kgRemote, "rev-parse", "refs/heads/main")
+                )
+                assertFalse(actual.stderr.contains("currently checked out"), actual.stderr)
+            }
+
+            fun deleteWorld(
+                name: String,
+                denyCurrentBranch: String,
+                denyDeleteCurrent: String?,
+                denyDeletes: Boolean
+            ): Pair<Path, Path> {
+                val base = root.resolve(name)
+                val remote = base.resolve("remote")
+                val local = base.resolve("local")
+                gitOk(root, "init", "-q", "-b", "main", remote.toString())
+                gitOk(remote, "config", "user.name", "Review User")
+                gitOk(remote, "config", "user.email", "review@example.com")
+                gitOk(remote, "config", "receive.denyCurrentBranch", denyCurrentBranch)
+                if (denyDeleteCurrent != null) {
+                    gitOk(remote, "config", "receive.denyDeleteCurrent", denyDeleteCurrent)
+                }
+                if (denyDeletes) {
+                    gitOk(remote, "config", "receive.denyDeletes", "true")
+                }
+                commitFile(remote, "base.txt", "base\n", "base")
+                gitOk(remote, "branch", "topic")
+                gitOk(remote, "checkout", "-q", "topic")
+                gitOk(root, "clone", "-q", "-b", "topic", remote.toString(), local.toString())
+                gitOk(local, "config", "user.name", "Review User")
+                gitOk(local, "config", "user.email", "review@example.com")
+                return remote to local
+            }
+
+            data class DeleteCase(
+                val label: String,
+                val denyCurrentBranch: String,
+                val denyDeleteCurrent: String?,
+                val denyDeletes: Boolean,
+                val expectedExit: Int,
+                val expectedTopic: Boolean,
+                val expectedMessage: String
+            )
+            val cases = listOf(
+                DeleteCase(
+                    "denyDeletes",
+                    "ignore",
+                    null,
+                    true,
+                    1,
+                    true,
+                    "deletion prohibited"
+                ),
+                DeleteCase(
+                    "deleteCurrent-warn",
+                    "ignore",
+                    "warn",
+                    false,
+                    0,
+                    false,
+                    "warning: deleting the current branch"
+                ),
+                DeleteCase(
+                    "deleteCurrent-ignore",
+                    "ignore",
+                    "ignore",
+                    false,
+                    0,
+                    false,
+                    ""
+                ),
+                DeleteCase(
+                    "deleteCurrent-refuse",
+                    "ignore",
+                    "refuse",
+                    false,
+                    1,
+                    true,
+                    "deletion of the current branch prohibited"
+                ),
+                DeleteCase(
+                    "deleteCurrent-default",
+                    "ignore",
+                    null,
+                    false,
+                    1,
+                    true,
+                    "deletion of the current branch prohibited"
+                )
+            )
+            for (case in cases) {
+                val (gitRemote, gitLocal) = deleteWorld(
+                    "git-${case.label}",
+                    case.denyCurrentBranch,
+                    case.denyDeleteCurrent,
+                    case.denyDeletes
+                )
+                val (kgitRemote, kgitLocal) = deleteWorld(
+                    "kgit-${case.label}",
+                    case.denyCurrentBranch,
+                    case.denyDeleteCurrent,
+                    case.denyDeletes
+                )
+                val expected = gitRun(gitLocal, "push", "origin", ":topic")
+                val actual = kg(kgitLocal, "push", "origin", ":topic")
+                assertEquals(case.expectedExit, expected.exitCode, "git ${case.label}")
+                assertEquals(
+                    case.expectedExit,
+                    actual.exitCode,
+                    "${case.label}: ${actual.stderr}"
+                )
+                if (case.expectedMessage.isNotEmpty()) {
+                    assertTrue(
+                        expected.stderr.contains(case.expectedMessage),
+                        "git ${case.label}: ${expected.stderr}"
+                    )
+                    assertTrue(
+                        actual.stderr.contains(case.expectedMessage),
+                        "kgit ${case.label}: ${actual.stderr}"
+                    )
+                }
+                val gitExists = gitRun(
+                    gitRemote,
+                    "rev-parse",
+                    "--verify",
+                    "-q",
+                    "refs/heads/topic"
+                ).exitCode == 0
+                val kgitExists = gitRun(
+                    kgitRemote,
+                    "rev-parse",
+                    "--verify",
+                    "-q",
+                    "refs/heads/topic"
+                ).exitCode == 0
+                assertEquals(case.expectedTopic, gitExists, "git ${case.label}")
+                assertEquals(case.expectedTopic, kgitExists, "kgit ${case.label}")
+            }
+        }
+    }
 }
