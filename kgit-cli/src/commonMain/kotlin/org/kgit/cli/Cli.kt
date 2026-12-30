@@ -3,6 +3,7 @@ package org.kgit.cli
 import org.kgit.VERSION
 import org.kgit.cli.host.CliHost
 import org.kgit.cli.host.CliOutput
+import org.kgit.cli.host.gitConfigHost
 import org.kgit.core.ObjectId
 import org.kgit.core.ObjectType
 import org.kgit.core.diff.DiffService
@@ -12244,7 +12245,11 @@ object Cli {
                 ownsDestination = true,
                 branch = branch,
                 noCheckout = noCheckout,
-                defaultBranch = callerConfig(host, workDir).getString(
+                defaultBranch = callerConfig(
+                    host,
+                    workDir,
+                    if (bare) target else host.resolvePath(target, ".git")
+                ).getString(
                     "init",
                     null,
                     "defaultBranch"
@@ -12268,32 +12273,22 @@ object Cli {
      * system and global config plus `-c`/environment overrides. A detached
      * clone source's own local config must not influence `init.defaultBranch`.
      */
-    private fun callerConfig(host: CliHost, workDir: String): GitConfig {
-        fun loadAbsolute(path: String): GitConfig {
-            if (!host.pathExists(path) || host.isDirectory(path)) return GitConfig()
-            val parent = host.parentPath(path) ?: return GitConfig()
-            val name = host.fileName(path) ?: return GitConfig()
-            return GitConfig.load(host.fileStore(parent), name).also {
-                it.xdgConfigHome = host.xdgConfigHome()
+    private fun callerConfig(host: CliHost, workDir: String, gitDir: String): GitConfig {
+        // The shared loader expands include.path / includeIf against the
+        // caller's files. An empty GIT_CONFIG_GLOBAL disables every global
+        // layer in Git, so point the loader at the working directory (a
+        // directory cannot be parsed as config) until Repository.kt applies
+        // the same rule on every platform.
+        val configHost = if (host.env["GIT_CONFIG_GLOBAL"] == "") {
+            val noGlobal = object : CliHost by host {
+                override val env: Map<String, String> =
+                    host.env + ("GIT_CONFIG_GLOBAL" to ".")
             }
+            noGlobal.gitConfigHost(workDir)
+        } else {
+            host.gitConfigHost(workDir)
         }
-        val fallbacks = mutableListOf<GitConfig>()
-        if (!configFlagEnabled(host.env["GIT_CONFIG_NOSYSTEM"])) {
-            host.systemConfigPath(workDir)?.let { fallbacks.add(loadAbsolute(it)) }
-        }
-        val explicit = host.env["GIT_CONFIG_GLOBAL"]
-        when {
-            explicit == null -> {
-                host.xdgConfigHome()?.let {
-                    fallbacks.add(loadAbsolute(host.resolvePath(it, "git/config")))
-                }
-                host.homeDirectory()?.let {
-                    fallbacks.add(loadAbsolute(host.resolvePath(it, ".gitconfig")))
-                }
-            }
-            explicit.isEmpty() -> Unit
-            else -> fallbacks.add(loadAbsolute(host.resolvePath(workDir, explicit)))
-        }
+        val fallbacks = configHost.loadExternalConfigs(gitDir)
         val combined = GitConfig().withFallbacks(fallbacks)
         val overrides = (host as? ConfigOverrideCliHost)?.overrides ?: emptyList()
         if (overrides.isNotEmpty()) {

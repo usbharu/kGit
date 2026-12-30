@@ -182,4 +182,82 @@ class ReviewCliFixesInteropTest {
             )
         }
     }
+
+    @Test
+    fun cloneCallerConfigExpandsIncludesAndHonorsEmptyGlobal() {
+        requireGit()
+        withTempDir { tempRoot ->
+            val root = tempRoot.toRealPath()
+            val source = root.resolve("source")
+            initCommittedRepo(source, mapOf("f.txt" to "one\n"))
+            git(source, "branch", "alpha")
+            git(source, "branch", "zeta")
+            git(source, "checkout", "-q", "--detach", "main")
+            val home = Files.createDirectories(root.resolve("home"))
+            val xdg = root.resolve("xdg")
+            val inc = home.resolve("branch.inc")
+            Files.writeString(inc, "[init]\n\tdefaultBranch = zeta\n")
+            Files.writeString(home.resolve(".gitconfig"), "[include]\n\tpath = branch.inc\n")
+            val baseEnv = mapOf(
+                "HOME" to home.toString(),
+                "XDG_CONFIG_HOME" to xdg.toString()
+            )
+            val gitEnv = baseEnv + ("GIT_CONFIG_GLOBAL" to home.resolve(".gitconfig").toString())
+
+            // include.path from the HOME config file.
+            val gitDest = root.resolve("git-include")
+            val kgitDest = root.resolve("kgit-include")
+            val gitClone = runGit(
+                root, "clone", "-q", source.toString(), gitDest.toString(),
+                environment = gitEnv
+            )
+            val kgitClone = runKg(
+                root, "clone", "-q", source.toString(), kgitDest.toString(),
+                env = baseEnv
+            )
+            assertEquals(0, gitClone.exitCode, gitClone.stderr)
+            assertEquals(0, kgitClone.exitCode, kgitClone.stderr)
+            assertEquals("zeta\n", git(gitDest, "branch", "--show-current"))
+            assertEquals("zeta\n", git(kgitDest, "branch", "--show-current"))
+
+            // includeIf matched against the destination repository's git dir.
+            val pattern = root.resolve("if-target-*").resolve(".git").toString().replace('\\', '/')
+            Files.writeString(
+                home.resolve(".gitconfig"),
+                "[includeIf \"gitdir:$pattern\"]\n\tpath = branch.inc\n"
+            )
+            val gitIfDest = root.resolve("if-target-git")
+            val kgitIfDest = root.resolve("if-target-kgit")
+            val gitIfClone = runGit(
+                root, "clone", "-q", source.toString(), gitIfDest.toString(),
+                environment = gitEnv
+            )
+            val kgitIfClone = runKg(
+                root, "clone", "-q", source.toString(), kgitIfDest.toString(),
+                env = baseEnv
+            )
+            assertEquals(0, gitIfClone.exitCode, gitIfClone.stderr)
+            assertEquals(0, kgitIfClone.exitCode, kgitIfClone.stderr)
+            assertEquals("zeta\n", git(gitIfDest, "branch", "--show-current"))
+            assertEquals("zeta\n", git(kgitIfDest, "branch", "--show-current"))
+
+            // An empty GIT_CONFIG_GLOBAL disables the HOME include as well.
+            Files.writeString(home.resolve(".gitconfig"), "[include]\n\tpath = branch.inc\n")
+            val emptyGlobalEnv = baseEnv + ("GIT_CONFIG_GLOBAL" to "")
+            val gitEmptyDest = root.resolve("git-empty-global")
+            val kgitEmptyDest = root.resolve("kgit-empty-global")
+            val gitEmpty = runGit(
+                root, "clone", "-q", source.toString(), gitEmptyDest.toString(),
+                environment = emptyGlobalEnv
+            )
+            val kgitEmpty = runKg(
+                root, "clone", "-q", source.toString(), kgitEmptyDest.toString(),
+                env = emptyGlobalEnv
+            )
+            assertEquals(0, gitEmpty.exitCode, gitEmpty.stderr)
+            assertEquals(0, kgitEmpty.exitCode, kgitEmpty.stderr)
+            assertEquals("alpha\n", git(gitEmptyDest, "branch", "--show-current"))
+            assertEquals("alpha\n", git(kgitEmptyDest, "branch", "--show-current"))
+        }
+    }
 }
