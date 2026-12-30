@@ -39,6 +39,12 @@ private class LockEntry(
 
 private val entries = AtomicReference<List<LockEntry>>(emptyList())
 
+/**
+ * Yields the current OS thread while waiting for a contended lock so other
+ * Kotlin/Native threads and the garbage collector are not starved.
+ */
+internal expect fun yieldFileStoreLockWait()
+
 private fun lockStateFor(lock: Any): LockState {
     while (true) {
         val current = entries.load()
@@ -63,8 +69,9 @@ internal actual fun <T> withFileStoreLock(lock: Any, block: () -> T): T {
         // A single atomic owner swap publishes ownership; only the owner
         // mutates depth, and a different lock object never contends here.
         while (!state.owner.compareAndSet(null, self)) {
-            // Keep the CAS loop tight; contenders for one store operation
-            // hold the critical section for an in-memory map mutation only.
+            // Yield on contention so the holder and GC can make progress on
+            // machines with fewer CPUs than runnable Kotlin/Native threads.
+            yieldFileStoreLockWait()
         }
         state.depth.store(1)
     }

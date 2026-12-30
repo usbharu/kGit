@@ -27,7 +27,8 @@ private data class LockContentionTask(
 private data class LockHolderTask(
     val lock: Any,
     val holderEntered: AtomicInt,
-    val holderFinished: AtomicInt,
+    val holderInside: AtomicInt,
+    val holderExiting: AtomicInt,
     val releaseHolder: AtomicInt
 )
 
@@ -35,7 +36,8 @@ private data class LockWaiterTask(
     val lock: Any,
     val waiterStarted: AtomicInt,
     val waiterEntered: AtomicInt,
-    val holderFinished: AtomicInt,
+    val holderInside: AtomicInt,
+    val holderExiting: AtomicInt,
     val errors: AtomicInt
 )
 
@@ -155,9 +157,10 @@ class FileStoreLockNativeTest {
     fun waitingWorkerDoesNotEnterUntilTheHolderReleases() {
         val lock = Any()
         val holderEntered = AtomicInt(0)
+        val holderInside = AtomicInt(0)
+        val holderExiting = AtomicInt(0)
         val waiterStarted = AtomicInt(0)
         val waiterEntered = AtomicInt(0)
-        val holderFinished = AtomicInt(0)
         val releaseHolder = AtomicInt(0)
         val errors = AtomicInt(0)
 
@@ -168,20 +171,33 @@ class FileStoreLockNativeTest {
                 LockHolderTask(
                     lock,
                     holderEntered,
-                    holderFinished,
+                    holderInside,
+                    holderExiting,
                     releaseHolder
                 )
             }
         ) { task ->
             withFileStoreLock(task.lock) {
+                task.holderInside.store(1)
                 task.holderEntered.store(1)
                 while (task.releaseHolder.load() == 0) {
                     // Keep holding the lock until the main worker verifies
                     // the waiter is blocked.
+                    yieldFileStoreLockWait()
                 }
+                // Mark the exit inside the critical section so the waiter
+                // cannot observe a stale state right after acquiring the lock.
+                task.holderExiting.store(1)
+                task.holderInside.store(0)
             }
-            task.holderFinished.store(1)
         }
+
+        while (holderEntered.load() == 0) {
+            // Wait for the holder to acquire the lock before starting the
+            // waiter, so the waiter cannot acquire it first.
+            yieldFileStoreLockWait()
+        }
+
         val waiter = Worker.start()
         val waiterFuture = waiter.execute(
             TransferMode.SAFE,
@@ -190,7 +206,8 @@ class FileStoreLockNativeTest {
                     lock,
                     waiterStarted,
                     waiterEntered,
-                    holderFinished,
+                    holderInside,
+                    holderExiting,
                     errors
                 )
             }
@@ -198,16 +215,20 @@ class FileStoreLockNativeTest {
             task.waiterStarted.store(1)
             withFileStoreLock(task.lock) {
                 task.waiterEntered.store(1)
-                if (task.holderFinished.load() != 1) task.errors += 1
+                if (task.holderInside.load() != 0 || task.holderExiting.load() != 1) {
+                    task.errors += 1
+                }
             }
         }
 
-        while (holderEntered.load() == 0 || waiterStarted.load() == 0) {
-            // Wait for both workers to be scheduled; main holds no lock.
+        while (waiterStarted.load() == 0) {
+            // Wait for the waiter to start attempting the lock; main holds no lock.
+            yieldFileStoreLockWait()
         }
         var checks = 0
         while (checks < 1000) {
             if (waiterEntered.load() != 0) errors += 1
+            yieldFileStoreLockWait()
             checks++
         }
         assertEquals(0, waiterEntered.load(), "waiter entered while holder was active")
@@ -219,6 +240,6 @@ class FileStoreLockNativeTest {
 
         assertEquals(0, errors.load())
         assertEquals(1, waiterEntered.load())
-        assertEquals(1, holderFinished.load())
+        assertEquals(1, holderExiting.load())
     }
 }
