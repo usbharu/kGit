@@ -766,7 +766,13 @@ class Wave4CliPart2InteropTest {
             val other = root.resolve("other-clone")
             git(root, "clone", "-q", remote.toString(), other.toString())
             Files.writeString(other.resolve("base.txt"), "remote update\n")
-            git(other, "-c", "commit.gpgsign=false", "commit", "-q", "-am", "remote update")
+            git(
+                other,
+                "-c", "user.name=kGit Test",
+                "-c", "user.email=kgit-test@example.com",
+                "-c", "commit.gpgsign=false",
+                "commit", "-q", "-am", "remote update"
+            )
             git(other, "push", "-q", "origin", "main")
             val remoteHead = git(remote, "rev-parse", "refs/heads/main").trim()
             val fetch = runKg(repo, "fetch", "-qf", "origin")
