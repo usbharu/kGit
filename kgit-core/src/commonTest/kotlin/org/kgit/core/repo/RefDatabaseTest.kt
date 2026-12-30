@@ -390,6 +390,80 @@ class RefDatabaseTest {
     }
 
     @Test
+    fun transactionDeleteLockContentionLeavesUpdatesUnapplied() {
+        val store = MemoryFileStore()
+        val database = RefDatabase(store)
+        runUnderTest { database.update("refs/heads/aupdate", id(1)) }
+        runUnderTest { database.update("refs/heads/zdelete", id(2)) }
+        store.write("refs/heads/zdelete.lock", "other-owner".encodeToByteArray())
+
+        assertFailsWith<RefUpdateException> {
+            runUnderTest {
+                database.beginTransaction(
+                    listOf(
+                        RefChange.Direct("refs/heads/aupdate", id(3), id(1)),
+                        RefChange.Delete("refs/heads/zdelete", id(2))
+                    )
+                )
+            }
+        }
+
+        assertEquals(id(1), runUnderTest { database.resolve("refs/heads/aupdate") })
+        assertEquals(id(2), runUnderTest { database.resolve("refs/heads/zdelete") })
+        assertFalse(store.exists("refs/heads/aupdate.lock"))
+        assertContentEquals(
+            "other-owner".encodeToByteArray(),
+            store.read("refs/heads/zdelete.lock"),
+            "a lock owned by another writer must never be removed"
+        )
+    }
+
+    @Test
+    fun transactionDeleteRemovesLoosePackedAndReflogEntries() {
+        val store = MemoryFileStore()
+        store.write(
+            "packed-refs",
+            """
+            ${id(1).name()} refs/heads/packed
+            ${id(2).name()} refs/heads/keep
+            """.trimIndent().encodeToByteArray()
+        )
+        store.write("refs/heads/loose", "${id(3).name()}\n".encodeToByteArray())
+        store.write(
+            "logs/refs/heads/loose",
+            "${"0".repeat(40)} ${id(3).name()} A <a@example.com> 1700000000 +0000\tcreate\n"
+                .encodeToByteArray()
+        )
+        val database = RefDatabase(store)
+        runUnderTest { database.setHeadSymbolic("refs/heads/loose") }
+        runUnderTest { database.update("refs/heads/new", id(4)) }
+
+        val transaction = runUnderTest {
+            database.beginTransaction(
+                listOf(
+                    RefChange.Direct("refs/heads/new", id(6), id(4)),
+                    RefChange.Delete("refs/heads/loose", id(3)),
+                    RefChange.Delete("refs/heads/packed", id(1))
+                )
+            )
+        }
+        runUnderTest { transaction.publish() }
+
+        assertEquals(id(6), runUnderTest { database.resolve("refs/heads/new") })
+        assertNull(runUnderTest { database.resolve("refs/heads/loose") })
+        assertNull(runUnderTest { database.resolve("refs/heads/packed") })
+        assertEquals(id(2), runUnderTest { database.resolve("refs/heads/keep") })
+        assertFalse(store.exists("logs/refs/heads/loose"))
+        assertFalse(store.exists("refs/heads/packed.lock"))
+        assertFalse(store.exists("refs/heads/loose.lock"))
+        assertFalse(store.exists("packed-refs.lock"))
+        assertEquals(
+            "${id(2).name()} refs/heads/keep",
+            store.read("packed-refs").decodeToString()
+        )
+    }
+
+    @Test
     fun linkValidatesNameAndTarget() {
         val database = RefDatabase(MemoryFileStore())
         runUnderTest { database.link("HEAD", "refs/heads/main") }

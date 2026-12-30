@@ -5,6 +5,7 @@ import java.nio.file.Path
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNotEquals
 import kotlin.test.assertTrue
 
@@ -258,6 +259,81 @@ class ReviewCliFixesInteropTest {
             assertEquals(0, kgitEmpty.exitCode, kgitEmpty.stderr)
             assertEquals("alpha\n", git(gitEmptyDest, "branch", "--show-current"))
             assertEquals("alpha\n", git(kgitEmptyDest, "branch", "--show-current"))
+        }
+    }
+
+    @Test
+    fun updateRefStdinAppliesUpdateAndDeleteAsOneTransaction() {
+        requireGit()
+        withTempDir { root ->
+            val gitRepo = root.resolve("git-repo")
+            val kgitRepo = root.resolve("kgit-repo")
+            val firstByRepo = mutableMapOf<Path, String>()
+            val secondByRepo = mutableMapOf<Path, String>()
+            for (repo in listOf(gitRepo, kgitRepo)) {
+                initCommittedRepo(repo, mapOf("f.txt" to "one\n"))
+                val first = git(repo, "rev-parse", "HEAD").trim()
+                firstByRepo[repo] = first
+                git(repo, "branch", "update-target", first)
+                git(repo, "branch", "delete-target", first)
+                Files.writeString(repo.resolve("f.txt"), "two\n")
+                git(repo, "commit", "-q", "-am", "two")
+                secondByRepo[repo] = git(repo, "rev-parse", "HEAD").trim()
+            }
+            fun inputFor(repo: Path): ByteArray =
+                (
+                    "update refs/heads/update-target ${secondByRepo.getValue(repo)}\n" +
+                        "delete refs/heads/delete-target\n"
+                    ).encodeToByteArray()
+
+            // A competing delete lock must abort the whole transaction so the
+            // update is never published.
+            for (repo in listOf(gitRepo, kgitRepo)) {
+                Files.writeString(
+                    repo.resolve(".git/refs/heads/delete-target.lock"),
+                    "other-owner\n"
+                )
+            }
+            val gitBlocked = runGit(gitRepo, "update-ref", "--stdin", input = inputFor(gitRepo))
+            val kgitBlocked = runKg(kgitRepo, "update-ref", "--stdin", stdin = inputFor(kgitRepo))
+            assertNotEquals(0, gitBlocked.exitCode)
+            assertNotEquals(0, kgitBlocked.exitCode, kgitBlocked.stderr)
+            for (repo in listOf(gitRepo, kgitRepo)) {
+                assertEquals(
+                    firstByRepo.getValue(repo),
+                    git(repo, "rev-parse", "refs/heads/update-target").trim()
+                )
+                assertEquals(
+                    firstByRepo.getValue(repo),
+                    git(repo, "rev-parse", "refs/heads/delete-target").trim()
+                )
+                assertEquals(
+                    "other-owner\n",
+                    Files.readString(repo.resolve(".git/refs/heads/delete-target.lock"))
+                )
+                assertFalse(Files.exists(repo.resolve(".git/refs/heads/update-target.lock")))
+                Files.delete(repo.resolve(".git/refs/heads/delete-target.lock"))
+            }
+
+            // Without contention the update and delete both apply.
+            val gitApplied = runGit(gitRepo, "update-ref", "--stdin", input = inputFor(gitRepo))
+            val kgitApplied = runKg(kgitRepo, "update-ref", "--stdin", stdin = inputFor(kgitRepo))
+            assertEquals(0, gitApplied.exitCode, gitApplied.stderr)
+            assertEquals(0, kgitApplied.exitCode, kgitApplied.stderr)
+            for (repo in listOf(gitRepo, kgitRepo)) {
+                assertEquals(
+                    secondByRepo.getValue(repo),
+                    git(repo, "rev-parse", "refs/heads/update-target").trim()
+                )
+                val deleted = runGit(repo, "rev-parse", "--verify", "refs/heads/delete-target")
+                assertNotEquals(0, deleted.exitCode)
+                assertFalse(
+                    Files.exists(repo.resolve(".git/refs/heads/delete-target.lock"))
+                )
+                assertFalse(
+                    Files.exists(repo.resolve(".git/refs/heads/update-target.lock"))
+                )
+            }
         }
     }
 }

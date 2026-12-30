@@ -3403,9 +3403,10 @@ object Cli {
                 }
 
                 // Verify deletions before touching any ref so a failed
-                // expectation leaves earlier updates unapplied.
-                val deleteExpectations =
-                    ArrayList<Triple<StdinRefOp.Delete, ObjectId?, ObjectId?>>()
+                // expectation leaves earlier updates unapplied, then add them
+                // to the same transaction as the updates.
+                val deleteChanges = ArrayList<RefChange.Delete>()
+                val headDeletes = ArrayList<ObjectId>()
                 for (op in deletes) {
                     val expected = op.oldValue?.let { resolveExpected(parser, it) }
                     val current = database.resolve(op.refName)
@@ -3423,22 +3424,23 @@ object Cli {
                             )
                         }
                     }
-                    val headOld = if (op.refName == headTarget && current != null) {
-                        current
-                    } else {
-                        null
+                    if (op.refName == headTarget && current != null) {
+                        headDeletes.add(current)
                     }
-                    deleteExpectations.add(Triple(op, expected, headOld))
+                    deleteChanges.add(RefChange.Delete(op.refName, expected))
                 }
 
                 if (!commit) return
-                if (changes.isNotEmpty()) {
-                    val transaction = database.beginTransaction(changes, reflogEntries)
+                val transactionChanges = changes + deleteChanges
+                if (transactionChanges.isNotEmpty()) {
+                    val transaction = database.beginTransaction(
+                        transactionChanges,
+                        reflogEntries
+                    )
                     for (warning in transaction.publish()) err.line("warning: $warning")
                 }
-                for ((op, expected, headOld) in deleteExpectations) {
-                    database.delete(op.refName, expected)
-                    if (headOld != null && reflogEnabled(repository, "HEAD")) {
+                if (reflogEnabled(repository, "HEAD")) {
+                    for (headOld in headDeletes) {
                         ReflogWriter(repository.gitDir, repository.config).append(
                             "HEAD",
                             headOld,

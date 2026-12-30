@@ -27,6 +27,15 @@ sealed class RefChange {
     ) : RefChange()
 
     /**
+     * Deletes [name], removing both its loose file and any packed entry. The
+     * lock is held and [expectedOld] is checked before anything is published.
+     */
+    data class Delete(
+        override val name: String,
+        val expectedOld: ObjectId? = null
+    ) : RefChange()
+
+    /**
      * Locks [name] and verifies [expected] without publishing anything. The lock
      * is held until the transaction is published or aborted, so a checkout can
      * protect the branch it is about to check out.
@@ -230,6 +239,7 @@ class RefDatabase(
             .sorted()
             .forEach { lockNames.add(it) }
 
+        val hasDeletes = changes.any { it is RefChange.Delete }
         val acquiredLocks = ArrayList<String>()
         val reflogs = ArrayList<Pair<String, ReflogWriter.ReflogTransaction>>()
         try {
@@ -240,6 +250,12 @@ class RefDatabase(
                 val lock = "$name.lock"
                 acquireLock(lock)
                 acquiredLocks.add(lock)
+            }
+            if (hasDeletes) {
+                // Deletions rewrite packed-refs as part of the same transaction.
+                // Take its lock after every ref lock, before reading ref state.
+                acquireLock(PACKED_REFS_LOCK)
+                acquiredLocks.add(PACKED_REFS_LOCK)
             }
 
             if (checkHead) {
@@ -297,6 +313,17 @@ class RefDatabase(
                             )
                         }
                         ("ref: ${change.target}\n").encodeToByteArray()
+                    }
+                    is RefChange.Delete -> {
+                        if (change.name == "HEAD") {
+                            if (current !is SymbolicRef) {
+                                throw RefUpdateException("cannot delete HEAD")
+                            }
+                        } else if (!isStorageRefName(change.name)) {
+                            throw RefUpdateException("invalid ref name: ${change.name}")
+                        }
+                        checkExpectedOld(change.name, current, change.expectedOld)
+                        null
                     }
                     is RefChange.Expect -> {
                         if (!isStorageRefName(change.name)) {
@@ -723,13 +750,16 @@ class RefDatabase(
      * becomes empty, both `packed-refs` and the owned lock are removed. Returns
      * true when the lock was consumed and the caller must not clean it up again.
      */
-    private fun rewritePackedRefsLocked(name: String): Boolean {
+    private fun rewritePackedRefsLocked(name: String): Boolean =
+        rewritePackedRefsLocked(setOf(name))
+
+    private fun rewritePackedRefsLocked(names: Set<String>): Boolean {
         val text = try {
             gitDir.read(PACKED_REFS)
         } catch (_: NoSuchFileException) {
             return false
         }.decodeToString(throwOnInvalidSequence = true)
-        val (filtered, removed) = removePackedLines(text, name)
+        val (filtered, removed) = removePackedLines(text, names)
         if (!removed) return false
         if (filtered.isEmpty()) {
             if (gitDir.isFile(PACKED_REFS)) gitDir.delete(PACKED_REFS)
@@ -870,22 +900,37 @@ class RefDatabase(
         fun publish(): List<String> {
             check(!finished) { "ref transaction is already finished" }
             val warnings = ArrayList<String>()
-            val movable = entries
-                .filter { it.change !is RefChange.Expect }
+            val moves = entries
+                .filter {
+                    it.change is RefChange.Direct || it.change is RefChange.Symbolic
+                }
                 .sortedBy { if (it.change.name == "HEAD") 1 else 0 }
+            val deletions = entries.filter { it.change is RefChange.Delete }
             val published = ArrayList<LockedChange>()
             try {
-                for (entry in movable) {
+                for (entry in moves) {
                     gitDir.move(entry.lockPath, entry.change.name)
                     // A successful move consumed our lock. Do not delete this
                     // path again, even if another writer recreates it.
                     ownedLocks.remove(entry.lockPath)
                     published.add(entry)
                 }
+                if (deletions.isNotEmpty()) {
+                    val names = deletions.map { it.change.name }.toSet()
+                    if (rewritePackedRefsLocked(names)) {
+                        ownedLocks.remove(PACKED_REFS_LOCK)
+                    }
+                    for (entry in deletions) {
+                        val name = entry.change.name
+                        published.add(entry)
+                        if (gitDir.isFile(name)) gitDir.delete(name)
+                        deleteReflog(name)
+                    }
+                }
             } catch (failure: Throwable) {
                 // The failing move may have completed before throwing. Treat an
                 // absent lock as published so it is included in recovery.
-                for (entry in movable) {
+                for (entry in moves) {
                     if (entry !in published && !gitDir.isFile(entry.lockPath)) {
                         ownedLocks.remove(entry.lockPath)
                         published.add(entry)
@@ -945,6 +990,11 @@ class RefDatabase(
         private fun revertPublished(entry: LockedChange): List<String> {
             val name = entry.change.name
             return try {
+                if (entry.change is RefChange.Delete) {
+                    // Deletion kept its ref lock until the transaction ends;
+                    // release it so the restore helpers can reacquire it.
+                    releaseOwnedLock(entry.lockPath)
+                }
                 val previous = entry.previous
                 val current = readCurrent(name)
                 when (previous) {
