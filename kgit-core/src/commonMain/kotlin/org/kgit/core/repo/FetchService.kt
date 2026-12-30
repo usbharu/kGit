@@ -170,6 +170,17 @@ class FetchService(
             return true
         }
 
+        // Applies Git's destination-name DWIM rules. A short non-wildcard
+        // destination is a branch, while a wildcard destination must already
+        // be fully qualified under refs/: Git ignores the resulting "funny
+        // ref" for short wildcard destinations.
+        fun normalizeDestinationPattern(pattern: String): String? {
+            if (pattern.isEmpty()) return null
+            if (pattern.startsWith("refs/")) return pattern
+            if ('*' in pattern) return null
+            return "refs/heads/$pattern"
+        }
+
         fun addMapping(raw: String, missingIsFatal: Boolean = true) {
             var spec = raw
             var force = options.force
@@ -180,12 +191,18 @@ class FetchService(
             val colon = spec.indexOf(':')
             val sourcePattern = if (colon >= 0) spec.substring(0, colon) else spec
             val destinationPattern = if (colon >= 0) spec.substring(colon + 1) else null
+            if (!destinationPattern.isNullOrEmpty() &&
+                normalizeDestinationPattern(destinationPattern) == null
+            ) {
+                // Git ignores a short wildcard destination instead of creating
+                // refs outside refs/ or pruning unrelated namespaces.
+                return
+            }
             if (sourcePattern.isEmpty()) {
                 if (negativePatterns.any { refPatternMatches(it, "HEAD") }) return
                 val id = source.refDatabase.resolve("HEAD") ?: return
                 val destination = destinationPattern
-                    ?.takeIf { it.isNotEmpty() }
-                    ?.let { if (it.startsWith("refs/")) it else "refs/heads/$it" }
+                    ?.let { normalizeDestinationPattern(it) }
                 mappings.add(
                     Mapping(
                         sourceRef = "HEAD",
@@ -213,8 +230,7 @@ class FetchService(
                     return
                 }
                 val destination = destinationPattern
-                    ?.takeIf { it.isNotEmpty() }
-                    ?.let { if (it.startsWith("refs/")) it else "refs/heads/$it" }
+                    ?.let { normalizeDestinationPattern(it) }
                 mappings.add(
                     Mapping(
                         sourceRef = sourcePattern,
@@ -267,9 +283,7 @@ class FetchService(
                             destinationPattern.substring(destinationStar + 1)
                     }
                     else -> destinationPattern
-                }?.let {
-                    if (it.startsWith("refs/")) it else "refs/heads/$it"
-                }
+                }?.let { normalizeDestinationPattern(it) }
                 val mergeable = if (!explicitRefspec) {
                     (branchRemoteMatches &&
                         (sourceName in configuredMergeRefs ||
@@ -441,8 +455,8 @@ class FetchService(
                 val colon = clean.indexOf(':')
                 if (colon < 0) continue
                 val sourcePattern = clean.substring(0, colon)
-                val destinationPattern = clean.substring(colon + 1)
-                if (destinationPattern.isEmpty()) continue
+                val destinationPattern = normalizeDestinationPattern(clean.substring(colon + 1))
+                    ?: continue
                 mapDestination(destination, destinationPattern, sourcePattern)
                     ?.let { return it }
             }
@@ -453,7 +467,11 @@ class FetchService(
         if (options.prune) {
             val destinationPatterns = specs.mapNotNull { spec ->
                 val destination = spec.substringAfter(':', "")
-                if (destination.isEmpty() || '*' !in destination) null else destination
+                if (destination.isEmpty() || '*' !in destination) {
+                    null
+                } else {
+                    normalizeDestinationPattern(destination)
+                }
             }.distinct()
             for (destinationPattern in destinationPatterns) {
                 val prefix = destinationPattern.substringBefore('*')
