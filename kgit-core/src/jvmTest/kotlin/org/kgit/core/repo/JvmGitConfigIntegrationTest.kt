@@ -581,6 +581,122 @@ class JvmGitConfigIntegrationTest {
     }
 
     @Test
+    fun emptyConfigEnvironmentVariablesDisableGlobalAndSystemLayers() {
+        requireGit()
+        withTempDirectory { rawRoot ->
+            val root = rawRoot.toRealPath()
+            val home = Files.createDirectories(root.resolve("home"))
+            val repo = root.resolve("repo")
+            Files.createDirectories(repo)
+            val baseEnvironment = mapOf(
+                "HOME" to home.toString(),
+                "XDG_CONFIG_HOME" to home.resolve(".config").toString(),
+                "GIT_CONFIG_NOSYSTEM" to "0"
+            )
+            git(repo, "init", "-q", "-b", "main", environment = baseEnvironment)
+            Files.createDirectories(home.resolve(".config/git"))
+            Files.writeString(
+                home.resolve(".config/git/config"),
+                "[kgit]\n\txdgOnly = yes\n[user]\n\temail = xdg@example.com\n"
+            )
+            Files.writeString(
+                home.resolve(".gitconfig"),
+                "[kgit]\n\thomeOnly = yes\n[user]\n\tname = Home Name\n"
+            )
+            val systemConfig = root.resolve("system.gitconfig")
+            Files.writeString(
+                systemConfig,
+                "[kgit]\n\tsystemOnly = yes\n[user]\n\tname = System Name\n"
+            )
+            val env = baseEnvironment + ("GIT_CONFIG_SYSTEM" to systemConfig.toString())
+
+            fun gitValue(environment: Map<String, String>, key: String): String? {
+                val result = runGit(
+                    repo,
+                    "config",
+                    "--get",
+                    key,
+                    environment = environment
+                )
+                return if (result.exitCode == 0) result.stdout.trim() else null
+            }
+
+            fun kgitValue(environment: Map<String, String>, key: String): String? {
+                val repository = runUnderTest {
+                    JvmRepository.open(
+                        repo,
+                        host = JvmHostEnvironment(environment = environment)
+                    )
+                }
+                return runUnderTest {
+                    val parts = key.split('.')
+                    repository.config.getString(parts[0], null, parts[1])
+                }
+            }
+
+            val cases = listOf(
+                Triple(
+                    "normal",
+                    env,
+                    mapOf(
+                        "kgit.systemOnly" to "yes",
+                        "kgit.xdgOnly" to "yes",
+                        "kgit.homeOnly" to "yes",
+                        "user.name" to "Home Name"
+                    )
+                ),
+                Triple(
+                    "empty global",
+                    env + ("GIT_CONFIG_GLOBAL" to ""),
+                    mapOf(
+                        "kgit.systemOnly" to "yes",
+                        "kgit.xdgOnly" to null,
+                        "kgit.homeOnly" to null,
+                        "user.name" to "System Name"
+                    )
+                ),
+                Triple(
+                    "empty system",
+                    env + ("GIT_CONFIG_SYSTEM" to ""),
+                    mapOf(
+                        "kgit.systemOnly" to null,
+                        "kgit.xdgOnly" to "yes",
+                        "kgit.homeOnly" to "yes",
+                        "user.name" to "Home Name"
+                    )
+                ),
+                Triple(
+                    "empty both",
+                    env + mapOf(
+                        "GIT_CONFIG_GLOBAL" to "",
+                        "GIT_CONFIG_SYSTEM" to ""
+                    ),
+                    mapOf(
+                        "kgit.systemOnly" to null,
+                        "kgit.xdgOnly" to null,
+                        "kgit.homeOnly" to null,
+                        "user.name" to null
+                    )
+                )
+            )
+            for ((label, caseEnv, expected) in cases) {
+                for ((key, value) in expected) {
+                    assertEquals(
+                        value,
+                        gitValue(caseEnv, key),
+                        "git $label $key"
+                    )
+                    assertEquals(
+                        value,
+                        kgitValue(caseEnv, key),
+                        "kgit $label $key"
+                    )
+                }
+            }
+        }
+    }
+
+    @Test
     fun defaultGlobalIgnoreFileIsUsedByJvmRepositories() {
         requireGit()
         withTempDirectory { root ->

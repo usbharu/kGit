@@ -8,6 +8,7 @@ import org.kgit.core.worktree.IgnoreRules
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 /**
@@ -29,7 +30,6 @@ internal fun exerciseGlobalConfigAndIncludeParity(
     val env = mapOf(
         "HOME" to home,
         "XDG_CONFIG_HOME" to xdg,
-        "GIT_CONFIG_GLOBAL" to "",
         "GIT_CONFIG_NOSYSTEM" to "1",
         "GIT_AUTHOR_DATE" to "@1700000000 +0000",
         "GIT_COMMITTER_DATE" to "@1700000000 +0000"
@@ -105,6 +105,30 @@ internal fun exerciseGlobalConfigAndIncludeParity(
     val localAuthor = (localRepository.objectDatabase.read(localCommit) as Commit).author
     assertEquals("Local Included", localAuthor.name)
     assertEquals("included@example.com", localAuthor.email)
+
+    // An explicitly present but empty GIT_CONFIG_GLOBAL disables both XDG
+    // and HOME configuration, matching Git 2.56.1. The CLI's config command
+    // has its own layer writer (handled separately); repository opening and
+    // init flow through the shared core configuration host checked here.
+    val disabledRepo = HostPath.resolve(root, "empty-global", windows)
+    val disabledHost = hostFactory(
+        disabledRepo,
+        env + ("GIT_CONFIG_GLOBAL" to ""),
+        stdout,
+        stderr
+    )
+    disabledHost.createDirectories(disabledRepo)
+    stdout.clear()
+    stderr.clear()
+    assertEquals(
+        0,
+        runCli(listOf("init", "-q"), disabledHost),
+        "init with GIT_CONFIG_GLOBAL=\"\" failed: ${stderr.text()}"
+    )
+    val disabledRepository = disabledHost.openRepository(disabledRepo, null)
+    assertEquals("main", disabledRepository.headBranchName())
+    assertNull(disabledRepository.config.getString("user", null, "name"))
+    assertNull(disabledRepository.config.getString("user", null, "email"))
 }
 
 internal fun exerciseIgnoreHostParity(
@@ -120,7 +144,6 @@ internal fun exerciseIgnoreHostParity(
     val env = mapOf(
         "HOME" to home,
         "XDG_CONFIG_HOME" to xdg,
-        "GIT_CONFIG_GLOBAL" to "",
         "GIT_CONFIG_NOSYSTEM" to "1"
     )
     val setupHost = hostFactory(root, env, stdout, stderr)

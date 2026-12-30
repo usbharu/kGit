@@ -61,7 +61,8 @@ object HostGitConfigDefaults {
         normalizePath: (path: String) -> String,
         isAbsolutePath: (path: String) -> Boolean
     ): String? {
-        environment["GIT_CONFIG_SYSTEM"]?.takeIf { it.isNotEmpty() }?.let { value ->
+        environment["GIT_CONFIG_SYSTEM"]?.let { value ->
+            if (value.isEmpty()) return null
             return try {
                 if (isAbsolutePath(value)) normalizePath(value) else resolvePath(basePath, value)
             } catch (_: Exception) {
@@ -143,7 +144,8 @@ class GitConfigHostContext(
 
     /** Global configuration files in Git's precedence order (low to high). */
     fun globalConfigPaths(): List<String> {
-        environment["GIT_CONFIG_GLOBAL"]?.takeIf { it.isNotEmpty() }?.let { value ->
+        environment["GIT_CONFIG_GLOBAL"]?.let { value ->
+            if (value.isEmpty()) return emptyList()
             return listOfNotNull(resolveEnvironmentPath(value))
         }
         val paths = ArrayList<String>()
