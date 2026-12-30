@@ -82,10 +82,17 @@ internal fun runGit(
         putAll(environment)
     }
     val process = builder.start()
-    if (input != null) {
-        process.outputStream.use { it.write(input) }
-    } else {
-        process.outputStream.close()
+    try {
+        if (input != null) {
+            process.outputStream.use { it.write(input) }
+        } else {
+            process.outputStream.close()
+        }
+    } catch (_: java.io.IOException) {
+        // The process may reject its input and exit before the write finishes
+        // (for example `git cat-file --batch-check` on an invalid format),
+        // which surfaces as a broken pipe. Its stdout, stderr and exit status
+        // still describe the failure the caller is testing.
     }
     val stdout = process.inputStream.readBytes()
     val stderr = process.errorStream.readBytes().decodeToString()
