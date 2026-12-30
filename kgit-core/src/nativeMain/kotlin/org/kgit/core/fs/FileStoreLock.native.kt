@@ -1,25 +1,28 @@
-@file:OptIn(kotlin.experimental.ExperimentalNativeApi::class)
-@file:Suppress("DEPRECATION")
+@file:OptIn(
+    kotlin.concurrent.atomics.ExperimentalAtomicApi::class,
+    kotlin.experimental.ExperimentalNativeApi::class
+)
 
 package org.kgit.core.fs
 
-import kotlin.concurrent.AtomicInt
-import kotlin.concurrent.AtomicReference
-import kotlin.native.concurrent.Worker
+import kotlin.concurrent.atomics.AtomicInt
+import kotlin.concurrent.atomics.AtomicReference
+import kotlin.concurrent.atomics.plusAssign
+import kotlin.native.concurrent.ThreadLocal
 import kotlin.native.ref.WeakReference
 
-private const val UNOWNED = -1
-
 /**
- * Reentrancy state for a single lock object.
- *
- * `owner` holds the [Worker.id] of the current owner, or [UNOWNED]. Both
- * fields are only mutated by the owner while `owner` names it, except for the
- * initial `owner.compareAndSet(UNOWNED, self)`, so a single atomic owner swap
- * is enough to publish ownership.
+ * Per-thread identity token used to recognise reentrant acquisition of the
+ * same lock. Each Kotlin/Native thread, including worker threads, gets its own
+ * `CurrentThreadToken` instance because of `@ThreadLocal`.
  */
+@ThreadLocal
+private object CurrentThreadToken {
+    val token: Any = Any()
+}
+
 private class LockState {
-    val owner = AtomicInt(UNOWNED)
+    val owner = AtomicReference<Any?>(null)
     val depth = AtomicInt(0)
 }
 
@@ -38,7 +41,7 @@ private val entries = AtomicReference<List<LockEntry>>(emptyList())
 
 private fun lockStateFor(lock: Any): LockState {
     while (true) {
-        val current = entries.value
+        val current = entries.load()
         for (entry in current) {
             if (entry.matches(lock)) return entry.state
         }
@@ -52,24 +55,24 @@ private fun lockStateFor(lock: Any): LockState {
 
 internal actual fun <T> withFileStoreLock(lock: Any, block: () -> T): T {
     val state = lockStateFor(lock)
-    val self = Worker.current.id
-    if (state.owner.value == self) {
-        state.depth.value += 1
+    val self = CurrentThreadToken.token
+    if (state.owner.load() === self) {
+        state.depth += 1
     } else {
-        while (!state.owner.compareAndSet(UNOWNED, self)) {
-            // Only wait for the same lock object. Parking yields the thread
-            // instead of burning CPU while the owner is doing filesystem I/O.
-            Worker.current.park(1L)
+        // Spin only until this specific lock object is released by its owner.
+        // A single atomic owner swap publishes ownership; only the owner
+        // mutates depth, and a different lock object never contends here.
+        while (!state.owner.compareAndSet(null, self)) {
+            // Keep the CAS loop tight; contenders for one store operation
+            // hold the critical section for an in-memory map mutation only.
         }
-        state.depth.value = 1
+        state.depth.store(1)
     }
     try {
         return block()
     } finally {
-        val remaining = state.depth.value - 1
-        state.depth.value = remaining
-        if (remaining == 0) {
-            state.owner.value = UNOWNED
+        if (state.depth.addAndFetch(-1) == 0) {
+            state.owner.store(null)
         }
     }
 }
