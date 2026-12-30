@@ -82,6 +82,69 @@ class IndexBuilderTest {
     }
 
     @Test
+    fun changedContentOrModeClearsAssumeUnchangedButKeepsSkipWorktree() {
+        val fixture = WorktreeFixture()
+        val tree = fixture.tree(
+            listOf(
+                TestFile.text("same.txt", "same\n"),
+                TestFile.text("content.txt", "new\n"),
+                TestFile.text("mode.txt", "same\n", executable = true),
+                TestFile.symlink("type.txt", "target")
+            )
+        )
+        val oldBlob = fixture.objects.insert(ObjectType.BLOB, "old\n".encodeToByteArray())
+        val sameBlob = fixture.objects.insert(ObjectType.BLOB, "same\n".encodeToByteArray())
+        val previous = org.kgit.core.index.DirCache(
+            listOf(
+                org.kgit.core.index.DirCacheEntry(
+                    path = "same.txt",
+                    objectId = sameBlob,
+                    mode = FileMode.REGULAR_FILE,
+                    assumeValid = true,
+                    skipWorktree = true
+                ),
+                org.kgit.core.index.DirCacheEntry(
+                    path = "content.txt",
+                    objectId = oldBlob,
+                    mode = FileMode.REGULAR_FILE,
+                    assumeValid = true,
+                    skipWorktree = true
+                ),
+                org.kgit.core.index.DirCacheEntry(
+                    path = "mode.txt",
+                    objectId = sameBlob,
+                    mode = FileMode.REGULAR_FILE,
+                    assumeValid = true,
+                    skipWorktree = false
+                ),
+                org.kgit.core.index.DirCacheEntry(
+                    path = "type.txt",
+                    objectId = sameBlob,
+                    mode = FileMode.REGULAR_FILE,
+                    assumeValid = true,
+                    skipWorktree = false
+                )
+            ),
+            version = 3
+        )
+
+        val index = runUnderTest { IndexBuilder.fromTree(fixture.objects, tree, previous) }
+
+        val same = index.getEntry("same.txt")!!
+        assertTrue(same.assumeValid)
+        assertTrue(same.skipWorktree)
+        val contentChanged = index.getEntry("content.txt")!!
+        assertTrue(!contentChanged.assumeValid)
+        assertTrue(contentChanged.skipWorktree)
+        val modeChanged = index.getEntry("mode.txt")!!
+        assertTrue(!modeChanged.assumeValid)
+        assertTrue(!modeChanged.skipWorktree)
+        val typeChanged = index.getEntry("type.txt")!!
+        assertTrue(!typeChanged.assumeValid)
+        assertEquals(FileMode.SYMLINK, typeChanged.mode)
+    }
+
+    @Test
     fun anEmptyTreeProducesAnEmptyIndex() {
         val fixture = WorktreeFixture()
         val index = runUnderTest {

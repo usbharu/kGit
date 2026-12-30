@@ -15,18 +15,19 @@ import org.kgit.core.storage.ObjectReader
  * they write, while callers that only reset the index (for example
  * `reset --mixed`) leave Git to refresh it on the next status invocation.
  *
- * When [fromTree] is given a previous index, `skip-worktree` and
- * `assume-unchanged` flags for paths that remain in the tree are carried over
- * (matching Git's `reset --mixed`), and optional trailing extensions are kept.
+ * When [fromTree] is given a previous index, `skip-worktree` flags are carried
+ * over for paths that remain in the tree, while `assume-unchanged` is kept only
+ * when the path's object id and mode are unchanged (matching Git's
+ * `reset --mixed`), and optional trailing extensions are kept.
  */
 object IndexBuilder {
     /**
      * Returns a complete stage-0 index for [treeId].
      *
-     * When [previousIndex] is supplied, index-only flags
-     * (`skip-worktree` and `assume-unchanged`) are inherited for paths that
-     * exist at stage 0 in both the old index and the new tree, and optional
-     * trailing extensions are preserved.
+     * When [previousIndex] is supplied, `skip-worktree` is inherited for paths
+     * that exist at stage 0 in both the old index and the new tree,
+     * `assume-unchanged` is inherited only when the entry's object id and mode
+     * also match, and optional trailing extensions are preserved.
      */
     fun fromTree(
         objectReader: ObjectReader,
@@ -50,7 +51,10 @@ object IndexBuilder {
                 pathBytes = item.pathBytes,
                 objectId = item.id,
                 mode = item.mode,
-                assumeValid = old?.assumeValid ?: false,
+                assumeValid = old
+                    ?.takeIf { it.objectId == item.id && it.mode == item.mode }
+                    ?.assumeValid
+                    ?: false,
                 skipWorktree = old?.skipWorktree ?: false
             )
         }

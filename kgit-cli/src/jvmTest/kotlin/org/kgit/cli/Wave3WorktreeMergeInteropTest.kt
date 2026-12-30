@@ -78,13 +78,14 @@ class Wave3WorktreeMergeInteropTest {
     }
 
     @Test
-    fun mixedResetPreservesSkipWorktreeAndAssumeUnchangedFlags() {
+    fun mixedResetKeepsSkipWorktreeAndClearsAssumeUnchangedOnlyWhenEntryChanges() {
         requireGit()
         withTempDir { root ->
             val repo = root.resolve("repo")
             initRepo(repo)
             write(repo, "a.txt", "one\n")
             write(repo, "b.txt", "one\n")
+            write(repo, "c.txt", "one\n")
             write(repo, "keep.txt", "keep\n")
             commit(repo, "one")
             write(repo, "a.txt", "two\n")
@@ -92,6 +93,7 @@ class Wave3WorktreeMergeInteropTest {
             commit(repo, "two")
             gitOk(repo, "update-index", "--skip-worktree", "a.txt")
             gitOk(repo, "update-index", "--assume-unchanged", "b.txt")
+            gitOk(repo, "update-index", "--assume-unchanged", "c.txt")
             write(repo, "a.txt", "local\n")
 
             val result = runKg(repo, "reset", "--mixed", "HEAD~1")
@@ -99,8 +101,11 @@ class Wave3WorktreeMergeInteropTest {
             assertEquals(0, result.exitCode, result.stderr)
             val listed = gitOk(repo, "ls-files", "-v")
             assertTrue("S a.txt" in listed.lineSequence(), listed)
-            assertTrue(listed.lineSequence().any { it == "h b.txt" }, listed)
-            assertEquals("", gitOk(repo, "status", "--porcelain").trim())
+            // b.txt changes between HEAD and HEAD~1, so assume-unchanged is
+            // cleared like Git; c.txt is unchanged and keeps its flag.
+            assertTrue(listed.lineSequence().any { it == "H b.txt" }, listed)
+            assertTrue(listed.lineSequence().any { it == "h c.txt" }, listed)
+            assertEquals(" M b.txt\n", gitOk(repo, "status", "--porcelain"))
         }
     }
 

@@ -125,6 +125,66 @@ class ResetServiceTest {
     }
 
     @Test
+    fun mixedResetClearsAssumeUnchangedOnContentOrModeChangeAndKeepsSkipWorktree() {
+        val base = WorktreeFixture()
+        val oldTree = base.tree(
+            listOf(
+                TestFile.text("content.txt", "old\n"),
+                TestFile.text("mode.txt", "same\n"),
+                TestFile.text("same.txt", "same\n"),
+                TestFile.text("skip.txt", "old\n")
+            )
+        )
+        val oldCommit = base.commit(oldTree, message = "old")
+        val newTree = base.tree(
+            listOf(
+                TestFile.text("content.txt", "new\n"),
+                TestFile.text("mode.txt", "same\n", executable = true),
+                TestFile.text("same.txt", "same\n"),
+                TestFile.text("skip.txt", "new\n")
+            )
+        )
+        val newCommit = base.commit(newTree, listOf(oldCommit), message = "new")
+        base.initialise(newCommit, newTree)
+        base.repository.indexFile.update { current ->
+            DirCache(
+                current.entries.map { entry ->
+                    when (entry.path) {
+                        "content.txt", "mode.txt", "same.txt" ->
+                            entry.withFlags(assumeValid = true, skipWorktree = true)
+                        "skip.txt" -> entry.withFlags(skipWorktree = true)
+                        else -> entry
+                    }
+                },
+                version = 3
+            )
+        }
+
+        runUnderTest {
+            ResetService(base.repository).reset(
+                ResetMode.MIXED,
+                oldCommit,
+                "HEAD~1",
+                base.ident
+            )
+        }
+
+        val after = base.repository.indexFile.read()
+        val contentChanged = after.getEntry("content.txt")!!
+        assertFalse(contentChanged.assumeValid)
+        assertTrue(contentChanged.skipWorktree)
+        val modeChanged = after.getEntry("mode.txt")!!
+        assertFalse(modeChanged.assumeValid)
+        assertTrue(modeChanged.skipWorktree)
+        val unchanged = after.getEntry("same.txt")!!
+        assertTrue(unchanged.assumeValid)
+        assertTrue(unchanged.skipWorktree)
+        val skipOnly = after.getEntry("skip.txt")!!
+        assertFalse(skipOnly.assumeValid)
+        assertTrue(skipOnly.skipWorktree)
+    }
+
+    @Test
     fun mixedResetDropsFlaggedEntryMissingFromTheTargetTree() {
         val fixture = Fixture()
         fixture.base.repository.indexFile.update { current ->
