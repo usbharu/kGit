@@ -15,7 +15,11 @@ data class UnifiedDiffOptions(
     val quotePaths: Boolean = true,
     /** Match `git diff`'s default indent heuristic; `--no-indent-heuristic` turns it off. */
     val indentHeuristic: Boolean = true,
-    /** Minimum hex length for object ids in `index` headers (Git default 7). */
+    /**
+     * Minimum hex length for object ids in `index` headers (Git default 7).
+     * Git rejects lengths below 4 because its object lookup accepts at least
+     * four hex characters.
+     */
     val abbreviationLength: Int = ObjectId.DEFAULT_ABBREVIATION,
     /**
      * Optional object database used to extend an abbreviation when the
@@ -25,8 +29,8 @@ data class UnifiedDiffOptions(
 ) {
     init {
         require(contextLines >= 0) { "contextLines must not be negative: $contextLines" }
-        require(abbreviationLength in 1..ObjectId.HEX_CHARS) {
-            "abbreviationLength must be in 1..${ObjectId.HEX_CHARS}, " +
+        require(abbreviationLength in 4..ObjectId.HEX_CHARS) {
+            "abbreviationLength must be in 4..${ObjectId.HEX_CHARS}, " +
                 "was $abbreviationLength"
         }
     }

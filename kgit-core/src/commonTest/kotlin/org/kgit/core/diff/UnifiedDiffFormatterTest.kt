@@ -2,6 +2,7 @@ package org.kgit.core.diff
 
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
 import org.kgit.core.ObjectId
 import org.kgit.core.objects.FileMode
@@ -296,6 +297,42 @@ class UnifiedDiffFormatterTest {
             ).formatToString(listOf(entry))
         }
         assertTrue(formatted.contains("index aaaaaaaaa..bbbbbbb 100644\n"), formatted)
+    }
+
+    @Test
+    fun abbreviationLengthRejectsBelowGitMinimumAndExtendsCollisions() {
+        for (length in listOf(-1, 0, 1, 2, 3, ObjectId.HEX_CHARS + 1)) {
+            assertFailsWith<IllegalArgumentException>("length=$length") {
+                UnifiedDiffOptions(abbreviationLength = length)
+            }
+        }
+
+        val other = ObjectId.fromString("aaaabbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+        val reader = object : ObjectReader {
+            override fun has(id: ObjectId): Boolean = false
+            override fun read(id: ObjectId): GitObject = error("unused")
+            override fun readRaw(id: ObjectId): RawObject = error("unused")
+            override fun resolveAbbrev(prefix: String): List<ObjectId> {
+                require(prefix.length >= 4)
+                return listOf(idA, other).filter { it.name().startsWith(prefix) }
+            }
+        }
+        val modified = entry(
+            path = "file.txt",
+            status = DiffStatus.MODIFIED,
+            oldMode = FileMode.REGULAR_FILE,
+            newMode = FileMode.REGULAR_FILE,
+            oldId = idA,
+            newId = idB,
+            oldData = "old\n".encodeToByteArray(),
+            newData = "new\n".encodeToByteArray()
+        )
+        val formatted = runUnderTest {
+            UnifiedDiffFormatter(
+                UnifiedDiffOptions(abbreviationLength = 4, objectReader = reader)
+            ).formatToString(listOf(modified))
+        }
+        assertTrue(formatted.contains("index aaaaa..bbbb 100644\n"), formatted)
     }
 
     @Test
