@@ -9,6 +9,7 @@ import org.kgit.core.objects.GitObjectCodec
 import org.kgit.core.objects.TreeFlattener
 import org.kgit.core.objects.TreeItem
 import org.kgit.core.repo.Repository
+import org.kgit.core.storage.ObjectReader
 import org.kgit.core.worktree.GitAttributes
 import org.kgit.core.worktree.Pathspec
 import org.kgit.core.worktree.SubmoduleSupport
@@ -88,12 +89,18 @@ class DiffEntry(
  * from the index is treated as deleted even if an untracked file with the same
  * name exists.
  */
-class DiffService(
+class DiffService internal constructor(
     private val repository: Repository,
-    private val minimumScore: Int = 50,
-    renames: Boolean? = null
+    private val minimumScore: Int,
+    renames: Boolean?,
+    private val objects: ObjectReader
 ) {
-    private val objects = repository.objectDatabase
+    constructor(
+        repository: Repository,
+        minimumScore: Int = 50,
+        renames: Boolean? = null
+    ) : this(repository, minimumScore, renames, repository.objectDatabase)
+
     private val renamesEnabled: Boolean = renames
         ?: (repository.config.getString("diff", key = "renames")?.lowercase() != "false")
     private val workTree = repository.workTree
@@ -235,14 +242,20 @@ class DiffService(
                 fileModeTrusted,
                 oldId
             )
+            val sameIdentity = current != null && current.mode == oldMode && current.id == oldId
+            // Identical mode and blob id already prove the content is
+            // unchanged for ordinary files; avoid loading the old blob.
+            if (sameIdentity && !oldMode.isGitlink) {
+                continue
+            }
             val oldData = if (entry.intentToAdd) {
                 intentItem?.let { entryData(it) }
             } else {
                 entryData(entry.mode, entry.objectId)
             }
-            if (current != null && current.mode == oldMode && current.id == oldId &&
-                oldData != null && current.data.contentEquals(oldData)
-            ) {
+            // A gitlink's identity is its HEAD commit, so a dirty submodule
+            // still needs its pseudo-blob compared.
+            if (sameIdentity && oldData != null && current.data.contentEquals(oldData)) {
                 continue
             }
             if (current == null) {
@@ -359,11 +372,25 @@ class DiffService(
             } else {
                 null
             }
-            val oldData = old?.let { entryData(it) }
             if (old != null && current != null &&
-                old.mode == current.mode && old.id == current.id &&
-                oldData != null && current.data.contentEquals(oldData)
+                old.mode == current.mode && old.id == current.id
             ) {
+                if (!old.mode.isGitlink) continue
+                // A dirty submodule keeps its HEAD id but changes its
+                // pseudo-blob, so compare the data for gitlinks only.
+                val oldGitlinkData = entryData(old)
+                if (current.data.contentEquals(oldGitlinkData)) continue
+                addEntry(
+                    result,
+                    pathBytes,
+                    old.mode,
+                    old.id,
+                    oldGitlinkData,
+                    current.mode,
+                    current.id,
+                    current.data,
+                    newFromWorktree = true
+                )
                 continue
             }
             if (old == null && current == null) continue
@@ -372,7 +399,7 @@ class DiffService(
                 pathBytes,
                 old?.mode,
                 old?.id,
-                oldData,
+                old?.let { entryData(it) },
                 current?.mode,
                 current?.id,
                 current?.data,
