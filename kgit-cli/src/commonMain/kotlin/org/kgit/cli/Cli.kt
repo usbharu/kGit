@@ -8469,7 +8469,11 @@ object Cli {
         while (index < args.size) {
             val argument = args[index]
             if (afterTerminator) {
-                rawPathspecs.add(argument)
+                if (expire || delete) {
+                    positional.add(argument)
+                } else {
+                    rawPathspecs.add(argument)
+                }
                 index++
                 continue
             }

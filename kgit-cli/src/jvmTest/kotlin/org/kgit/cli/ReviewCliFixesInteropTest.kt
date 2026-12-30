@@ -137,4 +137,49 @@ class ReviewCliFixesInteropTest {
             }
         }
     }
+
+    private fun initReflogRepo(repo: Path) {
+        initCommittedRepo(repo, mapOf("f.txt" to "one\n"))
+        Files.writeString(repo.resolve("f.txt"), "one\ntwo\n")
+        git(repo, "commit", "-q", "-am", "two")
+        git(repo, "branch", "side")
+        git(repo, "checkout", "-q", "side")
+        Files.writeString(repo.resolve("f.txt"), "one\ntwo\nthree\n")
+        git(repo, "commit", "-q", "-am", "three")
+        git(repo, "checkout", "-q", "main")
+    }
+
+    @Test
+    fun reflogExpireAndDeleteRouteRefsAfterDoubleDash() {
+        requireGit()
+        withTempDir { root ->
+            val gitRepo = root.resolve("git-repo")
+            val kgitRepo = root.resolve("kgit-repo")
+            for (repo in listOf(gitRepo, kgitRepo)) initReflogRepo(repo)
+
+            val gitExpire = runGit(gitRepo, "reflog", "expire", "--expire=now", "--", "side")
+            val kgitExpire = runKg(kgitRepo, "reflog", "expire", "--expire=now", "--", "side")
+            assertEquals(gitExpire.exitCode, kgitExpire.exitCode, kgitExpire.stderr)
+            assertEquals(gitExpire.stderr, kgitExpire.stderr)
+            assertEquals("", git(gitRepo, "reflog", "--format=%gs", "side"))
+            assertEquals(
+                git(gitRepo, "reflog", "--format=%gs", "side"),
+                git(kgitRepo, "reflog", "--format=%gs", "side")
+            )
+            assertEquals(
+                git(gitRepo, "reflog", "--format=%gs", "main"),
+                git(kgitRepo, "reflog", "--format=%gs", "main")
+            )
+
+            val gitDelete = runGit(gitRepo, "reflog", "delete", "--", "HEAD@{0}")
+            val kgitDelete = runKg(kgitRepo, "reflog", "delete", "--", "HEAD@{0}")
+            assertEquals(gitDelete.exitCode, kgitDelete.exitCode, kgitDelete.stderr)
+            assertEquals(gitDelete.exitCode, 0)
+            assertEquals(gitDelete.stderr, kgitDelete.stderr)
+            assertEquals(
+                git(gitRepo, "reflog", "--format=%gs", "HEAD"),
+                git(kgitRepo, "reflog", "--format=%gs", "HEAD")
+            )
+        }
+    }
 }
