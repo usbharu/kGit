@@ -513,6 +513,74 @@ class JvmGitConfigIntegrationTest {
     }
 
     @Test
+    fun relativeGitDirIncludeConditionsPreserveTrailingSlashLikeGit() {
+        requireGit()
+        withTempDirectory { rawRoot ->
+            val root = rawRoot.toRealPath()
+            val host = TestHost(Files.createDirectories(root.resolve("home")))
+            val repo = root.resolve("repo")
+            val linked = root.resolve("linked")
+            Files.createDirectories(repo)
+            git(repo, "init", "-q", "-b", "main", environment = host.environment)
+            Files.writeString(repo.resolve("a.txt"), "a\n")
+            git(repo, "add", "a.txt", environment = host.environment)
+            git(
+                repo,
+                "-c", "user.name=Setup",
+                "-c", "user.email=setup@example.com",
+                "-c", "commit.gpgsign=false",
+                "commit", "-q", "-m", "baseline",
+                environment = host.environment
+            )
+            git(
+                repo,
+                "worktree",
+                "add", "-q", linked.toString(), "-b", "linked",
+                environment = host.environment
+            )
+            val configPath = repo.resolve(".git/config")
+            Files.writeString(repo.resolve(".git/cond.inc"), "[kgit]\n\tmatched = yes\n")
+            val baseConfig = Files.readString(configPath)
+
+            for (pattern in listOf(
+                "./",
+                "./.",
+                "./worktrees/",
+                "./worktrees/linked/",
+                "./worktrees/linked",
+                "././worktrees/"
+            )) {
+                Files.writeString(
+                    configPath,
+                    baseConfig +
+                        "[includeIf \"gitdir:$pattern\"]\n\tpath = cond.inc\n"
+                )
+                for ((workTree, label) in listOf(repo to "main", linked to "linked")) {
+                    val gitValue = runGit(
+                        workTree,
+                        "config",
+                        "--get",
+                        "kgit.matched",
+                        environment = host.environment
+                    )
+                    val expected = if (gitValue.exitCode == 0) gitValue.stdout.trim() else null
+                    val repository = runUnderTest {
+                        JvmRepository.open(workTree, host = host.jvm)
+                    }
+                    val actual = runUnderTest {
+                        repository.config.getString("kgit", null, "matched")
+                    }
+                    assertEquals(
+                        expected,
+                        actual,
+                        "pattern=$pattern target=$label"
+                    )
+                }
+            }
+        }
+    }
+
+    @Test
     fun defaultGlobalIgnoreFileIsUsedByJvmRepositories() {
         requireGit()
         withTempDirectory { root ->

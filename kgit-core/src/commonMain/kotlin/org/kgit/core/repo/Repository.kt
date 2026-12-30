@@ -301,8 +301,16 @@ class GitConfigHostContext(
         if (pattern.isEmpty()) return false
         pattern = expandHomePath(pattern, homeDirectory) ?: return false
         pattern = when {
-            pattern.startsWith("./") || pattern.startsWith(".\\") ->
-                safeResolve(configDirectory, pattern.substring(2)) ?: return false
+            pattern.startsWith("./") || pattern.startsWith(".\\") -> {
+                // Git resolves relative patterns lexically against the config
+                // file directory without collapsing `.` or a trailing slash.
+                // The trailing slash is significant: `gitdir:./` becomes
+                // `<configDir>/**` and matches entries below the config
+                // directory, not the directory itself.
+                val base = configDirectory.trimEnd('/', '\\')
+                val relative = pattern.substring(2)
+                if (relative.isEmpty()) "$base/" else "$base/$relative"
+            }
             isAbsolutePattern(pattern) -> pattern
             else -> "**/$pattern"
         }
