@@ -9,6 +9,22 @@ import org.kgit.core.storage.ObjectDatabase
 import org.kgit.core.storage.ObjectDirectory
 
 /**
+ * Evaluates `include` / `includeIf` directives for repository configuration
+ * files. [forWorktreeConfig] derives the resolver for `config.worktree`, which
+ * lives in the private worktree Git directory rather than the common config
+ * directory.
+ */
+interface RepositoryConfigIncludeResolver {
+    fun resolve(section: String, subsection: String?, value: String): GitConfig?
+
+    fun forWorktreeConfig(): RepositoryConfigIncludeResolver
+
+    /** Adapts this resolver to the lambda type consumed by [GitConfig]. */
+    fun asGitConfigIncludeResolver(): GitConfigIncludeResolver =
+        { section, subsection, value -> resolve(section, subsection, value) }
+}
+
+/**
  * Host-independent defaults for locating Git's configuration files.
  *
  * Platform hosts supply the environment and the platform home fallback (the
@@ -148,29 +164,44 @@ class GitConfigHostContext(
      * while `gitdir:` conditions still match the worktree's actual Git
      * directory.
      */
-    fun repositoryIncludeResolver(gitDir: String): GitConfigIncludeResolver {
+    fun repositoryIncludeResolver(gitDir: String): RepositoryConfigIncludeResolver {
         val normalizedGitDir = normalize(gitDir) ?: gitDir
         val commonDir = commonRepositoryDir(normalizedGitDir)
         val configPath = safeResolve(commonDir, "config") ?: "$commonDir/config"
-        val configDirectory = parentPath(absoluteOrSelf(configPath))
+        return ConfigIncludeResolver(normalizedGitDir, configPath)
+    }
+
+    /**
+     * Resolver for one configuration file's `include`/`includeIf` directives.
+     * The config file's own directory is used for relative include paths and
+     * `gitdir:./...` conditions, while [normalizedGitDir] remains the worktree
+     * Git directory matched by other `gitdir:` conditions.
+     */
+    private inner class ConfigIncludeResolver(
+        private val normalizedGitDir: String,
+        private val configPath: String
+    ) : RepositoryConfigIncludeResolver {
+        private val configDirectory = parentPath(absoluteOrSelf(configPath))
             ?: absoluteOrSelf(configPath)
-        val rootCanonical = canonical(configPath)
-        return { section, subsection, value ->
+        private val rootCanonical = canonical(configPath)
+
+        override fun forWorktreeConfig(): RepositoryConfigIncludeResolver {
+            val worktreePath = safeResolve(normalizedGitDir, "config.worktree")
+                ?: "$normalizedGitDir/config.worktree"
+            return ConfigIncludeResolver(normalizedGitDir, worktreePath)
+        }
+
+        override fun resolve(section: String, subsection: String?, value: String): GitConfig? {
             if (!includeConditionMatches(section, subsection, normalizedGitDir, configDirectory)) {
-                null
-            } else {
-                val includedPath = resolveIncludePath(value, configDirectory)
-                if (includedPath == null) {
-                    null
-                } else {
-                    val active = HashSet<String>()
-                    active.add(rootCanonical)
-                    try {
-                        loadExpandedConfig(includedPath, normalizedGitDir, 1, active)
-                    } finally {
-                        active.clear()
-                    }
-                }
+                return null
+            }
+            val includedPath = resolveIncludePath(value, configDirectory) ?: return null
+            val active = HashSet<String>()
+            active.add(rootCanonical)
+            return try {
+                loadExpandedConfig(includedPath, normalizedGitDir, 1, active)
+            } finally {
+                active.clear()
             }
         }
     }
@@ -670,7 +701,7 @@ class Repository private constructor(
             externalConfigs: List<GitConfig> = emptyList(),
             ignoreCase: Boolean? = null,
             precomposeUnicode: Boolean? = null,
-            localConfigIncludeResolver: GitConfigIncludeResolver? = null
+            localConfigIncludeResolver: RepositoryConfigIncludeResolver? = null
         ): Repository {
             val bare = workTree == null
             if (!RefDatabase(gitDir).isValidRefName("refs/heads/$initialBranch")) {
@@ -720,7 +751,7 @@ class Repository private constructor(
             workTree: FileStore? = null,
             limits: RepositoryLimits? = null,
             externalConfigs: List<GitConfig> = emptyList(),
-            localConfigIncludeResolver: GitConfigIncludeResolver? = null
+            localConfigIncludeResolver: RepositoryConfigIncludeResolver? = null
         ): Repository {
             if (!isGitDir(gitDir)) {
                 throw RepositoryNotFoundException("not a git repository: missing HEAD, objects or refs")
@@ -734,7 +765,9 @@ class Repository private constructor(
             }
             val localConfig = GitConfig.load(commonDir, CONFIG, missingOk = true)
             if (localConfigIncludeResolver != null) {
-                localConfig.withInlineIncludes(localConfigIncludeResolver)
+                localConfig.withInlineIncludes(
+                    localConfigIncludeResolver.asGitConfigIncludeResolver()
+                )
             }
             if (localConfig.getBoolean(EXTENSIONS_SECTION, null, "worktreeConfig") == true) {
                 val worktreeConfig = GitConfig.load(
@@ -742,6 +775,11 @@ class Repository private constructor(
                     "config.worktree",
                     missingOk = true
                 )
+                localConfigIncludeResolver?.forWorktreeConfig()?.let { resolver ->
+                    worktreeConfig.withInlineIncludes(
+                        resolver.asGitConfigIncludeResolver()
+                    )
+                }
                 localConfig.withOverrides(listOf(worktreeConfig))
             }
             val config = if (externalConfigs.isEmpty()) {

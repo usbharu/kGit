@@ -40,15 +40,18 @@ class RepositoryConfigIncludeTest {
                     "[kgit]\n\tfromInclude = global\n\tglobalOnly = yes\n"
             )
         }
-        val resolver: GitConfigIncludeResolver = { section, subsection, value ->
-            if (section.equals("include", ignoreCase = true) &&
-                subsection == null &&
-                value == "extra.inc"
-            ) {
-                GitConfig.load(gitDir, "extra.inc")
-            } else {
-                null
-            }
+        val resolver = object : RepositoryConfigIncludeResolver {
+            override fun resolve(section: String, subsection: String?, value: String): GitConfig? =
+                if (section.equals("include", ignoreCase = true) &&
+                    subsection == null &&
+                    value == "extra.inc"
+                ) {
+                    GitConfig.load(gitDir, "extra.inc")
+                } else {
+                    null
+                }
+
+            override fun forWorktreeConfig(): RepositoryConfigIncludeResolver = this
         }
 
         val repository = runUnderTest {

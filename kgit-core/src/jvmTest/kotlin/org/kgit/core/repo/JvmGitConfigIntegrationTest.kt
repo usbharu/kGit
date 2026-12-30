@@ -391,6 +391,128 @@ class JvmGitConfigIntegrationTest {
     }
 
     @Test
+    fun worktreeConfigIncludesResolveAgainstPrivateWorktreeGitDir() {
+        requireGit()
+        withTempDirectory { rawRoot ->
+            val root = rawRoot.toRealPath()
+            val host = TestHost(Files.createDirectories(root.resolve("home")))
+            val repo = root.resolve("repo")
+            val linked = root.resolve("linked")
+            Files.createDirectories(repo)
+            git(repo, "init", "-q", "-b", "main", environment = host.environment)
+            Files.writeString(repo.resolve("a.txt"), "a\n")
+            git(repo, "add", "a.txt", environment = host.environment)
+            git(
+                repo,
+                "-c", "user.name=Setup",
+                "-c", "user.email=setup@example.com",
+                "-c", "commit.gpgsign=false",
+                "commit", "-q", "-m", "baseline",
+                environment = host.environment
+            )
+            git(
+                repo,
+                "config",
+                "extensions.worktreeConfig",
+                "true",
+                environment = host.environment
+            )
+            git(
+                repo,
+                "worktree",
+                "add", "-q", linked.toString(), "-b", "linked",
+                environment = host.environment
+            )
+
+            val mainGitDir = repo.resolve(".git").toRealPath()
+            val linkedGitDir = Path.of(
+                git(
+                    linked,
+                    "rev-parse",
+                    "--absolute-git-dir",
+                    environment = host.environment
+                ).trim()
+            )
+            assertEquals(repo.resolve(".git/worktrees/linked").toRealPath(), linkedGitDir)
+
+            Files.writeString(
+                mainGitDir.resolve("main-inc.inc"),
+                "[kgit]\n\tfromInclude = main\n"
+            )
+            Files.writeString(
+                mainGitDir.resolve("main-cond.inc"),
+                "[kgit]\n\tfromConditional = main\n"
+            )
+            Files.writeString(
+                mainGitDir.resolve("config.worktree"),
+                """
+                [include]
+                	path = main-inc.inc
+                [includeIf "gitdir:$mainGitDir"]
+                	path = main-cond.inc
+                """.trimIndent() + "\n"
+            )
+            Files.writeString(
+                linkedGitDir.resolve("linked-inc.inc"),
+                "[kgit]\n\tfromInclude = linked\n"
+            )
+            Files.writeString(
+                linkedGitDir.resolve("linked-cond.inc"),
+                "[kgit]\n\tfromConditional = linked\n"
+            )
+            Files.writeString(
+                linkedGitDir.resolve("config.worktree"),
+                """
+                [include]
+                	path = linked-inc.inc
+                [includeIf "gitdir:$linkedGitDir"]
+                	path = linked-cond.inc
+                """.trimIndent() + "\n"
+            )
+
+            for ((workTree, expected) in listOf(repo to "main", linked to "linked")) {
+                assertEquals(
+                    expected,
+                    git(
+                        workTree,
+                        "config",
+                        "--get",
+                        "kgit.fromInclude",
+                        environment = host.environment
+                    ).trim(),
+                    "$expected git include"
+                )
+                assertEquals(
+                    expected,
+                    git(
+                        workTree,
+                        "config",
+                        "--get",
+                        "kgit.fromConditional",
+                        environment = host.environment
+                    ).trim(),
+                    "$expected git conditional include"
+                )
+                val repository = runUnderTest { JvmRepository.open(workTree, host = host.jvm) }
+                assertEquals(
+                    expected,
+                    runUnderTest {
+                        repository.config.getString("kgit", null, "fromInclude")
+                    },
+                    "$expected kGit include"
+                )
+                assertEquals(
+                    expected,
+                    runUnderTest {
+                        repository.config.getString("kgit", null, "fromConditional")
+                    },
+                    "$expected kGit conditional include"
+                )
+            }
+        }
+    }
+
+    @Test
     fun defaultGlobalIgnoreFileIsUsedByJvmRepositories() {
         requireGit()
         withTempDirectory { root ->

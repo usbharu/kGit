@@ -169,7 +169,10 @@ object JvmRepository {
         val configHost = configHost(host)
         val commonDir = Path.of(configHost.commonRepositoryDir(gitDir.toString()))
         val config = GitConfig.load(NioFileStore(commonDir), "config", missingOk = true)
-            .withInlineIncludes(configHost.repositoryIncludeResolver(gitDir.toString()))
+            .withInlineIncludes(
+                configHost.repositoryIncludeResolver(gitDir.toString())
+                    .asGitConfigIncludeResolver()
+            )
             .withFallbacks(configHost.loadExternalConfigs(gitDir.toString()))
         val bare = config.getBoolean("core", null, "bare") ?: true
         if (bare) return openWithGitDir(gitDir, null, limits, host)
@@ -295,7 +298,7 @@ object JvmRepository {
     private fun repositoryIncludeResolver(
         gitDir: Path,
         host: JvmHostEnvironment
-    ): GitConfigIncludeResolver =
+    ): RepositoryConfigIncludeResolver =
         configHost(host).repositoryIncludeResolver(gitDir.toString())
 
     private fun configHost(host: JvmHostEnvironment): GitConfigHostContext =
