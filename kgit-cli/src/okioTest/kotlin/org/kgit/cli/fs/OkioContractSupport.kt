@@ -309,8 +309,8 @@ internal fun exerciseOkioRepositoryLocator(
     val location = RepositoryLocator.locate(
         OkioRepositoryPath(fileSystem, nested.toString(), windows)
     )
-    assertEquals(dotGit.toString(), location.gitDir.value)
-    assertEquals(work.toString(), location.workTree?.value)
+    assertEquals(HostPath.normalize(dotGit.toString(), windows), location.gitDir.value)
+    assertEquals(HostPath.normalize(work.toString(), windows), location.workTree?.value)
 
     val separate = scratch / "separate.git"
     fileSystem.createDirectories(separate / "objects")
@@ -323,13 +323,13 @@ internal fun exerciseOkioRepositoryLocator(
     val linkedLocation = RepositoryLocator.locate(
         OkioRepositoryPath(fileSystem, linked.toString(), windows)
     )
-    assertEquals(separate.toString(), linkedLocation.gitDir.value)
-    assertEquals(linked.toString(), linkedLocation.workTree?.value)
+    assertEquals(HostPath.normalize(separate.toString(), windows), linkedLocation.gitDir.value)
+    assertEquals(HostPath.normalize(linked.toString(), windows), linkedLocation.workTree?.value)
 
     val bare = RepositoryLocator.locate(
         OkioRepositoryPath(fileSystem, separate.toString(), windows)
     )
-    assertEquals(separate.toString(), bare.gitDir.value)
+    assertEquals(HostPath.normalize(separate.toString(), windows), bare.gitDir.value)
     assertNull(bare.workTree)
 }
 
